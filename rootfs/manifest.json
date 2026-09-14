@@ -11,6 +11,7 @@
     "coreutils",
     "dash",
     "false",
+    "fileutils",
     "id",
     "meminfo",
     "nsh",
@@ -18,6 +19,7 @@
     "sysinfo",
     "true",
     "uname",
+    "vi",
     "whoami"
   ],
   "required_paths": [
@@ -57,7 +59,14 @@
     "wc": "coreutils",
     "pwd": "coreutils",
     "printenv": "coreutils",
-    "yes": "coreutils"
+    "yes": "coreutils",
+    "mkdir": "fileutils",
+    "rm": "fileutils",
+    "rmdir": "fileutils",
+    "touch": "fileutils",
+    "ls": "fileutils",
+    "cp": "fileutils",
+    "sync": "fileutils"
   },
   "executable_paths": [
     "boot/check-shebang.sh",
@@ -68,5 +77,6 @@
     "boot/d5/nested",
     "boot/d5/optional",
     "boot/session.sh"
-  ]
+  ],
+  "writable_tree": true
 }

@@ -119,3 +119,7 @@ the source of record. Silt-specific changes belong in `ports/<project>/` as
 configuration, adapters, or narrowly scoped patches that are reapplied to a
 verified upstream archive. Every imported release must record its version,
 upstream commit, source URL, checksum, and license.
+
+The rootfs includes native `mkdir`, `rm`, `rmdir`, `touch`, `ls`, `cp`, `sync`, and
+an ANSI vi-like editor. See [file utilities and writable-tree limits](docs/architecture/fileutils.md)
+and the [QEMU/Orange Pi acceptance evidence](docs/architecture/fileutils-evidence.json).

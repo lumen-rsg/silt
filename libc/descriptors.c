@@ -602,8 +602,8 @@ static int resize_file(uint32_t handle, uint64_t size) {
     return 0;
 }
 
-static NevaServiceResult create_file(const char* path, uint32_t rights,
-                                     mode_t mode) {
+static NevaServiceResult mutate_path(const char* path, uint32_t rights,
+                                     mode_t mode, uint32_t kind, uint32_t method) {
     char parent[NEVA_FS_PATH_MAX + 1U];
     strcpy(parent, path);
     char* slash = strrchr(parent, '/');
@@ -622,7 +622,8 @@ static NevaServiceResult create_file(const char* path, uint32_t rights,
     }
     NevaServiceResult directory = resolve_path(
         parent, NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_METADATA_READ);
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ
+            | (method == DIRECTORY_RPC_CREATE ? HANDLE_RIGHT_CREATE : HANDLE_RIGHT_REMOVE));
     if (directory.status != NEVA_STATUS_OK || !directory.handle) return directory;
     NevaDirectoryInfoV1 info;
     NevaServiceResult queried = sys_service_call(
@@ -640,18 +641,60 @@ static NevaServiceResult create_file(const char* path, uint32_t rights,
         .size = sizeof(*request),
         .name_offset = sizeof(*request),
         .name_length = (uint16_t)name_length,
-        .kind = NEVA_FS_KIND_FILE,
+        .kind = kind,
         .requested_rights = rights,
         .mode = mode & 0777U & ~(uint32_t)silt_creation_mask(),
         .expected_directory_generation = info.directory_generation,
     };
     memcpy(payload + sizeof(*request), leaf, name_length);
     NevaServiceResult created = sys_service_call(
-        directory.handle, DIRECTORY_RPC_CREATE, (uint64_t)(uintptr_t)payload,
+        directory.handle, method, (uint64_t)(uintptr_t)payload,
         0, 0, sizeof(*request) + (uint32_t)name_length,
         NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(directory.handle);
     return created;
+}
+
+static int path_mutation(const char* path, mode_t mode, uint32_t kind, uint32_t method) {
+    char normalized[NEVA_FS_PATH_MAX + 1U];
+    if (normalize_path(path, normalized) < 0) return -1;
+    if (method == DIRECTORY_RPC_REMOVE) {
+        struct stat info;
+        if (stat(normalized, &info) < 0) return -1;
+        if (kind == NEVA_FS_KIND_DIRECTORY && !S_ISDIR(info.st_mode)) { errno = ENOTDIR; return -1; }
+        if (kind == NEVA_FS_KIND_FILE && S_ISDIR(info.st_mode)) { errno = EISDIR; return -1; }
+    }
+    NevaServiceResult result = mutate_path(normalized, HANDLE_RIGHT_METADATA_READ,
+                                           mode, kind, method);
+    if (result.handle) (void)sys_handle_close(result.handle);
+    if (result.status != NEVA_STATUS_OK) {
+        errno = kind == NEVA_FS_KIND_DIRECTORY && method == DIRECTORY_RPC_REMOVE
+            && result.status == NEVA_STATUS_BUSY ? ENOTEMPTY : status_errno(result.status);
+        return -1;
+    }
+    return 0;
+}
+
+int mkdir(const char* path, mode_t mode) {
+    return path_mutation(path, mode, NEVA_FS_KIND_DIRECTORY, DIRECTORY_RPC_CREATE);
+}
+
+int unlink(const char* path) {
+    return path_mutation(path, 0, NEVA_FS_KIND_FILE, DIRECTORY_RPC_REMOVE);
+}
+
+int rmdir(const char* path) {
+    return path_mutation(path, 0, NEVA_FS_KIND_DIRECTORY, DIRECTORY_RPC_REMOVE);
+}
+
+int fsync(int descriptor) {
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return -1;
+    if (description->kind != SILT_DESCRIPTION_FILE) { errno = EINVAL; return -1; }
+    NevaServiceResult result = sys_service_call(description->handle, REMOTE_FILE_RPC_SYNC,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (result.status != NEVA_STATUS_OK) { errno = status_errno(result.status); return -1; }
+    return 0;
 }
 
 static int open_terminal(const char* path, int flags, uint64_t identity, int master) {
@@ -730,7 +773,7 @@ static int open_normalized(const char* path, int flags, mode_t mode) {
         ? NEVA_RESOLVE_FLAG_DIRECTORY : 0;
     NevaServiceResult result = resolve_path(path, resolve_flags, rights);
     int existed = result.status == NEVA_STATUS_OK;
-    if (!existed && (flags & O_CREAT)) result = create_file(path, rights, mode);
+    if (!existed && (flags & O_CREAT)) result = mutate_path(path, rights, mode, NEVA_FS_KIND_FILE, DIRECTORY_RPC_CREATE);
     if (result.status != NEVA_STATUS_OK || !result.handle) {
         errno = status_errno(result.status);
         return -1;

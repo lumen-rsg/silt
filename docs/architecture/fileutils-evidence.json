@@ -1,0 +1,73 @@
+{
+  "sd_commit": "1a9c3e7",
+  "image": {
+    "board": "Orange Pi 5 Ultra",
+    "bootloader": "existing SPI U-Boot",
+    "image": "/home/cv2/CLionProjects/neva-microkernel/build-rk3588-sd/images/silt-orangepi5-ultra-fileutils-final.img",
+    "bytes": 76546048,
+    "sha256": "acbcd2e083ba165dd9b942ece6bf0b51d1447a754156eba1f3de99a0823bce1f",
+    "gzip_sha256": "77ce8726afb001b0cddf1fa7eaadb0637624a169d0b0b36eb63e3888eeaa0827",
+    "kernel_sha256": "da846a7510c0f97ceedd87dc0829b0f429e60bcdc7cba78423ece6023af0035b",
+    "rootfs_sha256": "f48eddb94473ef96953fd5a7c8464fecbb0595933d3dc0b93aefa8def36999f0",
+    "root_start_sector": 133120,
+    "root_sectors": 16384,
+    "root_capacity_bytes": 8388608,
+    "scope": "FAT boot partition and bounded NevFS root; no SPI firmware; no automatic root growth"
+  },
+  "hardware": {
+    "baseline_checks": 18,
+    "fileutils_checks": 25,
+    "cpus": 8,
+    "reboot_persistence": [
+      "original marker",
+      "directory",
+      "copied file",
+      "vi file",
+      "deleted directory absent"
+    ],
+    "boot_readback_verified": true,
+    "root_crc32_preserved": "4469d341",
+    "automatic_sd_boot": true
+  },
+  "tests": {
+    "neva_host": 40,
+    "silt_host": 19,
+    "qemu_canonical": {
+      "smp1": 95,
+      "smp4": 101,
+      "smp8": 109
+    },
+    "qemu_fileutils": {
+      "smp1": 26,
+      "smp4": 26,
+      "smp8": 26,
+      "smp8-repeat": 26
+    },
+    "transaction_failure_boundaries": 8,
+    "sanitizers": "AddressSanitizer + UndefinedBehaviorSanitizer; leak detection disabled (no heap allocation in fixture)",
+    "strict_app_syntax": "fsd, fsd_tree, ttyd: -Wall -Wextra -Wpedantic -Werror"
+  },
+  "limits": [
+    "16 tree entries, 8 files, 8192 bytes per file",
+    "8 MiB root partition; remainder of SD unused",
+    "new tree: no mmap/execute/rename/link, removed handles stale immediately",
+    "private tmp unchanged",
+    "native fileutils; touch has no timestamps; rm non-recursive",
+    "vi-like ASCII 80x24 ANSI editor; no atomic replacement save",
+    "power-loss atomicity not certified; corrupt journal fails closed"
+  ],
+  "artifact_boundary": "Final pristine image uses the verified Silt root seed. Board boot area matches final image; runtime root additionally contains the preserved legacy overlay and utility test data. Both boot readback and unchanged root CRC were verified.",
+  "neva_evidence": "../neva-microkernel/docs/boards/evidence/2026-09-14-rk3588-silt-fileutils/verification.json",
+  "source_sha256": {
+    "apps/fileutils.c": "b8e2126b53e831da7d299b8aab43e134f30c496626c8d0b21d27e8789e76a807",
+    "apps/vi.c": "b7f4bef73e82060a0016b478aa3fb997e58c462db9685d88f0ac5643eb6f6de0",
+    "libc/descriptors.c": "28612be971067b4e832603d0c9355718a302505e1303042df082799d7a54c5c1",
+    "libc/runtime.c": "c4b8b6ad94c1d5f86d7413b80b40a3823099ba0353c19c3ee85e0d5b08aca5a3",
+    "meson.build": "696e1f9864e7d7d4a4fc768a8f42ba6aeb63aa03616b3d515aa46c58a82865ba",
+    "rootfs/manifest.json": "e3f0a3d98af289278318fa47f5b9b5dfaa60d22130a75186adf9235e2eacef32",
+    "tools/build_rootfs.py": "00b17fc164c70c997c96ac150bdd18281b8d15ffcb0b710654c757c5b19d8307",
+    "tools/fileutils_cases.py": "799aa09f43d09b0550562ca156cdc1cfa6ddfbbb2bb2d5d78d89c4f297eb561a",
+    "tools/test_fileutils.py": "7d971249df74d8d44c51a9af15bcaa94ce15bcb3124764a02e96a1de61194724"
+  },
+  "neva_commit": "be532c3"
+}

@@ -78,6 +78,8 @@ def main() -> int:
         "--populate",
         str(args.staging),
     ]
+    if manifest.get('writable_tree'):
+        command.append('--writable-tree')
     for name in expected_apps:
         command.extend(["--extra-app", name, str(supplied[name])])
     aliases = manifest.get('aliases', {})

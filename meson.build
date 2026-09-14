@@ -214,6 +214,8 @@ silt_app_names = [
   'check-signals',
   'check-terminal',
   'false',
+  'fileutils',
+  'vi',
   'id',
   'meminfo',
   'ps',

@@ -251,6 +251,11 @@ char* strerror(int error) {
         case EBADF: return "bad file descriptor";
         case EFAULT: return "bad address";
         case EINVAL: return "invalid argument";
+        case EEXIST: return "already exists";
+        case EISDIR: return "is a directory";
+        case ENOTDIR: return "not a directory";
+        case ENOTEMPTY: return "directory not empty";
+        case ENAMETOOLONG: return "name too long";
         case EIO: return "I/O error";
         case ENOENT: return "not found";
         case EMFILE: return "Too many open files";
