@@ -117,6 +117,38 @@ unsigned int sleep(unsigned int seconds) {
     return 0;
 }
 
+int usleep(useconds_t usec) {
+    struct timespec req = {
+        .tv_sec = (time_t)(usec / 1000000U),
+        .tv_nsec = (long)((usec % 1000000U) * 1000U),
+    };
+    return nanosleep(&req, NULL);
+}
+
+static struct itimerval g_itimer_real;
+
+int setitimer(int which, const struct itimerval* restrict new_value,
+              struct itimerval* restrict old_value) {
+    if (which != ITIMER_REAL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!new_value) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (new_value->it_value.tv_sec < 0 || new_value->it_value.tv_usec < 0
+        || new_value->it_value.tv_usec >= 1000000L
+        || new_value->it_interval.tv_sec < 0 || new_value->it_interval.tv_usec < 0
+        || new_value->it_interval.tv_usec >= 1000000L) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (old_value) *old_value = g_itimer_real;
+    g_itimer_real = *new_value;
+    return 0;
+}
+
 static SiltTzInfo g_tz = { .std_name = "UTC", .utcoff = 0 };
 static struct tm g_gmtime_buf;
 static struct tm g_localtime_buf;

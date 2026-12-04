@@ -100,6 +100,36 @@ int getgroups(int capacity, gid_t groups[]) {
     return count;
 }
 
+int setgroups(int ngroups, const gid_t* grouplist) {
+    if (ngroups < 0 || (ngroups > 0 && !grouplist)) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint16_t compact[16];
+    int count = neva_getgroups(compact, 16);
+    if (count >= 0 && ngroups == count) {
+        int same = 1;
+        for (int index = 0; index < count; index++) {
+            if (grouplist[index] != (gid_t)compact[index]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) return 0;
+    }
+    errno = EPERM;
+    return -1;
+}
+
+int chroot(const char* path) {
+    if (!path) {
+        errno = EFAULT;
+        return -1;
+    }
+    errno = (geteuid() == 0) ? ENOSYS : EPERM;
+    return -1;
+}
+
 char* getenv(const char* name) {
     return silt_getenv_impl(environ, name);
 }

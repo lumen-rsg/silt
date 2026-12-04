@@ -17,5 +17,8 @@ struct statvfs {
     unsigned long f_type;
 };
 
+#define ST_RDONLY 1UL
+#define ST_NOSUID 2UL
+
 int statvfs(const char* path, struct statvfs* buf);
 int fstatvfs(int fd, struct statvfs* buf);

@@ -10,6 +10,8 @@ project(
   ],
 )
 
+add_project_arguments('-D_READ_WRITE_RETURN_TYPE=long', language: 'c', native: false)
+
 fs = import('fs')
 python = find_program('python3')
 cross_cc = find_program('c', native: false)
@@ -417,6 +419,51 @@ test('ssh-linked-symbol-closure', python,
 silt_app_targets += {'ssh': ssh_app}
 silt_app_names += ['ssh']
 
+sshd_app = custom_target(
+  'silt-sshd-app',
+  output: 'sshd.elf',
+  command: [cross_ld] + silt_app_link_args + [
+    '-S',
+    '--start-group', silt_sshd_lib, silt_sshd_common_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc, neva_libneva, libgcc_path,
+    '--end-group', '-o', '@OUTPUT@',
+  ],
+  depends: [silt_sshd_lib, silt_sshd_common_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc],
+)
+test('sshd-linked-symbol-closure', python,
+  args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), sshd_app])
+silt_app_targets += {'sshd': sshd_app}
+silt_app_names += ['sshd']
+
+sshd_session_app = custom_target(
+  'silt-sshd-session-app',
+  output: 'sshd-session.elf',
+  command: [cross_ld] + silt_app_link_args + [
+    '-S',
+    '--start-group', silt_sshd_session_lib, silt_sshd_common_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc, neva_libneva, libgcc_path,
+    '--end-group', '-o', '@OUTPUT@',
+  ],
+  depends: [silt_sshd_session_lib, silt_sshd_common_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc],
+)
+test('sshd-session-linked-symbol-closure', python,
+  args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), sshd_session_app])
+silt_app_targets += {'sshd-session': sshd_session_app}
+silt_app_names += ['sshd-session']
+
+sshd_auth_app = custom_target(
+  'silt-sshd-auth-app',
+  output: 'sshd-auth.elf',
+  command: [cross_ld] + silt_app_link_args + [
+    '-S',
+    '--start-group', silt_sshd_auth_lib, silt_sshd_common_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc, neva_libneva, libgcc_path,
+    '--end-group', '-o', '@OUTPUT@',
+  ],
+  depends: [silt_sshd_auth_lib, silt_sshd_common_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc],
+)
+test('sshd-auth-linked-symbol-closure', python,
+  args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), sshd_auth_app])
+silt_app_targets += {'sshd-auth': sshd_auth_app}
+silt_app_names += ['sshd-auth']
+
 rootfs_manifest = files('rootfs/manifest.json')
 rootfs_sources = files(
   'rootfs/boot/c1/lines',
@@ -527,7 +574,7 @@ summary(
     'coreutils': 'GNU 9.11 C2b-2b: 40 commands including mv, chmod and stat',
     'zlib': '1.3.1 (static freestanding libsilt-z)',
     'libcrypto': 'LibreSSL 4.4.1 (static freestanding libsilt-crypto)',
-    'openssh': '10.6p2 (M5b: libssh + ssh-keygen + ssh)',
+    'openssh': '10.6p2 (M5c-1: libssh + ssh-keygen + ssh + sshd)',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -706,4 +753,11 @@ run_target('m5b-qemu-test',
     '--kernel', neva_build_root / 'neva.elf',
     '--smp', '4',
     '--output', meson.current_build_dir() / 'm5b-qemu'],
+  depends: silt_rootfs)
+run_target('m5c-qemu-test',
+  command: [python, files('tools/test_m5c.py'),
+    '--neva-source', neva_source_root,
+    '--kernel', neva_build_root / 'neva.elf',
+    '--smp', '4',
+    '--output', meson.current_build_dir() / 'm5c-qemu'],
   depends: silt_rootfs)

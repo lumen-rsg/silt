@@ -99,9 +99,11 @@ boundaries.
     `tools/test_m5b.py` (guest `/bin/ssh` → host `/usr/sbin/sshd` E2E over QEMU
     user networking with Ed25519 pubkey auth, `StrictHostKeyChecking yes`, `-C` zlib
     compression, stdin/stdout piping, exit-code propagation, and `-tt` interactive PTY).
-- **M5c (`sshd`, `sshd-session`, `sshd-auth`, `sshd.service` — Next)**:
+- **M5c-1 (`sshd`, `sshd-session`, `sshd-auth` — Implemented)**:
+  - Implemented full-duplex `socketpair(AF_UNIX, SOCK_STREAM)` in Silt `libc`,
+    cross-compiled `/bin/sshd`, `/bin/sshd-session`, and `/bin/sshd-auth` with
+    the `authd` password verification bridge (`sys_auth_passwd`), and verified
+    end-to-end host↔guest and loopback SSH sessions (`tools/test_m5c.py`).
+- **M5c-2 (`sshd.service` in `initd` — Next)**:
   - Define a capability-scoped `sshd.service` unit in `initd` with explicit `tcpip`,
     `tty.control`, `auth`, `factory`, and `/etc/ssh` capability grants.
-  - Qualify end-to-end host↔guest `ssh` and `sshd` sessions over QEMU user/tap
-    networking, including key generation, password/pubkey auth, interactive PTY, and
-    clean teardown.

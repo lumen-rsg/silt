@@ -1,6 +1,6 @@
 {
   "format": "nevfs-v1",
-  "size_mib": 8,
+  "size_mib": 12,
   "applications": [
     "check-cleanup",
     "check-faults",
@@ -22,6 +22,9 @@
     "ps",
     "ssh",
     "ssh-keygen",
+    "sshd",
+    "sshd-auth",
+    "sshd-session",
     "sysinfo",
     "true",
     "uname",

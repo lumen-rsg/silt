@@ -294,6 +294,9 @@ int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
 
 ssize_t sendto(int sockfd, const void* buf, size_t len, int flags,
                const struct sockaddr* dest_addr, socklen_t addrlen) {
+    if (!dest_addr && silt_descriptor_is_socketpair(sockfd)) {
+        return write(sockfd, buf, len);
+    }
     int sock_id = -1;
     int status_flags = 0;
     if (silt_descriptor_get_socket(sockfd, &sock_id, &status_flags) < 0) return -1;
@@ -354,6 +357,9 @@ ssize_t send(int sockfd, const void* buf, size_t len, int flags) {
 
 ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
                  struct sockaddr* src_addr, socklen_t* addrlen) {
+    if (!src_addr && silt_descriptor_is_socketpair(sockfd)) {
+        return read(sockfd, buf, len);
+    }
     int sock_id = -1;
     int status_flags = 0;
     if (silt_descriptor_get_socket(sockfd, &sock_id, &status_flags) < 0) return -1;
@@ -463,6 +469,8 @@ ssize_t recvmsg(int sockfd, struct msghdr* msg, int flags) {
 }
 
 int shutdown(int sockfd, int how) {
+    int sp = silt_descriptor_socketpair_shutdown(sockfd, how);
+    if (sp <= 0) return sp;
     if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
         errno = EINVAL;
         return -1;
@@ -507,6 +515,7 @@ int getpeername(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
 
 int setsockopt(int sockfd, int level, int optname,
                const void* optval, socklen_t optlen) {
+    if (silt_descriptor_is_socketpair(sockfd)) return 0;
     int sock_id = -1;
     if (silt_descriptor_get_socket(sockfd, &sock_id, NULL) < 0) return -1;
     if (!optval || optlen < sizeof(int)) { errno = EINVAL; return -1; }
@@ -532,6 +541,12 @@ int setsockopt(int sockfd, int level, int optname,
 
 int getsockopt(int sockfd, int level, int optname,
                void* optval, socklen_t* optlen) {
+    if (silt_descriptor_is_socketpair(sockfd)) {
+        if (!optval || !optlen || *optlen < sizeof(int)) { errno = EINVAL; return -1; }
+        *(int*)optval = (level == SOL_SOCKET && optname == SO_TYPE) ? SOCK_STREAM : 0;
+        *optlen = sizeof(int);
+        return 0;
+    }
     int sock_id = -1;
     if (silt_descriptor_get_socket(sockfd, &sock_id, NULL) < 0) return -1;
     if (!optval || !optlen || *optlen < sizeof(int)) { errno = EINVAL; return -1; }
@@ -555,12 +570,15 @@ int getsockopt(int sockfd, int level, int optname,
 }
 
 int socketpair(int domain, int type, int protocol, int sv[2]) {
-    (void)domain;
-    (void)type;
-    (void)protocol;
-    (void)sv;
-    errno = EAFNOSUPPORT;
-    return -1;
+    if (domain != AF_UNIX && domain != AF_LOCAL) {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+    if ((type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != SOCK_STREAM || protocol != 0) {
+        errno = EPROTONOSUPPORT;
+        return -1;
+    }
+    return silt_descriptors_create_socketpair(type, sv);
 }
 
 ssize_t silt_socket_read_id(int sock_id, int status_flags, void* buf, size_t len) {

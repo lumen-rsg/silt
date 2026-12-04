@@ -96,7 +96,7 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
         size_t event_count = 0;
         for (size_t i = 0; i < waitable_count; i++) {
             uint32_t ev = silt_descriptor_dup_wait_event(
-                fds[waitable_indices[i]].fd);
+                fds[waitable_indices[i]].fd, fds[waitable_indices[i]].events);
             if (ev) events[event_count++] = ev;
         }
 
@@ -244,11 +244,19 @@ int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
     }
 
     sigset_t oldmask;
+    uint64_t epoch_before = sys_signal_epoch();
     if (sigmask && sigprocmask(SIG_SETMASK, sigmask, &oldmask) < 0) {
         return -1;
     }
-    int rc = select(nfds, readfds, writefds, exceptfds, tv_ptr);
-    int saved_errno = errno;
+    int rc;
+    int saved_errno;
+    if (sigmask && sys_signal_epoch() != epoch_before) {
+        rc = -1;
+        saved_errno = EINTR;
+    } else {
+        rc = select(nfds, readfds, writefds, exceptfds, tv_ptr);
+        saved_errno = errno;
+    }
     if (sigmask) (void)sigprocmask(SIG_SETMASK, &oldmask, NULL);
     errno = saved_errno;
     return rc;

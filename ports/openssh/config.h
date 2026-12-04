@@ -254,6 +254,7 @@
 #define DISABLE_FD_PASSING 1
 #define SANDBOX_NULL 1
 #define PLEDGE_EXTRA_INET ""
+#define CUSTOM_SYS_AUTH_PASSWD 1
 
 #define SSH_PRIVSEP_USER "nobody"
 #define _PATH_PRIVSEP_CHROOT_DIR "/var/empty"
@@ -267,6 +268,7 @@
 #define _PATH_SSH_SK_HELPER "/bin/ssh-sk-helper"
 #define _PATH_SSHD_SESSION "/bin/sshd-session"
 #define _PATH_SSHD_AUTH "/bin/sshd-auth"
+#define _PATH_MAILDIR "/var/mail"
 
 #define SNPRINTF_CONST const
 #define RETSIGTYPE void

@@ -66,7 +66,12 @@ static struct passwd* find_passwd(const char* name, uid_t uid, int by_name) {
                     g_passwd_entry.pw_gid = entry_gid;
                     g_passwd_entry.pw_gecos = pw_gecos ? pw_gecos : "";
                     g_passwd_entry.pw_dir = pw_dir ? pw_dir : "/";
-                    g_passwd_entry.pw_shell = pw_shell ? pw_shell : "/bin/sh";
+                    if (pw_shell && strcmp(pw_shell, "/bin/shell") == 0
+                        && access("/bin/shell", X_OK) != 0) {
+                        g_passwd_entry.pw_shell = "/bin/sh";
+                    } else {
+                        g_passwd_entry.pw_shell = pw_shell ? pw_shell : "/bin/sh";
+                    }
                     return &g_passwd_entry;
                 }
             }

@@ -29,7 +29,10 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info);
 void silt_environment_exec_restore(const SiltExecInfoV3* info);
 int silt_descriptor_poll_ready(int descriptor, short events,
                                short* revents_out, int* waitable_out);
-uint32_t silt_descriptor_dup_wait_event(int descriptor);
+uint32_t silt_descriptor_dup_wait_event(int descriptor, short events);
+int silt_descriptors_create_socketpair(int flags, int sv[2]);
+int silt_descriptor_is_socketpair(int descriptor);
+int silt_descriptor_socketpair_shutdown(int descriptor, int how);
 int silt_descriptor_alloc_socket(int sock_id, int status_flags, int fd_flags);
 int silt_descriptor_get_socket(int descriptor, int* sock_id_out,
                                int* status_flags_out);

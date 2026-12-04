@@ -34,7 +34,7 @@ typedef struct {
     uint64_t offset;
     uint16_t path_offset;
     uint16_t path_length;
-    uint32_t reserved1;
+    uint32_t aux_handle;
 } SiltExecDescriptionV2;
 
 typedef struct {

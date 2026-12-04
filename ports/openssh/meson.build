@@ -264,3 +264,99 @@ silt_ssh_client_lib = static_library(
   c_args: openssh_c_args,
   install: false,
 )
+
+sshd_sources = files(
+  '../../vendor/openssh-10.6p2/sshd.c',
+  '../../vendor/openssh-10.6p2/platform-listen.c',
+  '../../vendor/openssh-10.6p2/servconf.c',
+  '../../vendor/openssh-10.6p2/srclimit.c',
+  '../../vendor/openssh-10.6p2/groupaccess.c',
+  '../../vendor/openssh-10.6p2/auth2-methods.c',
+  '../../vendor/openssh-10.6p2/ssh-pkcs11-client.c',
+  '../../vendor/openssh-10.6p2/ssh-sk-client.c',
+)
+
+sshd_common_sources = files(
+  '../../vendor/openssh-10.6p2/auth-rhosts.c',
+  '../../vendor/openssh-10.6p2/auth-passwd.c',
+  'auth-passwd-silt.c',
+  '../../vendor/openssh-10.6p2/audit.c',
+  '../../vendor/openssh-10.6p2/audit-bsm.c',
+  '../../vendor/openssh-10.6p2/audit-linux.c',
+  '../../vendor/openssh-10.6p2/platform.c',
+  '../../vendor/openssh-10.6p2/sshpty.c',
+  '../../vendor/openssh-10.6p2/sshlogin.c',
+  '../../vendor/openssh-10.6p2/servconf.c',
+  '../../vendor/openssh-10.6p2/serverloop.c',
+  '../../vendor/openssh-10.6p2/auth.c',
+  '../../vendor/openssh-10.6p2/auth2.c',
+  '../../vendor/openssh-10.6p2/auth2-methods.c',
+  '../../vendor/openssh-10.6p2/auth-options.c',
+  '../../vendor/openssh-10.6p2/session.c',
+  '../../vendor/openssh-10.6p2/auth2-chall.c',
+  '../../vendor/openssh-10.6p2/groupaccess.c',
+  '../../vendor/openssh-10.6p2/auth-bsdauth.c',
+  '../../vendor/openssh-10.6p2/auth2-hostbased.c',
+  '../../vendor/openssh-10.6p2/auth2-kbdint.c',
+  '../../vendor/openssh-10.6p2/auth2-none.c',
+  '../../vendor/openssh-10.6p2/auth2-passwd.c',
+  '../../vendor/openssh-10.6p2/auth2-pubkey.c',
+  '../../vendor/openssh-10.6p2/auth2-pubkeyfile.c',
+  '../../vendor/openssh-10.6p2/monitor_wrap.c',
+  '../../vendor/openssh-10.6p2/auth-krb5.c',
+  '../../vendor/openssh-10.6p2/auth2-gss.c',
+  '../../vendor/openssh-10.6p2/gss-serv.c',
+  '../../vendor/openssh-10.6p2/gss-serv-krb5.c',
+  '../../vendor/openssh-10.6p2/loginrec.c',
+  '../../vendor/openssh-10.6p2/auth-pam.c',
+  '../../vendor/openssh-10.6p2/auth-shadow.c',
+  '../../vendor/openssh-10.6p2/auth-sia.c',
+  '../../vendor/openssh-10.6p2/sftp-server.c',
+  '../../vendor/openssh-10.6p2/sftp-common.c',
+  '../../vendor/openssh-10.6p2/uidswap.c',
+  '../../vendor/openssh-10.6p2/ssh-pkcs11-client.c',
+  '../../vendor/openssh-10.6p2/ssh-sk-client.c',
+)
+
+sshd_session_sources = files(
+  '../../vendor/openssh-10.6p2/sshd-session.c',
+  '../../vendor/openssh-10.6p2/monitor.c',
+  '../../vendor/openssh-10.6p2/platform-listen.c',
+)
+
+sshd_auth_sources = files(
+  '../../vendor/openssh-10.6p2/sshd-auth.c',
+  '../../vendor/openssh-10.6p2/sandbox-null.c',
+)
+
+silt_sshd_lib = static_library(
+  'silt-sshd',
+  sshd_sources,
+  include_directories: openssh_includes,
+  c_args: openssh_c_args,
+  install: false,
+)
+
+silt_sshd_common_lib = static_library(
+  'silt-sshd-common',
+  sshd_common_sources,
+  include_directories: openssh_includes,
+  c_args: openssh_c_args,
+  install: false,
+)
+
+silt_sshd_session_lib = static_library(
+  'silt-sshd-session',
+  sshd_session_sources,
+  include_directories: openssh_includes,
+  c_args: openssh_c_args,
+  install: false,
+)
+
+silt_sshd_auth_lib = static_library(
+  'silt-sshd-auth',
+  sshd_auth_sources,
+  include_directories: openssh_includes,
+  c_args: openssh_c_args,
+  install: false,
+)

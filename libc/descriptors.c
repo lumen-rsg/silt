@@ -18,8 +18,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/param.h>
@@ -44,11 +46,13 @@ typedef enum {
     SILT_DESCRIPTION_URANDOM,
     SILT_DESCRIPTION_ZERO,
     SILT_DESCRIPTION_SOCKET,
+    SILT_DESCRIPTION_SOCKETPAIR,
 } SiltDescriptionKind;
 
 typedef struct {
     SiltDescriptionKind kind;
     uint32_t handle;
+    uint32_t aux_handle;
     uint32_t rights;
     uint32_t references;
     int status_flags;
@@ -296,8 +300,9 @@ static void description_sync_cloexec(int index) {
          && description->kind != SILT_DESCRIPTION_PIPE_READ
          && description->kind != SILT_DESCRIPTION_PIPE_WRITE
          && description->kind != SILT_DESCRIPTION_PTY_SLAVE
-         && description->kind != SILT_DESCRIPTION_PTY_MASTER)
-        || !description->handle) return;
+         && description->kind != SILT_DESCRIPTION_PTY_MASTER
+         && description->kind != SILT_DESCRIPTION_SOCKETPAIR)
+        || (!description->handle && !description->aux_handle)) return;
     int all_cloexec = 1;
     for (int descriptor = 0; descriptor < SILT_DESCRIPTOR_MAX; descriptor++) {
         if (g_descriptors[descriptor].description != (uint8_t)(index + 1)) continue;
@@ -306,8 +311,11 @@ static void description_sync_cloexec(int index) {
             break;
         }
     }
-    (void)sys_handle_set_flags(
-        description->handle, all_cloexec ? HANDLE_FLAG_CLOEXEC : 0);
+    uint32_t flags = all_cloexec ? HANDLE_FLAG_CLOEXEC : 0;
+    if (description->handle) (void)sys_handle_set_flags(description->handle, flags);
+    if (description->kind == SILT_DESCRIPTION_SOCKETPAIR && description->aux_handle) {
+        (void)sys_handle_set_flags(description->aux_handle, flags);
+    }
 }
 
 static void description_release(int index) {
@@ -318,14 +326,21 @@ static void description_release(int index) {
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET && description->handle) {
         silt_socket_close_id((int)(description->handle - 1U));
-    } else if ((description->kind == SILT_DESCRIPTION_FILE
-         || description->kind == SILT_DESCRIPTION_DIRECTORY
-         || description->kind == SILT_DESCRIPTION_PIPE_READ
-         || description->kind == SILT_DESCRIPTION_PIPE_WRITE
-         || description->kind == SILT_DESCRIPTION_PTY_SLAVE
-         || description->kind == SILT_DESCRIPTION_PTY_MASTER)
-        && description->handle) {
-        (void)sys_handle_close(description->handle);
+    } else {
+        if ((description->kind == SILT_DESCRIPTION_FILE
+             || description->kind == SILT_DESCRIPTION_DIRECTORY
+             || description->kind == SILT_DESCRIPTION_PIPE_READ
+             || description->kind == SILT_DESCRIPTION_PIPE_WRITE
+             || description->kind == SILT_DESCRIPTION_PTY_SLAVE
+             || description->kind == SILT_DESCRIPTION_PTY_MASTER
+             || description->kind == SILT_DESCRIPTION_SOCKETPAIR)
+            && description->handle) {
+            (void)sys_handle_close(description->handle);
+        }
+        if (description->kind == SILT_DESCRIPTION_SOCKETPAIR
+            && description->aux_handle) {
+            (void)sys_handle_close(description->aux_handle);
+        }
     }
     memset(description, 0, sizeof(*description));
 }
@@ -380,8 +395,17 @@ int pipe(int descriptors[2]) {
     return 0;
 }
 
-static int pipe_io(SiltOpenDescription* description, void* buffer, size_t size,
-                   int writing) {
+static int stream_io(uint32_t handle, int status_flags, void* buffer,
+                     size_t size, int writing) {
+    if (!handle) {
+        if (writing) {
+            (void)raise(SIGPIPE);
+            errno = EPIPE;
+            return -1;
+        }
+        return 0;
+    }
+    int nonblock = (status_flags & O_NONBLOCK) != 0;
     size_t complete = 0;
     uint64_t epoch = sys_signal_epoch();
     while (complete < size) {
@@ -389,11 +413,16 @@ static int pipe_io(SiltOpenDescription* description, void* buffer, size_t size,
         if (count > NEVA_BYTE_STREAM_IO_MAX) count = NEVA_BYTE_STREAM_IO_MAX;
         uint32_t method = writing ? BYTE_STREAM_RPC_WRITE : BYTE_STREAM_RPC_READ;
         uint64_t address = (uintptr_t)buffer + complete;
-        int64_t result = (int64_t)sys_rpc(description->handle, method, address, count);
+        int64_t result = (int64_t)sys_rpc(handle, method, address, count);
         if (result == NEVA_STATUS_WOULD_BLOCK) {
+            if (nonblock) {
+                if (complete) return (int)complete;
+                errno = EAGAIN;
+                return -1;
+            }
             SiltCleanup cleanup;
             uint32_t mask = silt_cleanup_begin(&cleanup);
-            int64_t snapshot = (int64_t)sys_rpc(description->handle,
+            int64_t snapshot = (int64_t)sys_rpc(handle,
                 BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
             if (snapshot > 0 && snapshot <= UINT32_MAX) {
                 snapshot = silt_cleanup_adopt(&cleanup, (uint32_t)snapshot);
@@ -407,7 +436,7 @@ static int pipe_io(SiltOpenDescription* description, void* buffer, size_t size,
             uint32_t event = (uint32_t)snapshot;
             // Subscribe, then retry: progress or peer death between the first
             // attempt and subscription must not become a lost wakeup.
-            result = (int64_t)sys_rpc(description->handle, method, address, count);
+            result = (int64_t)sys_rpc(handle, method, address, count);
             if (result == NEVA_STATUS_WOULD_BLOCK) {
                 NevaStatus status = sys_event_wait_epoch(event, NEVA_DEADLINE_INFINITE, epoch);
                 silt_cleanup_end(&cleanup);
@@ -431,6 +460,12 @@ static int pipe_io(SiltOpenDescription* description, void* buffer, size_t size,
         complete += (size_t)result;
     }
     return (int)complete;
+}
+
+static int pipe_io(SiltOpenDescription* description, void* buffer, size_t size,
+                   int writing) {
+    return stream_io(description->handle, description->status_flags,
+                     buffer, size, writing);
 }
 
 void silt_descriptors_process_exit(void) {
@@ -473,6 +508,7 @@ int silt_descriptors_exec_export(SiltExecInfoV3* info) {
             .identifier = (uint8_t)description,
             .kind = (uint8_t)source->kind,
             .handle = source->handle,
+            .aux_handle = source->aux_handle,
             .rights = source->rights,
             .status_flags = source->status_flags,
             .offset = source->offset,
@@ -526,7 +562,7 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info) {
         const SiltExecDescriptionV2* source = &info->descriptions[index];
         if (source->identifier >= SILT_DESCRIPTION_MAX
             || source->kind == SILT_DESCRIPTION_FREE
-            || source->kind > SILT_DESCRIPTION_SOCKET
+            || source->kind > SILT_DESCRIPTION_SOCKETPAIR
             || g_descriptions[source->identifier].kind
                 != SILT_DESCRIPTION_FREE) {
             return -1;
@@ -535,6 +571,7 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info) {
         *target = (SiltOpenDescription){
             .kind = (SiltDescriptionKind)source->kind,
             .handle = source->handle,
+            .aux_handle = source->aux_handle,
             .rights = source->rights,
             .status_flags = source->status_flags,
             .offset = source->offset,
@@ -1055,6 +1092,22 @@ int futimens(int descriptor, const struct timespec times[2]) {
     return 0;
 }
 
+int utimes(const char* path, const struct timeval times[2]) {
+    if (!times) {
+        return utimensat(AT_FDCWD, path, NULL, 0);
+    }
+    if (times[0].tv_usec < 0 || times[0].tv_usec >= 1000000L
+        || times[1].tv_usec < 0 || times[1].tv_usec >= 1000000L) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct timespec ts[2] = {
+        { .tv_sec = times[0].tv_sec, .tv_nsec = times[0].tv_usec * 1000L },
+        { .tv_sec = times[1].tv_sec, .tv_nsec = times[1].tv_usec * 1000L },
+    };
+    return utimensat(AT_FDCWD, path, ts, 0);
+}
+
 static int split_parent_leaf(const char* normalized,
                              char parent[NEVA_FS_PATH_MAX + 1U],
                              char leaf[NEVA_FS_COMPONENT_MAX + 1U]) {
@@ -1447,7 +1500,7 @@ static int remote_io(SiltOpenDescription* description, void* buffer,
     return (int)complete;
 }
 
-int read(int descriptor, void* buffer, size_t size) {
+ssize_t read(int descriptor, void* buffer, size_t size) {
     SiltOpenDescription* description = descriptor_get(descriptor);
     if (!description) return -1;
     if (!buffer && size != 0) {
@@ -1482,8 +1535,11 @@ int read(int descriptor, void* buffer, size_t size) {
         return silt_pty_io(description->handle, buffer, size, fcntl(descriptor, F_GETFL), 0);
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET) {
-        return (int)silt_socket_read_id(
+        return silt_socket_read_id(
             (int)(description->handle - 1U), description->status_flags, buffer, size);
+    }
+    if (description->kind == SILT_DESCRIPTION_SOCKETPAIR) {
+        return stream_io(description->handle, description->status_flags, buffer, size, 0);
     }
     if (description->kind != SILT_DESCRIPTION_FILE) {
         errno = EISDIR;
@@ -1492,7 +1548,7 @@ int read(int descriptor, void* buffer, size_t size) {
     return remote_io(description, buffer, size, 0);
 }
 
-int write(int descriptor, const void* buffer, size_t size) {
+ssize_t write(int descriptor, const void* buffer, size_t size) {
     SiltOpenDescription* description = descriptor_get(descriptor);
     if (!description) return -1;
     if (!buffer && size != 0) {
@@ -1523,8 +1579,12 @@ int write(int descriptor, const void* buffer, size_t size) {
         return silt_pty_io(description->handle, (void*)buffer, size, fcntl(descriptor, F_GETFL), 1);
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET) {
-        return (int)silt_socket_write_id(
+        return silt_socket_write_id(
             (int)(description->handle - 1U), description->status_flags, buffer, size);
+    }
+    if (description->kind == SILT_DESCRIPTION_SOCKETPAIR) {
+        return stream_io(description->aux_handle, description->status_flags,
+                         (void*)buffer, size, 1);
     }
     if (description->kind != SILT_DESCRIPTION_FILE) {
         errno = EISDIR;
@@ -1623,14 +1683,23 @@ int fcntl(int descriptor, int command, ...) {
             if (status < 0) { errno = EIO; return -1; }
             return 0;
         }
-        if (flags & O_NONBLOCK) {
-            va_end(arguments);
-            errno = ENOTSUP;
-            return -1;
+        if (description->kind == SILT_DESCRIPTION_SOCKET
+            || description->kind == SILT_DESCRIPTION_SOCKETPAIR
+            || description->kind == SILT_DESCRIPTION_PIPE_READ
+            || description->kind == SILT_DESCRIPTION_PIPE_WRITE) {
+            description->status_flags = (description->status_flags & ~(O_APPEND | O_NONBLOCK))
+                | (flags & (O_APPEND | O_NONBLOCK));
+            result = 0;
+        } else {
+            if (flags & O_NONBLOCK) {
+                va_end(arguments);
+                errno = ENOTSUP;
+                return -1;
+            }
+            description->status_flags = (description->status_flags & ~O_APPEND)
+                | (flags & O_APPEND);
+            result = 0;
         }
-        description->status_flags = (description->status_flags & ~O_APPEND)
-            | (flags & O_APPEND);
-        result = 0;
     } else if (command == F_DUPFD || command == F_DUPFD_CLOEXEC) {
         int minimum = va_arg(arguments, int);
         if (minimum < 0 || minimum >= SILT_DESCRIPTOR_MAX) {
@@ -1774,7 +1843,8 @@ int fstat(int descriptor, struct stat* status) {
         status->st_nlink = 1;
         return 0;
     }
-    if (description->kind == SILT_DESCRIPTION_SOCKET) {
+    if (description->kind == SILT_DESCRIPTION_SOCKET
+        || description->kind == SILT_DESCRIPTION_SOCKETPAIR) {
         status->st_mode = S_IFSOCK | 0600;
         status->st_nlink = 1;
         return 0;
@@ -2049,6 +2119,44 @@ char* ptsname(int descriptor) {
     return name;
 }
 
+int ttyname_r(int descriptor, char* buf, size_t buflen) {
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return errno;
+    if (!buf) return EINVAL;
+
+    char formatted[40];
+    int written = -1;
+    if (description->kind == SILT_DESCRIPTION_PTY_SLAVE) {
+        NevaTtyMetadataV1 metadata;
+        NevaStatus result = sys_service_call(
+            description->handle, PTY_SLAVE_RPC_GET_METADATA,
+            (uintptr_t)&metadata, 0, 0, sizeof(metadata),
+            NEVA_DEADLINE_INFINITE).status;
+        if (result != NEVA_STATUS_OK) return status_errno(result);
+        written = snprintf(formatted, sizeof(formatted), "/dev/pts/%llu",
+                           (unsigned long long)metadata.terminal_id);
+    } else if (description->kind == SILT_DESCRIPTION_TTY) {
+        written = snprintf(formatted, sizeof(formatted), "/dev/tty");
+    } else {
+        return ENOTTY;
+    }
+
+    if (written < 0 || (size_t)written >= sizeof(formatted)) return ERANGE;
+    if ((size_t)written >= buflen) return ERANGE;
+    memcpy(buf, formatted, (size_t)written + 1U);
+    return 0;
+}
+
+char* ttyname(int descriptor) {
+    static char name[40];
+    int rc = ttyname_r(descriptor, name, sizeof(name));
+    if (rc != 0) {
+        errno = rc;
+        return NULL;
+    }
+    return name;
+}
+
 int silt_descriptor_poll_ready(int descriptor, short events,
                                short* revents_out, int* waitable_out) {
     if (!revents_out || !waitable_out) return -1;
@@ -2129,13 +2237,39 @@ int silt_descriptor_poll_ready(int descriptor, short events,
     case SILT_DESCRIPTION_SOCKET:
         return silt_socket_poll_ready(
             (int)(desc->handle - 1U), events, revents_out, waitable_out);
+    case SILT_DESCRIPTION_SOCKETPAIR: {
+        short rev = 0;
+        if (!desc->handle) {
+            if (events & (POLLIN | POLLRDNORM)) rev |= (short)(events & (POLLIN | POLLRDNORM));
+            rev |= POLLHUP;
+        } else {
+            int64_t r = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+            if (r < 0) rev |= POLLERR;
+            else {
+                if (r & NEVA_BYTE_STREAM_READABLE) rev |= (short)(events & (POLLIN | POLLRDNORM));
+                if (r & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLHUP;
+            }
+        }
+        if (!desc->aux_handle) {
+            rev |= POLLHUP;
+            if (events & (POLLOUT | POLLWRNORM)) rev |= POLLERR;
+        } else if (events & (POLLOUT | POLLWRNORM)) {
+            int64_t w = (int64_t)sys_rpc(desc->aux_handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+            if (w < 0) rev |= POLLERR;
+            else if (w & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLERR;
+            else if (w & NEVA_BYTE_STREAM_WRITABLE) rev |= (short)(events & (POLLOUT | POLLWRNORM));
+        }
+        *revents_out = rev;
+        *waitable_out = (rev == 0) ? 1 : 0;
+        return 0;
+    }
     default:
         *revents_out = POLLNVAL;
         return 0;
     }
 }
 
-uint32_t silt_descriptor_dup_wait_event(int descriptor) {
+uint32_t silt_descriptor_dup_wait_event(int descriptor, short events) {
     descriptors_initialize();
     if (descriptor < 0 || descriptor >= SILT_DESCRIPTOR_MAX
         || g_descriptors[descriptor].description == 0) {
@@ -2146,6 +2280,17 @@ uint32_t silt_descriptor_dup_wait_event(int descriptor) {
         || desc->kind == SILT_DESCRIPTION_PIPE_WRITE) {
         int64_t ev = (int64_t)sys_rpc(
             desc->handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+        return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : 0;
+    }
+    if (desc->kind == SILT_DESCRIPTION_SOCKETPAIR) {
+        uint32_t target = ((events & (POLLIN | POLLRDNORM)) && desc->handle)
+            ? desc->handle
+            : (((events & (POLLOUT | POLLWRNORM)) && desc->aux_handle)
+                ? desc->aux_handle
+                : desc->handle);
+        if (!target) return 0;
+        int64_t ev = (int64_t)sys_rpc(
+            target, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
         return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : 0;
     }
     if (desc->kind == SILT_DESCRIPTION_TTY
@@ -2220,4 +2365,76 @@ char* realpath(const char* path, char* resolved_path) {
     }
     memcpy(out, normalized, len + 1U);
     return out;
+}
+
+int silt_descriptors_create_socketpair(int flags, int sv[2]) {
+    if (!sv) {
+        errno = EFAULT;
+        return -1;
+    }
+    descriptors_initialize();
+    if (descriptor_capacity(2) < 0) return -1;
+    uint32_t a_rd = 0, a_wr = 0, b_rd = 0, b_wr = 0;
+    NevaStatus status = sys_byte_stream_create(&a_rd, &a_wr);
+    if (status != NEVA_STATUS_OK) {
+        errno = status_errno(status);
+        return -1;
+    }
+    status = sys_byte_stream_create(&b_rd, &b_wr);
+    if (status != NEVA_STATUS_OK) {
+        (void)sys_handle_close(a_rd);
+        (void)sys_handle_close(a_wr);
+        errno = status_errno(status);
+        return -1;
+    }
+    int status_flags = O_RDWR | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+    int fd_flags = (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
+    uint32_t rights = HANDLE_RIGHT_RPC | HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER;
+    int d0 = description_allocate(SILT_DESCRIPTION_SOCKETPAIR, a_rd, rights, status_flags, NULL);
+    int d1 = description_allocate(SILT_DESCRIPTION_SOCKETPAIR, b_rd, rights, status_flags, NULL);
+    if (d0 >= 0) g_descriptions[d0].aux_handle = b_wr;
+    if (d1 >= 0) g_descriptions[d1].aux_handle = a_wr;
+    int fd0 = d0 >= 0 ? descriptor_allocate_from(d0, 0, fd_flags) : -1;
+    int fd1 = d1 >= 0 ? descriptor_allocate_from(d1, 0, fd_flags) : -1;
+    if (fd0 < 0 || fd1 < 0) {
+        if (fd0 >= 0) g_descriptors[fd0] = (SiltDescriptor){ 0 };
+        if (fd1 >= 0) g_descriptors[fd1] = (SiltDescriptor){ 0 };
+        if (d0 >= 0) memset(&g_descriptions[d0], 0, sizeof(g_descriptions[d0]));
+        if (d1 >= 0) memset(&g_descriptions[d1], 0, sizeof(g_descriptions[d1]));
+        (void)sys_handle_close(a_rd);
+        (void)sys_handle_close(a_wr);
+        (void)sys_handle_close(b_rd);
+        (void)sys_handle_close(b_wr);
+        errno = EMFILE;
+        return -1;
+    }
+    description_sync_cloexec(d0);
+    description_sync_cloexec(d1);
+    sv[0] = fd0;
+    sv[1] = fd1;
+    return 0;
+}
+
+int silt_descriptor_is_socketpair(int descriptor) {
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    return description && description->kind == SILT_DESCRIPTION_SOCKETPAIR;
+}
+
+int silt_descriptor_socketpair_shutdown(int descriptor, int how) {
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return -1;
+    if (description->kind != SILT_DESCRIPTION_SOCKETPAIR) return 1;
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((how == SHUT_RD || how == SHUT_RDWR) && description->handle) {
+        (void)sys_handle_close(description->handle);
+        description->handle = 0;
+    }
+    if ((how == SHUT_WR || how == SHUT_RDWR) && description->aux_handle) {
+        (void)sys_handle_close(description->aux_handle);
+        description->aux_handle = 0;
+    }
+    return 0;
 }
