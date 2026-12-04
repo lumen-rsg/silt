@@ -1,0 +1,11 @@
+Port 22
+ListenAddress 0.0.0.0
+HostKey /tmp/ssh_host_ed25519_key
+AuthorizedKeysFile /var/lib/shell/authorized_keys /etc/ssh/authorized_keys
+PidFile none
+StrictModes no
+UseDNS no
+PubkeyAuthentication yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+AllowUsers session

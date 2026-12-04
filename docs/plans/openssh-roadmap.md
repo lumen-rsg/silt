@@ -104,6 +104,8 @@ boundaries.
     cross-compiled `/bin/sshd`, `/bin/sshd-session`, and `/bin/sshd-auth` with
     the `authd` password verification bridge (`sys_auth_passwd`), and verified
     end-to-end host↔guest and loopback SSH sessions (`tools/test_m5c.py`).
-- **M5c-2 (`sshd.service` in `initd` — Next)**:
-  - Define a capability-scoped `sshd.service` unit in `initd` with explicit `tcpip`,
-    `tty.control`, `auth`, `factory`, and `/etc/ssh` capability grants.
+- **M5c-2 (`sshd.service` in `initd` — Implemented)**:
+  - Added the capability-scoped `sshd.service` unit in `initd` (`tcpip`,
+    `tty.control`, `auth`, `factory`, `job.control`, `/etc/ssh`,
+    `ReadOnlyNoExec=/var/lib/shell`, `PrivateTmp` ephemeral Ed25519 host key
+    on port 22), verified end-to-end by `tools/test_m5c_service.py`.

@@ -268,7 +268,15 @@ static void descriptors_initialize(void) {
     if (g_initialized) return;
     g_initialized = 1;
     uint32_t tty = neva_tty_handle();
-    if (!tty) return;
+    if (!tty) {
+        int input = description_allocate(SILT_DESCRIPTION_NULL, 0, 0, O_RDONLY, NULL);
+        int output = description_allocate(SILT_DESCRIPTION_NULL, 0, 0, O_WRONLY, NULL);
+        int error = description_allocate(SILT_DESCRIPTION_NULL, 0, 0, O_WRONLY, NULL);
+        if (input >= 0) (void)descriptor_allocate_from(input, STDIN_FILENO, 0);
+        if (output >= 0) (void)descriptor_allocate_from(output, STDOUT_FILENO, 0);
+        if (error >= 0) (void)descriptor_allocate_from(error, STDERR_FILENO, 0);
+        return;
+    }
     int input = description_allocate(
         SILT_DESCRIPTION_TTY, tty, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
         O_RDONLY, NULL);

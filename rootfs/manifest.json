@@ -55,6 +55,7 @@
     "etc/passwd",
     "etc/profile",
     "etc/shadow",
+    "etc/ssh/sshd_config",
     "usr/share/licenses/coreutils/COPYING",
     "usr/share/licenses/libressl/COPYING",
     "usr/share/licenses/openssh/LICENCE",
