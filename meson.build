@@ -107,6 +107,7 @@ dash_port_archive = static_library(
 )
 
 silt_libc_sources = files(
+  'libc/auth.c',
   'libc/cleanup.c',
   'libc/ctype.c',
   'libc/descriptors.c',
@@ -116,12 +117,14 @@ silt_libc_sources = files(
   'libc/exit.c',
   'libc/memory.c',
   'libc/integer.c',
+  'libc/netdb.c',
   'libc/passwd.c',
   'libc/poll.c',
   'libc/process.c',
   'libc/random.c',
   'libc/runtime.c',
   'libc/setjmp.S',
+  'libc/socket.c',
   'libc/startup.c',
   'libc/terminal.c',
   'libc/time.c',
@@ -215,6 +218,7 @@ silt_app_names = [
   'check-cleanup',
   'check-faults',
   'check-m3a',
+  'check-m3b',
   'check-pager-smp',
   'check-pipes',
   'check-signals',
@@ -250,6 +254,7 @@ silt_app_c_args = [
   '-I' + neva_source_root / 'services/initd/include',
 ]
 silt_app_link_args = [
+  '-S',
   '-z', 'max-page-size=4096',
   '-T', neva_user_linker,
   '--gc-sections',
@@ -507,6 +512,11 @@ m3a_select_macros_test = executable('m3a-select-macros-test', 'tests/m3a_select_
   c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'], install: false)
 test('m3a-select-macros', m3a_select_macros_test)
 
+m3b_net_helpers_test = executable('m3b-net-helpers-test', 'tests/m3b_net_helpers.c',
+  native: true,
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'], install: false)
+test('m3b-net-helpers', m3b_net_helpers_test)
+
 run_target('coreutils-inspection-qemu-test',
   command: [python, files('tools/test_coreutils_inspection.py'),
     '--reference', meson.current_build_dir() / 'coreutils-reference/build/src',
@@ -563,4 +573,11 @@ run_target('m3a-qemu-test',
     '--kernel', neva_build_root / 'neva.elf',
     '--smp', '4',
     '--output', meson.current_build_dir() / 'm3a-qemu'],
+  depends: silt_rootfs)
+run_target('m3b-qemu-test',
+  command: [python, files('tools/test_m3b.py'),
+    '--neva-source', neva_source_root,
+    '--kernel', neva_build_root / 'neva.elf',
+    '--smp', '4',
+    '--output', meson.current_build_dir() / 'm3b-qemu'],
   depends: silt_rootfs)

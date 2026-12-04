@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "process_image.h"
 #include "tty.h"
@@ -29,3 +30,15 @@ void silt_environment_exec_restore(const SiltExecInfoV3* info);
 int silt_descriptor_poll_ready(int descriptor, short events,
                                short* revents_out, int* waitable_out);
 uint32_t silt_descriptor_dup_wait_event(int descriptor);
+int silt_descriptor_alloc_socket(int sock_id, int status_flags, int fd_flags);
+int silt_descriptor_get_socket(int descriptor, int* sock_id_out,
+                               int* status_flags_out);
+void silt_descriptors_after_fork_parent(void);
+void silt_socket_addref_id(int sock_id);
+void silt_socket_close_id(int sock_id);
+int silt_socket_poll_ready(int sock_id, short events, short* revents_out,
+                           int* waitable_out);
+uint32_t silt_socket_dup_wait_event(void);
+ssize_t silt_socket_read_id(int sock_id, int status_flags, void* buf, size_t len);
+ssize_t silt_socket_write_id(int sock_id, int status_flags, const void* buf,
+                             size_t len);

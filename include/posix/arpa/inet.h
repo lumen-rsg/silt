@@ -1,11 +1,10 @@
 #pragma once
 
+#include <netinet/in.h>
 #include <stdint.h>
 
-static inline uint32_t htonl(uint32_t value) {
-    return __builtin_bswap32(value);
-}
-
-static inline uint32_t ntohl(uint32_t value) {
-    return __builtin_bswap32(value);
-}
+int inet_aton(const char* cp, struct in_addr* inp);
+in_addr_t inet_addr(const char* cp);
+char* inet_ntoa(struct in_addr in);
+int inet_pton(int af, const char* src, void* dst);
+const char* inet_ntop(int af, const void* src, char* dst, socklen_t size);

@@ -52,12 +52,16 @@ boundaries.
     files/devices.
   - Identity & auth helper: `getpass` with termios `ECHO`-off and `/dev/tty`
     handling (`pwd.h`/`grp.h` already implemented in M2).
-- **M3b (Next — Capability-scoped BSD sockets & `authd` bridge)**:
-  - Implement `socket`, `connect`, `bind`, `listen`, `accept`, `send`, `recv`,
-    `shutdown`, `getsockname`, `getpeername`, `setsockopt`, and `getaddrinfo`/DNS
-    over Neva's EL0 `tcpipd` via explicit `initd` capability grants (no ambient authority),
-    integrate sockets into `poll`/`select`, and add an `authd` password-verification
-    bridge for `sshd`.
+- **M3b (Implemented — Capability-scoped BSD sockets & `authd` bridge)**:
+  - Enabled capability-scoped `netd` + `tcpipd` in `units-silt-ram` (`initd` +
+    `sessiond`), hardened `tcpipd` with static buffer pools, loopback (`127.0.0.1`),
+    ARP packet queueing, DHCP option parsing, `TCPIP_POLL`/`TCPIP_DUP_EVENT`/
+    `TCPIP_SHUTDOWN`/`TCPIP_GETSOCKNAME`/`TCPIP_GETPEERNAME`/`TCPIP_GETSTATE`/
+    `TCPIP_GETDNS`/`TCPIP_SETOPT`/`TCPIP_ADDREF`, and implemented `socket`, `bind`,
+    `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `sendmsg`,
+    `recvmsg`, `shutdown`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`,
+    `inet_*`, `getaddrinfo`/`freeaddrinfo`/`getnameinfo`/`getservbyname`, unified
+    socket `poll`/`select` + `fork()` refcounting, and `silt_auth_verify_password()`.
 
 ### M4: Crypto & Compression Libraries
 

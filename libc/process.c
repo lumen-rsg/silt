@@ -231,6 +231,7 @@ pid_t fork(void) {
         errno = EAGAIN;
         return -1;
     }
+    silt_descriptors_after_fork_parent();
     if (!g_pipeline_active && !g_job_enabled
         && (NevaStatus)(int64_t)sys_rpc(
             result.child_process_handle, PROCESS_RPC_RESUME, 0, 0)

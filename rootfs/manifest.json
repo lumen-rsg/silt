@@ -5,6 +5,7 @@
     "check-cleanup",
     "check-faults",
     "check-m3a",
+    "check-m3b",
     "check-pager-smp",
     "check-pipes",
     "check-signals",
