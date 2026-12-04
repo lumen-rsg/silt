@@ -86,6 +86,9 @@
     "touch": "coreutils",
     "ls": "coreutils",
     "cp": "coreutils",
+    "mv": "coreutils",
+    "chmod": "coreutils",
+    "stat": "coreutils",
     "sync": "coreutils"
   },
   "executable_paths": [

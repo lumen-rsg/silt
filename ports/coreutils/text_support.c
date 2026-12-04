@@ -482,3 +482,14 @@ size_t hash_pjw(const void* x, size_t tablesize) {
     }
     return h % tablesize;
 }
+
+char* find_mount_point(const char* file, const struct stat* file_stat) {
+    (void)file;
+    (void)file_stat;
+    return NULL;
+}
+
+struct mount_entry* read_file_system_list(bool need_fs_type) {
+    (void)need_fs_type;
+    return NULL;
+}

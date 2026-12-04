@@ -97,11 +97,18 @@ Added POSIX `pwd.h`/`grp.h` (`/etc/passwd` & `/etc/group` lookup in `libc/passwd
 `st_mode` (`0755` for writable directories, `0555` for read-only directories),
 and explicit `ENOSYS` stubs for `link`/`symlink`/`rename`/`chown`/`mkfifo`/`mknod`.
 
-### C2b-2b: remaining move and metadata commands
+### C2b-2b: move and metadata commands (`mv`, `chmod`, `stat`)
 
-Port `mv`, `ln`, `chmod`, `chown`, and `stat` once Neva `fsd`/`vfsd` exposes
-persistent mode/timestamp mutation (`SET_METADATA`), multi-entry `RENAME`/`LINK`,
-and expanded writable-tree quotas.
+Implemented: GNU `mv`, `chmod`, and `stat` (40 commands, 41 hardlinks in
+`/bin/coreutils`), completing the M2 filesystem utility milestone.
+
+Neva `fsd` now implements `REMOTE_FILE_RPC_SET_METADATA` and
+`DIRECTORY_RPC_SET_METADATA` (`NevaFileMetadataV1` mode persistence in `FsdTree`),
+returns persisted directory modes via `NevaDirectoryInfoV1`, and supports
+same-directory and cross-directory `FsdTree` `DIRECTORY_RPC_RENAME` with cycle
+and overwrite checks. Silt `libc/descriptors.c` implements real `chmod`/`fchmod`/
+`fchmodat` and `rename`/`renameat` (with `EXDEV` cross-volume fallback for `mv`),
+plus `statvfs`/`fstatvfs` (`ENOSYS`).
 
 ## C3: text, numeric, process and environment families
 

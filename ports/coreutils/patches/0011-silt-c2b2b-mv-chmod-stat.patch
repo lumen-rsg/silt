@@ -1,0 +1,33 @@
+--- a/src/mv.c
++++ b/src/mv.c
+@@ -22,7 +22,7 @@
+ #include <sys/types.h>
+ #include <selinux/label.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "assure.h"
+ #include "backupfile.h"
+--- a/src/chmod.c
++++ b/src/chmod.c
+@@ -21,7 +21,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "assure.h"
+ #include "dev-ino.h"
+ #include "filemode.h"
+--- a/src/stat.c
++++ b/src/stat.c
+@@ -55,7 +55,7 @@
+ #include <selinux/selinux.h>
+ #include <getopt.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "areadlink.h"
+ #include "argmatch.h"

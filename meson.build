@@ -451,7 +451,7 @@ summary(
   {
     'dash version': '0.5.13.5',
     'dash mode': 'D5 /bin/sh release',
-    'coreutils': 'GNU 9.11 C2b-2a: 37 commands including ls and cp',
+    'coreutils': 'GNU 9.11 C2b-2b: 40 commands including mv, chmod and stat',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -537,4 +537,11 @@ run_target('coreutils-c2b2-qemu-test',
     '--neva-source', neva_source_root, '--neva-build', neva_build_root,
     '--rootfs', silt_rootfs, '--smp', '4',
     '--output', meson.current_build_dir() / 'coreutils-c2b2'],
+  depends: silt_rootfs)
+run_target('coreutils-c2b2b-qemu-test',
+  command: [python, files('tools/test_coreutils_c2b2b.py'),
+    '--reference', meson.current_build_dir() / 'coreutils-reference/build/src',
+    '--neva-source', neva_source_root, '--neva-build', neva_build_root,
+    '--rootfs', silt_rootfs, '--smp', '4',
+    '--output', meson.current_build_dir() / 'coreutils-c2b2b'],
   depends: silt_rootfs)

@@ -58,7 +58,7 @@ coreutils_commands += static_library(
 )
 coreutils_commands += static_library(
   'gnu-rm',
-  [coreutils_root / 'src/rm.c', coreutils_root / 'src/remove.c'],
+  coreutils_root / 'src/rm.c',
   include_directories: coreutils_includes,
   c_args: coreutils_args + ['-Dmain=silt_rm_main', '-Dusage=silt_rm_usage'],
   install: false,
@@ -72,15 +72,30 @@ coreutils_commands += static_library(
 )
 coreutils_commands += static_library(
   'gnu-cp',
-  [
-    coreutils_root / 'src/cp.c',
-    coreutils_root / 'src/copy.c',
-    coreutils_root / 'src/copy-file-data.c',
-    coreutils_root / 'src/cp-hash.c',
-    coreutils_root / 'src/force-link.c',
-  ],
+  coreutils_root / 'src/cp.c',
   include_directories: coreutils_includes,
   c_args: coreutils_args + ['-Dmain=silt_cp_main', '-Dusage=silt_cp_usage'],
+  install: false,
+)
+coreutils_commands += static_library(
+  'gnu-mv',
+  coreutils_root / 'src/mv.c',
+  include_directories: coreutils_includes,
+  c_args: coreutils_args + ['-Dmain=silt_mv_main', '-Dusage=silt_mv_usage'],
+  install: false,
+)
+coreutils_commands += static_library(
+  'gnu-chmod',
+  coreutils_root / 'src/chmod.c',
+  include_directories: coreutils_includes,
+  c_args: coreutils_args + ['-Dmain=silt_chmod_main', '-Dusage=silt_chmod_usage'],
+  install: false,
+)
+coreutils_commands += static_library(
+  'gnu-stat',
+  coreutils_root / 'src/stat.c',
+  include_directories: coreutils_includes,
+  c_args: coreutils_args + ['-Dmain=silt_stat_main', '-Dusage=silt_stat_usage'],
   install: false,
 )
 coreutils_support = static_library(
@@ -154,6 +169,11 @@ coreutils_support = static_library(
   coreutils_root / 'lib/dup-safer.c',
   coreutils_root / 'lib/fd-safer.c',
   coreutils_root / 'src/expand-common.c',
+  coreutils_root / 'src/remove.c',
+  coreutils_root / 'src/copy.c',
+  coreutils_root / 'src/copy-file-data.c',
+  coreutils_root / 'src/cp-hash.c',
+  coreutils_root / 'src/force-link.c',
   coreutils_root / 'lib/c-ctype.c',
   coreutils_root / 'lib/filemode.c',
   coreutils_root / 'lib/human.c',

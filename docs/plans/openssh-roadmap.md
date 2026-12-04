@@ -24,14 +24,15 @@ boundaries.
 
 ### M2: GNU Filesystem Utilities & Writable Storage (C2b / C3b)
 
-- **C2b-1, C2b-2a, C3b, C3c (Implemented)**: Ported GNU coreutils 9.11 `mktemp`, `comm`,
-  `paste`, `fold`, `expand`, `unexpand`, `join`, `sha512sum`, `printf`, `seq`,
-  `date`, `sort`, `mkdir`, `rmdir`, `touch`, `sync`, `rm`, `ls`, and `cp` (37 commands,
-  38 hardlinks in `/bin/coreutils`), completing replacement of all `fileutils` aliases,
-  plus `getrandom`/`getentropy`/`mkstemp`/`mkdtemp`, float `vsnprintf`, `asprintf`,
-  civil calendar time, POSIX `*at()`/`fdopendir`/`utimensat`/`fnmatch`/`getpwuid`/`getgrgid`.
-- **Remaining Commands (C2b-2b)**: Port GNU `mv` and `chmod` (with Neva `fsd`/`vfsd`
-  `SET_METADATA` and multi-entry `RENAME`).
+- **C2b-1, C2b-2a, C2b-2b, C3b, C3c (Implemented)**: Ported GNU coreutils 9.11
+  `mktemp`, `comm`, `paste`, `fold`, `expand`, `unexpand`, `join`, `sha512sum`,
+  `printf`, `seq`, `date`, `sort`, `mkdir`, `rmdir`, `touch`, `sync`, `rm`, `ls`,
+  `cp`, `mv`, `chmod`, and `stat` (40 commands, 41 hardlinks in `/bin/coreutils`),
+  completing replacement of all `fileutils` aliases, plus persistent mode bits
+  (`SET_METADATA` for `0600` private keys / `0700` `~/.ssh`), `FsdTree` atomic
+  rename, `getrandom`/`getentropy`/`mkstemp`/`mkdtemp`, float `vsnprintf`,
+  `asprintf`, civil calendar time, and POSIX `*at()`/`fdopendir`/`utimensat`/
+  `fnmatch`/`getpwuid`/`getgrgid`.
 - **Storage & permissions**:
   - Expand Neva `fsd`/`vfsd` writable-tree limits beyond the initial 16-entry / 8 KiB
     bound so host keys, authorized keys, and user config fit cleanly.

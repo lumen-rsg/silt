@@ -243,9 +243,14 @@ void* xireallocarray(void* pointer, idx_t count, idx_t size);
 #define lchmodat(dirfd, path, mode) fchmodat((dirfd), (path), (mode), AT_SYMLINK_NOFOLLOW)
 #define lgetfilecon_raw(path, con) lgetfilecon((path), (con))
 #define setfscreatecon_raw(con) setfscreatecon(con)
+#ifndef NODISCARD
+#define NODISCARD
+#endif
+#include "canonicalize.h"
 #define canonicalize_file_name(path) canonicalize_filename_mode((path), CAN_EXISTING)
 static inline void emit_update_parameters_note(void) {}
 static inline void emit_backup_suffix_note(void) {}
+static inline void emit_symlink_recurse_options(const char* how) { (void)how; }
 static inline bool is_nul(const void* buf, size_t length) {
     const unsigned char* p = buf;
     for (size_t i = 0; i < length; i++) {
