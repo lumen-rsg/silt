@@ -306,7 +306,10 @@ def run_m5c_service(neva_source: Path, kernel: Path, smp: int, output_dir: Path)
                 timeout=30,
             )
             out5_s = out5.decode('utf-8', errors='replace')
-            assert rc5 == 0 and 'm5c2_pty_ok' in out5_s, (rc5, out5_s)
+            assert rc5 == 0 and b'm5c2_pty_ok\r\n' in out5, (rc5, out5)
+            session.drain(0.3)
+            assert b'Setting tty modes failed' not in session.output, (
+                'sshd-session failed to apply PTY tty modes')
             print('[m5c-service] 5/7 interactive PTY (-tt): PASS')
 
             # 6. Real authd password-auth fail-closed check.

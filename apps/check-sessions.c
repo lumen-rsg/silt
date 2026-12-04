@@ -416,6 +416,9 @@ static int pty_modes(void) {
     attributes.c_iflag = INLCR | IGNCR;
     if (tcsetattr(slave, TCSANOW, &attributes) || write(master, "\r\n", 2) != 2
         || read(slave, bytes, sizeof(bytes)) != 1 || bytes[0] != '\r') return 236;
+    if ((attributes.c_oflag & (OPOST | ONLCR)) != (OPOST | ONLCR)
+        || write(slave, "a\nb\n", 4) != 4
+        || read(master, bytes, sizeof(bytes)) != 6 || memcmp(bytes, "a\r\nb\r\n", 6)) return 241;
     attributes.c_iflag = 0;
     attributes.c_oflag = 0;
     attributes.c_lflag = ICANON | ECHONL;

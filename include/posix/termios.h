@@ -18,6 +18,7 @@
 #define IXANY 256U
 #define IXOFF 512U
 #define OPOST 1U
+#define ONLCR 2U
 #define CSIZE 0x30U
 #define CS7 0x20U
 #define CS8 0x30U

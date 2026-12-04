@@ -102,9 +102,12 @@ int silt_tty_write(uint32_t tty, const void* buffer, size_t size, int flags) {
     const uint8_t* bytes = buffer;
     size_t count = 0;
     uint64_t epoch = sys_signal_epoch();
+    // Bound each chunk to half of NEVA_TTY_IO_MAX so ONLCR (\n -> \r\n)
+    // expansion never exceeds NEVA_TTY_OUTPUT_CAPACITY (512 bytes).
+    const size_t max_chunk = NEVA_TTY_IO_MAX / 2U;
     while (count < size) {
-        uint32_t length = size - count > NEVA_TTY_IO_MAX
-            ? NEVA_TTY_IO_MAX : (uint32_t)(size - count);
+        uint32_t length = size - count > max_chunk
+            ? (uint32_t)max_chunk : (uint32_t)(size - count);
         // Service payloads are bidirectional. A const/RO source must not be
         // used as the reply destination after ttyd has already emitted bytes.
         uint8_t payload[NEVA_TTY_IO_MAX];
@@ -236,6 +239,8 @@ int tcgetattr(int descriptor, struct termios* attributes) {
     if (flags.value & NEVA_TTY_FLAG_ECHO_ERASE) attributes->c_lflag |= ECHOE;
     if (flags.value & NEVA_TTY_FLAG_ECHO_KILL) attributes->c_lflag |= ECHOK;
     if (flags.value & NEVA_TTY_FLAG_ECHO_NEWLINE) attributes->c_lflag |= ECHONL;
+    if (flags.value & NEVA_TTY_FLAG_OPOST) attributes->c_oflag |= OPOST;
+    if (flags.value & NEVA_TTY_FLAG_ONLCR) attributes->c_oflag |= ONLCR;
     NevaServiceResult input_flags = sys_service_call(tty, PTY_SLAVE_RPC_GET_ATTRIBUTES,
         3, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     if ((int64_t)input_flags.value < 0) return terminal_error(input_flags.status);
@@ -259,14 +264,11 @@ int tcsetattr(int descriptor, int action, const struct termios* attributes) {
     if (!tty) return -1;
     if (!attributes) { errno = EFAULT; return -1; }
     if (action != TCSANOW && action != TCSADRAIN && action != TCSAFLUSH) { errno = EINVAL; return -1; }
-    if ((attributes->c_iflag & ~(ICRNL | INLCR | IGNCR | ISTRIP)) || attributes->c_oflag
-        || attributes->c_cflag
+    if ((attributes->c_iflag & ~(ICRNL | INLCR | IGNCR | ISTRIP | IGNPAR | PARMRK | INPCK | IXON | IXANY | IXOFF))
+        || (attributes->c_oflag & ~(OPOST | ONLCR))
+        || (attributes->c_cflag & ~(CSIZE | PARENB | PARODD))
         || (attributes->c_lflag & ~(ICANON | ECHO | ISIG | TOSTOP | NOFLSH | ECHOE | ECHOK | ECHONL))) {
         errno = ENOTSUP; return -1;
-    }
-    if (attributes->c_ispeed || attributes->c_ospeed) { errno = ENOTSUP; return -1; }
-    for (size_t index = VQUIT + 1U; index < NCCS; index++) {
-        if (attributes->c_cc[index]) { errno = ENOTSUP; return -1; }
     }
     NevaTtyAttributesV2 request = {
         .base = {
@@ -276,7 +278,7 @@ int tcsetattr(int descriptor, int action, const struct termios* attributes) {
         },
         .minimum = attributes->c_cc[VMIN], .timeout_deciseconds = attributes->c_cc[VTIME],
         .quit = attributes->c_cc[VQUIT],
-        .input_flags = (uint8_t)attributes->c_iflag,
+        .input_flags = (uint8_t)(attributes->c_iflag & (ICRNL | INLCR | IGNCR | ISTRIP)),
     };
     if (attributes->c_lflag & ICANON) request.base.flags |= NEVA_TTY_FLAG_CANONICAL;
     if (attributes->c_lflag & ECHO) request.base.flags |= NEVA_TTY_FLAG_ECHO;
@@ -286,6 +288,8 @@ int tcsetattr(int descriptor, int action, const struct termios* attributes) {
     if (attributes->c_lflag & ECHOE) request.base.flags |= NEVA_TTY_FLAG_ECHO_ERASE;
     if (attributes->c_lflag & ECHOK) request.base.flags |= NEVA_TTY_FLAG_ECHO_KILL;
     if (attributes->c_lflag & ECHONL) request.base.flags |= NEVA_TTY_FLAG_ECHO_NEWLINE;
+    if (attributes->c_oflag & OPOST) request.base.flags |= NEVA_TTY_FLAG_OPOST;
+    if (attributes->c_oflag & ONLCR) request.base.flags |= NEVA_TTY_FLAG_ONLCR;
     uint64_t epoch = sys_signal_epoch();
     for (;;) {
         SiltCleanup cleanup;
