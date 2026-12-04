@@ -428,3 +428,50 @@ NevaStatus silt_controlling_set_foreground(uint32_t group) {
     silt_cleanup_end(&cleanup);
     return status;
 }
+
+char* getpass(const char* prompt) {
+    static char buf[128];
+    int tty_fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+    int in_fd = tty_fd >= 0 ? tty_fd : STDIN_FILENO;
+    int out_fd = tty_fd >= 0 ? tty_fd : STDERR_FILENO;
+
+    struct termios saved;
+    int echo_disabled = 0;
+    if (isatty(in_fd) && tcgetattr(in_fd, &saved) == 0) {
+        struct termios noecho = saved;
+        noecho.c_lflag &= ~(tcflag_t)ECHO;
+        if (tcsetattr(in_fd, TCSAFLUSH, &noecho) == 0) {
+            echo_disabled = 1;
+        }
+    }
+
+    if (prompt) {
+        size_t len = strlen(prompt);
+        if (len > 0) (void)write(out_fd, prompt, len);
+    }
+
+    size_t pos = 0;
+    int err = 0;
+    for (;;) {
+        char ch = 0;
+        ssize_t n = read(in_fd, &ch, 1);
+        if (n < 0) {
+            err = 1;
+            break;
+        }
+        if (n == 0 || ch == '\n' || ch == '\r') break;
+        if (pos + 1U < sizeof(buf)) {
+            buf[pos++] = ch;
+        }
+    }
+    buf[pos] = '\0';
+
+    if (echo_disabled) {
+        (void)tcsetattr(in_fd, TCSAFLUSH, &saved);
+    }
+    (void)write(out_fd, "\n", 1);
+    if (tty_fd >= 0) (void)close(tty_fd);
+
+    if (err && pos == 0) return NULL;
+    return buf;
+}

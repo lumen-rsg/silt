@@ -8,6 +8,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -15,6 +17,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/ioctl.h>
@@ -38,6 +41,8 @@ typedef enum {
     SILT_DESCRIPTION_PIPE_WRITE,
     SILT_DESCRIPTION_PTY_SLAVE,
     SILT_DESCRIPTION_PTY_MASTER,
+    SILT_DESCRIPTION_URANDOM,
+    SILT_DESCRIPTION_ZERO,
 } SiltDescriptionKind;
 
 typedef struct {
@@ -518,7 +523,7 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info) {
         const SiltExecDescriptionV2* source = &info->descriptions[index];
         if (source->identifier >= SILT_DESCRIPTION_MAX
             || source->kind == SILT_DESCRIPTION_FREE
-            || source->kind > SILT_DESCRIPTION_PTY_MASTER
+            || source->kind > SILT_DESCRIPTION_ZERO
             || g_descriptions[source->identifier].kind
                 != SILT_DESCRIPTION_FREE) {
             return -1;
@@ -779,8 +784,15 @@ static int open_normalized(const char* path, int flags, mode_t mode) {
         if (pty_path_identity(path, &identity)) return -1;
         return open_terminal(path, flags, identity, 0);
     }
-    if (strcmp(path, "/dev/null") == 0) {
-        SiltDescriptionKind kind = SILT_DESCRIPTION_NULL;
+    if (strcmp(path, "/dev/null") == 0
+        || strcmp(path, "/dev/urandom") == 0
+        || strcmp(path, "/dev/random") == 0
+        || strcmp(path, "/dev/zero") == 0) {
+        SiltDescriptionKind kind = strcmp(path, "/dev/zero") == 0
+            ? SILT_DESCRIPTION_ZERO
+            : strcmp(path, "/dev/null") == 0
+                ? SILT_DESCRIPTION_NULL
+                : SILT_DESCRIPTION_URANDOM;
         uint32_t tty = 0;
         int description = description_allocate(
             kind, tty, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, flags, path);
@@ -1444,6 +1456,15 @@ int read(int descriptor, void* buffer, size_t size) {
         return -1;
     }
     if (description->kind == SILT_DESCRIPTION_NULL) return 0;
+    if (description->kind == SILT_DESCRIPTION_ZERO) {
+        size_t bounded = size > (size_t)INT_MAX ? (size_t)INT_MAX : size;
+        if (bounded) memset(buffer, 0, bounded);
+        return (int)bounded;
+    }
+    if (description->kind == SILT_DESCRIPTION_URANDOM) {
+        size_t bounded = size > (size_t)INT_MAX ? (size_t)INT_MAX : size;
+        return (int)getrandom(buffer, bounded, 0);
+    }
     if (description->kind == SILT_DESCRIPTION_PIPE_READ) {
         return pipe_io(description, buffer, size, 0);
     }
@@ -1475,7 +1496,12 @@ int write(int descriptor, const void* buffer, size_t size) {
         errno = EBADF;
         return -1;
     }
-    if (description->kind == SILT_DESCRIPTION_NULL) return (int)size;
+    if (description->kind == SILT_DESCRIPTION_NULL
+        || description->kind == SILT_DESCRIPTION_ZERO
+        || description->kind == SILT_DESCRIPTION_URANDOM) {
+        size_t bounded = size > (size_t)INT_MAX ? (size_t)INT_MAX : size;
+        return (int)bounded;
+    }
     if (description->kind == SILT_DESCRIPTION_PIPE_WRITE) {
         return pipe_io(description, (void*)buffer, size, 1);
     }
@@ -1706,7 +1732,10 @@ int fstat(int descriptor, struct stat* status) {
         fill_terminal_stat(&metadata, status);
         return 0;
     }
-    if (description->kind == SILT_DESCRIPTION_TTY || description->kind == SILT_DESCRIPTION_NULL) {
+    if (description->kind == SILT_DESCRIPTION_TTY
+        || description->kind == SILT_DESCRIPTION_NULL
+        || description->kind == SILT_DESCRIPTION_URANDOM
+        || description->kind == SILT_DESCRIPTION_ZERO) {
         status->st_mode = S_IFCHR | 0666;
         status->st_nlink = 1;
         return 0;
@@ -1764,7 +1793,10 @@ int stat(const char* path, struct stat* status) {
         return 0;
     }
     if (strcmp(normalized, "/dev/ptmx") == 0 || strcmp(normalized, "/dev/null") == 0
-        || strcmp(normalized, "/dev/tty") == 0) {
+        || strcmp(normalized, "/dev/tty") == 0
+        || strcmp(normalized, "/dev/urandom") == 0
+        || strcmp(normalized, "/dev/random") == 0
+        || strcmp(normalized, "/dev/zero") == 0) {
         memset(status, 0, sizeof(*status));
         status->st_mode = S_IFCHR | 0666;
         status->st_nlink = 1;
@@ -1999,4 +2031,116 @@ char* ptsname(int descriptor) {
     if ((int64_t)result.value <= 0) { errno = EIO; return NULL; }
     snprintf(name, sizeof(name), "/dev/pts/%llu", (unsigned long long)result.value);
     return name;
+}
+
+int silt_descriptor_poll_ready(int descriptor, short events,
+                               short* revents_out, int* waitable_out) {
+    if (!revents_out || !waitable_out) return -1;
+    *revents_out = 0;
+    *waitable_out = 0;
+    descriptors_initialize();
+    if (descriptor < 0 || descriptor >= SILT_DESCRIPTOR_MAX
+        || g_descriptors[descriptor].description == 0) {
+        *revents_out = POLLNVAL;
+        return 0;
+    }
+    SiltOpenDescription* desc = &g_descriptions[g_descriptors[descriptor].description - 1U];
+    short rev = 0;
+    switch (desc->kind) {
+    case SILT_DESCRIPTION_NULL:
+    case SILT_DESCRIPTION_ZERO:
+    case SILT_DESCRIPTION_URANDOM:
+    case SILT_DESCRIPTION_FILE:
+    case SILT_DESCRIPTION_DIRECTORY:
+        rev = (short)(events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM));
+        *revents_out = rev;
+        return 0;
+    case SILT_DESCRIPTION_PIPE_READ: {
+        int64_t r = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+        if (r < 0) {
+            *revents_out = POLLERR;
+            return 0;
+        }
+        if (r & NEVA_BYTE_STREAM_READABLE) rev |= (short)(events & (POLLIN | POLLRDNORM));
+        if (r & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLHUP;
+        *revents_out = rev;
+        *waitable_out = (rev == 0) ? 1 : 0;
+        return 0;
+    }
+    case SILT_DESCRIPTION_PIPE_WRITE: {
+        int64_t r = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+        if (r < 0) {
+            *revents_out = POLLERR;
+            return 0;
+        }
+        if (r & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLERR;
+        else if (r & NEVA_BYTE_STREAM_WRITABLE) rev |= (short)(events & (POLLOUT | POLLWRNORM));
+        *revents_out = rev;
+        *waitable_out = (rev == 0) ? 1 : 0;
+        return 0;
+    }
+    case SILT_DESCRIPTION_TTY:
+    case SILT_DESCRIPTION_PTY_SLAVE: {
+        NevaServiceResult res = sys_service_call(
+            desc->handle, PTY_SLAVE_RPC_QUERY, NEVA_TTY_QUERY_READINESS,
+            0, 0, 0, NEVA_DEADLINE_INFINITE);
+        if ((int64_t)res.value < 0) {
+            *revents_out = POLLERR;
+            return 0;
+        }
+        if (res.value & NEVA_TTY_READY_READABLE) rev |= (short)(events & (POLLIN | POLLRDNORM));
+        if (res.value & NEVA_TTY_READY_WRITABLE) rev |= (short)(events & (POLLOUT | POLLWRNORM));
+        if (res.value & NEVA_TTY_READY_HUNG_UP) rev |= POLLHUP;
+        *revents_out = rev;
+        *waitable_out = (rev == 0) ? 1 : 0;
+        return 0;
+    }
+    case SILT_DESCRIPTION_PTY_MASTER: {
+        NevaServiceResult res = sys_service_call(
+            desc->handle, PTY_MASTER_RPC_QUERY, NEVA_TTY_QUERY_READINESS,
+            0, 0, 0, NEVA_DEADLINE_INFINITE);
+        if ((int64_t)res.value < 0) {
+            *revents_out = POLLERR;
+            return 0;
+        }
+        if (res.value & NEVA_TTY_READY_READABLE) rev |= (short)(events & (POLLIN | POLLRDNORM));
+        if (res.value & NEVA_TTY_READY_WRITABLE) rev |= (short)(events & (POLLOUT | POLLWRNORM));
+        if (res.value & NEVA_TTY_READY_HUNG_UP) rev |= POLLHUP;
+        *revents_out = rev;
+        *waitable_out = (rev == 0) ? 1 : 0;
+        return 0;
+    }
+    default:
+        *revents_out = POLLNVAL;
+        return 0;
+    }
+}
+
+uint32_t silt_descriptor_dup_wait_event(int descriptor) {
+    descriptors_initialize();
+    if (descriptor < 0 || descriptor >= SILT_DESCRIPTOR_MAX
+        || g_descriptors[descriptor].description == 0) {
+        return 0;
+    }
+    SiltOpenDescription* desc = &g_descriptions[g_descriptors[descriptor].description - 1U];
+    if (desc->kind == SILT_DESCRIPTION_PIPE_READ
+        || desc->kind == SILT_DESCRIPTION_PIPE_WRITE) {
+        int64_t ev = (int64_t)sys_rpc(
+            desc->handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+        return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : 0;
+    }
+    if (desc->kind == SILT_DESCRIPTION_TTY
+        || desc->kind == SILT_DESCRIPTION_PTY_SLAVE) {
+        NevaServiceResult ev = sys_service_call(
+            desc->handle, PTY_SLAVE_RPC_DUP_STATE_EVENT, 0, 0, 0, 0,
+            NEVA_DEADLINE_INFINITE);
+        return (ev.status == NEVA_STATUS_OK && ev.handle) ? ev.handle : 0;
+    }
+    if (desc->kind == SILT_DESCRIPTION_PTY_MASTER) {
+        NevaServiceResult ev = sys_service_call(
+            desc->handle, PTY_MASTER_RPC_DUP_STATE_EVENT, 0, 0, 0, 0,
+            NEVA_DEADLINE_INFINITE);
+        return (ev.status == NEVA_STATUS_OK && ev.handle) ? ev.handle : 0;
+    }
+    return 0;
 }

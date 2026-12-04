@@ -28,3 +28,4 @@ int fchown(int descriptor, uid_t owner, gid_t group);
 int lchown(const char* path, uid_t owner, gid_t group);
 int fchownat(int directory, const char* path, uid_t owner, gid_t group, int flags);
 int gethostname(char* name, size_t length);
+char* getpass(const char* prompt);

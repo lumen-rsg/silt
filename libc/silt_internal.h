@@ -26,3 +26,6 @@ void silt_descriptors_process_exit(void);
 int silt_descriptors_exec_export(SiltExecInfoV3* info);
 int silt_descriptors_exec_restore(const SiltExecInfoV3* info);
 void silt_environment_exec_restore(const SiltExecInfoV3* info);
+int silt_descriptor_poll_ready(int descriptor, short events,
+                               short* revents_out, int* waitable_out);
+uint32_t silt_descriptor_dup_wait_event(int descriptor);

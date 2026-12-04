@@ -117,6 +117,7 @@ silt_libc_sources = files(
   'libc/memory.c',
   'libc/integer.c',
   'libc/passwd.c',
+  'libc/poll.c',
   'libc/process.c',
   'libc/random.c',
   'libc/runtime.c',
@@ -213,6 +214,7 @@ test('session-linux-pty-reference', session_reference, timeout: 30)
 silt_app_names = [
   'check-cleanup',
   'check-faults',
+  'check-m3a',
   'check-pager-smp',
   'check-pipes',
   'check-signals',
@@ -495,6 +497,16 @@ coreutils_path_test = executable('coreutils-path-test', 'tests/coreutils_path.c'
   c_args: ['-Wall', '-Wextra', '-Werror'], install: false)
 test('coreutils-path', coreutils_path_test)
 
+m3a_csprng_test = executable('m3a-csprng-test', 'tests/m3a_csprng.c',
+  native: true, include_directories: include_directories(neva_source_dir / 'ports'),
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'], install: false)
+test('m3a-csprng', m3a_csprng_test)
+
+m3a_select_macros_test = executable('m3a-select-macros-test', 'tests/m3a_select_macros.c',
+  native: true, include_directories: include_directories('include/posix'),
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'], install: false)
+test('m3a-select-macros', m3a_select_macros_test)
+
 run_target('coreutils-inspection-qemu-test',
   command: [python, files('tools/test_coreutils_inspection.py'),
     '--reference', meson.current_build_dir() / 'coreutils-reference/build/src',
@@ -544,4 +556,11 @@ run_target('coreutils-c2b2b-qemu-test',
     '--neva-source', neva_source_root, '--neva-build', neva_build_root,
     '--rootfs', silt_rootfs, '--smp', '4',
     '--output', meson.current_build_dir() / 'coreutils-c2b2b'],
+  depends: silt_rootfs)
+run_target('m3a-qemu-test',
+  command: [python, files('tools/test_m3a.py'),
+    '--neva-source', neva_source_root,
+    '--kernel', neva_build_root / 'neva.elf',
+    '--smp', '4',
+    '--output', meson.current_build_dir() / 'm3a-qemu'],
   depends: silt_rootfs)

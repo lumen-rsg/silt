@@ -11,19 +11,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static uint64_t g_silt_random_seq = 0;
-
-static uint64_t silt_entropy_seed(void) {
-    uint64_t seq = ++g_silt_random_seq;
-    uint64_t seed = (seq * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)getpid() << 32);
+static int fill_system_entropy(uint8_t* buffer, size_t length) {
     NevaStartupHandleV1 record;
-    if (neva_startup_find("system", &record) == NEVA_STATUS_OK) {
-        uint64_t r = sys_rpc(record.handle, SYSTEM_RPC_RANDOM, 0, 0);
-        uint64_t t = sys_rpc(record.handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
-        if (r != (uint64_t)-1) seed ^= r;
-        if (t != (uint64_t)-1) seed ^= (t << 17) | (t >> 47);
+    if (neva_startup_find("system", &record) != NEVA_STATUS_OK) {
+        errno = ENOSYS;
+        return -1;
     }
-    return seed;
+    size_t done = 0;
+    while (done < length) {
+        size_t chunk = length - done;
+        if (chunk > NEVA_SYSTEM_ENTROPY_MAX) chunk = NEVA_SYSTEM_ENTROPY_MAX;
+        int64_t filled = (int64_t)sys_rpc(
+            record.handle, SYSTEM_RPC_ENTROPY,
+            (uint64_t)(uintptr_t)(buffer + done), (uint64_t)chunk);
+        if (filled <= 0 || (size_t)filled > chunk) {
+            errno = EIO;
+            return -1;
+        }
+        done += (size_t)filled;
+    }
+    return 0;
 }
 
 ssize_t getrandom(void* buffer, size_t length, unsigned int flags) {
@@ -36,12 +43,9 @@ ssize_t getrandom(void* buffer, size_t length, unsigned int flags) {
         errno = EFAULT;
         return -1;
     }
-    // Non-cryptographic interim entropy source (SYSTEM_RPC_RANDOM + counter ticks
-    // + PID + sequence counter, whitened via splitmix64) for temp names/nonces.
-    // M3 replaces this with VirtIO-RNG + ChaCha20/HMAC-DRBG before OpenSSH.
     const size_t max_ssize = (size_t)((~(size_t)0) >> 1);
     size_t bounded = length > max_ssize ? max_ssize : length;
-    silt_fill_whitened_bytes((uint8_t*)buffer, bounded, silt_entropy_seed());
+    if (fill_system_entropy((uint8_t*)buffer, bounded) < 0) return -1;
     return (ssize_t)bounded;
 }
 

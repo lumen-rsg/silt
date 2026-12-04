@@ -4,6 +4,7 @@
   "applications": [
     "check-cleanup",
     "check-faults",
+    "check-m3a",
     "check-pager-smp",
     "check-pipes",
     "check-signals",

@@ -41,20 +41,23 @@ boundaries.
 
 ### M3: POSIX Networking, Multiplexing, Identity & CSPRNG
 
-- **Capability-scoped BSD sockets**:
+- **M3a (Implemented)**:
+  - Cryptographic entropy: `SYSTEM_RPC_ENTROPY` / `SYSTEM_RPC_ENTROPY_STATUS` backed
+    by an SMP-safe RFC 8439 ChaCha20 fast-key-erasure CSPRNG and VirtIO-RNG
+    (device ID 4) hardware entropy driver, plus fail-closed `getrandom`, `getentropy`,
+    `/dev/urandom`, `/dev/random`, and `/dev/zero`.
+  - Unified I/O multiplexing: `poll`, `select`, and `pselect` across pipes
+    (`ByteStream` non-destructive `BYTE_STREAM_RPC_QUERY` + event wait), PTY
+    masters/slaves (`ttyd` `NEVA_TTY_QUERY_READINESS` + state event), and regular
+    files/devices.
+  - Identity & auth helper: `getpass` with termios `ECHO`-off and `/dev/tty`
+    handling (`pwd.h`/`grp.h` already implemented in M2).
+- **M3b (Next — Capability-scoped BSD sockets & `authd` bridge)**:
   - Implement `socket`, `connect`, `bind`, `listen`, `accept`, `send`, `recv`,
     `shutdown`, `getsockname`, `getpeername`, `setsockopt`, and `getaddrinfo`/DNS
-    over Neva's EL0 `tcpipd` via explicit `initd` capability grants (no ambient authority).
-- **Unified I/O multiplexing**:
-  - Implement `poll` and `select` across pipes (`ByteStream`), PTYs (`ttyd`), and
-    sockets (`tcpipd`) using Neva event/wait primitives.
-- **Identity & authentication**:
-  - Implement `pwd.h`/`grp.h` (`getpwnam`, `getpwuid`, `getgrnam`, `getgrgid`),
-    `getpass`/termios echo-off, and an `authd` password-verification bridge for `sshd`.
-- **Cryptographic entropy**:
-  - Implement `getentropy` / `/dev/urandom` backed by hardware/VirtIO-RNG and a
-    ChaCha20/HMAC-DRBG CSPRNG (explicitly replacing non-cryptographic
-    `SYSTEM_RPC_RANDOM` xorshift64 for all cryptographic uses).
+    over Neva's EL0 `tcpipd` via explicit `initd` capability grants (no ambient authority),
+    integrate sockets into `poll`/`select`, and add an `authd` password-verification
+    bridge for `sshd`.
 
 ### M4: Crypto & Compression Libraries
 
