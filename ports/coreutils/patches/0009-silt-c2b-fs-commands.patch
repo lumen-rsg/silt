@@ -1,0 +1,77 @@
+--- a/src/mkdir.c
++++ b/src/mkdir.c
+@@ -22,7 +22,7 @@
+ #include <sys/types.h>
+ #include <selinux/label.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "mkdir-p.h"
+ #include "modechange.h"
+ #include "prog-fprintf.h"
+--- a/src/rmdir.c
++++ b/src/rmdir.c
+@@ -27,7 +27,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "issymlink.h"
+ #include "prog-fprintf.h"
+ 
+--- a/src/touch.c
++++ b/src/touch.c
+@@ -22,7 +22,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "assure.h"
+ #include "fd-reopen.h"
+--- a/src/sync.c
++++ b/src/sync.c
+@@ -21,7 +21,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ 
+ /* The official name of this program (e.g., no 'g' prefix).  */
+ #define PROGRAM_NAME "sync"
+--- a/src/rm.c
++++ b/src/rm.c
+@@ -23,7 +23,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "assure.h"
+ #include "remove.h"
+--- a/src/remove.c
++++ b/src/remove.c
+@@ -20,7 +20,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "assure.h"
+ #include "file-type.h"
+ #include "filenamecat.h"
+--- a/lib/fts.in.h
++++ b/lib/fts.in.h
+@@ -62,7 +62,7 @@
+ #   define __FLEXIBLE_ARRAY_MEMBER
+ #  endif
+ # else
+-#  if @HAVE_SYS_CDEFS_H@
++#  if 0
+ #   include <sys/cdefs.h>
+ #  endif
+ #  define __FLEXIBLE_ARRAY_MEMBER FLEXIBLE_ARRAY_MEMBER

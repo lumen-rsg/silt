@@ -72,18 +72,23 @@ No service or kernel mutation interface, authority or quota was enlarged.
 
 ## C2b: directory listing and mutation commands
 
-Port `ls`, `mkdir`, `rmdir`, `rm`, `cp`, `mv`, `ln`, `touch`, and metadata
-commands in separate bounded slices. Resolve required provider contracts before
-advertising options. D5's current filesystem profile explicitly lacks general
-shared file offsets across fork, retained cwd under rename, filesystem symlinks
-and broad metadata mutation. Private `/tmp` holds one bounded file with fixed
-0600 policy; the mutable NevFS overlay is also bounded. Directory stat modes are
-synthetic 0555; libc link counts currently report 1.
+### C2b-1: directory/file lifecycle (`mkdir`, `rmdir`, `touch`, `sync`, `rm`)
 
-Acceptance must cover identity/ownership, attenuation, permission and quota
-refusal, cross-provider behavior, partial-operation cleanup and persistence as
-appropriate. Review the service/kernel contracts when a command exposes a real
-gap; do not enlarge limits solely to make a test fit.
+Implemented: GNU `mkdir`, `rmdir`, `touch`, `sync`, and `rm` (35 commands,
+36 hardlinks in `/bin/coreutils`), replacing the native `fileutils` aliases for
+those five commands (`ls` and `cp` remain on `fileutils` for C2b-2).
+
+Added POSIX `*at()` and directory-FD primitives in `libc/descriptors.c`:
+`fstatat`, `mkdirat`, `unlinkat`, `faccessat`, `access`, `fchdir`, `fdopendir`,
+`dirfd`, `fdatasync`, `sync`, `utimensat`, `futimens`, `chmod`/`fchmod`/`fchmodat`
+(explicit `ENOSYS` until Neva `fsd` implements `SET_METADATA`), and
+`reallocarray` in `libc/memory.c`. Added `-S` (`--strip-debug`) to `coreutils.elf`
+keeping the stripped binary at ~421 KiB (~476 free blocks in the 8 MiB rootfs).
+
+### C2b-2: remaining listing, copy, move, and metadata commands
+
+Port `ls`, `cp`, `mv`, `ln`, and `chmod` once Neva `fsd` exposes persistent
+mode/timestamp mutation (`SET_METADATA`) and expanded writable-tree quotas.
 
 ## C3: text, numeric, process and environment families
 

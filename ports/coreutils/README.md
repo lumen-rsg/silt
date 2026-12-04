@@ -1,11 +1,11 @@
 # GNU coreutils for Silt
 
-C3c builds **GNU coreutils 9.11** `echo`, `basename`, `dirname`, `cat`, `head`,
+C2b-1 builds **GNU coreutils 9.11** `echo`, `basename`, `dirname`, `cat`, `head`,
 `tail`, `wc`, `pwd`, `printenv`, `yes`, `env`, `sleep`, `cut`, `tr`, `uniq`,
 `tee`, `base64`, `sha256sum`, `mktemp`, `comm`, `paste`, `fold`, `expand`,
-`unexpand`, `join`, `sha512sum`, `printf`, `seq`, `date`, and `sort` as a static
-ARM64 `/bin/coreutils` image. Each command name is a hard link to that inode (31
-links total).
+`unexpand`, `join`, `sha512sum`, `printf`, `seq`, `date`, `sort`, `mkdir`,
+`rmdir`, `touch`, `sync`, and `rm` as a static ARM64 `/bin/coreutils` image. Each
+command name is a hard link to that inode (36 links total).
 Explicit `/bin/echo` selects GNU echo; Dash's `echo` builtin retains its own
 semantics. `/bin/coreutils dirname a/b` also dispatches a selected command.
 
@@ -55,6 +55,11 @@ Per-command `main` and `usage` names are renamed for the Silt dispatcher.
 | `seq` | Integer/fractional sequences, `-w`, `-s`, `-f`, fast integer path | IEEE binary128 `long double` via `libgcc.a` |
 | `date` | `-u`, `-d` (`parse_datetime2`), `-I`, `-R`, `TZ=` POSIX offsets, `strftime` | `date -s` returns `EPERM`; UTC + POSIX `TZ` offsets (no tzdata) |
 | `sort` | `-r`, `-n`, `-g`, `-V`, `-M`, `-h`, `-u`, `-f`, `-k`, `-t`, `-c`, `-o`, `-R` | Single-threaded (`pthread` stub); `--compress-program` returns `ENOSYS` |
+| `mkdir` | `-p`, `-v`, `-m` | Walks capability ancestors via `silt-mkdir-p.c`; SELinux/SMACK disabled |
+| `rmdir` | `-p`, `--ignore-fail-on-non-empty`, `-v` | Empty directory removal via `DIRECTORY_RPC_REMOVE` |
+| `touch` | Create empty file, preserve contents, `-c`, multiple operands | Explicit `-d`/`-t`/`-r` timestamps return `ENOSYS` until `fsd` `SET_METADATA` |
+| `sync` | No-arg `sync`, file operands, `-d` (`fdatasync`) | File operands `fsync`; no-arg `sync` is a no-op (no ambient global sync) |
+| `rm` | `-f`, `-r`/`-R`, `-d`, `-v`, `--preserve-root`, `fts` traversal | Uses real `openat`/`fstatat`/`unlinkat`/`fdopendir`/`fchdir` |
 
 GNU wc's C-locale NBSP separator is retained; POSIXLY_CORRECT disables it.
 Other locale settings do not enable multibyte processing. Diagnostic prose and

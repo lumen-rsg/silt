@@ -54,6 +54,7 @@ typedef struct {
 } SiltDescriptor;
 
 struct SiltDirectory {
+    int fd;
     uint32_t handle;
     uint32_t shm;
     uint8_t* mapping;
@@ -690,7 +691,9 @@ int rmdir(const char* path) {
 int fsync(int descriptor) {
     SiltOpenDescription* description = descriptor_get(descriptor);
     if (!description) return -1;
+    if (description->kind == SILT_DESCRIPTION_DIRECTORY) return 0;
     if (description->kind != SILT_DESCRIPTION_FILE) { errno = EINVAL; return -1; }
+    if ((description->status_flags & O_ACCMODE) == O_RDONLY) return 0;
     NevaServiceResult result = sys_service_call(description->handle, REMOTE_FILE_RPC_SYNC,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     if (result.status != NEVA_STATUS_OK) { errno = status_errno(result.status); return -1; }
@@ -776,8 +779,16 @@ static int open_normalized(const char* path, int flags, mode_t mode) {
     }
 
     uint32_t rights = HANDLE_RIGHT_METADATA_READ;
-    if (access == O_RDONLY || access == O_RDWR) rights |= HANDLE_RIGHT_READ_DATA;
-    if (access == O_WRONLY || access == O_RDWR) rights |= HANDLE_RIGHT_WRITE_DATA;
+    if (flags & O_DIRECTORY) {
+        if (access != O_RDONLY) {
+            errno = EISDIR;
+            return -1;
+        }
+        rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_METADATA_READ;
+    } else {
+        if (access == O_RDONLY || access == O_RDWR) rights |= HANDLE_RIGHT_READ_DATA;
+        if (access == O_WRONLY || access == O_RDWR) rights |= HANDLE_RIGHT_WRITE_DATA;
+    }
     uint32_t resolve_flags = (flags & O_DIRECTORY)
         ? NEVA_RESOLVE_FLAG_DIRECTORY : 0;
     NevaServiceResult result = resolve_path(path, resolve_flags, rights);
@@ -826,25 +837,27 @@ int open(const char* path, int flags, ...) {
     return open_normalized(normalized, flags, mode);
 }
 
-int openat(int directory, const char* path, int flags, ...) {
+static int resolve_at_path(int directory, const char* path,
+                           char normalized[NEVA_FS_PATH_MAX + 1U]) {
     descriptors_initialize();
-    mode_t mode = 0666;
-    if (flags & O_CREAT) {
-        va_list arguments;
-        va_start(arguments, flags);
-        mode = (mode_t)va_arg(arguments, int);
-        va_end(arguments);
+    if (!path) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (!*path) {
+        errno = ENOENT;
+        return -1;
     }
     char source[NEVA_FS_PATH_MAX + 1U];
-    if (path && path[0] == '/') {
+    if (path[0] == '/') {
         if (strlen(path) > NEVA_FS_PATH_MAX) {
             errno = ENAMETOOLONG;
             return -1;
         }
         strcpy(source, path);
     } else if (directory == AT_FDCWD) {
-        if (!path || strlen(g_cwd) + strlen(path) + 2U > sizeof(source)) {
-            errno = path ? ENAMETOOLONG : EFAULT;
+        if (strlen(g_cwd) + strlen(path) + 2U > sizeof(source)) {
+            errno = ENAMETOOLONG;
             return -1;
         }
         strcpy(source, g_cwd);
@@ -857,17 +870,181 @@ int openat(int directory, const char* path, int flags, ...) {
             errno = ENOTDIR;
             return -1;
         }
-        if (!path || strlen(description->path) + strlen(path) + 2U > sizeof(source)) {
-            errno = path ? ENAMETOOLONG : EFAULT;
+        if (strlen(description->path) + strlen(path) + 2U > sizeof(source)) {
+            errno = ENAMETOOLONG;
             return -1;
         }
         strcpy(source, description->path);
         if (strcmp(source, "/") != 0) strcat(source, "/");
         strcat(source, path);
     }
+    return normalize_path(source, normalized);
+}
+
+int openat(int directory, const char* path, int flags, ...) {
+    descriptors_initialize();
+    mode_t mode = 0666;
+    if (flags & O_CREAT) {
+        va_list arguments;
+        va_start(arguments, flags);
+        mode = (mode_t)va_arg(arguments, int);
+        va_end(arguments);
+    }
     char normalized[NEVA_FS_PATH_MAX + 1U];
-    if (normalize_path(source, normalized) < 0) return -1;
+    if (resolve_at_path(directory, path, normalized) < 0) return -1;
     return open_normalized(normalized, flags, mode);
+}
+
+int fstatat(int directory, const char* path, struct stat* status, int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) {
+        errno = EINVAL;
+        return -1;
+    }
+    char normalized[NEVA_FS_PATH_MAX + 1U];
+    if (resolve_at_path(directory, path, normalized) < 0) return -1;
+    return (flags & AT_SYMLINK_NOFOLLOW) ? lstat(normalized, status) : stat(normalized, status);
+}
+
+int mkdirat(int directory, const char* path, mode_t mode) {
+    char normalized[NEVA_FS_PATH_MAX + 1U];
+    if (resolve_at_path(directory, path, normalized) < 0) return -1;
+    return mkdir(normalized, mode);
+}
+
+int unlinkat(int directory, const char* path, int flags) {
+    if (flags & ~AT_REMOVEDIR) {
+        errno = EINVAL;
+        return -1;
+    }
+    char normalized[NEVA_FS_PATH_MAX + 1U];
+    if (resolve_at_path(directory, path, normalized) < 0) return -1;
+    return (flags & AT_REMOVEDIR) ? rmdir(normalized) : unlink(normalized);
+}
+
+int faccessat(int directory, const char* path, int mode, int flags) {
+    if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char normalized[NEVA_FS_PATH_MAX + 1U];
+    if (resolve_at_path(directory, path, normalized) < 0) return -1;
+    struct stat st;
+    int rc = (flags & AT_SYMLINK_NOFOLLOW) ? lstat(normalized, &st) : stat(normalized, &st);
+    if (rc < 0) return -1;
+    if (mode & W_OK) {
+        if (S_ISDIR(st.st_mode)) {
+            NevaServiceResult d = resolve_path(
+                normalized, NEVA_RESOLVE_FLAG_DIRECTORY, HANDLE_RIGHT_METADATA_READ);
+            if (d.status != NEVA_STATUS_OK || !d.handle) {
+                errno = status_errno(d.status);
+                return -1;
+            }
+            NevaDirectoryInfoV1 info = { 0 };
+            NevaServiceResult q = sys_service_call(d.handle, DIRECTORY_RPC_QUERY,
+                (uintptr_t)&info, 0, 0, sizeof(info), NEVA_DEADLINE_INFINITE);
+            (void)sys_handle_close(d.handle);
+            if (q.status != NEVA_STATUS_OK || info.magic != NEVA_DIRECTORY_INFO_MAGIC
+                || !(info.rights & (HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_WRITE_DATA))) {
+                errno = EACCES;
+                return -1;
+            }
+        } else if (!(st.st_mode & 0222)) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    if ((mode & X_OK) && !(st.st_mode & 0111)) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+int access(const char* path, int mode) {
+    return faccessat(AT_FDCWD, path, mode, 0);
+}
+
+int fchdir(int descriptor) {
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return -1;
+    if (description->kind != SILT_DESCRIPTION_DIRECTORY) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    return chdir(description->path);
+}
+
+int fdatasync(int descriptor) {
+    return fsync(descriptor);
+}
+
+void sync(void) {
+}
+
+static int validate_utimens(const struct timespec times[2], int* wants_explicit) {
+    *wants_explicit = 0;
+    if (!times) return 0;
+    for (int i = 0; i < 2; i++) {
+        if (times[i].tv_nsec == UTIME_NOW || times[i].tv_nsec == UTIME_OMIT) continue;
+        if (times[i].tv_nsec < 0 || times[i].tv_nsec >= 1000000000L) {
+            errno = EINVAL;
+            return -1;
+        }
+        *wants_explicit = 1;
+    }
+    return 0;
+}
+
+int utimensat(int directory, const char* path, const struct timespec times[2], int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) {
+        errno = EINVAL;
+        return -1;
+    }
+    int wants_explicit = 0;
+    if (validate_utimens(times, &wants_explicit) < 0) return -1;
+    struct stat st;
+    if (fstatat(directory, path, &st, flags) < 0) return -1;
+    if (wants_explicit) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return 0;
+}
+
+int futimens(int descriptor, const struct timespec times[2]) {
+    int wants_explicit = 0;
+    if (validate_utimens(times, &wants_explicit) < 0) return -1;
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return -1;
+    if (wants_explicit) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return 0;
+}
+
+int fchmodat(int directory, const char* path, mode_t mode, int flags) {
+    (void)mode;
+    if (flags & ~AT_SYMLINK_NOFOLLOW) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat st;
+    if (fstatat(directory, path, &st, flags) < 0) return -1;
+    errno = ENOSYS;
+    return -1;
+}
+
+int chmod(const char* path, mode_t mode) {
+    return fchmodat(AT_FDCWD, path, mode, 0);
+}
+
+int fchmod(int descriptor, mode_t mode) {
+    (void)mode;
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return -1;
+    errno = ENOSYS;
+    return -1;
 }
 
 int close(int descriptor) {
@@ -1316,24 +1493,21 @@ int chdir(const char* path) {
     return 0;
 }
 
-DIR* opendir(const char* path) {
-    char normalized[NEVA_FS_PATH_MAX + 1U];
-    if (normalize_path(path, normalized) < 0) return NULL;
-    NevaServiceResult result = resolve_path(
-        normalized, NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_METADATA_READ);
-    if (result.status != NEVA_STATUS_OK || !result.handle) {
-        errno = status_errno(result.status);
+DIR* fdopendir(int fd) {
+    SiltOpenDescription* description = descriptor_get(fd);
+    if (!description) return NULL;
+    if (description->kind != SILT_DESCRIPTION_DIRECTORY) {
+        errno = ENOTDIR;
         return NULL;
     }
     DIR* directory = malloc(sizeof(*directory));
     if (!directory) {
-        (void)sys_handle_close(result.handle);
         errno = ENOMEM;
         return NULL;
     }
     memset(directory, 0, sizeof(*directory));
-    directory->handle = result.handle;
+    directory->fd = fd;
+    directory->handle = description->handle;
     directory->shm = sys_shm_create(SILT_IO_BYTES);
     directory->mapping = directory->shm
         ? (uint8_t*)sys_shm_map(directory->shm) : (void*)-1;
@@ -1357,10 +1531,35 @@ DIR* opendir(const char* path) {
     if (transfer) (void)sys_handle_close(transfer);
     if (enumerated.status != NEVA_STATUS_OK) {
         errno = status_errno(enumerated.status);
-        (void)closedir(directory);
+        if (directory->mapping && directory->mapping != (void*)-1) {
+            (void)sys_shm_unmap(directory->shm);
+        } else if (directory->shm) {
+            (void)sys_handle_close(directory->shm);
+        }
+        free(directory);
         return NULL;
     }
     directory->count = request.entry_count;
+    return directory;
+}
+
+int dirfd(DIR* directory) {
+    if (!directory) {
+        errno = EINVAL;
+        return -1;
+    }
+    return directory->fd;
+}
+
+DIR* opendir(const char* path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    DIR* directory = fdopendir(fd);
+    if (!directory) {
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+    }
     return directory;
 }
 
@@ -1397,9 +1596,10 @@ int closedir(DIR* directory) {
     if (directory->mapping && directory->mapping != (void*)-1) {
         (void)sys_shm_unmap(directory->shm);
     } else if (directory->shm) (void)sys_handle_close(directory->shm);
-    if (directory->handle) (void)sys_handle_close(directory->handle);
+    int rc = 0;
+    if (directory->fd >= 0) rc = close(directory->fd);
     free(directory);
-    return 0;
+    return rc;
 }
 
 void rewinddir(DIR* directory) {

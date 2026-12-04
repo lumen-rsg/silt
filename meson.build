@@ -334,6 +334,7 @@ coreutils_app = custom_target(
   'silt-coreutils-app',
   output: 'coreutils.elf',
   command: [cross_ld] + silt_app_link_args + [
+    '-S',
     '--start-group', coreutils_commands, coreutils_support, silt_libc, neva_libneva, libgcc_path,
     '--end-group', '-o', '@OUTPUT@',
   ],
@@ -448,7 +449,7 @@ summary(
   {
     'dash version': '0.5.13.5',
     'dash mode': 'D5 /bin/sh release',
-    'coreutils': 'GNU 9.11 C3c: 30 commands including printf, seq, date and sort',
+    'coreutils': 'GNU 9.11 C2b-1: 35 commands including mkdir, rmdir, touch, sync and rm',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -520,4 +521,11 @@ run_target('coreutils-c3c-qemu-test',
     '--neva-source', neva_source_root, '--neva-build', neva_build_root,
     '--rootfs', silt_rootfs, '--smp', '4',
     '--output', meson.current_build_dir() / 'coreutils-c3c'],
+  depends: silt_rootfs)
+run_target('coreutils-c2b-qemu-test',
+  command: [python, files('tools/test_coreutils_c2b.py'),
+    '--reference', meson.current_build_dir() / 'coreutils-reference/build/src',
+    '--neva-source', neva_source_root, '--neva-build', neva_build_root,
+    '--rootfs', silt_rootfs, '--smp', '4',
+    '--output', meson.current_build_dir() / 'coreutils-c2b'],
   depends: silt_rootfs)

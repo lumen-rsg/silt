@@ -24,14 +24,12 @@ boundaries.
 
 ### M2: GNU Filesystem Utilities & Writable Storage (C2b / C3b)
 
-- **C3b & C3c (Implemented)**: Ported GNU coreutils 9.11 `mktemp`, `comm`,
+- **C2b-1, C3b, C3c (Implemented)**: Ported GNU coreutils 9.11 `mktemp`, `comm`,
   `paste`, `fold`, `expand`, `unexpand`, `join`, `sha512sum`, `printf`, `seq`,
-  `date`, and `sort` (30 commands, 31 hardlinks in `/bin/coreutils`), plus
-  `getrandom`/`getentropy`/`mkstemp`/`mkdtemp`, float `vsnprintf`, `asprintf`,
-  and civil calendar time (`time`, `gettimeofday`, `gmtime_r`, `localtime_r`,
-  `mktime`, `timegm`, `strftime`).
-- **Remaining Commands (C2b)**: Port GNU `mkdir`, `rmdir`, `rm`, `cp`, `mv`,
-  `touch`, `chmod`, and `ls`.
+  `date`, `sort`, `mkdir`, `rmdir`, `touch`, `sync`, and `rm` (35 commands, 36
+  hardlinks in `/bin/coreutils`), plus `getrandom`/`getentropy`/`mkstemp`/`mkdtemp`,
+  float `vsnprintf`, `asprintf`, civil calendar time, and POSIX `*at()`/`fdopendir`/`utimensat`.
+- **Remaining Commands (C2b-2)**: Port GNU `cp`, `mv`, `chmod`, and `ls`.
 - **Storage & permissions**:
   - Expand Neva `fsd`/`vfsd` writable-tree limits beyond the initial 16-entry / 8 KiB
     bound so host keys, authorized keys, and user config fit cleanly.

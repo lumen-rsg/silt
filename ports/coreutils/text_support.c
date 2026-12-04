@@ -375,3 +375,45 @@ const char* gl_locale_name_unsafe(int category, const char* categoryname) {
     (void)categoryname;
     return "C";
 }
+
+ssize_t readlink(const char* path, char* buf, size_t size) {
+    (void)buf; (void)size;
+    struct stat st;
+    if (lstat(path, &st) < 0) return -1;
+    errno = EINVAL;
+    return -1;
+}
+
+void prog_fprintf(FILE* fp, const char* fmt, ...) {
+    fprintf(fp, "%s: ", program_name);
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(fp, fmt, args);
+    va_end(args);
+    fputc('\n', fp);
+}
+
+DIR* opendirat(int dir_fd, const char* dir, int extra_flags, int* pnew_fd) {
+    int open_flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOCTTY | O_NONBLOCK | extra_flags;
+    int new_fd = openat(dir_fd, dir, open_flags);
+    if (new_fd < 0) return NULL;
+    DIR* dirp = fdopendir(new_fd);
+    if (dirp) {
+        *pnew_fd = new_fd;
+    } else {
+        int saved = errno;
+        close(new_fd);
+        errno = saved;
+    }
+    return dirp;
+}
+
+const char* c_file_type(const struct stat* st) {
+    if (S_ISREG(st->st_mode)) return st->st_size == 0 ? "regular empty file" : "regular file";
+    if (S_ISDIR(st->st_mode)) return "directory";
+    if (S_ISLNK(st->st_mode)) return "symbolic link";
+    if (S_ISFIFO(st->st_mode)) return "fifo";
+    if (S_ISCHR(st->st_mode)) return "character special file";
+    if (S_ISBLK(st->st_mode)) return "block special file";
+    return "weird file";
+}

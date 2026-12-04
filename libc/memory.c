@@ -134,6 +134,14 @@ void* calloc(size_t count, size_t size) {
     return ptr;
 }
 
+void* reallocarray(void* pointer, size_t count, size_t size) {
+    if (count && size > SIZE_MAX / count) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return realloc(pointer, count * size);
+}
+
 size_t strspn(const char* string, const char* accepted) {
     size_t length = 0;
     while (string[length] && strchr(accepted, string[length])) length++;

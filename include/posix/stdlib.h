@@ -14,3 +14,4 @@ int unsetenv(const char* name);
 int mkstemp(char* template_path);
 int mkostemp(char* template_path, int flags);
 char* mkdtemp(char* template_path);
+void* reallocarray(void* pointer, size_t count, size_t size);

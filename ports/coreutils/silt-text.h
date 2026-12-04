@@ -61,6 +61,49 @@ void usage(int status) __attribute__((noreturn));
 #ifndef MODE_RW_UGO
 #define MODE_RW_UGO (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
 #endif
+#ifndef S_IRWXUGO
+#define S_IRWXUGO (S_IRWXU | S_IRWXG | S_IRWXO)
+#endif
+
+#ifndef GETOPT_SELINUX_CONTEXT_OPTION_DECL
+#define GETOPT_SELINUX_CONTEXT_OPTION_DECL "context", optional_argument, NULL, 'Z'
+#endif
+#ifndef close_stdin
+#define close_stdin close_stdout
+#endif
+
+static inline int is_selinux_enabled(void) { return 0; }
+static inline int setfscreatecon(const char* context) {
+    (void)context; errno = ENOTSUP; return -1;
+}
+
+#include <dirent.h>
+static inline bool dot_or_dotdot(const char* file_name) {
+    return file_name[0] == '.' && (file_name[1] == '\0' || (file_name[1] == '.' && file_name[2] == '\0'));
+}
+static inline void emit_cycle_warning(const char* file_name) {
+    error(0, 0, "WARNING: Circular directory structure.\nThis almost certainly means that you have a corrupted file system.\nNOTIFY YOUR SYSTEM MANAGER.\nThe following directory is part of the cycle:\n  %s\n", quote(file_name));
+}
+enum {
+    DS_UNKNOWN = -2,
+    DS_EMPTY = -1,
+    DS_NONEMPTY = 0,
+};
+static inline int directory_status(int fd_cwd, const char* dir) {
+    int fd = openat(fd_cwd, dir, O_RDONLY | O_DIRECTORY | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno;
+    DIR* dirp = fdopendir(fd);
+    if (!dirp) {
+        int saved = errno;
+        close(fd);
+        return saved;
+    }
+    errno = 0;
+    bool no_entries = !readdir_ignoring_dot_and_dotdot(dirp);
+    int saved = errno;
+    closedir(dirp);
+    return no_entries && saved == 0 ? DS_EMPTY : saved;
+}
 
 #ifndef SIGNUM_BOUND
 #define SIGNUM_BOUND (NSIG - 1)

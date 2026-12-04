@@ -5,7 +5,7 @@ microkernel. Neva owns the kernel mechanism and frozen capability ABI; Silt
 owns the EL0 runtime, POSIX compatibility personality, services, shells,
 utilities, system policy, and filesystem image.
 
-Dash is released as `/bin/sh`; thirty GNU coreutils commands are now available. The existing
+Dash is released as `/bin/sh`; thirty-five GNU coreutils commands are now available. The existing
 Neva shell (`nsh`) remains the bounded recovery and diagnostics shell.
 
 ## Current milestone
@@ -19,7 +19,8 @@ The repository currently provides:
 - GNU coreutils 9.11 `echo`, `basename`, `dirname`, `cat`, `head`, finite `tail`,
   C-locale `wc`, `pwd`, `printenv`, `yes`, `env`, `sleep`, `cut`, `tr`, `uniq`,
   `tee`, `base64`, `sha256sum`, `mktemp`, `comm`, `paste`, `fold`, `expand`,
-  `unexpand`, `join`, `sha512sum`, `printf`, `seq`, `date`, and `sort`, built from
+  `unexpand`, `join`, `sha512sum`, `printf`, `seq`, `date`, `sort`, `mkdir`,
+  `rmdir`, `touch`, `sync`, and `rm`, built from
   pinned upstream sources with command hardlinks and GNU/Linux comparison tests;
 - a reproducible, hash-pinned dash 0.5.13.5 source preparation step;
 - a freestanding ARM64 cross-build that compiles every dash translation unit,

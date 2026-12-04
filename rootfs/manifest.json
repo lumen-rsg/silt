@@ -80,13 +80,13 @@
     "seq": "coreutils",
     "date": "coreutils",
     "sort": "coreutils",
-    "mkdir": "fileutils",
-    "rm": "fileutils",
-    "rmdir": "fileutils",
-    "touch": "fileutils",
+    "mkdir": "coreutils",
+    "rm": "coreutils",
+    "rmdir": "coreutils",
+    "touch": "coreutils",
     "ls": "fileutils",
     "cp": "fileutils",
-    "sync": "fileutils"
+    "sync": "coreutils"
   },
   "executable_paths": [
     "boot/check-shebang.sh",

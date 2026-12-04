@@ -5,7 +5,7 @@ endif
 coreutils_includes = include_directories('.', '../../include/posix', '../../vendor/coreutils-9.11/lib')
 coreutils_args = silt_libc_c_args + ['-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable', '-Wno-maybe-uninitialized']
 coreutils_commands = []
-foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'printf', 'seq', 'sort']
+foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'printf', 'seq', 'sort', 'mkdir', 'rmdir', 'touch', 'sync']
   coreutils_commands += static_library(
     'gnu-' + name,
     coreutils_root / 'src' / (name + '.c'),
@@ -56,9 +56,16 @@ coreutils_commands += static_library(
   c_args: coreutils_args + ['-Dmain=silt_date_main', '-Dusage=silt_date_usage'],
   install: false,
 )
+coreutils_commands += static_library(
+  'gnu-rm',
+  [coreutils_root / 'src/rm.c', coreutils_root / 'src/remove.c'],
+  include_directories: coreutils_includes,
+  c_args: coreutils_args + ['-Dmain=silt_rm_main', '-Dusage=silt_rm_usage'],
+  install: false,
+)
 coreutils_support = static_library(
   'silt-coreutils-support',
-  'support.c', 'dispatch.c', 'streams.c', 'read.c', 'text_support.c', 'silt-iopoll.c',
+  'support.c', 'dispatch.c', 'streams.c', 'read.c', 'text_support.c', 'silt-iopoll.c', 'silt-mkdir-p.c',
   coreutils_root / 'lib/basename.c',
   coreutils_root / 'lib/basename-lgpl.c',
   coreutils_root / 'lib/dirname-lgpl.c',
@@ -114,6 +121,18 @@ coreutils_support = static_library(
   coreutils_root / 'lib/md5.c',
   coreutils_root / 'lib/readtokens0.c',
   coreutils_root / 'lib/obstack.c',
+  coreutils_root / 'lib/modechange.c',
+  coreutils_root / 'lib/issymlink.c',
+  coreutils_root / 'lib/fd-reopen.c',
+  coreutils_root / 'lib/fts.c',
+  coreutils_root / 'lib/xfts.c',
+  coreutils_root / 'lib/i-ring.c',
+  coreutils_root / 'lib/cycle-check.c',
+  coreutils_root / 'lib/file-type.c',
+  coreutils_root / 'lib/yesno.c',
+  coreutils_root / 'lib/openat-safer.c',
+  coreutils_root / 'lib/dup-safer.c',
+  coreutils_root / 'lib/fd-safer.c',
   coreutils_root / 'src/expand-common.c',
   coreutils_root / 'lib/c-ctype.c',
 

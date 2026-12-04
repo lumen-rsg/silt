@@ -37,6 +37,12 @@ int silt_seq_main(int argc, char** argv);
 int silt_date_main(int argc, char** argv);
 int silt_sort_main(int argc, char** argv);
 
+int silt_mkdir_main(int argc, char** argv);
+int silt_rmdir_main(int argc, char** argv);
+int silt_touch_main(int argc, char** argv);
+int silt_sync_main(int argc, char** argv);
+int silt_rm_main(int argc, char** argv);
+
 int main(int argc, char** argv) {
     if (argc < 1 || !argv[0]) return 1;
     set_program_name(argv[0]);
@@ -75,6 +81,11 @@ int main(int argc, char** argv) {
     if (strcmp(program_name, "seq") == 0) return silt_seq_main(argc, argv);
     if (strcmp(program_name, "date") == 0) return silt_date_main(argc, argv);
     if (strcmp(program_name, "sort") == 0) return silt_sort_main(argc, argv);
-    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum mktemp comm paste fold expand unexpand join sha512sum printf seq date sort");
+    if (strcmp(program_name, "mkdir") == 0) return silt_mkdir_main(argc, argv);
+    if (strcmp(program_name, "rmdir") == 0) return silt_rmdir_main(argc, argv);
+    if (strcmp(program_name, "touch") == 0) return silt_touch_main(argc, argv);
+    if (strcmp(program_name, "sync") == 0) return silt_sync_main(argc, argv);
+    if (strcmp(program_name, "rm") == 0) return silt_rm_main(argc, argv);
+    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum mktemp comm paste fold expand unexpand join sha512sum printf seq date sort mkdir rmdir touch sync rm");
     return 1;
 }

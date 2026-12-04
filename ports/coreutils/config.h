@@ -28,6 +28,7 @@
 #define GNULIB_TEXT_DOMAIN "coreutils"
 #define PACKAGE "coreutils"
 #define PACKAGE_NAME "GNU coreutils"
+#define PACKAGE_BUGREPORT "bug-coreutils@gnu.org"
 #define LOCALEDIR "/usr/share/locale"
 #define _GL_UNUSED __attribute__((unused))
 
@@ -39,6 +40,7 @@
 #endif
 
 #define _GL_ATTRIBUTE_NONNULL(args) __attribute__((nonnull args))
+#define _GL_ARG_NONNULL(args) __attribute__((nonnull args))
 
 #define SILT_FINITE_TAIL 1
 #define SILT_C_LOCALE 1
@@ -65,6 +67,18 @@
 #define HAVE_TIMEGM 1
 #define HAVE_STRTOLD 1
 #define GNULIB_PARSE_DATETIME2 1
+#define HAVE_OPENAT 1
+#define HAVE_FSTATAT 1
+#define HAVE_FDOPENDIR 1
+#define HAVE_DIRFD 1
+#define HAVE_FCHDIR 1
+#define HAVE_UNLINKAT 1
+#define HAVE_STRUCT_DIRENT_D_TYPE 1
+#define HAVE_WORKING_O_NOFOLLOW 1
+#define PROMOTED_MODE_T int
+#define S_IRWXUGO 0777
+#define HAVE_SYNCFS 0
+#define USE_SELINUX 0
 #define HAVE_OPENSSL_MD5 0
 #define USE_LINUX_CRYPTO_API 0
 #define HAVE_OPENSSL_SHA256 0
