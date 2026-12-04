@@ -11,4 +11,7 @@ struct group {
 
 struct group* getgrgid(gid_t gid);
 struct group* getgrnam(const char* name);
+void setgrent(void);
+struct group* getgrent(void);
 void endgrent(void);
+int initgroups(const char* user, gid_t group);

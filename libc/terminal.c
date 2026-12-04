@@ -3,6 +3,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pty.h>
+#include <stdlib.h>
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
@@ -474,4 +476,72 @@ char* getpass(const char* prompt) {
 
     if (err && pos == 0) return NULL;
     return buf;
+}
+
+int openpty(int* amaster, int* aslave, char* name,
+            const struct termios* termp, const struct winsize* winp) {
+    if (!amaster || !aslave) {
+        errno = EINVAL;
+        return -1;
+    }
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return -1;
+    if (grantpt(master) < 0 || unlockpt(master) < 0) {
+        int saved_errno = errno;
+        (void)close(master);
+        errno = saved_errno;
+        return -1;
+    }
+    char* slave_name = ptsname(master);
+    if (!slave_name) {
+        int saved_errno = errno;
+        (void)close(master);
+        errno = saved_errno;
+        return -1;
+    }
+    int slave = open(slave_name, O_RDWR | O_NOCTTY);
+    if (slave < 0) {
+        int saved_errno = errno;
+        (void)close(master);
+        errno = saved_errno;
+        return -1;
+    }
+    if (name) {
+        strcpy(name, slave_name);
+    }
+    if (termp) {
+        (void)tcsetattr(slave, TCSANOW, termp);
+    }
+    if (winp) {
+        (void)ioctl(slave, TIOCSWINSZ, winp);
+    }
+    *amaster = master;
+    *aslave = slave;
+    return 0;
+}
+
+speed_t cfgetispeed(const struct termios* attributes) {
+    return attributes ? attributes->c_ispeed : 0U;
+}
+
+speed_t cfgetospeed(const struct termios* attributes) {
+    return attributes ? attributes->c_ospeed : 0U;
+}
+
+int cfsetispeed(struct termios* attributes, speed_t speed) {
+    if (!attributes) {
+        errno = EINVAL;
+        return -1;
+    }
+    attributes->c_ispeed = speed;
+    return 0;
+}
+
+int cfsetospeed(struct termios* attributes, speed_t speed) {
+    if (!attributes) {
+        errno = EINVAL;
+        return -1;
+    }
+    attributes->c_ospeed = speed;
+    return 0;
 }

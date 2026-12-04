@@ -10,3 +10,4 @@ __pycache__/
 /vendor/coreutils-*/
 /vendor/zlib-*/
 /vendor/libressl-*/
+/vendor/openssh-*/

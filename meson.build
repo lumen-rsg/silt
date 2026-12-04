@@ -123,10 +123,12 @@ silt_libc_sources = files(
   'libc/poll.c',
   'libc/process.c',
   'libc/random.c',
+  'libc/resource.c',
   'libc/runtime.c',
   'libc/setjmp.S',
   'libc/socket.c',
   'libc/startup.c',
+  'libc/syslog.c',
   'libc/terminal.c',
   'libc/time.c',
   'libc/crt0.S',
@@ -161,6 +163,7 @@ silt_libc = static_library(
 
 subdir('ports/zlib')
 subdir('ports/libressl')
+subdir('ports/openssh')
 
 test(
   'dash-required-symbol-contract',
@@ -384,6 +387,21 @@ test('coreutils-linked-symbol-closure', python,
 silt_app_targets += {'coreutils': coreutils_app}
 silt_app_names += ['coreutils']
 
+ssh_keygen_app = custom_target(
+  'silt-ssh-keygen-app',
+  output: 'ssh-keygen.elf',
+  command: [cross_ld] + silt_app_link_args + [
+    '-S',
+    '--start-group', silt_ssh_keygen_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc, neva_libneva, libgcc_path,
+    '--end-group', '-o', '@OUTPUT@',
+  ],
+  depends: [silt_ssh_keygen_lib, silt_ssh, silt_openbsd_compat, silt_crypto, silt_zlib, silt_libc],
+)
+test('ssh-keygen-linked-symbol-closure', python,
+  args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), ssh_keygen_app])
+silt_app_targets += {'ssh-keygen': ssh_keygen_app}
+silt_app_names += ['ssh-keygen']
+
 rootfs_manifest = files('rootfs/manifest.json')
 rootfs_sources = files(
   'rootfs/boot/c1/lines',
@@ -393,6 +411,7 @@ rootfs_sources = files(
 
   'rootfs/usr/share/licenses/coreutils/COPYING',
   'rootfs/usr/share/licenses/libressl/COPYING',
+  'rootfs/usr/share/licenses/openssh/LICENCE',
   'rootfs/usr/share/licenses/zlib/LICENSE',
   'rootfs/boot/dash-d2.sh',
   'rootfs/boot/d5-conformance.sh',
@@ -493,6 +512,7 @@ summary(
     'coreutils': 'GNU 9.11 C2b-2b: 40 commands including mv, chmod and stat',
     'zlib': '1.3.1 (static freestanding libsilt-z)',
     'libcrypto': 'LibreSSL 4.4.1 (static freestanding libsilt-crypto)',
+    'openssh': '10.6p2 (M5a: libssh + ssh-keygen)',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -657,4 +677,11 @@ run_target('m4b-qemu-test',
     '--kernel', neva_build_root / 'neva.elf',
     '--smp', '4',
     '--output', meson.current_build_dir() / 'm4b-qemu'],
+  depends: silt_rootfs)
+run_target('m5a-qemu-test',
+  command: [python, files('tools/test_m5a.py'),
+    '--neva-source', neva_source_root,
+    '--kernel', neva_build_root / 'neva.elf',
+    '--smp', '4',
+    '--output', meson.current_build_dir() / 'm5a-qemu'],
   depends: silt_rootfs)

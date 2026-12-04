@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -641,4 +642,23 @@ int killpg(pid_t process_group, int signal_number) {
     if (status == NEVA_STATUS_OK) return 0;
     errno = ESRCH;
     return -1;
+}
+
+int execlp(const char* file, const char* arg, ...) {
+    char* argv[SILT_EXEC_ARGUMENT_MAX + 1];
+    size_t count = 0;
+    va_list args;
+    va_start(args, arg);
+    const char* current = arg;
+    while (current && count < SILT_EXEC_ARGUMENT_MAX) {
+        argv[count++] = (char*)(uintptr_t)current;
+        current = va_arg(args, const char*);
+    }
+    va_end(args);
+    if (current) {
+        errno = E2BIG;
+        return -1;
+    }
+    argv[count] = NULL;
+    return execvp(file, argv);
 }

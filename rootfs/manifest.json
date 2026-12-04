@@ -20,6 +20,7 @@
     "meminfo",
     "nsh",
     "ps",
+    "ssh-keygen",
     "sysinfo",
     "true",
     "uname",
@@ -52,6 +53,7 @@
     "etc/shadow",
     "usr/share/licenses/coreutils/COPYING",
     "usr/share/licenses/libressl/COPYING",
+    "usr/share/licenses/openssh/LICENCE",
     "usr/share/licenses/zlib/LICENSE"
   ],
   "aliases": {

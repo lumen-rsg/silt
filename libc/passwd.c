@@ -85,6 +85,8 @@ struct passwd* getpwnam(const char* name) {
     return find_passwd(name, 0, 1);
 }
 
+void setpwent(void) {}
+struct passwd* getpwent(void) { return NULL; }
 void endpwent(void) {}
 
 static struct group* find_group(const char* name, gid_t gid, int by_name) {
@@ -132,4 +134,11 @@ struct group* getgrnam(const char* name) {
     return find_group(name, 0, 1);
 }
 
+void setgrent(void) {}
+struct group* getgrent(void) { return NULL; }
 void endgrent(void) {}
+int initgroups(const char* user, gid_t group) {
+    (void)user;
+    (void)group;
+    return 0;
+}

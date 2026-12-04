@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <wchar.h>
 
 int isupper(int character) {
     return character >= 'A' && character <= 'Z';
@@ -59,4 +60,9 @@ int tolower(int character) {
 
 int isascii(int character) {
     return (character & ~0x7F) == 0;
+}
+
+int wcwidth(wchar_t character) {
+    if (character == 0) return 0;
+    return (character >= 0x20 && character <= 0x7e) ? 1 : -1;
 }

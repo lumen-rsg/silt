@@ -84,10 +84,21 @@ boundaries.
 
 ### M5: OpenSSH Client & Server (`ssh`, `sshd`, `ssh-keygen`)
 
-- Cross-compile pinned upstream OpenSSH (`ssh`, `sshd`, `ssh-keygen`) against Silt libc,
-  `zlib`, and `libcrypto`.
-- Define a capability-scoped `sshd.service` unit in `initd` with explicit `tcpip`,
-  `tty.control`, `auth`, `factory`, and `/etc/ssh` capability grants.
-- Qualify end-to-end host↔guest `ssh` and `sshd` sessions over QEMU user/tap
-  networking, including key generation, password/pubkey auth, interactive PTY, and
-  clean teardown.
+- **M5a (`libopenbsd-compat`, `libssh`, `/bin/ssh-keygen` — Implemented)**:
+  - Pinned upstream OpenSSH `10.6p2` (`ports/openssh/upstream.lock`, SHA-256 verified by
+    `tools/prepare_openssh.py`) compiled as static freestanding `libsilt-openbsd-compat.a`,
+    `libsilt-ssh.a`, and `/bin/ssh-keygen` (`ports/openssh/meson.build`,
+    `ports/openssh/config.h`) against Silt libc, `zlib 1.3.1`, and `LibreSSL 4.4.1`.
+  - Verified by `audit_dash_link.py` (`ssh-keygen-linked-symbol-closure`) and QEMU
+    interop suite (`tools/test_m5a.py`: Ed25519/ECDSA/RSA-2048 keygen, passphrase-protected
+    `bcrypt_pbkdf` + AES-256-CTR key round-trip, `0600`/`0644` permissions, and host
+    `/usr/bin/ssh-keygen` fingerprint + `-Y sign`/`-Y verify` cross-verification).
+- **M5b (`ssh` client — Next)**:
+  - Cross-compile `/bin/ssh` and verify interactive/non-interactive client sessions against
+    host `sshd` over QEMU networking.
+- **M5c (`sshd`, `sshd-session`, `sshd-auth`, `sshd.service`)**:
+  - Define a capability-scoped `sshd.service` unit in `initd` with explicit `tcpip`,
+    `tty.control`, `auth`, `factory`, and `/etc/ssh` capability grants.
+  - Qualify end-to-end host↔guest `ssh` and `sshd` sessions over QEMU user/tap
+    networking, including key generation, password/pubkey auth, interactive PTY, and
+    clean teardown.

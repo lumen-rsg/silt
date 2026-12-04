@@ -509,3 +509,79 @@ int printf(const char* format, ...) {
 int vprintf(const char* format, va_list arguments) {
     return vfprintf(stdout, format, arguments);
 }
+
+void perror(const char* prefix) {
+    const char* message = strerror(errno);
+    if (prefix && *prefix) {
+        fprintf(stderr, "%s: %s\n", prefix, message);
+    } else {
+        fprintf(stderr, "%s\n", message);
+    }
+}
+
+int fscanf(FILE* stream, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    int assigned = 0;
+    int ch = fgetc(stream);
+    while (*format) {
+        if (*format == ' ' || *format == '\t' || *format == '\n' || *format == '\r') {
+            while (*format == ' ' || *format == '\t' || *format == '\n' || *format == '\r') format++;
+            while (ch != -1 && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) ch = fgetc(stream);
+            continue;
+        }
+        if (*format != '%') {
+            if (ch != (unsigned char)*format) break;
+            ch = fgetc(stream);
+            format++;
+            continue;
+        }
+        format++;
+        int is_long = 0;
+        while (*format == 'l') {
+            is_long++;
+            format++;
+        }
+        if (*format == 'u' || *format == 'd' || *format == 'x' || *format == 'o') {
+            char spec = *format++;
+            int base = spec == 'x' ? 16 : (spec == 'o' ? 8 : 10);
+            while (ch != -1 && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) ch = fgetc(stream);
+            if (ch == -1) {
+                if (assigned == 0) assigned = -1;
+                break;
+            }
+            char numbuf[64];
+            size_t len = 0;
+            if ((ch == '-' || ch == '+') && spec == 'd' && len + 1U < sizeof(numbuf)) {
+                numbuf[len++] = (char)ch;
+                ch = fgetc(stream);
+            }
+            while (ch != -1 && len + 1U < sizeof(numbuf)) {
+                int valid = (ch >= '0' && ch <= '9')
+                    || (base == 16 && ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')));
+                if (!valid || (base == 8 && ch > '7')) break;
+                numbuf[len++] = (char)ch;
+                ch = fgetc(stream);
+            }
+            if (len == 0 || (len == 1 && (numbuf[0] == '-' || numbuf[0] == '+'))) break;
+            numbuf[len] = '\0';
+            if (spec == 'd') {
+                long long v = strtoll(numbuf, NULL, base);
+                if (is_long >= 2) *va_arg(args, long long*) = v;
+                else if (is_long == 1) *va_arg(args, long*) = (long)v;
+                else *va_arg(args, int*) = (int)v;
+            } else {
+                unsigned long long v = strtoull(numbuf, NULL, base);
+                if (is_long >= 2) *va_arg(args, unsigned long long*) = v;
+                else if (is_long == 1) *va_arg(args, unsigned long*) = (unsigned long)v;
+                else *va_arg(args, unsigned int*) = (unsigned int)v;
+            }
+            assigned++;
+        } else {
+            break;
+        }
+    }
+    if (ch != -1) ungetc(ch, stream);
+    va_end(args);
+    return assigned;
+}

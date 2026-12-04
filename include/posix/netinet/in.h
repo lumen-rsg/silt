@@ -23,6 +23,8 @@ typedef uint32_t in_addr_t;
 
 #define IP_TOS 1
 #define IP_TTL 2
+#define IPV6_TCLASS 67
+#define IPPORT_RESERVED 1024
 
 struct in_addr {
     in_addr_t s_addr;
@@ -56,6 +58,13 @@ struct sockaddr_in6 {
      && ((const uint32_t*)(a))[2] == 0 \
      && ((const uint8_t*)(a))[12] == 0 && ((const uint8_t*)(a))[13] == 0 \
      && ((const uint8_t*)(a))[14] == 0 && ((const uint8_t*)(a))[15] == 1)
+
+#define IN6_IS_ADDR_LINKLOCAL(a) \
+    ((((const uint8_t*)(a))[0] == 0xFE) && ((((const uint8_t*)(a))[1] & 0xC0) == 0x80))
+
+#define IN6_IS_ADDR_V4MAPPED(a) \
+    (((const uint32_t*)(a))[0] == 0 && ((const uint32_t*)(a))[1] == 0 \
+     && ((const uint16_t*)(a))[4] == 0 && ((const uint16_t*)(a))[5] == 0xFFFFU)
 
 static inline uint16_t htons(uint16_t value) {
     return __builtin_bswap16(value);

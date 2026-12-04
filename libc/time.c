@@ -183,3 +183,20 @@ time_t mktime(struct tm* tm_ptr) {
 size_t strftime(char* s, size_t max, const char* format, const struct tm* tm_ptr) {
     return silt_strftime_impl(s, max, format, tm_ptr);
 }
+
+char* ctime(const time_t* timep) {
+    static char buf[32];
+    static const char* const wdays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char* const months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+    struct tm tm_val;
+    if (!timep || !localtime_r(timep, &tm_val)) return NULL;
+    int w = (tm_val.tm_wday >= 0 && tm_val.tm_wday < 7) ? tm_val.tm_wday : 0;
+    int m = (tm_val.tm_mon >= 0 && tm_val.tm_mon < 12) ? tm_val.tm_mon : 0;
+    snprintf(buf, sizeof(buf), "%s %s %2d %02d:%02d:%02d %d\n",
+             wdays[w], months[m], tm_val.tm_mday,
+             tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, tm_val.tm_year + 1900);
+    return buf;
+}

@@ -15,6 +15,7 @@ typedef __sigset_t sigset_t;
 #define SIGINT 2
 #define SIGQUIT 3
 #define SIGILL 4
+#define SIGTRAP 5
 #define SIGABRT 6
 #define SIGBUS 7
 #define SIGFPE 8
@@ -33,6 +34,14 @@ typedef __sigset_t sigset_t;
 #define SIGTTIN 22
 #define SIGTTOU 23
 #define NSIG 24
+
+// POSIX/BSD signal constants referenced by portable code; delivery is a no-op
+// unless supported by the Neva kernel ABI.
+#define SIGURG    24
+#define SIGXFSZ   25
+#define SIGVTALRM 26
+#define SIGPROF   27
+#define SIGWINCH  28
 
 typedef int sig_atomic_t;
 typedef void (*sighandler_t)(int signal_number);
