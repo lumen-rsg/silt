@@ -32,6 +32,11 @@ int silt_unexpand_main(int argc, char** argv);
 int silt_join_main(int argc, char** argv);
 int silt_sha512sum_main(int argc, char** argv);
 
+int silt_printf_main(int argc, char** argv);
+int silt_seq_main(int argc, char** argv);
+int silt_date_main(int argc, char** argv);
+int silt_sort_main(int argc, char** argv);
+
 int main(int argc, char** argv) {
     if (argc < 1 || !argv[0]) return 1;
     set_program_name(argv[0]);
@@ -66,6 +71,10 @@ int main(int argc, char** argv) {
     if (strcmp(program_name, "unexpand") == 0) return silt_unexpand_main(argc, argv);
     if (strcmp(program_name, "join") == 0) return silt_join_main(argc, argv);
     if (strcmp(program_name, "sha512sum") == 0) return silt_sha512sum_main(argc, argv);
-    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum mktemp comm paste fold expand unexpand join sha512sum");
+    if (strcmp(program_name, "printf") == 0) return silt_printf_main(argc, argv);
+    if (strcmp(program_name, "seq") == 0) return silt_seq_main(argc, argv);
+    if (strcmp(program_name, "date") == 0) return silt_date_main(argc, argv);
+    if (strcmp(program_name, "sort") == 0) return silt_sort_main(argc, argv);
+    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum mktemp comm paste fold expand unexpand join sha512sum printf seq date sort");
     return 1;
 }

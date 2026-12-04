@@ -65,21 +65,26 @@ int getentropy(void* buffer, size_t length) {
     return 0;
 }
 
-int mkstemp(char* template_path) {
+int mkostemp(char* template_path, int flags) {
     char* suffix = silt_validate_mktemp_template(template_path);
     if (!suffix) return -1;
+    int open_flags = O_RDWR | O_CREAT | O_EXCL | (flags & O_CLOEXEC);
     for (unsigned int attempt = 0; attempt < 1000U; attempt++) {
         uint8_t bytes[6];
         if (getrandom(bytes, sizeof(bytes), GRND_NONBLOCK) != (ssize_t)sizeof(bytes)) {
             return -1;
         }
         silt_fill_base62_suffix(suffix, bytes);
-        int fd = open(template_path, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+        int fd = open(template_path, open_flags, S_IRUSR | S_IWUSR);
         if (fd >= 0) return fd;
         if (errno != EEXIST) return -1;
     }
     errno = EEXIST;
     return -1;
+}
+
+int mkstemp(char* template_path) {
+    return mkostemp(template_path, 0);
 }
 
 char* mkdtemp(char* template_path) {

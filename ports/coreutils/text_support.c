@@ -124,3 +124,254 @@ void* mempcpy(void* destination, const void* source, size_t size) {
     if (size) memcpy(destination, source, size);
     return (unsigned char*)destination + size;
 }
+
+#include <ctype.h>
+#include <fcntl.h>
+#include <locale.h>
+#include <sys/random.h>
+#include "unicodeio.h"
+#include "randread.h"
+#include "xstrtod.h"
+
+long double strtold(const char* string, char** end) {
+    if (!string) {
+        if (end) *end = NULL;
+        return 0.0L;
+    }
+    const char* cursor = string;
+    while (isspace((unsigned char)*cursor)) cursor++;
+    int negative = 0;
+    if (*cursor == '-') { negative = 1; cursor++; }
+    else if (*cursor == '+') cursor++;
+
+    if ((cursor[0] == 'i' || cursor[0] == 'I')
+        && (cursor[1] == 'n' || cursor[1] == 'N')
+        && (cursor[2] == 'f' || cursor[2] == 'F')) {
+        cursor += 3;
+        if ((cursor[0] == 'i' || cursor[0] == 'I')
+            && (cursor[1] == 'n' || cursor[1] == 'N')
+            && (cursor[2] == 'i' || cursor[2] == 'I')
+            && (cursor[3] == 't' || cursor[3] == 'T')
+            && (cursor[4] == 'y' || cursor[4] == 'Y')) {
+            cursor += 5;
+        }
+        if (end) *end = (char*)cursor;
+        return negative ? -__builtin_infl() : __builtin_infl();
+    }
+    if ((cursor[0] == 'n' || cursor[0] == 'N')
+        && (cursor[1] == 'a' || cursor[1] == 'A')
+        && (cursor[2] == 'n' || cursor[2] == 'N')) {
+        cursor += 3;
+        if (end) *end = (char*)cursor;
+        return __builtin_nanl("");
+    }
+
+    if (cursor[0] == '0' && (cursor[1] == 'x' || cursor[1] == 'X')) {
+        const char* p = cursor + 2;
+        long double value = 0.0L;
+        int saw_digit = 0;
+        while (isxdigit((unsigned char)*p)) {
+            int d = (*p <= '9') ? (*p - '0') : (tolower((unsigned char)*p) - 'a' + 10);
+            value = value * 16.0L + (long double)d;
+            p++;
+            saw_digit = 1;
+        }
+        if (*p == '.') {
+            p++;
+            long double frac = 1.0L / 16.0L;
+            while (isxdigit((unsigned char)*p)) {
+                int d = (*p <= '9') ? (*p - '0') : (tolower((unsigned char)*p) - 'a' + 10);
+                value += (long double)d * frac;
+                frac *= (1.0L / 16.0L);
+                p++;
+                saw_digit = 1;
+            }
+        }
+        if (!saw_digit) {
+            if (end) *end = (char*)string;
+            return 0.0L;
+        }
+        if (*p == 'p' || *p == 'P') {
+            p++;
+            int esign = 1;
+            if (*p == '-') { esign = -1; p++; }
+            else if (*p == '+') p++;
+            int exp2 = 0;
+            while (isdigit((unsigned char)*p)) {
+                if (exp2 < 100000) exp2 = exp2 * 10 + (*p - '0');
+                p++;
+            }
+            exp2 *= esign;
+            while (exp2 > 0) { value *= 2.0L; exp2--; }
+            while (exp2 < 0) { value *= 0.5L; exp2++; }
+        }
+        if (end) *end = (char*)p;
+        return negative ? -value : value;
+    }
+
+    const char* p = cursor;
+    long double value = 0.0L;
+    int saw_digit = 0;
+    while (isdigit((unsigned char)*p)) {
+        value = value * 10.0L + (long double)(*p - '0');
+        p++;
+        saw_digit = 1;
+    }
+    if (*p == '.') {
+        p++;
+        long double frac = 0.1L;
+        while (isdigit((unsigned char)*p)) {
+            value += (long double)(*p - '0') * frac;
+            frac *= 0.1L;
+            p++;
+            saw_digit = 1;
+        }
+    }
+    if (!saw_digit) {
+        if (end) *end = (char*)string;
+        return 0.0L;
+    }
+    if (*p == 'e' || *p == 'E') {
+        const char* ep = p + 1;
+        int esign = 1;
+        if (*ep == '-') { esign = -1; ep++; }
+        else if (*ep == '+') ep++;
+        if (isdigit((unsigned char)*ep)) {
+            int exp10 = 0;
+            while (isdigit((unsigned char)*ep)) {
+                if (exp10 < 100000) exp10 = exp10 * 10 + (*ep - '0');
+                ep++;
+            }
+            p = ep;
+            exp10 *= esign;
+            while (exp10 >= 10) { value *= 1e10L; exp10 -= 10; }
+            while (exp10 > 0) { value *= 10.0L; exp10--; }
+            while (exp10 <= -10) { value *= 1e-10L; exp10 += 10; }
+            while (exp10 < 0) { value *= 0.1L; exp10++; }
+        }
+    }
+    if (end) *end = (char*)p;
+    return negative ? -value : value;
+}
+
+long double c_strtold(const char* string, char** end) {
+    return strtold(string, end);
+}
+
+long double cl_strtold(const char* string, char** end) {
+    return strtold(string, end);
+}
+
+bool xstrtold(const char* str, const char** ptr, long double* result,
+              long double (*convert)(const char*, char**)) {
+    char* terminator = NULL;
+    errno = 0;
+    long double val = convert(str, &terminator);
+    bool ok = true;
+    if (terminator == str) ok = false;
+    else if (!ptr && *terminator != '\0') ok = false;
+    else if (val != 0.0L && errno == ERANGE) ok = false;
+    if (ptr) *ptr = terminator;
+    *result = val;
+    return ok;
+}
+
+void print_unicode_char(FILE* out, unsigned int code, int exit_on_error) {
+    (void)exit_on_error;
+    if (code < 0x80U) {
+        fputc((int)code, out);
+    } else if (code <= 0xffffU) {
+        fprintf(out, "\\u%04x", code);
+    } else {
+        fprintf(out, "\\U%08x", code);
+    }
+}
+
+int settime(const struct timespec* ts) {
+    (void)ts;
+    errno = EPERM;
+    return -1;
+}
+
+int pipe2(int fds[2], int flags) {
+    if (pipe(fds) != 0) return -1;
+    if (flags & O_CLOEXEC) {
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    }
+    return 0;
+}
+
+struct randread_source {
+    FILE* fp;
+};
+
+struct randread_source* randread_new(const char* name, size_t bytes_bound) {
+    (void)bytes_bound;
+    struct randread_source* s = xmalloc(sizeof(*s));
+    s->fp = name ? fopen(name, "rb") : NULL;
+    if (name && !s->fp) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+void randread(struct randread_source* s, void* buf, size_t size) {
+    if (!size) return;
+    if (s && s->fp) {
+        if (fread(buf, 1U, size, s->fp) == size) return;
+    }
+    (void)getentropy(buf, size > 256U ? 256U : size);
+    if (size > 256U) {
+        getrandom((unsigned char*)buf + 256U, size - 256U, 0);
+    }
+}
+
+int randread_free(struct randread_source* s) {
+    if (!s) return 0;
+    int rc = s->fp ? fclose(s->fp) : 0;
+    free(s);
+    return rc;
+}
+
+struct lconv* localeconv(void) {
+    static struct lconv c_locale = {
+        .decimal_point = ".",
+        .thousands_sep = "",
+        .grouping = "",
+        .int_curr_symbol = "",
+        .currency_symbol = "",
+        .mon_decimal_point = "",
+        .mon_thousands_sep = "",
+        .mon_grouping = "",
+        .positive_sign = "",
+        .negative_sign = "",
+        .int_frac_digits = CHAR_MAX,
+        .frac_digits = CHAR_MAX,
+        .p_cs_precedes = CHAR_MAX,
+        .p_sep_by_space = CHAR_MAX,
+        .n_cs_precedes = CHAR_MAX,
+        .n_sep_by_space = CHAR_MAX,
+        .p_sign_posn = CHAR_MAX,
+        .n_sign_posn = CHAR_MAX,
+    };
+    return &c_locale;
+}
+
+int euidaccess(const char* path, int mode) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    (void)mode;
+    return 0;
+}
+
+const char* locale_charset(void) {
+    return "ASCII";
+}
+
+const char* gl_locale_name_unsafe(int category, const char* categoryname) {
+    (void)category;
+    (void)categoryname;
+    return "C";
+}

@@ -12,4 +12,5 @@ char* ptsname(int descriptor);
 int setenv(const char* name, const char* value, int overwrite);
 int unsetenv(const char* name);
 int mkstemp(char* template_path);
+int mkostemp(char* template_path, int flags);
 char* mkdtemp(char* template_path);

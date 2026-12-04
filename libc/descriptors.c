@@ -697,6 +697,15 @@ int fsync(int descriptor) {
     return 0;
 }
 
+int ftruncate(int descriptor, off_t length) {
+    if (length < 0) { errno = EINVAL; return -1; }
+    SiltOpenDescription* description = descriptor_get(descriptor);
+    if (!description) return -1;
+    if (description->kind != SILT_DESCRIPTION_FILE) { errno = EINVAL; return -1; }
+    if ((description->status_flags & O_ACCMODE) == O_RDONLY) { errno = EBADF; return -1; }
+    return resize_file(description->handle, (uint64_t)length);
+}
+
 static int open_terminal(const char* path, int flags, uint64_t identity, int master) {
     SiltCleanup guard;
     uint32_t mask = silt_cleanup_begin(&guard);

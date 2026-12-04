@@ -328,12 +328,13 @@ foreach app_name : silt_app_names
   silt_app_targets += {app_name: app_target}
 endforeach
 
+libgcc_path = run_command(cross_cc, '-print-libgcc-file-name', check: true).stdout().strip()
 subdir('ports/coreutils')
 coreutils_app = custom_target(
   'silt-coreutils-app',
   output: 'coreutils.elf',
   command: [cross_ld] + silt_app_link_args + [
-    '--start-group', coreutils_commands, coreutils_support, silt_libc, neva_libneva,
+    '--start-group', coreutils_commands, coreutils_support, silt_libc, neva_libneva, libgcc_path,
     '--end-group', '-o', '@OUTPUT@',
   ],
   depends: coreutils_commands + [coreutils_support, silt_libc],
@@ -447,7 +448,7 @@ summary(
   {
     'dash version': '0.5.13.5',
     'dash mode': 'D5 /bin/sh release',
-    'coreutils': 'GNU 9.11 C3b: 26 commands including mktemp, comm, paste, fold, expand, unexpand, join and sha512sum',
+    'coreutils': 'GNU 9.11 C3c: 30 commands including printf, seq, date and sort',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -457,7 +458,7 @@ summary(
   section: 'Silt port status',
 )
 
-foreach fixture : ['stdio', 'format', 'env', 'strtod', 'random', 'exit', 'integer', 'read', 'cwd']
+foreach fixture : ['stdio', 'format', 'env', 'strtod', 'random', 'time', 'exit', 'integer', 'read', 'cwd']
   fixture_app = executable('coreutils-' + fixture + '-test',
     'tests/coreutils_' + fixture + '.c', native: true,
     c_args: ['-Wall', '-Wextra', '-Werror', '-fno-builtin'], install: false)
@@ -512,4 +513,11 @@ run_target('coreutils-c3b-qemu-test',
     '--neva-source', neva_source_root, '--neva-build', neva_build_root,
     '--rootfs', silt_rootfs, '--smp', '4',
     '--output', meson.current_build_dir() / 'coreutils-c3b'],
+  depends: silt_rootfs)
+run_target('coreutils-c3c-qemu-test',
+  command: [python, files('tools/test_coreutils_c3c.py'),
+    '--reference', meson.current_build_dir() / 'coreutils-reference/build/src',
+    '--neva-source', neva_source_root, '--neva-build', neva_build_root,
+    '--rootfs', silt_rootfs, '--smp', '4',
+    '--output', meson.current_build_dir() / 'coreutils-c3c'],
   depends: silt_rootfs)

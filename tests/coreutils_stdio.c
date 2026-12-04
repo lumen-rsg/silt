@@ -125,7 +125,10 @@ static void* test_malloc(size_t bytes) { return allocation_fails ? NULL : malloc
 #define puts test_puts
 #define vfprintf test_vfprintf
 #define fprintf test_fprintf
+#define vprintf test_vprintf
 #define printf test_printf
+#define vasprintf test_vasprintf
+#define asprintf test_asprintf
 #define open transport_open
 #define read transport_read
 #define lseek transport_lseek

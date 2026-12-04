@@ -5,7 +5,7 @@ endif
 coreutils_includes = include_directories('.', '../../include/posix', '../../vendor/coreutils-9.11/lib')
 coreutils_args = silt_libc_c_args + ['-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable', '-Wno-maybe-uninitialized']
 coreutils_commands = []
-foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join']
+foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'printf', 'seq', 'sort']
   coreutils_commands += static_library(
     'gnu-' + name,
     coreutils_root / 'src' / (name + '.c'),
@@ -49,6 +49,13 @@ coreutils_commands += static_library(
   c_args: coreutils_args + ['-DHASH_ALGO_SHA512=1', '-Dmain=silt_sha512sum_main', '-Dusage=silt_sha512sum_usage'],
   install: false,
 )
+coreutils_commands += static_library(
+  'gnu-date',
+  [coreutils_root / 'src/date.c', coreutils_root / 'src/show-date.c'],
+  include_directories: coreutils_includes,
+  c_args: coreutils_args + ['-Dmain=silt_date_main', '-Dusage=silt_date_usage'],
+  install: false,
+)
 coreutils_support = static_library(
   'silt-coreutils-support',
   'support.c', 'dispatch.c', 'streams.c', 'read.c', 'text_support.c', 'silt-iopoll.c',
@@ -88,6 +95,25 @@ coreutils_support = static_library(
   coreutils_root / 'lib/filenamecat-lgpl.c',
   coreutils_root / 'lib/memcmp2.c',
   coreutils_root / 'lib/xstrtol.c',
+  coreutils_root / 'lib/xstrtol-error.c',
+  coreutils_root / 'lib/xprintf.c',
+  coreutils_root / 'lib/xvasprintf.c',
+  coreutils_root / 'lib/xasprintf.c',
+  coreutils_root / 'lib/parse-datetime.c',
+  coreutils_root / 'lib/posixtm.c',
+  coreutils_root / 'lib/fprintftime.c',
+  coreutils_root / 'lib/time_rz.c',
+  coreutils_root / 'lib/gettime.c',
+  coreutils_root / 'lib/gettime-res.c',
+  coreutils_root / 'lib/xsetenv.c',
+  coreutils_root / 'lib/filevercmp.c',
+  coreutils_root / 'lib/strnumcmp.c',
+  coreutils_root / 'lib/hash.c',
+  coreutils_root / 'lib/next-prime.c',
+  coreutils_root / 'lib/heap.c',
+  coreutils_root / 'lib/md5.c',
+  coreutils_root / 'lib/readtokens0.c',
+  coreutils_root / 'lib/obstack.c',
   coreutils_root / 'src/expand-common.c',
   coreutils_root / 'lib/c-ctype.c',
 

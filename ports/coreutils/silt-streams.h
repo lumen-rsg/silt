@@ -56,7 +56,7 @@ void emit_size_note(void);
 void write_error(void) __attribute__((noreturn));
 void* xalignalloc(idx_t alignment, idx_t size);
 void alignfree(void* pointer);
-size_t full_write(int fd, const void* buffer, size_t count);
+idx_t full_write(int fd, const void* buffer, idx_t count);
 size_t full_read(int fd, void* buffer, size_t count);
 ssize_t silt_safe_read(int fd, void* buffer, size_t count);
 #define read silt_safe_read

@@ -226,6 +226,16 @@ int strcoll(const char* left, const char* right) {
     return strcmp(left, right);
 }
 
+size_t strxfrm(char* destination, const char* source, size_t capacity) {
+    size_t len = strlen(source);
+    if (capacity > 0) {
+        size_t copy = len < capacity ? len : capacity - 1U;
+        if (copy) memcpy(destination, source, copy);
+        destination[copy] = '\0';
+    }
+    return len;
+}
+
 char* strtok(char* string, const char* separators) {
     static char* next;
     if (string) next = string;

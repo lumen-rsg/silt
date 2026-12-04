@@ -14,6 +14,7 @@
 #define DOUBLE_SLASH_IS_DISTINCT_ROOT 0
 #define _GL_ATTRIBUTE_MALLOC __attribute__((malloc))
 #define _GL_ATTRIBUTE_DEALLOC_FREE
+#define _GL_ATTRIBUTE_DEALLOC(f, i)
 #define _GL_ATTRIBUTE_PURE __attribute__((pure))
 #define _GL_ATTRIBUTE_RETURNS_NONNULL __attribute__((returns_nonnull))
 #define _GL_ATTRIBUTE_ALLOC_SIZE(args) __attribute__((alloc_size args))
@@ -33,7 +34,9 @@
 #define HAVE_COPY_FILE_RANGE 0
 #define HAVE_SPLICE 0
 #define HAVE_STROPTS_H 0
-#define MAYBE_UNUSED __attribute__((unused))
+#ifndef MAYBE_UNUSED
+#define MAYBE_UNUSED _GL_ATTRIBUTE_MAYBE_UNUSED
+#endif
 
 #define _GL_ATTRIBUTE_NONNULL(args) __attribute__((nonnull args))
 
@@ -53,6 +56,16 @@
 
 #define HAVE_PAUSE 0
 #define HAVE_CLOCK_GETTIME 1
+#define HAVE_STRUCT_TM_TM_ZONE 1
+#define HAVE_TM_GMTOFF 1
+#define HAVE_TZSET 1
+#define HAVE_LOCALTIME_R 1
+#define HAVE_GMTIME_R 1
+#define HAVE_MKTIME 1
+#define HAVE_TIMEGM 1
+#define HAVE_STRTOLD 1
+#define GNULIB_PARSE_DATETIME2 1
+#define HAVE_OPENSSL_MD5 0
 #define USE_LINUX_CRYPTO_API 0
 #define HAVE_OPENSSL_SHA256 0
 #define HAVE_OPENSSL_SHA512 0
@@ -63,11 +76,37 @@
 #define HAVE_STDINT_H 1
 #define HAVE_INTTYPES_H 1
 #define _GL_ATTRIBUTE_COLD
+#define _GL_ATTRIBUTE_FORMAT(spec)
 #define _GL_ATTRIBUTE_FALLTHROUGH __attribute__((fallthrough))
 #define _GL_ATTRIBUTE_NODISCARD
 #define _GL_ATTRIBUTE_MAYBE_UNUSED __attribute__((unused))
 #define _GL_CMP(n1, n2) (((n1) > (n2)) - ((n1) < (n2)))
-#define _GL_GNUC_PREREQ(major, minor) (defined __GNUC__ && ((major) < __GNUC__ + ((minor) <= __GNUC_MINOR__)))
+#ifdef __GNUC__
+#define _GL_GNUC_PREREQ(major, minor) ((major) < __GNUC__ + ((minor) <= __GNUC_MINOR__))
+#else
+#define _GL_GNUC_PREREQ(major, minor) 0
+#endif
+#ifndef FLEXIBLE_ARRAY_MEMBER
+#define FLEXIBLE_ARRAY_MEMBER
+#endif
+#ifndef off64_t
+typedef int64_t off64_t;
+#endif
+#ifndef memeq
+#define memeq(a, b, n) (memcmp((a), (b), (n)) == 0)
+#endif
 #ifndef streq
 #define streq(a, b) (strcmp((a), (b)) == 0)
+#endif
+#ifndef strnul
+#define strnul(s) ((char*)(s) + strlen(s))
+#endif
+#ifndef vzprintf
+#define vzprintf vprintf
+#endif
+#ifndef vfzprintf
+#define vfzprintf vfprintf
+#endif
+#ifndef vaszprintf
+#define vaszprintf vasprintf
 #endif

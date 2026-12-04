@@ -19,12 +19,29 @@
 #include <stdint.h>
 #include <sys/stat.h>
 
+#ifndef SIGTRAP
+#define SIGTRAP 5
+#endif
+
 enum quoting_style {
     c_maybe_quoting_style = 0,
+    shell_escape_quoting_style = 1,
+    locale_quoting_style = 2,
 };
 
 static inline const char* quotearg_n_style_colon(int n, enum quoting_style style, const char* arg) {
     (void)n;
+    (void)style;
+    return quote(arg);
+}
+
+static inline const char* quotearg_n_style(int n, enum quoting_style style, const char* arg) {
+    (void)n;
+    (void)style;
+    return quote(arg);
+}
+
+static inline const char* quotearg_style(enum quoting_style style, const char* arg) {
     (void)style;
     return quote(arg);
 }
@@ -87,6 +104,16 @@ static inline void emit_exec_status(const char* program) {
 #ifndef ATTRIBUTE_COLD
 #define ATTRIBUTE_COLD
 #endif
+#ifndef ATTRIBUTE_CONST
+#define ATTRIBUTE_CONST _GL_ATTRIBUTE_CONST
+#endif
+#ifndef mbszero
+#define mbszero(ps) memset((ps), 0, sizeof(*(ps)))
+#endif
+#ifndef timetostr
+#define timetostr(t, buf) imaxtostr((intmax_t)(t), (buf))
+#endif
+#include "timespec.h"
 #ifndef ATTRIBUTE_NONNULL
 #define ATTRIBUTE_NONNULL(args) __attribute__((nonnull args))
 #endif

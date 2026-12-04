@@ -8,6 +8,7 @@
 #include_next <stdio.h>
 #pragma GCC diagnostic pop
 
+#include <stdarg.h>
 #include <sys/types.h>
 
 #undef stdin
@@ -79,6 +80,9 @@ int setvbuf(FILE* stream, char* buffer, int mode, size_t size);
 ssize_t getdelim(char** lineptr, size_t* capacity, int delimiter, FILE* stream);
 ssize_t getline(char** lineptr, size_t* capacity, FILE* stream);
 int putc(int character, FILE* stream);
+int vprintf(const char* format, va_list arguments);
+int vasprintf(char** out, const char* format, va_list arguments);
+int asprintf(char** out, const char* format, ...);
 void silt_fseterr(FILE* stream);
 
 #define getc_unlocked(s) getc(s)

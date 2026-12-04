@@ -49,5 +49,23 @@ int main(void) {
     CHECK(silt_snprintf(NULL, 0, "hello %d", 123) == 9);
     CHECK(silt_snprintf(buf, 5, "hello %d", 123) == 9);
     CHECK(strcmp(buf, "hell") == 0);
+
+    CHECK(silt_snprintf(buf, sizeof(buf), "%.2f %.0f %+.2f", 3.14159, 9.9, -0.0) == 13);
+    CHECK(strcmp(buf, "3.14 10 -0.00") == 0);
+
+    CHECK(silt_snprintf(buf, sizeof(buf), "%e %E", 1234.5, 0.0125) == 25);
+    CHECK(strcmp(buf, "1.234500e+03 1.250000E-02") == 0);
+
+    CHECK(silt_snprintf(buf, sizeof(buf), "%g %g %#g %G", 0.0001, 0.00001, 2.0, 1234567.0) == 32);
+    CHECK(strcmp(buf, "0.0001 1e-05 2.00000 1.23457E+06") == 0);
+
+    CHECK(silt_snprintf(buf, sizeof(buf), "%a %A", 1.5, 0.0) == 15);
+    CHECK(strcmp(buf, "0x1.8p+0 0X0P+0") == 0);
+
+    CHECK(silt_snprintf(buf, sizeof(buf), "%Lf %6.1f", 2.5L, 1.0 / 0.0) == 15);
+    CHECK(strcmp(buf, "2.500000    inf") == 0);
+
+    CHECK(silt_snprintf(buf, sizeof(buf), "%F %06.1f", __builtin_nan(""), 3.5) == 10);
+    CHECK(strcmp(buf, "NAN 0003.5") == 0);
     return 0;
 }

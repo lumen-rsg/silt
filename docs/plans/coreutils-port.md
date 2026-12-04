@@ -119,12 +119,22 @@ This slice adds POSIX/Linux entropy and temporary-path primitives to Silt libc:
 - `include/posix/stdlib.h` & `libc/random.c`: `mkstemp` and `mkdtemp` with
   `O_CREAT | O_EXCL` collision retry.
 
-### C3c: remaining numeric, sorting, and date families
+### C3c: formatting, numeric sequences, date, and sorting
 
-Grow remaining formatting, sorting, and calendar-time adapters as required by
-`sort`, `printf`, `seq`, `date`, and remaining families. C-locale
-limitations and unsupported flags must remain explicit. Full GNU printf, locale
-collation and Unicode behavior are not provided by C0's formatting helper.
+Implemented: GNU `printf`, `seq`, `date`, and `sort` (30 commands, 31 hardlinks
+in `/bin/coreutils`).
+
+This slice adds floating-point formatting, `asprintf`/`vasprintf`, and civil
+calendar time to Silt libc:
+- `libc/format.c`: `%f`, `%F`, `%e`, `%E`, `%g`, `%G`, `%a`, `%A`, and `L`
+  modifier (pure-integer IEEE-754 binary128->binary64 conversion in `libsilt-libc.a`
+  so `dash.elf` and other apps emit zero `libgcc` soft-float dependencies).
+- `libc/stdio.c`: `vasprintf`, `asprintf`, and `vprintf`.
+- `libc/time.c` & `include/posix/sys/time.h`: `time`, `gettimeofday`, `tzset`,
+  `gmtime[_r]`, `localtime[_r]`, `mktime`, `timegm`, `strftime`, `tm_gmtoff`,
+  and `tm_zone` (UTC and POSIX `TZ` offsets).
+- Explicit C3c boundaries: `date -s` returns `EPERM`; `sort` runs single-threaded
+  and `--compress-program` returns `ENOSYS`; C-locale collation applies.
 
 ## C4: release profile
 

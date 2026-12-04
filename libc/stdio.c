@@ -115,6 +115,45 @@ int ferror(FILE* stream) { return stream_state(stream)->error != 0; }
 int feof(FILE* stream) { return stream_state(stream)->eof != 0; }
 void silt_fseterr(FILE* stream) { stream_state(stream)->error = 1; }
 
+int vasprintf(char** out, const char* format, va_list arguments) {
+    if (!out || !format) {
+        if (out) *out = NULL;
+        errno = EINVAL;
+        return -1;
+    }
+    va_list copy;
+    va_copy(copy, arguments);
+    int needed = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (needed < 0) {
+        *out = NULL;
+        return -1;
+    }
+    size_t size = (size_t)needed + 1U;
+    char* buffer = malloc(size);
+    if (!buffer) {
+        *out = NULL;
+        errno = ENOMEM;
+        return -1;
+    }
+    int written = vsnprintf(buffer, size, format, arguments);
+    if (written < 0) {
+        free(buffer);
+        *out = NULL;
+        return -1;
+    }
+    *out = buffer;
+    return written;
+}
+
+int asprintf(char** out, const char* format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    int result = vasprintf(out, format, arguments);
+    va_end(arguments);
+    return result;
+}
+
 void clearerr(FILE* stream) {
     SiltStream* state = stream_state(stream);
     state->error = 0;
@@ -465,4 +504,8 @@ int printf(const char* format, ...) {
     int result = vfprintf(stdout, format, arguments);
     va_end(arguments);
     return result;
+}
+
+int vprintf(const char* format, va_list arguments) {
+    return vfprintf(stdout, format, arguments);
 }

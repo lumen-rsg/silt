@@ -1,0 +1,55 @@
+--- a/src/printf.c
++++ b/src/printf.c
+@@ -19,7 +19,7 @@
+ #include <sys/types.h>
+ #include <wchar.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "c-ctype.h"
+ #include "cl-strtod.h"
+ #include "octhexdigits.h"
+--- a/src/seq.c
++++ b/src/seq.c
+@@ -21,7 +21,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "c-ctype.h"
+ #include "cl-strtod.h"
+ #include "full-write.h"
+--- a/src/date.c
++++ b/src/date.c
+@@ -24,7 +24,7 @@
+ # include <langinfo.h>
+ #endif
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "parse-datetime.h"
+ #include "posixtm.h"
+--- a/src/show-date.c
++++ b/src/show-date.c
+@@ -1,7 +1,7 @@
+ #include <config.h>
+ #include <stdio.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "fprintftime.h"
+ #include "parse-datetime.h"
+ #include "quote.h"
+--- a/src/sort.c
++++ b/src/sort.c
+@@ -29,7 +29,7 @@
+ #include <sys/wait.h>
+ #include <signal.h>
+ #include <spawn.h>
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "assure.h"
+ #include "c-ctype.h"

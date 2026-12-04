@@ -10,3 +10,4 @@ pid_t getpgid(pid_t process);
 int execvp(const char* file, char* const argv[]);
 unsigned int sleep(unsigned int seconds);
 int getentropy(void* buffer, size_t length);
+int ftruncate(int descriptor, off_t length);

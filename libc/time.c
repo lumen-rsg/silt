@@ -1,8 +1,11 @@
 #include "libneva.h"
 #include "system.h"
+#include "time-helpers.h"
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -112,4 +115,71 @@ unsigned int sleep(unsigned int seconds) {
         return (unsigned int)rem.tv_sec + (rem.tv_nsec > 0 ? 1U : 0U);
     }
     return 0;
+}
+
+static SiltTzInfo g_tz = { .std_name = "UTC", .utcoff = 0 };
+static struct tm g_gmtime_buf;
+static struct tm g_localtime_buf;
+
+char* tzname[2] = { "UTC", "UTC" };
+long timezone = 0;
+int daylight = 0;
+
+void tzset(void) {
+    silt_parse_tz(getenv("TZ"), &g_tz);
+    tzname[0] = g_tz.std_name;
+    tzname[1] = g_tz.std_name;
+    timezone = -g_tz.utcoff;
+    daylight = 0;
+}
+
+time_t time(time_t* tloc) {
+    struct timespec ts = { 0, 0 };
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return (time_t)-1;
+    if (tloc) *tloc = ts.tv_sec;
+    return ts.tv_sec;
+}
+
+int gettimeofday(struct timeval* tv, void* tz) {
+    (void)tz;
+    if (!tv) { errno = EFAULT; return -1; }
+    struct timespec ts = { 0, 0 };
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    tv->tv_sec = ts.tv_sec;
+    tv->tv_usec = (suseconds_t)(ts.tv_nsec / 1000L);
+    return 0;
+}
+
+struct tm* gmtime_r(const time_t* timep, struct tm* result) {
+    if (!timep || !result) { errno = EINVAL; return NULL; }
+    return silt_decompose_time((int64_t)*timep, 0L, "UTC", result);
+}
+
+struct tm* gmtime(const time_t* timep) {
+    return gmtime_r(timep, &g_gmtime_buf);
+}
+
+struct tm* localtime_r(const time_t* timep, struct tm* result) {
+    if (!timep || !result) { errno = EINVAL; return NULL; }
+    tzset();
+    return silt_decompose_time((int64_t)*timep, g_tz.utcoff, g_tz.std_name, result);
+}
+
+struct tm* localtime(const time_t* timep) {
+    return localtime_r(timep, &g_localtime_buf);
+}
+
+time_t timegm(struct tm* tm_ptr) {
+    if (!tm_ptr) { errno = EINVAL; return (time_t)-1; }
+    return silt_normalize_tm(tm_ptr, 0L, "UTC");
+}
+
+time_t mktime(struct tm* tm_ptr) {
+    if (!tm_ptr) { errno = EINVAL; return (time_t)-1; }
+    tzset();
+    return silt_normalize_tm(tm_ptr, g_tz.utcoff, g_tz.std_name);
+}
+
+size_t strftime(char* s, size_t max, const char* format, const struct tm* tm_ptr) {
+    return silt_strftime_impl(s, max, format, tm_ptr);
 }

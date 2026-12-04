@@ -23,13 +23,14 @@ for index in range(count):
 assert executable
 inode = image.lookup('/bin/coreutils')
 assert image.contents(inode) == elf
-assert struct.unpack_from('<H', image.inode(inode), 34)[0] == 27
+assert struct.unpack_from('<H', image.inode(inode), 34)[0] == 31
 assert struct.unpack_from('<H', image.inode(inode), 0)[0] & 0o777 == 0o755
 for name in ('echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes',
              'env', 'sleep', 'cut', 'tr', 'uniq', 'tee', 'base64', 'sha256sum',
-             'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'sha512sum'):
+             'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'sha512sum',
+             'printf', 'seq', 'date', 'sort'):
     assert image.lookup('/bin/' + name) == inode
 root = Path(__file__).resolve().parent.parent
 license_path = 'usr/share/licenses/coreutils/COPYING'
 assert image.contents(image.lookup('/' + license_path)) == (root / 'rootfs' / license_path).read_bytes()
-print('Coreutils: static ARM64 W^X image, exact bytes, twenty-seven hardlinks and license PASS')
+print('Coreutils: static ARM64 W^X image, exact bytes, thirty-one hardlinks and license PASS')
