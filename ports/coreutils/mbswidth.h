@@ -8,6 +8,8 @@ enum {
     MBSW_REJECT_UNPRINTABLE = 2,
 };
 
+#define mbswidth(s, f) gnu_mbswidth((s), (f))
+
 static inline int gnu_mbswidth(const char* s, int flags) {
     (void)flags;
     return (int)strlen(s);

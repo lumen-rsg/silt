@@ -300,6 +300,25 @@ void qsort(void* base, size_t count, size_t width,
     }
 }
 
+void qsort_r(void* base, size_t count, size_t width,
+             int (*compare)(const void*, const void*, void*), void* arg) {
+    unsigned char* bytes = base;
+    if (!bytes || width == 0 || count < 2) return;
+    for (size_t outer = 1; outer < count; outer++) {
+        size_t inner = outer;
+        while (inner > 0
+               && compare(bytes + (inner - 1U) * width,
+                          bytes + inner * width, arg) > 0) {
+            for (size_t offset = 0; offset < width; offset++) {
+                unsigned char temporary = bytes[(inner - 1U) * width + offset];
+                bytes[(inner - 1U) * width + offset] = bytes[inner * width + offset];
+                bytes[inner * width + offset] = temporary;
+            }
+            inner--;
+        }
+    }
+}
+
 void abort(void) {
     sys_exit(134);
 }

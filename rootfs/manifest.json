@@ -84,8 +84,8 @@
     "rm": "coreutils",
     "rmdir": "coreutils",
     "touch": "coreutils",
-    "ls": "fileutils",
-    "cp": "fileutils",
+    "ls": "coreutils",
+    "cp": "coreutils",
     "sync": "coreutils"
   },
   "executable_paths": [

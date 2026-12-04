@@ -10,7 +10,7 @@ def run_fileutils(session, persistence=False):
         ('touch-preserves', 'touch a; cat a', b'\nFILEUTILS_DATA\n'),
         ('copy', 'cp a b; cat b', b'\nFILEUTILS_DATA\n'),
         ('copy-same-file', 'cp a a; echo same=$?; cat a', b'\nsame=1\nFILEUTILS_DATA\n'),
-        ('enumeration', 'ls .', b'\na\n'),
+        ('enumeration', 'ls -1 .', b'\na\n'),
         ('remove-directory-denied', 'rm -f child; echo dir=$?', b'\ndir=1\n'),
         ('nonempty-directory', 'rmdir /var/lib/shell/utils; echo nonempty=$?', b'\nnonempty=1\n'),
         ('sync', 'sync a b; echo sync=$?', b'\nsync=0\n'),

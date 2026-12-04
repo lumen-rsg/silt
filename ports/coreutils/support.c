@@ -87,29 +87,3 @@ void* ximalloc(idx_t size) {
     if (!result) xalloc_die();
     return result;
 }
-
-const char* quote_n(int n, const char* text) {
-    // Port diagnostics use deterministic ASCII escaping, independent of locale.
-    static char* buffers[4];
-    unsigned slot = (unsigned)n & 3U;
-    free(buffers[slot]);
-    size_t length = strlen(text);
-    if (length > (SIZE_MAX - 3U) / 4U) xalloc_die();
-    buffers[slot] = malloc(length * 4U + 3U);
-    if (!buffers[slot]) xalloc_die();
-    char* out = buffers[slot];
-    *out++ = '\'';
-    const char* hex = "0123456789abcdef";
-    for (const unsigned char* p = (const unsigned char*)text; *p; p++) {
-        if (*p < 32 || *p >= 127 || *p == '\'' || *p == '\\') {
-            *out++ = '\\'; *out++ = 'x'; *out++ = hex[*p >> 4]; *out++ = hex[*p & 15];
-        } else *out++ = (char)*p;
-    }
-    *out++ = '\'';
-    *out = 0;
-    return buffers[slot];
-}
-
-const char* quote(const char* text) {
-    return quote_n(0, text);
-}

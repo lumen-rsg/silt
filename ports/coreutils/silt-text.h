@@ -10,41 +10,33 @@
 #include "c-ctype.h"
 #include "assure.h"
 #include "argmatch.h"
+#ifndef ARGMATCH_VERIFY
+#define ARGMATCH_VERIFY(argtable, vallist) _Static_assert(1, "argmatch")
+#endif
+#ifndef affirm
+#define affirm(expr) assure(expr)
+#endif
+#include <uchar.h>
 #undef XARGMATCH
 #define XARGMATCH(option, arg, strings, values) ((values)[silt_argmatch(option, arg, strings)])
 #undef bindtextdomain
+#define bindtextdomain(domain, dir) ((void)0)
 #undef textdomain
+#define textdomain(domain) ((void)0)
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <wchar.h>
+#include "quotearg.h"
+#undef quoteaf
+#define quoteaf(arg) quotearg_style(shell_escape_always_quoting_style, arg)
+#undef quoteaf_n
+#define quoteaf_n(n, arg) quotearg_n_style(n, shell_escape_always_quoting_style, arg)
 
 #ifndef SIGTRAP
 #define SIGTRAP 5
 #endif
-
-enum quoting_style {
-    c_maybe_quoting_style = 0,
-    shell_escape_quoting_style = 1,
-    locale_quoting_style = 2,
-};
-
-static inline const char* quotearg_n_style_colon(int n, enum quoting_style style, const char* arg) {
-    (void)n;
-    (void)style;
-    return quote(arg);
-}
-
-static inline const char* quotearg_n_style(int n, enum quoting_style style, const char* arg) {
-    (void)n;
-    (void)style;
-    return quote(arg);
-}
-
-static inline const char* quotearg_style(enum quoting_style style, const char* arg) {
-    (void)style;
-    return quote(arg);
-}
 
 void usage(int status) __attribute__((noreturn));
 
@@ -63,6 +55,12 @@ void usage(int status) __attribute__((noreturn));
 #endif
 #ifndef S_IRWXUGO
 #define S_IRWXUGO (S_IRWXU | S_IRWXG | S_IRWXO)
+#endif
+#ifndef S_IXUGO
+#define S_IXUGO (S_IXUSR | S_IXGRP | S_IXOTH)
+#endif
+#ifndef S_ISDOOR
+#define S_ISDOOR(mode) 0
 #endif
 
 #ifndef GETOPT_SELINUX_CONTEXT_OPTION_DECL
@@ -209,3 +207,63 @@ void* xreallocarray(void* pointer, size_t count, size_t size);
 void* xzalloc(size_t size);
 void* xirealloc(void* pointer, idx_t size);
 void* xireallocarray(void* pointer, idx_t count, idx_t size);
+
+#ifndef alloca
+#define alloca(size) __builtin_alloca(size)
+#endif
+#define ASSIGN_STRDUPA(dest, src) \
+    do { \
+        const char* s_ = (src); \
+        size_t n_ = strlen(s_) + 1U; \
+        char* d_ = alloca(n_); \
+        (dest) = memcpy(d_, s_, n_); \
+    } while (0)
+#ifndef CHMOD_MODE_BITS
+#define CHMOD_MODE_BITS (S_ISUID | S_ISGID | S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO)
+#endif
+#ifndef O_PATHSEARCH
+#define O_PATHSEARCH O_RDONLY
+#endif
+#ifndef OFF_T_MIN
+#define OFF_T_MIN ((off_t)INT64_MIN)
+#endif
+#ifndef OFF_T_MAX
+#define OFF_T_MAX ((off_t)INT64_MAX)
+#endif
+#ifndef major
+#define major(dev) ((unsigned int)(((uint64_t)(dev) >> 8) & 0xfffU))
+#endif
+#ifndef minor
+#define minor(dev) ((unsigned int)((uint64_t)(dev) & 0xffU))
+#endif
+#ifndef STRNCMP_LIT
+#define STRNCMP_LIT(s, lit) strncmp((s), (lit), sizeof(lit) - 1U)
+#endif
+#define lchownat(dirfd, path, uid, gid) fchownat((dirfd), (path), (uid), (gid), AT_SYMLINK_NOFOLLOW)
+#define lchmodat(dirfd, path, mode) fchmodat((dirfd), (path), (mode), AT_SYMLINK_NOFOLLOW)
+#define lgetfilecon_raw(path, con) lgetfilecon((path), (con))
+#define setfscreatecon_raw(con) setfscreatecon(con)
+#define canonicalize_file_name(path) canonicalize_filename_mode((path), CAN_EXISTING)
+static inline void emit_update_parameters_note(void) {}
+static inline void emit_backup_suffix_note(void) {}
+static inline bool is_nul(const void* buf, size_t length) {
+    const unsigned char* p = buf;
+    for (size_t i = 0; i < length; i++) {
+        if (p[i] != 0) return false;
+    }
+    return true;
+}
+static inline ptrdiff_t x_timestyle_match(
+    const char* style, bool allow_posix,
+    const char* const* timestyle_args,
+    const char* timestyle_types,
+    size_t timestyle_types_size,
+    int fail_status) {
+    (void)allow_posix;
+    ptrdiff_t res = argmatch(style, timestyle_args, timestyle_types, timestyle_types_size);
+    if (res < 0) {
+        argmatch_invalid("time style", style, res);
+        usage(fail_status);
+    }
+    return res;
+}

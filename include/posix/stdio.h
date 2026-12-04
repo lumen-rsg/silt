@@ -84,6 +84,8 @@ int vprintf(const char* format, va_list arguments);
 int vasprintf(char** out, const char* format, va_list arguments);
 int asprintf(char** out, const char* format, ...);
 void silt_fseterr(FILE* stream);
+int rename(const char* oldpath, const char* newpath);
+int renameat(int olddir, const char* oldpath, int newdir, const char* newpath);
 
 #define getc_unlocked(s) getc(s)
 #define getchar_unlocked() getchar()

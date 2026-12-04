@@ -23,3 +23,7 @@ int futimens(int descriptor, const struct timespec times[2]);
 int chmod(const char* path, mode_t mode);
 int fchmod(int descriptor, mode_t mode);
 int fchmodat(int directory, const char* path, mode_t mode, int flags);
+int mkfifo(const char* path, mode_t mode);
+int mkfifoat(int directory, const char* path, mode_t mode);
+int mknod(const char* path, mode_t mode, dev_t dev);
+int mknodat(int directory, const char* path, mode_t mode, dev_t dev);

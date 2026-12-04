@@ -9,6 +9,8 @@
 #define _GL_CONFIG_H_INCLUDED 1
 #define GNULIB_DIRNAME 1
 #define GNULIB_FILENAMECAT 1
+#define GNULIB_AREADLINKAT 1
+#define GNULIB_AREADLINKAT_WITH_SIZE 1
 #define GNULIB_XALLOC 1
 #define GNULIB_XALLOC_DIE 1
 #define DOUBLE_SLASH_IS_DISTINCT_ROOT 0
@@ -53,6 +55,39 @@
 #ifndef S_TYPEISTMO
 #define S_TYPEISTMO(s) 0
 #endif
+#ifndef S_TYPEISSEM
+#define S_TYPEISSEM(s) 0
+#endif
+#ifndef S_TYPEISMQ
+#define S_TYPEISMQ(s) 0
+#endif
+#ifndef S_ISWHT
+#define S_ISWHT(m) 0
+#endif
+#ifndef S_ISCTG
+#define S_ISCTG(m) 0
+#endif
+#ifndef S_ISDOOR
+#define S_ISDOOR(m) 0
+#endif
+#ifndef S_ISMPB
+#define S_ISMPB(m) 0
+#endif
+#ifndef S_ISMPC
+#define S_ISMPC(m) 0
+#endif
+#ifndef S_ISMPX
+#define S_ISMPX(m) 0
+#endif
+#ifndef S_ISNWK
+#define S_ISNWK(m) 0
+#endif
+#ifndef S_ISPORT
+#define S_ISPORT(m) 0
+#endif
+#ifndef SSIZE_MAX
+#define SSIZE_MAX INT64_MAX
+#endif
 
 #define _GL_ATTRIBUTE_SENTINEL(args) __attribute__((sentinel args))
 
@@ -75,6 +110,14 @@
 #define HAVE_UNLINKAT 1
 #define HAVE_STRUCT_DIRENT_D_TYPE 1
 #define HAVE_WORKING_O_NOFOLLOW 1
+#define HAVE_LCHOWN 0
+#define HAVE_FCHMOD 1
+#define HAVE_READLINKAT 1
+#define HAVE_RENAMEAT 1
+#define HAVE_SYS_IOCTL_H 1
+#define GWINSZ_IN_SYS_IOCTL 1
+#define HAVE_TERMIOS_H 1
+#define _GL_ATTRIBUTE_DEPRECATED
 #define PROMOTED_MODE_T int
 #define S_IRWXUGO 0777
 #define HAVE_SYNCFS 0
@@ -114,6 +157,9 @@ typedef int64_t off64_t;
 #endif
 #ifndef strnul
 #define strnul(s) ((char*)(s) + strlen(s))
+#endif
+#ifndef mbszero
+#define mbszero(ps) memset((ps), 0, sizeof(*(ps)))
 #endif
 #ifndef vzprintf
 #define vzprintf vprintf

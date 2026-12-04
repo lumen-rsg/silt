@@ -85,10 +85,23 @@ Added POSIX `*at()` and directory-FD primitives in `libc/descriptors.c`:
 `reallocarray` in `libc/memory.c`. Added `-S` (`--strip-debug`) to `coreutils.elf`
 keeping the stripped binary at ~421 KiB (~476 free blocks in the 8 MiB rootfs).
 
-### C2b-2: remaining listing, copy, move, and metadata commands
+### C2b-2a: listing and copy (`ls`, `cp`)
 
-Port `ls`, `cp`, `mv`, `ln`, and `chmod` once Neva `fsd` exposes persistent
-mode/timestamp mutation (`SET_METADATA`) and expanded writable-tree quotas.
+Implemented: GNU `ls` and `cp` (37 commands, 38 hardlinks in `/bin/coreutils`),
+completing replacement of all native `fileutils` aliases (`ls`, `cp`, `mkdir`,
+`rmdir`, `touch`, `sync`, `rm`) in `rootfs/manifest.json`.
+
+Added POSIX `pwd.h`/`grp.h` (`/etc/passwd` & `/etc/group` lookup in `libc/passwd.c`),
+`fnmatch.h`/`libc/fnmatch.c`, `gethostname`, `mbsinit`, `qsort_r`, `strtoul`,
+`ioctl(TIOCGWINSZ)`, `truncate`, `readlink`/`readlinkat`, accurate directory
+`st_mode` (`0755` for writable directories, `0555` for read-only directories),
+and explicit `ENOSYS` stubs for `link`/`symlink`/`rename`/`chown`/`mkfifo`/`mknod`.
+
+### C2b-2b: remaining move and metadata commands
+
+Port `mv`, `ln`, `chmod`, `chown`, and `stat` once Neva `fsd`/`vfsd` exposes
+persistent mode/timestamp mutation (`SET_METADATA`), multi-entry `RENAME`/`LINK`,
+and expanded writable-tree quotas.
 
 ## C3: text, numeric, process and environment families
 

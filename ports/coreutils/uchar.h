@@ -42,3 +42,7 @@ static inline int c32width(char32_t c) {
     if (c >= 0x20U && c < 0x7fU) return 1;
     return -1;
 }
+
+static inline int c32isprint(char32_t c) {
+    return c >= 0x20U && c < 0x7fU;
+}

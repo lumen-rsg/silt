@@ -376,14 +376,6 @@ const char* gl_locale_name_unsafe(int category, const char* categoryname) {
     return "C";
 }
 
-ssize_t readlink(const char* path, char* buf, size_t size) {
-    (void)buf; (void)size;
-    struct stat st;
-    if (lstat(path, &st) < 0) return -1;
-    errno = EINVAL;
-    return -1;
-}
-
 void prog_fprintf(FILE* fp, const char* fmt, ...) {
     fprintf(fp, "%s: ", program_name);
     va_list args;
@@ -416,4 +408,77 @@ const char* c_file_type(const struct stat* st) {
     if (S_ISCHR(st->st_mode)) return "character special file";
     if (S_ISBLK(st->st_mode)) return "block special file";
     return "weird file";
+}
+
+#include "acl.h"
+
+bool acl_errno_valid(int err) {
+    return err != ENOSYS && err != ENOTSUP && err != EOPNOTSUPP;
+}
+
+int file_has_acl(const char* name, const struct stat* st) {
+    (void)name; (void)st;
+    return 0;
+}
+
+int file_has_aclinfo(const char* restrict name, struct aclinfo* restrict ai, int flags) {
+    (void)name; (void)flags;
+    memset(ai, 0, sizeof(*ai));
+    return 0;
+}
+
+int fdfile_has_aclinfo(int desc, const char* restrict name, struct aclinfo* restrict ai, int flags) {
+    (void)desc; (void)name; (void)flags;
+    memset(ai, 0, sizeof(*ai));
+    return 0;
+}
+
+int chmod_or_fchmod(const char* name, int desc, mode_t mode) {
+    return desc >= 0 ? fchmod(desc, mode) : chmod(name, mode);
+}
+
+int qset_acl(const char* name, int desc, mode_t mode) {
+    return chmod_or_fchmod(name, desc, mode);
+}
+
+int xset_acl(const char* name, int desc, mode_t mode) {
+    int rc = qset_acl(name, desc, mode);
+    if (rc != 0) error(0, errno, "setting permissions for %s", quote(name));
+    return rc;
+}
+
+int qcopy_acl(const char* src, int sfd, const char* dst, int dfd, mode_t mode) {
+    (void)src; (void)sfd;
+    return qset_acl(dst, dfd, mode);
+}
+
+int xcopy_acl(const char* src, int sfd, const char* dst, int dfd, mode_t mode) {
+    int rc = qcopy_acl(src, sfd, dst, dfd, mode);
+    if (rc != 0) error(0, errno, "preserving permissions for %s", quote(dst));
+    return rc;
+}
+
+void* ximemdup(const void* source, idx_t size) {
+    return xmemdup(source, (size_t)size);
+}
+
+long pathconf(const char* path, int name) {
+    (void)path; (void)name;
+    errno = EINVAL;
+    return -1;
+}
+
+long fpathconf(int fd, int name) {
+    (void)fd; (void)name;
+    errno = EINVAL;
+    return -1;
+}
+
+size_t hash_pjw(const void* x, size_t tablesize) {
+    const char* s;
+    size_t h = 0;
+    for (s = x; *s; s++) {
+        h = (unsigned char)*s + ((h << 9) | (h >> (sizeof(size_t) * 8U - 9U)));
+    }
+    return h % tablesize;
 }

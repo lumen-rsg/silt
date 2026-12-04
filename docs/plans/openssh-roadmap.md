@@ -24,12 +24,14 @@ boundaries.
 
 ### M2: GNU Filesystem Utilities & Writable Storage (C2b / C3b)
 
-- **C2b-1, C3b, C3c (Implemented)**: Ported GNU coreutils 9.11 `mktemp`, `comm`,
+- **C2b-1, C2b-2a, C3b, C3c (Implemented)**: Ported GNU coreutils 9.11 `mktemp`, `comm`,
   `paste`, `fold`, `expand`, `unexpand`, `join`, `sha512sum`, `printf`, `seq`,
-  `date`, `sort`, `mkdir`, `rmdir`, `touch`, `sync`, and `rm` (35 commands, 36
-  hardlinks in `/bin/coreutils`), plus `getrandom`/`getentropy`/`mkstemp`/`mkdtemp`,
-  float `vsnprintf`, `asprintf`, civil calendar time, and POSIX `*at()`/`fdopendir`/`utimensat`.
-- **Remaining Commands (C2b-2)**: Port GNU `cp`, `mv`, `chmod`, and `ls`.
+  `date`, `sort`, `mkdir`, `rmdir`, `touch`, `sync`, `rm`, `ls`, and `cp` (37 commands,
+  38 hardlinks in `/bin/coreutils`), completing replacement of all `fileutils` aliases,
+  plus `getrandom`/`getentropy`/`mkstemp`/`mkdtemp`, float `vsnprintf`, `asprintf`,
+  civil calendar time, POSIX `*at()`/`fdopendir`/`utimensat`/`fnmatch`/`getpwuid`/`getgrgid`.
+- **Remaining Commands (C2b-2b)**: Port GNU `mv` and `chmod` (with Neva `fsd`/`vfsd`
+  `SET_METADATA` and multi-entry `RENAME`).
 - **Storage & permissions**:
   - Expand Neva `fsd`/`vfsd` writable-tree limits beyond the initial 16-entry / 8 KiB
     bound so host keys, authorized keys, and user config fit cleanly.

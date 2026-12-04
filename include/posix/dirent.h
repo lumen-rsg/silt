@@ -22,6 +22,11 @@ struct dirent {
 #define DT_REG 8
 #define DT_LNK 10
 #define DT_SOCK 12
+#define DT_WHT 14
+
+#ifndef IFTODT
+#define IFTODT(mode) (((mode) & 0170000) >> 12)
+#endif
 
 DIR* opendir(const char* path);
 DIR* fdopendir(int descriptor);

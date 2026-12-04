@@ -1,0 +1,65 @@
+--- a/src/ls.c
++++ b/src/ls.c
+@@ -98,7 +98,7 @@
+ #include "xstrtol-error.h"
+ #include "xstrtol.h"
+ 
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "dircolors.h"
+ #include "ls.h"
+--- a/src/cp.c
++++ b/src/cp.c
+@@ -22,7 +22,7 @@
+ #include <getopt.h>
+ #include <selinux/label.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "assure.h"
+ #include "backupfile.h"
+--- a/src/copy.c
++++ b/src/copy.c
+@@ -29,7 +29,7 @@
+ # include <priv.h>
+ #endif
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "acl.h"
+ #include "assure.h"
+ #include "backupfile.h"
+--- a/src/copy-file-data.c
++++ b/src/copy-file-data.c
+@@ -18,7 +18,7 @@
+ 
+ #include <config.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "alignalloc.h"
+ #include "backupfile.h"
+--- a/src/cp-hash.c
++++ b/src/cp-hash.c
+@@ -20,7 +20,7 @@
+ #include <config.h>
+ 
+ #include <sys/types.h>
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "hash.h"
+ #include "cp-hash.h"
+--- a/src/force-link.c
++++ b/src/force-link.c
+@@ -24,7 +24,7 @@
+    a window where B does not exist.  */
+ 
+ #include <config.h>
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "force-link.h"

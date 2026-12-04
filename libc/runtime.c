@@ -279,6 +279,11 @@ size_t mbrlen(const char* string, size_t size, mbstate_t* state) {
     return mbrtowc(NULL, string, size, state);
 }
 
+int mbsinit(const mbstate_t* state) {
+    (void)state;
+    return 1;
+}
+
 size_t mbrtowc(wchar_t* output, const char* string, size_t size,
                mbstate_t* state) {
     (void)state;
@@ -342,6 +347,25 @@ int iswspace(wint_t character) {
 }
 
 int getpagesize(void) { return 4096; }
+
+int gethostname(char* name, size_t length) {
+    if (!name) {
+        errno = EFAULT;
+        return -1;
+    }
+    const char* host = "silt";
+    size_t n = strlen(host);
+    if (length == 0 || n >= length) {
+        if (length > 0) {
+            memcpy(name, host, length - 1U);
+            name[length - 1U] = '\0';
+        }
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(name, host, n + 1U);
+    return 0;
+}
 
 int __locale_mb_cur_max(void) { return 1; }
 

@@ -79,3 +79,7 @@ intmax_t strtoimax(const char* string, char** end, int base) { return strtoll(st
 uintmax_t strtoumax(const char* string, char** end, int base) { return strtoull(string, end, base); }
 int abs(int value) { return value < 0 ? -value : value; }
 
+unsigned long strtoul(const char* string, char** end, int base) {
+    return (unsigned long)strtoull(string, end, base);
+}
+
