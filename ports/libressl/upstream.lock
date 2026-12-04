@@ -1,0 +1,7 @@
+{
+  "name": "libressl",
+  "version": "4.4.1",
+  "source_url": "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz",
+  "sha256": "290cdf1b53c086255dc302f118b98602a444e9ae6d11e9bfdd8c9b1b60aa3a22",
+  "license": "ISC/OpenSSL/BSD"
+}

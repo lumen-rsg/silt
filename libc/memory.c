@@ -230,6 +230,19 @@ int strcasecmp(const char* left, const char* right) {
     return (unsigned char)*left - (unsigned char)*right;
 }
 
+int strncasecmp(const char* left, const char* right, size_t count) {
+    while (count > 0 && *left && *right) {
+        unsigned char a = (unsigned char)*left++;
+        unsigned char b = (unsigned char)*right++;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return (int)a - (int)b;
+        count--;
+    }
+    if (count == 0) return 0;
+    return (unsigned char)*left - (unsigned char)*right;
+}
+
 int strcoll(const char* left, const char* right) {
     return strcmp(left, right);
 }

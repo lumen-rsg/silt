@@ -7,6 +7,7 @@
     "check-m3a",
     "check-m3b",
     "check-m4a",
+    "check-m4b",
     "check-pager-smp",
     "check-pipes",
     "check-signals",
@@ -50,6 +51,7 @@
     "etc/profile",
     "etc/shadow",
     "usr/share/licenses/coreutils/COPYING",
+    "usr/share/licenses/libressl/COPYING",
     "usr/share/licenses/zlib/LICENSE"
   ],
   "aliases": {

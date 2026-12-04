@@ -2,6 +2,7 @@
 
 int isalnum(int character);
 int isalpha(int character);
+int isascii(int character);
 int isblank(int character);
 int iscntrl(int character);
 int isdigit(int character);

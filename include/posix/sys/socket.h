@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 typedef uint32_t socklen_t;
 typedef uint16_t sa_family_t;
@@ -50,6 +51,8 @@ typedef uint16_t sa_family_t;
 #define SHUT_WR   1
 #define SHUT_RDWR 2
 
+#define SOMAXCONN 128
+
 #define MSG_OOB       0x01
 #define MSG_PEEK      0x02
 #define MSG_DONTROUTE 0x04
@@ -68,11 +71,6 @@ struct sockaddr {
 struct sockaddr_storage {
     sa_family_t ss_family;
     char __ss_pad[126];
-};
-
-struct iovec {
-    void* iov_base;
-    size_t iov_len;
 };
 
 struct msghdr {

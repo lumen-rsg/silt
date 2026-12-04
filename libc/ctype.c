@@ -56,3 +56,7 @@ int toupper(int character) {
 int tolower(int character) {
     return isupper(character) ? character - 'A' + 'a' : character;
 }
+
+int isascii(int character) {
+    return (character & ~0x7F) == 0;
+}

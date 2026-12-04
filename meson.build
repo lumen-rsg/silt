@@ -108,6 +108,7 @@ dash_port_archive = static_library(
 
 silt_libc_sources = files(
   'libc/auth.c',
+  'libc/bsearch.c',
   'libc/cleanup.c',
   'libc/ctype.c',
   'libc/descriptors.c',
@@ -159,6 +160,7 @@ silt_libc = static_library(
 )
 
 subdir('ports/zlib')
+subdir('ports/libressl')
 
 test(
   'dash-required-symbol-contract',
@@ -222,6 +224,7 @@ silt_app_names = [
   'check-m3a',
   'check-m3b',
   'check-m4a',
+  'check-m4b',
   'check-pager-smp',
   'check-pipes',
   'check-signals',
@@ -323,6 +326,15 @@ foreach app_name : silt_app_names
     ]
     app_extra_deps = [silt_zlib]
   endif
+  if app_name == 'check-m4b'
+    app_extra_c_args = [
+      '-isystem', libressl_include_dir,
+    ]
+    app_link_inputs = [
+      '@INPUT@', '--start-group', silt_crypto, silt_libc, neva_libneva, '--end-group',
+    ]
+    app_extra_deps = [silt_crypto]
+  endif
   if app_name == 'check-signals'
     app_link_inputs = ['@INPUT@', session_object, exec_check_object, '--start-group', silt_libc, neva_libneva, '--end-group']
   endif
@@ -380,6 +392,7 @@ rootfs_sources = files(
   'rootfs/boot/c1/empty',
 
   'rootfs/usr/share/licenses/coreutils/COPYING',
+  'rootfs/usr/share/licenses/libressl/COPYING',
   'rootfs/usr/share/licenses/zlib/LICENSE',
   'rootfs/boot/dash-d2.sh',
   'rootfs/boot/d5-conformance.sh',
@@ -479,6 +492,7 @@ summary(
     'dash mode': 'D5 /bin/sh release',
     'coreutils': 'GNU 9.11 C2b-2b: 40 commands including mv, chmod and stat',
     'zlib': '1.3.1 (static freestanding libsilt-z)',
+    'libcrypto': 'LibreSSL 4.4.1 (static freestanding libsilt-crypto)',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -541,6 +555,12 @@ test(
   'zlib-linked-symbol-closure',
   python,
   args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4a']],
+)
+
+test(
+  'libcrypto-linked-symbol-closure',
+  python,
+  args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4b']],
 )
 
 m4a_zlib_vectors_test = executable(
@@ -630,4 +650,11 @@ run_target('m4a-qemu-test',
     '--kernel', neva_build_root / 'neva.elf',
     '--smp', '4',
     '--output', meson.current_build_dir() / 'm4a-qemu'],
+  depends: silt_rootfs)
+run_target('m4b-qemu-test',
+  command: [python, files('tools/test_m4b.py'),
+    '--neva-source', neva_source_root,
+    '--kernel', neva_build_root / 'neva.elf',
+    '--smp', '4',
+    '--output', meson.current_build_dir() / 'm4b-qemu'],
   depends: silt_rootfs)

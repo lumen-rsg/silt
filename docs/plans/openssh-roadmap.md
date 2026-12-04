@@ -72,9 +72,15 @@ boundaries.
   - Verified by `audit_dash_link.py` (`zlib-linked-symbol-closure`), native RFC
     1950/1951/1952 vector test (`m4a-zlib-vectors`), and QEMU guest/host cross-check
     (`/bin/check-m4a` + `tools/test_m4a.py`).
-- **M4b (`OpenSSL libcrypto` — Next)**:
-  - Cross-compile pinned upstream `OpenSSL` (`libcrypto`) as a static freestanding
-    ARM64 library under `ports/`, verified by checksum and host/QEMU smoke tests.
+- **M4b (`LibreSSL 4.4.1 libcrypto` — Implemented)**:
+  - Pinned upstream `LibreSSL 4.4.1` (`ports/libressl/upstream.lock`, SHA-256 verified by
+    `tools/prepare_libressl.py`) compiled as static freestanding `libsilt-crypto.a`
+    (`ports/libressl/meson.build`, pure C `-DOPENSSL_NO_ASM`, `arc4random` wired to
+    Silt `getentropy()` / Neva ChaCha20 CSPRNG).
+  - Verified by `audit_dash_link.py` (`libcrypto-linked-symbol-closure`) and QEMU
+    crypto suite (`/bin/check-m4b` + `tools/test_m4b.py`: `RAND_bytes`, SHA-1/256/512,
+    HMAC-SHA256, AES-256-CTR/GCM, ChaCha20-Poly1305, Ed25519/X25519, ECDSA/ECDH P-256,
+    RSA-2048 keygen + PEM BIO).
 
 ### M5: OpenSSH Client & Server (`ssh`, `sshd`, `ssh-keygen`)
 

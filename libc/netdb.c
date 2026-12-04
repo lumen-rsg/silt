@@ -246,3 +246,30 @@ struct servent* getservbyname(const char* name, const char* proto) {
     s.s_proto = s_proto;
     return &s;
 }
+
+struct hostent* gethostbyname(const char* name) {
+    static struct hostent h;
+    static char h_name[256];
+    static struct in_addr addr;
+    static char* addr_list[2] = { (char*)&addr, NULL };
+    static char* aliases[1] = { NULL };
+    if (!name) return NULL;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(name, NULL, &hints, &res) != 0 || !res) return NULL;
+    const struct sockaddr_in* sin = (const struct sockaddr_in*)res->ai_addr;
+    addr = sin->sin_addr;
+    freeaddrinfo(res);
+    size_t nlen = strlen(name);
+    if (nlen >= sizeof(h_name)) nlen = sizeof(h_name) - 1U;
+    memcpy(h_name, name, nlen);
+    h_name[nlen] = '\0';
+    h.h_name = h_name;
+    h.h_aliases = aliases;
+    h.h_addrtype = AF_INET;
+    h.h_length = (int)sizeof(struct in_addr);
+    h.h_addr_list = addr_list;
+    return &h;
+}
