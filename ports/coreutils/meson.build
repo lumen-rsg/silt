@@ -3,9 +3,9 @@ if not fs.is_file(coreutils_root / '.silt-prepared')
   error('run python3 tools/prepare_coreutils.py before configuring')
 endif
 coreutils_includes = include_directories('.', '../../include/posix', '../../vendor/coreutils-9.11/lib')
-coreutils_args = silt_libc_c_args + ['-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable']
+coreutils_args = silt_libc_c_args + ['-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable', '-Wno-maybe-uninitialized']
 coreutils_commands = []
-foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee']
+foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join']
   coreutils_commands += static_library(
     'gnu-' + name,
     coreutils_root / 'src' / (name + '.c'),
@@ -42,6 +42,13 @@ coreutils_commands += static_library(
   c_args: coreutils_args + ['-DHASH_ALGO_SHA256=1', '-Dmain=silt_sha256sum_main', '-Dusage=silt_sha256sum_usage'],
   install: false,
 )
+coreutils_commands += static_library(
+  'gnu-sha512sum',
+  coreutils_root / 'src/cksum.c',
+  include_directories: coreutils_includes,
+  c_args: coreutils_args + ['-DHASH_ALGO_SHA512=1', '-Dmain=silt_sha512sum_main', '-Dusage=silt_sha512sum_usage'],
+  install: false,
+)
 coreutils_support = static_library(
   'silt-coreutils-support',
   'support.c', 'dispatch.c', 'streams.c', 'read.c', 'text_support.c', 'silt-iopoll.c',
@@ -74,6 +81,14 @@ coreutils_support = static_library(
   coreutils_root / 'lib/base64.c',
   coreutils_root / 'lib/sha256.c',
   coreutils_root / 'lib/sha256-stream.c',
+  coreutils_root / 'lib/sha512.c',
+  coreutils_root / 'lib/sha512-stream.c',
+  coreutils_root / 'lib/tempname.c',
+  coreutils_root / 'lib/filenamecat.c',
+  coreutils_root / 'lib/filenamecat-lgpl.c',
+  coreutils_root / 'lib/memcmp2.c',
+  coreutils_root / 'lib/xstrtol.c',
+  coreutils_root / 'src/expand-common.c',
   coreutils_root / 'lib/c-ctype.c',
 
   include_directories: coreutils_includes,

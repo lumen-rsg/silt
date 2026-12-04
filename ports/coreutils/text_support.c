@@ -96,3 +96,31 @@ void silt_fseterr(FILE* stream);
 void fseterr(FILE* stream) {
     silt_fseterr(stream);
 }
+
+int close_stream(FILE* stream) {
+    int prev_fail = ferror(stream);
+    int fclose_fail = fclose(stream) != 0;
+    if (prev_fail || fclose_fail) {
+        if (!fclose_fail) errno = 0;
+        return EOF;
+    }
+    return 0;
+}
+
+#include "memcmp2.h"
+#include "xmemcoll.h"
+
+int xmemcoll(char* s1, size_t s1len, char* s2, size_t s2len) {
+    errno = 0;
+    return memcmp2(s1, s1len, s2, s2len);
+}
+
+int xmemcoll0(const char* s1, size_t s1size, const char* s2, size_t s2size) {
+    errno = 0;
+    return memcmp2(s1, s1size, s2, s2size);
+}
+
+void* mempcpy(void* destination, const void* source, size_t size) {
+    if (size) memcpy(destination, source, size);
+    return (unsigned char*)destination + size;
+}

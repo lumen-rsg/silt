@@ -34,7 +34,7 @@ def main():
     rules.write_text('.PHONY: silt-prerequisites\nsilt-prerequisites: $(BUILT_SOURCES)\n')
     subprocess.run(['make', '-j4', '-f', 'Makefile', '-f', str(rules), 'silt-prerequisites'],
                    cwd=build, check=True)
-    subprocess.run(['make', '-j4', 'src/echo', 'src/basename', 'src/dirname', 'src/cat', 'src/head', 'src/tail', 'src/wc', 'src/pwd', 'src/printenv', 'src/yes', 'src/env', 'src/sleep', 'src/cut', 'src/tr', 'src/uniq', 'src/tee', 'src/base64', 'src/sha256sum'], cwd=build, check=True)
+    subprocess.run(['make', '-j4', 'src/echo', 'src/basename', 'src/dirname', 'src/cat', 'src/head', 'src/tail', 'src/wc', 'src/pwd', 'src/printenv', 'src/yes', 'src/env', 'src/sleep', 'src/cut', 'src/tr', 'src/uniq', 'src/tee', 'src/base64', 'src/sha256sum', 'src/mktemp', 'src/comm', 'src/paste', 'src/fold', 'src/expand', 'src/unexpand', 'src/join', 'src/sha512sum'], cwd=build, check=True)
     print(f'Pinned Linux reference: {build / "src"}')
 
 

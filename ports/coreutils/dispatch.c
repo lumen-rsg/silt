@@ -23,6 +23,15 @@ int silt_tee_main(int argc, char** argv);
 int silt_base64_main(int argc, char** argv);
 int silt_sha256sum_main(int argc, char** argv);
 
+int silt_mktemp_main(int argc, char** argv);
+int silt_comm_main(int argc, char** argv);
+int silt_paste_main(int argc, char** argv);
+int silt_fold_main(int argc, char** argv);
+int silt_expand_main(int argc, char** argv);
+int silt_unexpand_main(int argc, char** argv);
+int silt_join_main(int argc, char** argv);
+int silt_sha512sum_main(int argc, char** argv);
+
 int main(int argc, char** argv) {
     if (argc < 1 || !argv[0]) return 1;
     set_program_name(argv[0]);
@@ -49,6 +58,14 @@ int main(int argc, char** argv) {
     if (strcmp(program_name, "tee") == 0) return silt_tee_main(argc, argv);
     if (strcmp(program_name, "base64") == 0) return silt_base64_main(argc, argv);
     if (strcmp(program_name, "sha256sum") == 0) return silt_sha256sum_main(argc, argv);
-    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum");
+    if (strcmp(program_name, "mktemp") == 0) return silt_mktemp_main(argc, argv);
+    if (strcmp(program_name, "comm") == 0) return silt_comm_main(argc, argv);
+    if (strcmp(program_name, "paste") == 0) return silt_paste_main(argc, argv);
+    if (strcmp(program_name, "fold") == 0) return silt_fold_main(argc, argv);
+    if (strcmp(program_name, "expand") == 0) return silt_expand_main(argc, argv);
+    if (strcmp(program_name, "unexpand") == 0) return silt_unexpand_main(argc, argv);
+    if (strcmp(program_name, "join") == 0) return silt_join_main(argc, argv);
+    if (strcmp(program_name, "sha512sum") == 0) return silt_sha512sum_main(argc, argv);
+    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum mktemp comm paste fold expand unexpand join sha512sum");
     return 1;
 }

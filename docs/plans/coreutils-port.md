@@ -106,10 +106,23 @@ This slice upgrades Silt libc toward the OpenSSH roadmap:
 - `libc/memory.c`: full C-locale `strtod` with fractions, scientific exponents,
   `inf`/`nan`, and `ERANGE`.
 
-### C3b: remaining text, numeric, and process families
+### C3b: text-processing, temp-file, and SHA-512 slice
 
-Grow remaining formatting, sorting, and process-facing adapters as required by
-`sort`, `printf`, `seq`, `mktemp`, `date`, and remaining families. C-locale
+Implemented: GNU `mktemp`, `comm`, `paste`, `fold`, `expand`, `unexpand`, `join`,
+and `sha512sum` (26 commands, 27 hardlinks in `/bin/coreutils`).
+
+This slice adds POSIX/Linux entropy and temporary-path primitives to Silt libc:
+- `include/posix/sys/random.h` & `libc/random.c`: `getrandom` and `getentropy`
+  (interim non-cryptographic splitmix64 whitener over `SYSTEM_RPC_RANDOM`,
+  monotonic counter ticks, and PID; M3 replaces this with VirtIO-RNG +
+  ChaCha20/HMAC-DRBG before OpenSSH).
+- `include/posix/stdlib.h` & `libc/random.c`: `mkstemp` and `mkdtemp` with
+  `O_CREAT | O_EXCL` collision retry.
+
+### C3c: remaining numeric, sorting, and date families
+
+Grow remaining formatting, sorting, and calendar-time adapters as required by
+`sort`, `printf`, `seq`, `date`, and remaining families. C-locale
 limitations and unsupported flags must remain explicit. Full GNU printf, locale
 collation and Unicode behavior are not provided by C0's formatting helper.
 

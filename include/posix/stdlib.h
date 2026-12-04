@@ -11,3 +11,5 @@ int unlockpt(int descriptor);
 char* ptsname(int descriptor);
 int setenv(const char* name, const char* value, int overwrite);
 int unsetenv(const char* name);
+int mkstemp(char* template_path);
+char* mkdtemp(char* template_path);

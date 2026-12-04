@@ -8,6 +8,7 @@
 #include <stdint.h>
 #define _GL_CONFIG_H_INCLUDED 1
 #define GNULIB_DIRNAME 1
+#define GNULIB_FILENAMECAT 1
 #define GNULIB_XALLOC 1
 #define GNULIB_XALLOC_DIE 1
 #define DOUBLE_SLASH_IS_DISTINCT_ROOT 0
@@ -51,8 +52,10 @@
 #define _GL_ATTRIBUTE_SENTINEL(args) __attribute__((sentinel args))
 
 #define HAVE_PAUSE 0
+#define HAVE_CLOCK_GETTIME 1
 #define USE_LINUX_CRYPTO_API 0
 #define HAVE_OPENSSL_SHA256 0
+#define HAVE_OPENSSL_SHA512 0
 #define HAVE_MALLOC_POSIX 1
 #define HAVE_STRTOIMAX 1
 #define HAVE_LONG_LONG_INT 1

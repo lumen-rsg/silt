@@ -116,6 +116,7 @@ silt_libc_sources = files(
   'libc/memory.c',
   'libc/integer.c',
   'libc/process.c',
+  'libc/random.c',
   'libc/runtime.c',
   'libc/setjmp.S',
   'libc/startup.c',
@@ -446,7 +447,7 @@ summary(
   {
     'dash version': '0.5.13.5',
     'dash mode': 'D5 /bin/sh release',
-    'coreutils': 'GNU 9.11 C3a: 18 commands including env, sleep, cut, tr, uniq, tee, base64 and sha256sum',
+    'coreutils': 'GNU 9.11 C3b: 26 commands including mktemp, comm, paste, fold, expand, unexpand, join and sha512sum',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -456,7 +457,7 @@ summary(
   section: 'Silt port status',
 )
 
-foreach fixture : ['stdio', 'format', 'env', 'strtod', 'exit', 'integer', 'read', 'cwd']
+foreach fixture : ['stdio', 'format', 'env', 'strtod', 'random', 'exit', 'integer', 'read', 'cwd']
   fixture_app = executable('coreutils-' + fixture + '-test',
     'tests/coreutils_' + fixture + '.c', native: true,
     c_args: ['-Wall', '-Wextra', '-Werror', '-fno-builtin'], install: false)
@@ -504,4 +505,11 @@ run_target('coreutils-c3a-qemu-test',
     '--neva-source', neva_source_root, '--neva-build', neva_build_root,
     '--rootfs', silt_rootfs, '--smp', '4',
     '--output', meson.current_build_dir() / 'coreutils-c3a'],
+  depends: silt_rootfs)
+run_target('coreutils-c3b-qemu-test',
+  command: [python, files('tools/test_coreutils_c3b.py'),
+    '--reference', meson.current_build_dir() / 'coreutils-reference/build/src',
+    '--neva-source', neva_source_root, '--neva-build', neva_build_root,
+    '--rootfs', silt_rootfs, '--smp', '4',
+    '--output', meson.current_build_dir() / 'coreutils-c3b'],
   depends: silt_rootfs)

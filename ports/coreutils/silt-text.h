@@ -17,6 +17,17 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
+
+enum quoting_style {
+    c_maybe_quoting_style = 0,
+};
+
+static inline const char* quotearg_n_style_colon(int n, enum quoting_style style, const char* arg) {
+    (void)n;
+    (void)style;
+    return quote(arg);
+}
 
 void usage(int status) __attribute__((noreturn));
 
@@ -45,6 +56,11 @@ int str2sig(const char* signame, int* signum);
 
 #define C_ISSPACE_CHARS " \t\n\v\f\r"
 #define devmsg(...) do { if (dev_debug) fprintf(stderr, __VA_ARGS__); } while (0)
+static inline void oputs_(const char* program, const char* option) {
+    (void)program;
+    fputs(option, stdout);
+}
+
 static inline void emit_exec_status(const char* program) {
     printf("\nExit status:\n"
            "  125  if the %s command itself fails\n"
@@ -106,15 +122,7 @@ static inline FILE* freopen_safer(const char* path, const char* mode, FILE* stre
     return freopen(path, mode, stream);
 }
 
-static inline int close_stream(FILE* stream) {
-    int prev_fail = ferror(stream);
-    int fclose_fail = fclose(stream) != 0;
-    if (prev_fail || fclose_fail) {
-        if (!fclose_fail) errno = 0;
-        return EOF;
-    }
-    return 0;
-}
+int close_stream(FILE* stream);
 
 static inline void* ptr_align(const void* ptr, size_t alignment) {
     uintptr_t p0 = (uintptr_t)ptr;

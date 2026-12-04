@@ -1,9 +1,10 @@
 # GNU coreutils for Silt
 
-C3a builds **GNU coreutils 9.11** `echo`, `basename`, `dirname`, `cat`, `head`,
+C3b builds **GNU coreutils 9.11** `echo`, `basename`, `dirname`, `cat`, `head`,
 `tail`, `wc`, `pwd`, `printenv`, `yes`, `env`, `sleep`, `cut`, `tr`, `uniq`,
-`tee`, `base64`, and `sha256sum` as a static ARM64 `/bin/coreutils` image. Each
-command name is a hard link to that inode (19 links total).
+`tee`, `base64`, `sha256sum`, `mktemp`, `comm`, `paste`, `fold`, `expand`,
+`unexpand`, `join`, and `sha512sum` as a static ARM64 `/bin/coreutils` image. Each
+command name is a hard link to that inode (27 links total).
 Explicit `/bin/echo` selects GNU echo; Dash's `echo` builtin retains its own
 semantics. `/bin/coreutils dirname a/b` also dispatches a selected command.
 
@@ -41,6 +42,14 @@ Per-command `main` and `usage` names are renamed for the Silt dispatcher.
 | `tee` | Multiple output files, `-a`, `-i`, `-p`/`--output-error` | Synchronous write-error/EPIPE handling; proactive `iopoll` awaits `poll`/`select` |
 | `base64` | Encode/decode, `-w`, `-d`, `-i`, files and stdin | Single-command `-DBASE_TYPE=64`; `basenc` GMP modes excluded |
 | `sha256sum` | Digest files/stdin, `--tag`, `-z`, `-c`/`--status`/`--quiet` | Pure C SHA-256 (`AF_ALG` and OpenSSL disabled) |
+| `mktemp` | `-d`, `-u`, `-q`, `--suffix`, `-p`/`--tmpdir`, `-t`, custom X templates | Uses `getrandom` interim entropy + `O_CREAT \| O_EXCL`; `/tmp` is single-file |
+| `comm` | 3-column diff, `-1`/`-2`/`-3`, `--total`, `--output-delimiter`, `--check-order`, `-z` | Single-byte C locale (`hard_locale` false) |
+| `paste` | Parallel and `-s` serial merge, `-d` delimiter list/escapes, `-z`, stdin `-` | Single-byte C locale |
+| `fold` | `-b`, `-s`, `-w`, files and stdin | Single-byte C locale |
+| `expand` | `-i`, `-t` single/list tab stops, files and stdin | Single-byte C locale |
+| `unexpand` | `-a`, `--first-only`, `-t` single/list tab stops, files and stdin | Single-byte C locale |
+| `join` | `-1`/`-2`/`-j`, `-t`, `-a`/`-v`, `-e`, `-o`, `-i`, `--header`, `--check-order`, `-z` | Single-byte C locale |
+| `sha512sum` | Digest files/stdin, `--tag`, `-z`, `-c`/`--status`/`--quiet` | Pure C SHA-512 (`AF_ALG` and OpenSSL disabled) |
 
 GNU wc's C-locale NBSP separator is retained; POSIXLY_CORRECT disables it.
 Other locale settings do not enable multibyte processing. Diagnostic prose and

@@ -1,0 +1,88 @@
+--- a/src/mktemp.c
++++ b/src/mktemp.c
+@@ -20,7 +20,7 @@
+ #include <sys/types.h>
+ #include <getopt.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "close-stream.h"
+ #include "filenamecat.h"
+--- a/src/comm.c
++++ b/src/comm.c
+@@ -20,7 +20,7 @@
+ 
+ #include <getopt.h>
+ #include <sys/types.h>
+-#include "system.h"
++#include "silt-text.h"
+ #include "linebuffer.h"
+ #include "fadvise.h"
+ #include "hard-locale.h"
+--- a/src/paste.c
++++ b/src/paste.c
+@@ -40,7 +40,7 @@
+ #include <stdio.h>
+ #include <getopt.h>
+ #include <sys/types.h>
+-#include "system.h"
++#include "silt-text.h"
+ #include "fadvise.h"
+ #include "mcel.h"
+ 
+--- a/src/fold.c
++++ b/src/fold.c
+@@ -22,7 +22,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "fadvise.h"
+ #include "ioblksize.h"
+ #include "mcel.h"
+--- a/src/expand.c
++++ b/src/expand.c
+@@ -38,7 +38,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "ioblksize.h"
+ #include "mcel.h"
+ #include "mbbuf.h"
+--- a/src/unexpand.c
++++ b/src/unexpand.c
+@@ -39,7 +39,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "ioblksize.h"
+ #include "mbbuf.h"
+ #include "mcel.h"
+--- a/src/expand-common.c
++++ b/src/expand-common.c
+@@ -18,7 +18,7 @@
+ 
+ #include <stdio.h>
+ #include <sys/types.h>
+-#include "system.h"
++#include "silt-text.h"
+ #include "c-ctype.h"
+ #include "fadvise.h"
+ #include "quote.h"
+--- a/src/join.c
++++ b/src/join.c
+@@ -21,7 +21,7 @@
+ #include <sys/types.h>
+ #include <getopt.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "assure.h"
+ #include "fadvise.h"
+ #include "hard-locale.h"

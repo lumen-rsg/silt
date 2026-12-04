@@ -37,3 +37,8 @@ static inline char32_t c32tolower(char32_t c) {
 static inline char32_t c32toupper(char32_t c) {
     return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
 }
+static inline int c32width(char32_t c) {
+    if (c == 0) return 0;
+    if (c >= 0x20U && c < 0x7fU) return 1;
+    return -1;
+}

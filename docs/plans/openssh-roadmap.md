@@ -24,8 +24,12 @@ boundaries.
 
 ### M2: GNU Filesystem Utilities & Writable Storage (C2b / C3b)
 
-- **Commands**: Port GNU `mkdir`, `rmdir`, `rm`, `cp`, `mv`, `touch`, `chmod`, `ls`,
-  `sort`, `printf`, `seq`, `mktemp`, and `date`.
+- **C3b (Implemented)**: Ported GNU coreutils 9.11 `mktemp`, `comm`, `paste`, `fold`,
+  `expand`, `unexpand`, `join`, and `sha512sum` (26 commands, 27 hardlinks in
+  `/bin/coreutils`), plus interim libc `getrandom`, `getentropy`, `mkstemp`, and
+  `mkdtemp`.
+- **Remaining Commands (C2b / C3c)**: Port GNU `mkdir`, `rmdir`, `rm`, `cp`, `mv`,
+  `touch`, `chmod`, `ls`, `sort`, `printf`, `seq`, and `date`.
 - **Storage & permissions**:
   - Expand Neva `fsd`/`vfsd` writable-tree limits beyond the initial 16-entry / 8 KiB
     bound so host keys, authorized keys, and user config fit cleanly.
