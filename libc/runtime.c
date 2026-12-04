@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/termios.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -375,4 +376,42 @@ void __assert_func(const char* file, int line, const char* func, const char* exp
     (void)func;
     (void)expr;
     abort();
+}
+
+int uname(struct utsname* buf) {
+    if (!buf) {
+        errno = EFAULT;
+        return -1;
+    }
+    memset(buf, 0, sizeof(*buf));
+    strcpy(buf->sysname, "Neva");
+    strcpy(buf->nodename, "silt");
+    strcpy(buf->release, "0.1");
+    strcpy(buf->version, "Silt OS");
+    strcpy(buf->machine, "aarch64");
+    return 0;
+}
+
+int setuid(uid_t uid) {
+    if (uid == getuid()) return 0;
+    errno = EPERM;
+    return -1;
+}
+
+int seteuid(uid_t uid) {
+    if (uid == geteuid() || uid == getuid()) return 0;
+    errno = EPERM;
+    return -1;
+}
+
+int setgid(gid_t gid) {
+    if (gid == getgid()) return 0;
+    errno = EPERM;
+    return -1;
+}
+
+int setegid(gid_t gid) {
+    if (gid == getegid() || gid == getgid()) return 0;
+    errno = EPERM;
+    return -1;
 }

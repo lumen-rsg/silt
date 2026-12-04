@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -656,4 +658,24 @@ char* inet_ntoa(struct in_addr in) {
     static char buf[INET_ADDRSTRLEN];
     (void)silt_format_ipv4(ntohl(in.s_addr), buf, sizeof(buf));
     return buf;
+}
+
+unsigned int if_nametoindex(const char* ifname) {
+    (void)ifname;
+    errno = ENXIO;
+    return 0U;
+}
+
+int getifaddrs(struct ifaddrs** ifap) {
+    if (!ifap) {
+        errno = EFAULT;
+        return -1;
+    }
+    *ifap = NULL;
+    errno = ENOSYS;
+    return -1;
+}
+
+void freeifaddrs(struct ifaddrs* ifa) {
+    (void)ifa;
 }

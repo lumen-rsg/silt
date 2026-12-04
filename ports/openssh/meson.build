@@ -221,6 +221,18 @@ ssh_keygen_sources = files(
   '../../vendor/openssh-10.6p2/ssh-sk-client.c',
 )
 
+ssh_client_sources = files(
+  '../../vendor/openssh-10.6p2/ssh.c',
+  '../../vendor/openssh-10.6p2/readconf.c',
+  '../../vendor/openssh-10.6p2/clientloop.c',
+  '../../vendor/openssh-10.6p2/sshtty.c',
+  '../../vendor/openssh-10.6p2/sshconnect.c',
+  '../../vendor/openssh-10.6p2/sshconnect2.c',
+  '../../vendor/openssh-10.6p2/mux.c',
+  '../../vendor/openssh-10.6p2/ssh-pkcs11.c',
+  '../../vendor/openssh-10.6p2/ssh-sk-client.c',
+)
+
 silt_openbsd_compat = static_library(
   'silt-openbsd-compat',
   openbsd_compat_sources,
@@ -240,6 +252,14 @@ silt_ssh = static_library(
 silt_ssh_keygen_lib = static_library(
   'silt-ssh-keygen',
   ssh_keygen_sources,
+  include_directories: openssh_includes,
+  c_args: openssh_c_args,
+  install: false,
+)
+
+silt_ssh_client_lib = static_library(
+  'silt-ssh-client',
+  ssh_client_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
   install: false,

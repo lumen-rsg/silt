@@ -9,6 +9,8 @@
 #define OPENSSL_HAS_NISTP384 1
 #define OPENSSL_HAS_NISTP521 1
 #define OPENSSL_HAS_ED25519 1
+#define USE_MLKEM768X25519 1
+#define USE_MLDSA 1
 
 /* LibreSSL 4.4.1 crypto APIs */
 #define HAVE_OPENSSL_VERSION 1
@@ -251,6 +253,7 @@
 #define DISABLE_LOGIN 1
 #define DISABLE_FD_PASSING 1
 #define SANDBOX_NULL 1
+#define PLEDGE_EXTRA_INET ""
 
 #define SSH_PRIVSEP_USER "nobody"
 #define _PATH_PRIVSEP_CHROOT_DIR "/var/empty"

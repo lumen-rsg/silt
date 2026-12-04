@@ -93,10 +93,13 @@ boundaries.
     interop suite (`tools/test_m5a.py`: Ed25519/ECDSA/RSA-2048 keygen, passphrase-protected
     `bcrypt_pbkdf` + AES-256-CTR key round-trip, `0600`/`0644` permissions, and host
     `/usr/bin/ssh-keygen` fingerprint + `-Y sign`/`-Y verify` cross-verification).
-- **M5b (`ssh` client — Next)**:
-  - Cross-compile `/bin/ssh` and verify interactive/non-interactive client sessions against
-    host `sshd` over QEMU networking.
-- **M5c (`sshd`, `sshd-session`, `sshd-auth`, `sshd.service`)**:
+- **M5b (`ssh` client — Implemented)**:
+  - Cross-compiled `/bin/ssh` (`silt-ssh-client` + `libssh` + `libopenbsd-compat` +
+    `LibreSSL 4.4.1` + `zlib 1.3.1`), verified by `ssh-linked-symbol-closure` and
+    `tools/test_m5b.py` (guest `/bin/ssh` → host `/usr/sbin/sshd` E2E over QEMU
+    user networking with Ed25519 pubkey auth, `StrictHostKeyChecking yes`, `-C` zlib
+    compression, stdin/stdout piping, exit-code propagation, and `-tt` interactive PTY).
+- **M5c (`sshd`, `sshd-session`, `sshd-auth`, `sshd.service` — Next)**:
   - Define a capability-scoped `sshd.service` unit in `initd` with explicit `tcpip`,
     `tty.control`, `auth`, `factory`, and `/etc/ssh` capability grants.
   - Qualify end-to-end host↔guest `ssh` and `sshd` sessions over QEMU user/tap

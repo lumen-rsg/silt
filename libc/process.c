@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -661,4 +662,115 @@ int execlp(const char* file, const char* arg, ...) {
     }
     argv[count] = NULL;
     return execvp(file, argv);
+}
+
+int execv(const char* path, char* const argv[]) {
+    return execve(path, argv, environ);
+}
+
+int execl(const char* path, const char* arg, ...) {
+    char* argv[SILT_EXEC_ARGUMENT_MAX + 1];
+    size_t count = 0;
+    va_list args;
+    va_start(args, arg);
+    const char* current = arg;
+    while (current && count < SILT_EXEC_ARGUMENT_MAX) {
+        argv[count++] = (char*)(uintptr_t)current;
+        current = va_arg(args, const char*);
+    }
+    va_end(args);
+    if (current) {
+        errno = E2BIG;
+        return -1;
+    }
+    argv[count] = NULL;
+    return execv(path, argv);
+}
+
+int system(const char* command) {
+    if (!command) return 1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", command, (char*)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
+}
+
+typedef struct SiltPopenEntry {
+    FILE* stream;
+    pid_t pid;
+} SiltPopenEntry;
+
+static SiltPopenEntry g_popen_table[8];
+
+FILE* popen(const char* command, const char* type) {
+    if (!command || !type || (type[0] != 'r' && type[0] != 'w') || type[1] != '\0') {
+        errno = EINVAL;
+        return NULL;
+    }
+    int slot = -1;
+    for (int i = 0; i < 8; i++) {
+        if (!g_popen_table[i].stream) { slot = i; break; }
+    }
+    if (slot < 0) { errno = EMFILE; return NULL; }
+    int fds[2];
+    if (pipe(fds) < 0) return NULL;
+    int is_read = (type[0] == 'r');
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = saved;
+        return NULL;
+    }
+    if (pid == 0) {
+        if (is_read) {
+            close(fds[0]);
+            if (fds[1] != 1) { dup2(fds[1], 1); close(fds[1]); }
+        } else {
+            close(fds[1]);
+            if (fds[0] != 0) { dup2(fds[0], 0); close(fds[0]); }
+        }
+        execl("/bin/sh", "sh", "-c", command, (char*)NULL);
+        _exit(127);
+    }
+    int parent_fd = is_read ? fds[0] : fds[1];
+    close(is_read ? fds[1] : fds[0]);
+    FILE* stream = fdopen(parent_fd, type);
+    if (!stream) {
+        int saved = errno;
+        close(parent_fd);
+        (void)waitpid(pid, NULL, 0);
+        errno = saved;
+        return NULL;
+    }
+    g_popen_table[slot] = (SiltPopenEntry){ .stream = stream, .pid = pid };
+    return stream;
+}
+
+int pclose(FILE* stream) {
+    if (!stream) { errno = EINVAL; return -1; }
+    pid_t pid = -1;
+    for (int i = 0; i < 8; i++) {
+        if (g_popen_table[i].stream == stream) {
+            pid = g_popen_table[i].pid;
+            g_popen_table[i].stream = NULL;
+            g_popen_table[i].pid = 0;
+            break;
+        }
+    }
+    fclose(stream);
+    if (pid <= 0) { errno = ECHILD; return -1; }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
 }

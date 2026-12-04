@@ -2201,3 +2201,23 @@ void silt_descriptors_after_fork_parent(void) {
         }
     }
 }
+
+char* realpath(const char* path, char* resolved_path) {
+    descriptors_initialize();
+    if (!path) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char normalized[NEVA_FS_PATH_MAX + 1U];
+    if (normalize_path(path, normalized) < 0) return NULL;
+    struct stat st;
+    if (stat(normalized, &st) < 0) return NULL;
+    size_t len = strlen(normalized);
+    char* out = resolved_path ? resolved_path : malloc(len + 1U);
+    if (!out) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    memcpy(out, normalized, len + 1U);
+    return out;
+}

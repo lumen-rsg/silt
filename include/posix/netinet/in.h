@@ -17,6 +17,7 @@ typedef uint32_t in_addr_t;
 #define INADDR_BROADCAST ((in_addr_t)0xFFFFFFFFU)
 #define INADDR_LOOPBACK  ((in_addr_t)0x7F000001U)
 #define INADDR_NONE      ((in_addr_t)0xFFFFFFFFU)
+#define IN_LOOPBACKNET   127
 
 #define INET_ADDRSTRLEN  16
 #define INET6_ADDRSTRLEN 46

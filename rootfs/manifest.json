@@ -20,6 +20,7 @@
     "meminfo",
     "nsh",
     "ps",
+    "ssh",
     "ssh-keygen",
     "sysinfo",
     "true",
