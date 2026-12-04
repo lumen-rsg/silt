@@ -158,6 +158,8 @@ silt_libc = static_library(
   install: false,
 )
 
+subdir('ports/zlib')
+
 test(
   'dash-required-symbol-contract',
   find_program('tools/audit_dash_symbols.sh'),
@@ -219,6 +221,7 @@ silt_app_names = [
   'check-faults',
   'check-m3a',
   'check-m3b',
+  'check-m4a',
   'check-pager-smp',
   'check-pipes',
   'check-signals',
@@ -302,10 +305,24 @@ exec_check_object = custom_target(
 
 silt_app_targets = {}
 foreach app_name : silt_app_names
+  app_extra_c_args = []
   app_extra_link_args = []
+  app_extra_deps = []
   app_link_inputs = [
     '@INPUT@', '--start-group', silt_libc, neva_libneva, '--end-group',
   ]
+  if app_name == 'check-m4a'
+    app_extra_c_args = [
+      '-isystem', zlib_include_dir,
+      '-DZ_HAVE_STDARG_H=1',
+      '-DZ_HAVE_UNISTD_H=1',
+      '-DSTDC',
+    ]
+    app_link_inputs = [
+      '@INPUT@', '--start-group', silt_zlib, silt_libc, neva_libneva, '--end-group',
+    ]
+    app_extra_deps = [silt_zlib]
+  endif
   if app_name == 'check-signals'
     app_link_inputs = ['@INPUT@', session_object, exec_check_object, '--start-group', silt_libc, neva_libneva, '--end-group']
   endif
@@ -322,7 +339,7 @@ foreach app_name : silt_app_names
     depfile: 'silt_' + app_name + '.o.d',
     command: [
       cross_cc,
-    ] + silt_app_c_args + [
+    ] + silt_app_c_args + app_extra_c_args + [
       '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
       '-c', '@INPUT@', '-o', '@OUTPUT@',
     ],
@@ -333,6 +350,7 @@ foreach app_name : silt_app_names
     output: app_name + '.elf',
     command: [cross_ld] + silt_app_link_args + app_extra_link_args
       + app_link_inputs + ['-o', '@OUTPUT@'],
+    depends: app_extra_deps,
   )
   silt_app_targets += {app_name: app_target}
 endforeach
@@ -362,6 +380,7 @@ rootfs_sources = files(
   'rootfs/boot/c1/empty',
 
   'rootfs/usr/share/licenses/coreutils/COPYING',
+  'rootfs/usr/share/licenses/zlib/LICENSE',
   'rootfs/boot/dash-d2.sh',
   'rootfs/boot/d5-conformance.sh',
   'rootfs/boot/d5/bad',
@@ -459,6 +478,7 @@ summary(
     'dash version': '0.5.13.5',
     'dash mode': 'D5 /bin/sh release',
     'coreutils': 'GNU 9.11 C2b-2b: 40 commands including mv, chmod and stat',
+    'zlib': '1.3.1 (static freestanding libsilt-z)',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,
@@ -516,6 +536,29 @@ m3b_net_helpers_test = executable('m3b-net-helpers-test', 'tests/m3b_net_helpers
   native: true,
   c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'], install: false)
 test('m3b-net-helpers', m3b_net_helpers_test)
+
+test(
+  'zlib-linked-symbol-closure',
+  python,
+  args: [files('tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4a']],
+)
+
+m4a_zlib_vectors_test = executable(
+  'm4a-zlib-vectors-test',
+  ['tests/m4a_zlib_vectors.c'] + zlib_sources,
+  native: true,
+  include_directories: include_directories('vendor/zlib-1.3.1'),
+  c_args: [
+    '-DZ_HAVE_STDARG_H=1',
+    '-DZ_HAVE_UNISTD_H=1',
+    '-DSTDC',
+    '-Wno-unused-parameter',
+    '-Wno-sign-compare',
+    '-Wno-implicit-fallthrough',
+  ],
+  install: false,
+)
+test('m4a-zlib-vectors', m4a_zlib_vectors_test)
 
 run_target('coreutils-inspection-qemu-test',
   command: [python, files('tools/test_coreutils_inspection.py'),
@@ -580,4 +623,11 @@ run_target('m3b-qemu-test',
     '--kernel', neva_build_root / 'neva.elf',
     '--smp', '4',
     '--output', meson.current_build_dir() / 'm3b-qemu'],
+  depends: silt_rootfs)
+run_target('m4a-qemu-test',
+  command: [python, files('tools/test_m4a.py'),
+    '--neva-source', neva_source_root,
+    '--kernel', neva_build_root / 'neva.elf',
+    '--smp', '4',
+    '--output', meson.current_build_dir() / 'm4a-qemu'],
   depends: silt_rootfs)

@@ -6,6 +6,7 @@
     "check-faults",
     "check-m3a",
     "check-m3b",
+    "check-m4a",
     "check-pager-smp",
     "check-pipes",
     "check-signals",
@@ -48,7 +49,8 @@
     "etc/passwd",
     "etc/profile",
     "etc/shadow",
-    "usr/share/licenses/coreutils/COPYING"
+    "usr/share/licenses/coreutils/COPYING",
+    "usr/share/licenses/zlib/LICENSE"
   ],
   "aliases": {
     "sh": "dash",

@@ -65,8 +65,16 @@ boundaries.
 
 ### M4: Crypto & Compression Libraries
 
-- Cross-compile pinned upstream `zlib` and `OpenSSL` (`libcrypto`) as static freestanding
-  ARM64 libraries under `ports/`, verified by checksum and host/QEMU smoke tests.
+- **M4a (`zlib 1.3.1` — Implemented)**:
+  - Pinned upstream `zlib 1.3.1` (`ports/zlib/upstream.lock`, SHA-256 verified by
+    `tools/prepare_zlib.py`) compiled as static freestanding `libsilt-z.a`
+    (`ports/zlib/meson.build`, 11 core non-gz sources).
+  - Verified by `audit_dash_link.py` (`zlib-linked-symbol-closure`), native RFC
+    1950/1951/1952 vector test (`m4a-zlib-vectors`), and QEMU guest/host cross-check
+    (`/bin/check-m4a` + `tools/test_m4a.py`).
+- **M4b (`OpenSSL libcrypto` — Next)**:
+  - Cross-compile pinned upstream `OpenSSL` (`libcrypto`) as a static freestanding
+    ARM64 library under `ports/`, verified by checksum and host/QEMU smoke tests.
 
 ### M5: OpenSSH Client & Server (`ssh`, `sshd`, `ssh-keygen`)
 
