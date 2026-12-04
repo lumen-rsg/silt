@@ -19,6 +19,9 @@
 #define _GL_INLINE_HEADER_BEGIN
 #define _GL_INLINE_HEADER_END
 #define _GL_INLINE static inline
+#define _GL_EXTERN_INLINE extern inline
+#define _GL_ATTRIBUTE_NONSTRING __attribute__((__nonstring__))
+#define _GL_ATTRIBUTE_CONST __attribute__((__const__))
 #define __getopt_argv_const const
 #define GNULIB_TEXT_DOMAIN "coreutils"
 #define PACKAGE "coreutils"
@@ -46,3 +49,22 @@
 #endif
 
 #define _GL_ATTRIBUTE_SENTINEL(args) __attribute__((sentinel args))
+
+#define HAVE_PAUSE 0
+#define USE_LINUX_CRYPTO_API 0
+#define HAVE_OPENSSL_SHA256 0
+#define HAVE_MALLOC_POSIX 1
+#define HAVE_STRTOIMAX 1
+#define HAVE_LONG_LONG_INT 1
+#define HAVE_UNSIGNED_LONG_LONG_INT 1
+#define HAVE_STDINT_H 1
+#define HAVE_INTTYPES_H 1
+#define _GL_ATTRIBUTE_COLD
+#define _GL_ATTRIBUTE_FALLTHROUGH __attribute__((fallthrough))
+#define _GL_ATTRIBUTE_NODISCARD
+#define _GL_ATTRIBUTE_MAYBE_UNUSED __attribute__((unused))
+#define _GL_CMP(n1, n2) (((n1) > (n2)) - ((n1) < (n2)))
+#define _GL_GNUC_PREREQ(major, minor) (defined __GNUC__ && ((major) < __GNUC__ + ((minor) <= __GNUC_MINOR__)))
+#ifndef streq
+#define streq(a, b) (strcmp((a), (b)) == 0)
+#endif

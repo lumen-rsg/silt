@@ -17,14 +17,20 @@
 #define S_TYPEISTMO(s) 0
 #undef O_BINARY
 #define O_BINARY 0
+#ifndef SILT_NO_STUB_CTYPE
+#ifndef FADVISE_SEQUENTIAL
 #define FADVISE_SEQUENTIAL 0
+#endif
 #define STP_BLKSIZE(s) 4096
+#endif
 #define oprintf printf
 #define main_exit exit
 #define quotef quote
 #define quoteaf quote
 #define quoteaf_n(n, s) quote(s)
+#ifndef c_isdigit
 #define c_isdigit(c) ((unsigned)(c) - '0' < 10)
+#endif
 #define to_uchar(c) ((unsigned char)(c))
 #ifndef unreachable
 #define unreachable() __builtin_unreachable()
@@ -32,13 +38,17 @@
 #define IF_LINT(code)
 #include "xdectoint.h"
 
+#ifndef SILT_NO_STUB_CTYPE
 static inline idx_t io_blksize(const struct stat* st) { (void)st; return 4096; }
+#endif
 static inline bool usable_st_size(const struct stat* st) { return S_ISREG(st->st_mode); }
 // Advisory access hints and binary/text translation do not alter Silt I/O.
+#ifndef SILT_NO_STUB_CTYPE
 static inline void fdadvise(int fd, off_t offset, off_t size, int advice) {
     (void)fd; (void)offset; (void)size; (void)advice;
 }
 static inline void xset_binary_mode(int fd, int mode) { (void)fd; (void)mode; }
+#endif
 int getpagesize(void);
 void* rawmemchr(const void* buffer, int byte);
 void emit_stdin_note(void);
@@ -66,9 +76,15 @@ static inline ssize_t copy_file_range(int in, off_t* ip, int out, off_t* op, siz
 }
 
 #include <time.h>
+#ifndef gettext
 #define gettext(text) (text)
+#endif
+#ifndef ARGMATCH_VERIFY
 #define ARGMATCH_VERIFY(strings, values) _Static_assert(sizeof(strings) / sizeof(*(strings)) == 1 + sizeof(values) / sizeof(*(values)), "argument map")
+#endif
+#ifndef XARGMATCH
 #define XARGMATCH(option, arg, strings, values) ((values)[silt_argmatch(option, arg, strings)])
+#endif
 #define OFF_T_MAX INT64_MAX
 #define ATTRIBUTE_PURE __attribute__((pure))
 int silt_argmatch(const char* option, const char* argument, const char* const* values);

@@ -1,7 +1,9 @@
 # GNU coreutils for Silt
 
-C2a builds **GNU coreutils 9.11** `echo`, `basename`, `dirname`, `cat`, `head`,
-`tail`, `wc`, `pwd`, `printenv`, and `yes` as a static ARM64 `/bin/coreutils` image. Each command name is a hard link to that inode.
+C3a builds **GNU coreutils 9.11** `echo`, `basename`, `dirname`, `cat`, `head`,
+`tail`, `wc`, `pwd`, `printenv`, `yes`, `env`, `sleep`, `cut`, `tr`, `uniq`,
+`tee`, `base64`, and `sha256sum` as a static ARM64 `/bin/coreutils` image. Each
+command name is a hard link to that inode (19 links total).
 Explicit `/bin/echo` selects GNU echo; Dash's `echo` builtin retains its own
 semantics. `/bin/coreutils dirname a/b` also dispatches a selected command.
 
@@ -31,6 +33,14 @@ Per-command `main` and `usage` names are renamed for the Silt dispatcher.
 | `pwd` | Physical/logical paths, PWD validation, last-option precedence | Existing namespace, bounded paths; no filesystem symlinks or retained cwd under rename |
 | `printenv` | All/selected variables, duplicate entries, empty values, NUL output | Existing environment/exec budgets; output errors return status 2 |
 | `yes` | Repeated default or joined operands, GNU option parsing, SIGPIPE/error exit | Ordinary descriptor writes; existing 127-byte total argv budget |
+| `env` | `-i`, `-u`, `K=V`, `-0`, `-C`, `-a`, `-S`, signal handling, `execvp` | Existing 16-arg/127-byte argv and 64-env budgets |
+| `sleep` | Integer/fractional/scientific durations, `s`/`m`/`h`/`d` suffixes, multiple args | Signal-sliced 25 ms `sys_sleep` polling `sys_signal_epoch` |
+| `cut` | `-b`, `-c`, `-f`, `-d`, `-s`, `--complement`, `--output-delimiter`, `-z` | Single-byte C locale |
+| `tr` | Character ranges, `-d`, `-s`, `-c`/`-C`, `[:class:]`, octal escapes, `[c*n]` | Single-byte C locale |
+| `uniq` | `-c`, `-d`, `-D`, `-u`, `-i`, `-f`, `-s`, `-w`, `-z`, file/stdin/stdout | Single-byte C locale |
+| `tee` | Multiple output files, `-a`, `-i`, `-p`/`--output-error` | Synchronous write-error/EPIPE handling; proactive `iopoll` awaits `poll`/`select` |
+| `base64` | Encode/decode, `-w`, `-d`, `-i`, files and stdin | Single-command `-DBASE_TYPE=64`; `basenc` GMP modes excluded |
+| `sha256sum` | Digest files/stdin, `--tag`, `-z`, `-c`/`--status`/`--quiet` | Pure C SHA-256 (`AF_ALG` and OpenSSL disabled) |
 
 GNU wc's C-locale NBSP separator is retained; POSIXLY_CORRECT disables it.
 Other locale settings do not enable multibyte processing. Diagnostic prose and

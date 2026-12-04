@@ -40,6 +40,14 @@ def find_compiler() -> Path:
     if pinned.is_file():
         return pinned.resolve()
 
+    for pattern in (
+        "arm-gnu-toolchain-*-aarch64-none-elf/bin/aarch64-none-elf-gcc",
+        "xpack-aarch64-none-elf-gcc-*/bin/aarch64-none-elf-gcc",
+    ):
+        candidates = sorted(toolchain_root.glob(pattern))
+        if candidates:
+            return candidates[-1].resolve()
+
     raise FileNotFoundError(
         "aarch64-none-elf-gcc was not found; set ARM_GNU_ROOT or CROSS_COMPILE"
     )

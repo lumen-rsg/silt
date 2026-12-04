@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -373,6 +374,42 @@ int execve(const char* path, char* const arguments[], char* const environment[])
     silt_cleanup_end(&executable_guard);
     errno = result == NEVA_STATUS_ACCESS_DENIED ? EACCES
         : result == NEVA_STATUS_NOT_FOUND ? ENOENT : ENOEXEC;
+    return -1;
+}
+
+int execvp(const char* file, char* const arguments[]) {
+    if (!file || !*file) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (strchr(file, '/')) return execve(file, arguments, environ);
+    const char* path = getenv("PATH");
+    if (!path || !*path) path = "/bin";
+    size_t file_len = strlen(file);
+    int saved_eacces = 0;
+    const char* cursor = path;
+    for (;;) {
+        const char* colon = strchr(cursor, ':');
+        size_t dir_len = colon ? (size_t)(colon - cursor) : strlen(cursor);
+        char candidate[256];
+        const char* dir = dir_len == 0 ? "." : cursor;
+        size_t actual_dir_len = dir_len == 0 ? 1U : dir_len;
+        int need_slash = actual_dir_len > 0 && dir[actual_dir_len - 1U] != '/';
+        size_t total = actual_dir_len + (need_slash ? 1U : 0U) + file_len;
+        if (total < sizeof(candidate)) {
+            memcpy(candidate, dir, actual_dir_len);
+            size_t pos = actual_dir_len;
+            if (need_slash) candidate[pos++] = '/';
+            memcpy(candidate + pos, file, file_len);
+            candidate[pos + file_len] = '\0';
+            execve(candidate, arguments, environ);
+            if (errno == EACCES) saved_eacces = 1;
+            else if (errno != ENOENT && errno != ENOTDIR) return -1;
+        }
+        if (!colon) break;
+        cursor = colon + 1;
+    }
+    errno = saved_eacces ? EACCES : ENOENT;
     return -1;
 }
 

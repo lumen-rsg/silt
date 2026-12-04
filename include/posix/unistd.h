@@ -7,3 +7,5 @@
 
 pid_t getsid(pid_t process);
 pid_t getpgid(pid_t process);
+int execvp(const char* file, char* const argv[]);
+unsigned int sleep(unsigned int seconds);

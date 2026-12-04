@@ -1,4 +1,5 @@
 #include "libneva.h"
+#include "strtod-impl.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -121,6 +122,18 @@ char* strdup(const char* string) {
     return copy;
 }
 
+void* calloc(size_t count, size_t size) {
+    if (count == 0 || size == 0) return malloc(1U);
+    if (count > SIZE_MAX / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t total = count * size;
+    void* ptr = malloc(total);
+    if (ptr) memset(ptr, 0, total);
+    return ptr;
+}
+
 size_t strspn(const char* string, const char* accepted) {
     size_t length = 0;
     while (string[length] && strchr(accepted, string[length])) length++;
@@ -155,6 +168,21 @@ void* memrchr(const void* memory, int character, size_t size) {
     while (size > 0) {
         size--;
         if (bytes[size] == (unsigned char)character) return (void*)(bytes + size);
+    }
+    return NULL;
+}
+
+void* memmem(const void* haystack, size_t haystack_len,
+             const void* needle, size_t needle_len) {
+    if (needle_len == 0) return (void*)haystack;
+    if (haystack_len < needle_len) return NULL;
+    const unsigned char* h = haystack;
+    const unsigned char* n = needle;
+    size_t limit = haystack_len - needle_len;
+    for (size_t i = 0; i <= limit; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, needle_len) == 0) {
+            return (void*)(h + i);
+        }
     }
     return NULL;
 }
@@ -232,27 +260,7 @@ int atoi(const char* string) {
 }
 
 double strtod(const char* string, char** end) {
-    const char* cursor = string;
-    while (*cursor == ' ' || (*cursor >= '\t' && *cursor <= '\r')) cursor++;
-    int negative = *cursor == '-';
-    if (*cursor == '+' || *cursor == '-') cursor++;
-    double value = 0.0;
-    int digits = 0;
-    while (*cursor >= '0' && *cursor <= '9') {
-        value = value * 10.0 + (double)(*cursor++ - '0');
-        digits++;
-    }
-    if (*cursor == '.') {
-        cursor++;
-        double place = 0.1;
-        while (*cursor >= '0' && *cursor <= '9') {
-            value += (double)(*cursor++ - '0') * place;
-            place *= 0.1;
-            digits++;
-        }
-    }
-    if (end) *end = (char*)(digits ? cursor : string);
-    return negative ? -value : value;
+    return silt_strtod_impl(string, end);
 }
 
 void qsort(void* base, size_t count, size_t width,

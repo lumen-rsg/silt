@@ -9,3 +9,5 @@ int posix_openpt(int flags);
 int grantpt(int descriptor);
 int unlockpt(int descriptor);
 char* ptsname(int descriptor);
+int setenv(const char* name, const char* value, int overwrite);
+int unsetenv(const char* name);

@@ -74,6 +74,7 @@ long long strtoll(const char* string, char** end, int base) {
     return (long long)magnitude;
 }
 
+long strtol(const char* string, char** end, int base) { return (long)strtoll(string, end, base); }
 intmax_t strtoimax(const char* string, char** end, int base) { return strtoll(string, end, base); }
 uintmax_t strtoumax(const char* string, char** end, int base) { return strtoull(string, end, base); }
 

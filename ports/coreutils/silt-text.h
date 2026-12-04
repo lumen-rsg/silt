@@ -1,0 +1,133 @@
+#pragma once
+#define SILT_NO_STUB_CTYPE 1
+#include "silt-inspection.h"
+#undef c_isdigit
+#undef gettext
+#undef ARGMATCH_VERIFY
+#undef XARGMATCH
+#undef affirm
+#undef FADVISE_SEQUENTIAL
+#include "c-ctype.h"
+#include "assure.h"
+#include "argmatch.h"
+#undef XARGMATCH
+#define XARGMATCH(option, arg, strings, values) ((values)[silt_argmatch(option, arg, strings)])
+#undef bindtextdomain
+#undef textdomain
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+
+void usage(int status) __attribute__((noreturn));
+
+#ifndef EXIT_CANCELED
+#define EXIT_CANCELED 125
+#endif
+#ifndef EXIT_CANNOT_INVOKE
+#define EXIT_CANNOT_INVOKE 126
+#endif
+#ifndef EXIT_ENOENT
+#define EXIT_ENOENT 127
+#endif
+
+#ifndef MODE_RW_UGO
+#define MODE_RW_UGO (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
+#endif
+
+#ifndef SIGNUM_BOUND
+#define SIGNUM_BOUND (NSIG - 1)
+#endif
+#ifndef SIG2STR_MAX
+#define SIG2STR_MAX 32
+#endif
+int sig2str(int signum, char* signame);
+int str2sig(const char* signame, int* signum);
+
+#define C_ISSPACE_CHARS " \t\n\v\f\r"
+#define devmsg(...) do { if (dev_debug) fprintf(stderr, __VA_ARGS__); } while (0)
+static inline void emit_exec_status(const char* program) {
+    printf("\nExit status:\n"
+           "  125  if the %s command itself fails\n"
+           "  126  if COMMAND is found but cannot be invoked\n"
+           "  127  if COMMAND cannot be found\n", program);
+}
+
+#define STREQ_LEN(a, b, n) (strncmp((a), (b), (n)) == 0)
+#define STRPREFIX(a, b) (strncmp((a), (b), strlen(b)) == 0)
+
+#ifndef ARRAY_CARDINALITY
+#define ARRAY_CARDINALITY(array) (sizeof(array) / sizeof(*(array)))
+#endif
+#ifndef countof
+#define countof(array) ARRAY_CARDINALITY(array)
+#endif
+
+#ifndef ATTRIBUTE_NORETURN
+#define ATTRIBUTE_NORETURN __attribute__((noreturn))
+#endif
+#ifndef ATTRIBUTE_MALLOC
+#define ATTRIBUTE_MALLOC __attribute__((malloc))
+#endif
+#ifndef ATTRIBUTE_COLD
+#define ATTRIBUTE_COLD
+#endif
+#ifndef ATTRIBUTE_NONNULL
+#define ATTRIBUTE_NONNULL(args) __attribute__((nonnull args))
+#endif
+#ifndef ATTRIBUTE_NONSTRING
+#define ATTRIBUTE_NONSTRING _GL_ATTRIBUTE_NONSTRING
+#endif
+#define DECIMAL_DIGIT_ACCUMULATE(Accum, Digit_val) \
+    (!ckd_mul(&(Accum), (Accum), 10) && !ckd_add(&(Accum), (Accum), (Digit_val)))
+static inline unsigned long int select_plural(uintmax_t n) {
+    return n <= ULONG_MAX ? (unsigned long int)n : (unsigned long int)(n % 1000000UL + 1000000UL);
+}
+
+#define ISSPACE(c) isspace(to_uchar(c))
+#define ISBLANK(c) isblank(to_uchar(c))
+#define ISDIGIT(c) isdigit(to_uchar(c))
+#define ISPRINT(c) isprint(to_uchar(c))
+#define ISXDIGIT(c) isxdigit(to_uchar(c))
+#define ISUPPER(c) isupper(to_uchar(c))
+#define ISLOWER(c) islower(to_uchar(c))
+#define ISALPHA(c) isalpha(to_uchar(c))
+#define ISALNUM(c) isalnum(to_uchar(c))
+#define ISCNTRL(c) iscntrl(to_uchar(c))
+#define ISGRAPH(c) isgraph(to_uchar(c))
+#define ISPUNCT(c) ispunct(to_uchar(c))
+
+static inline bool is_utf8_charset(void) { return false; }
+
+static inline FILE* fopen_safer(const char* path, const char* mode) {
+    return fopen(path, mode);
+}
+
+static inline FILE* freopen_safer(const char* path, const char* mode, FILE* stream) {
+    return freopen(path, mode, stream);
+}
+
+static inline int close_stream(FILE* stream) {
+    int prev_fail = ferror(stream);
+    int fclose_fail = fclose(stream) != 0;
+    if (prev_fail || fclose_fail) {
+        if (!fclose_fail) errno = 0;
+        return EOF;
+    }
+    return 0;
+}
+
+static inline void* ptr_align(const void* ptr, size_t alignment) {
+    uintptr_t p0 = (uintptr_t)ptr;
+    uintptr_t p1 = p0 + alignment - 1U;
+    return (void*)(p1 - (p1 % alignment));
+}
+
+char* xstrdup(const char* string);
+void* xmemdup(const void* source, size_t size);
+void* x2nrealloc(void* pointer, size_t* capacity, size_t element_size);
+char* xcharalloc(size_t count);
+void* xcalloc(size_t count, size_t size);
+void* xreallocarray(void* pointer, size_t count, size_t size);
+void* xzalloc(size_t size);
+void* xirealloc(void* pointer, idx_t size);
+void* xireallocarray(void* pointer, idx_t count, idx_t size);

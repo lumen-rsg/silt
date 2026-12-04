@@ -87,11 +87,31 @@ gap; do not enlarge limits solely to make a test fit.
 
 ## C3: text, numeric, process and environment families
 
-Grow stdio, locale/multibyte handling, conversions, environment mutation, clocks
-and process-facing adapters as required by `sort`, `uniq`, `cut`, `tr`, `printf`,
-`seq`, `env`, `sleep`, `date`, and remaining families. C-locale limitations and
-unsupported flags must remain explicit. Full GNU printf, locale collation and
-Unicode behavior are not provided by C0's formatting helper.
+### C3a: text, environment, time, encoding, and hashing slice
+
+Implemented: GNU `env`, `sleep`, `cut`, `tr`, `uniq`, `tee`, `base64`, and
+`sha256sum` (18 commands, 19 hardlinks in `/bin/coreutils`).
+
+This slice upgrades Silt libc toward the OpenSSH roadmap:
+- `libc/format.c`: full `vsnprintf` flags (`-`, `+`, `' '`, `#`, `0`), width,
+  precision, and length modifiers (`hh`, `h`, `l`, `ll`, `j`, `z`, `t`).
+- `libc/stdio.c` & `include/posix/stdio.h`: descriptor-backed `FILE*` streams with
+  4 KiB input buffering, `fopen`, `fdopen`, `freopen`, `fread`, `fgetc`/`getc`,
+  `ungetc`, `fgets`, `getdelim`, `getline`, `fseek`/`fseeko`/`ftell`/`ftello`/`rewind`,
+  `feof`, `setvbuf`, and `silt_fseterr` (keeping output unbuffered).
+- `libc/runtime.c` & `libc/process.c`: live `environ` mutation (`getenv`, `putenv`,
+  `setenv`, `unsetenv`) and `execvp`.
+- `libc/time.c` & `include/posix/time.h`: `clock_gettime`, signal-aware `nanosleep`
+  (25 ms bounded `sys_sleep` slices polling `sys_signal_epoch`), and `sleep`.
+- `libc/memory.c`: full C-locale `strtod` with fractions, scientific exponents,
+  `inf`/`nan`, and `ERANGE`.
+
+### C3b: remaining text, numeric, and process families
+
+Grow remaining formatting, sorting, and process-facing adapters as required by
+`sort`, `printf`, `seq`, `mktemp`, `date`, and remaining families. C-locale
+limitations and unsupported flags must remain explicit. Full GNU printf, locale
+collation and Unicode behavior are not provided by C0's formatting helper.
 
 ## C4: release profile
 

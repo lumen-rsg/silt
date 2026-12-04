@@ -1,5 +1,6 @@
 #include "libneva.h"
 #include "silt_internal.h"
+#include "env-helpers.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -27,9 +28,12 @@ static char* g_environment[SILT_ENVIRONMENT_MAX + 1U];
 // The exec handoff page is DONTFORK; environment pointers must outlive it.
 static char g_environment_strings[SILT_EXEC_STRING_BYTES];
 char** environ = g_environment;
+static char** g_heap_environ;
+static size_t g_heap_environ_cap;
 static mode_t g_umask = 022;
 
 void silt_environment_exec_restore(const SiltExecInfoV3* info) {
+    environ = g_environment;
     for (size_t index = 0; index <= SILT_ENVIRONMENT_MAX; index++) {
         g_environment[index] = NULL;
     }
@@ -96,42 +100,21 @@ int getgroups(int capacity, gid_t groups[]) {
 }
 
 char* getenv(const char* name) {
-    if (!name || !*name || strchr(name, '=')) return NULL;
-    size_t length = strlen(name);
-    for (size_t index = 0; g_environment[index]; index++) {
-        if (strncmp(g_environment[index], name, length) == 0
-            && g_environment[index][length] == '=') {
-            return g_environment[index] + length + 1U;
-        }
-    }
-    return NULL;
+    return silt_getenv_impl(environ, name);
 }
 
 int putenv(char* assignment) {
-    if (!assignment || !strchr(assignment, '=')) {
-        errno = EINVAL;
-        return -1;
-    }
-    size_t name_length = (size_t)(strchr(assignment, '=') - assignment);
-    size_t empty = SILT_ENVIRONMENT_MAX;
-    for (size_t index = 0; index < SILT_ENVIRONMENT_MAX; index++) {
-        if (!g_environment[index]) {
-            empty = index;
-            break;
-        }
-        if (strncmp(g_environment[index], assignment, name_length) == 0
-            && g_environment[index][name_length] == '=') {
-            g_environment[index] = assignment;
-            return 0;
-        }
-    }
-    if (empty == SILT_ENVIRONMENT_MAX) {
-        errno = ENOMEM;
-        return -1;
-    }
-    g_environment[empty] = assignment;
-    g_environment[empty + 1U] = NULL;
-    return 0;
+    return silt_putenv_impl(&environ, &g_heap_environ, &g_heap_environ_cap, assignment);
+}
+
+int setenv(const char* name, const char* value, int overwrite) {
+    return silt_setenv_impl(&environ, &g_heap_environ, &g_heap_environ_cap,
+                            name, value, overwrite);
+}
+
+int unsetenv(const char* name) {
+    return silt_unsetenv_impl(&environ, g_environment, &g_heap_environ,
+                              &g_heap_environ_cap, name);
 }
 
 char* setlocale(int category, const char* locale) {
@@ -359,3 +342,13 @@ int iswspace(wint_t character) {
 }
 
 int getpagesize(void) { return 4096; }
+
+int __locale_mb_cur_max(void) { return 1; }
+
+void __assert_func(const char* file, int line, const char* func, const char* expr) {
+    (void)file;
+    (void)line;
+    (void)func;
+    (void)expr;
+    abort();
+}

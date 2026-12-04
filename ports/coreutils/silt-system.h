@@ -14,9 +14,13 @@
 #define _(text) (text)
 #define N_(text) (text)
 #define proper_name(text) (text)
+#ifndef streq
 #define streq(a, b) (strcmp(a, b) == 0)
+#endif
 #define FALLTHROUGH __attribute__((fallthrough))
+#ifndef affirm
 #define affirm(condition) do { if (!(condition)) abort(); } while (0)
+#endif
 #define HELP_OPTION_DESCRIPTION "      --help     display this help and exit\n"
 #define VERSION_OPTION_DESCRIPTION "      --version  output version information and exit\n"
 #define USAGE_BUILTIN_WARNING "\nYour shell may provide its own version of %s.\n"
@@ -31,11 +35,17 @@
 extern const char* program_name;
 extern const char* Version;
 static inline void initialize_main(int* argc, char*** argv) { (void)argc; (void)argv; }
+#ifndef bindtextdomain
 static inline void bindtextdomain(const char* domain, const char* path) { (void)domain; (void)path; }
+#endif
+#ifndef textdomain
 static inline void textdomain(const char* domain) { (void)domain; }
+#endif
+#if !defined(C_CTYPE_H) && !defined(SILT_NO_STUB_CTYPE)
 static inline int c_isxdigit(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
+#endif
 void set_program_name(const char* name);
 void close_stdout(void);
 void emit_try_help(void);

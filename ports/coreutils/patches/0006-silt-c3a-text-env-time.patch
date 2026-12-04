@@ -1,0 +1,115 @@
+--- a/src/env.c
++++ b/src/env.c
+@@ -23,7 +23,7 @@
+ #include <c-ctype.h>
+ #include <signal.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "operand2sig.h"
+ #include "quote.h"
+ #include "sig2str.h"
+--- a/src/operand2sig.c
++++ b/src/operand2sig.c
+@@ -26,7 +26,7 @@
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "c-ctype.h"
+ #include "quote.h"
+ #include "sig2str.h"
+--- a/src/sleep.c
++++ b/src/sleep.c
+@@ -18,7 +18,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "cl-strtod.h"
+ #include "dtimespec-bound.h"
+ #include "long-options.h"
+--- a/src/cut.c
++++ b/src/cut.c
+@@ -27,7 +27,7 @@
+ #include <stdio.h>
+ #include <getopt.h>
+ #include <sys/types.h>
+-#include "system.h"
++#include "silt-text.h"
+ 
+ #include "argmatch.h"
+ #include "assure.h"
+--- a/src/set-fields.c
++++ b/src/set-fields.c
+@@ -18,7 +18,7 @@
+ 
+ #include <config.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "c-ctype.h"
+ #include "quote.h"
+ #include "set-fields.h"
+--- a/src/tr.c
++++ b/src/tr.c
+@@ -22,7 +22,7 @@
+ #include <sys/types.h>
+ #include <getopt.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "assure.h"
+ #include "c-ctype.h"
+ #include "fadvise.h"
+--- a/src/uniq.c
++++ b/src/uniq.c
+@@ -21,7 +21,7 @@
+ #include <getopt.h>
+ #include <sys/types.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "linebuffer.h"
+ #include "fadvise.h"
+--- a/src/tee.c
++++ b/src/tee.c
+@@ -21,7 +21,7 @@
+ #include <signal.h>
+ #include <getopt.h>
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "fadvise.h"
+ #include "fcntl--.h"
+--- a/src/basenc.c
++++ b/src/basenc.c
+@@ -21,9 +21,11 @@
+ #include <stdio.h>
+ #include <getopt.h>
+ #include <sys/types.h>
+-#include <gmp.h>
++#if BASE_TYPE == 42
++# include <gmp.h>
++#endif
+ 
+-#include "system.h"
++#include "silt-text.h"
+ #include "assure.h"
+ #include "c-ctype.h"
+ #include "fadvise.h"
+--- a/src/cksum.c
++++ b/src/cksum.c
+@@ -22,7 +22,7 @@
+ #include <sys/types.h>
+ 
+ #include "assure.h"
+-#include "system.h"
++#include "silt-text.h"
+ #include "argmatch.h"
+ #include "c-ctype.h"
+ #include "quote.h"

@@ -14,6 +14,15 @@ int silt_pwd_main(int argc, char** argv);
 int silt_printenv_main(int argc, char** argv);
 int silt_yes_main(int argc, char** argv);
 
+int silt_env_main(int argc, char** argv);
+int silt_sleep_main(int argc, char** argv);
+int silt_cut_main(int argc, char** argv);
+int silt_tr_main(int argc, char** argv);
+int silt_uniq_main(int argc, char** argv);
+int silt_tee_main(int argc, char** argv);
+int silt_base64_main(int argc, char** argv);
+int silt_sha256sum_main(int argc, char** argv);
+
 int main(int argc, char** argv) {
     if (argc < 1 || !argv[0]) return 1;
     set_program_name(argv[0]);
@@ -32,6 +41,14 @@ int main(int argc, char** argv) {
     if (strcmp(program_name, "pwd") == 0) return silt_pwd_main(argc, argv);
     if (strcmp(program_name, "printenv") == 0) return silt_printenv_main(argc, argv);
     if (strcmp(program_name, "yes") == 0) return silt_yes_main(argc, argv);
-    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes");
+    if (strcmp(program_name, "env") == 0) return silt_env_main(argc, argv);
+    if (strcmp(program_name, "sleep") == 0) return silt_sleep_main(argc, argv);
+    if (strcmp(program_name, "cut") == 0) return silt_cut_main(argc, argv);
+    if (strcmp(program_name, "tr") == 0) return silt_tr_main(argc, argv);
+    if (strcmp(program_name, "uniq") == 0) return silt_uniq_main(argc, argv);
+    if (strcmp(program_name, "tee") == 0) return silt_tee_main(argc, argv);
+    if (strcmp(program_name, "base64") == 0) return silt_base64_main(argc, argv);
+    if (strcmp(program_name, "sha256sum") == 0) return silt_sha256sum_main(argc, argv);
+    error(0, 0, "available commands: echo basename dirname cat head tail wc pwd printenv yes env sleep cut tr uniq tee base64 sha256sum");
     return 1;
 }

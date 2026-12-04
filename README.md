@@ -5,7 +5,7 @@ microkernel. Neva owns the kernel mechanism and frozen capability ABI; Silt
 owns the EL0 runtime, POSIX compatibility personality, services, shells,
 utilities, system policy, and filesystem image.
 
-Dash is released as `/bin/sh`; ten GNU coreutils commands are now available. The existing
+Dash is released as `/bin/sh`; eighteen GNU coreutils commands are now available. The existing
 Neva shell (`nsh`) remains the bounded recovery and diagnostics shell.
 
 ## Current milestone
@@ -17,8 +17,9 @@ The repository currently provides:
 - an end-to-end QEMU gate that boots that exact image into `/bin/sh` on Neva, retains `nsh`,
   exercises service-backed input and system information, and verifies teardown;
 - GNU coreutils 9.11 `echo`, `basename`, `dirname`, `cat`, `head`, finite `tail`,
-  C-locale `wc`, `pwd`, `printenv`, and `yes`, built from pinned upstream sources
-  with command hardlinks and GNU/Linux comparison tests;
+  C-locale `wc`, `pwd`, `printenv`, `yes`, `env`, `sleep`, `cut`, `tr`, `uniq`,
+  `tee`, `base64`, and `sha256sum`, built from pinned upstream sources with
+  command hardlinks and GNU/Linux comparison tests;
 - a reproducible, hash-pinned dash 0.5.13.5 source preparation step;
 - a freestanding ARM64 cross-build that compiles every dash translation unit,
   links a Silt-owned libc baseline, and rejects unresolved process symbols;
@@ -93,7 +94,9 @@ when the pinned tarball is absent from `subprojects/packagecache/`.
 The [coreutils port](ports/coreutils/README.md) documents the supported command profiles,
 the Linux reference build and the QEMU gate. Use `/bin/echo` to select GNU echo
 explicitly; an unqualified `echo` remains Dash's builtin. The
-[coreutils plan](docs/plans/coreutils-port.md) tracks the next filesystem and text command slices.
+[coreutils plan](docs/plans/coreutils-port.md) and
+[OpenSSH roadmap](docs/plans/openssh-roadmap.md) track the next filesystem,
+networking, crypto, and SSH milestones.
 
 ## Project layout
 
