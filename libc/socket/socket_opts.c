@@ -57,6 +57,20 @@ int setsockopt(int sockfd, int level, int optname,
 int getsockopt(int sockfd, int level, int optname,
                void* optval, socklen_t* optlen) {
     if (silt_descriptor_is_socketpair(sockfd)) {
+        if (level == SOL_SOCKET && optname == SO_PEERCRED) {
+            if (!optval || !optlen || *optlen < sizeof(struct ucred)) {
+                errno = EINVAL;
+                return -1;
+            }
+            struct ucred cred = {
+                .pid = getpid(),
+                .uid = getuid(),
+                .gid = getgid(),
+            };
+            memcpy(optval, &cred, sizeof(cred));
+            *optlen = sizeof(cred);
+            return 0;
+        }
         if (!optval || !optlen || *optlen < sizeof(int)) { errno = EINVAL; return -1; }
         *(int*)optval = (level == SOL_SOCKET && optname == SO_TYPE) ? SOCK_STREAM : 0;
         *optlen = sizeof(int);

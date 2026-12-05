@@ -171,6 +171,38 @@ size_t fwrite(const void* data, size_t size, size_t count, FILE* stream) {
         return 0;
     }
     size_t bytes = size * count;
+    if (state->is_memstream) {
+        if (bytes > SIZE_MAX - state->mem_len - 1U) {
+            errno = ENOMEM;
+            state->error = 1;
+            return 0;
+        }
+        size_t needed = state->mem_len + bytes + 1U;
+        if (needed > state->mem_cap) {
+            size_t new_cap = state->mem_cap ? state->mem_cap : 64U;
+            while (new_cap < needed) {
+                if (new_cap > SIZE_MAX / 2U) {
+                    new_cap = needed;
+                    break;
+                }
+                new_cap *= 2U;
+            }
+            char* grown = realloc(state->mem_buf, new_cap);
+            if (!grown) {
+                errno = ENOMEM;
+                state->error = 1;
+                return 0;
+            }
+            state->mem_buf = grown;
+            state->mem_cap = new_cap;
+        }
+        if (bytes > 0) memcpy(state->mem_buf + state->mem_len, data, bytes);
+        state->mem_len += bytes;
+        state->mem_buf[state->mem_len] = '\0';
+        if (state->mem_bufp) *state->mem_bufp = state->mem_buf;
+        if (state->mem_sizep) *state->mem_sizep = state->mem_len;
+        return count;
+    }
     size_t written = 0;
     while (written < bytes) {
         ssize_t result = write(state->descriptor, (const char*)data + written, bytes - written);

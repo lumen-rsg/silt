@@ -134,6 +134,11 @@ char* getenv(const char* name) {
     return silt_getenv_impl(environ, name);
 }
 
+char* secure_getenv(const char* name) {
+    if (getuid() != geteuid() || getgid() != getegid()) return NULL;
+    return getenv(name);
+}
+
 int putenv(char* assignment) {
     return silt_putenv_impl(&environ, &g_heap_environ, &g_heap_environ_cap, assignment);
 }

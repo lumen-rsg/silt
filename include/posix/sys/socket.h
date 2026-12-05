@@ -44,6 +44,7 @@ typedef uint16_t sa_family_t;
 #define SO_OOBINLINE 10
 #define SO_LINGER    13
 #define SO_REUSEPORT 15
+#define SO_PEERCRED  17
 #define SO_RCVTIMEO  20
 #define SO_SNDTIMEO  21
 
@@ -87,6 +88,12 @@ struct msghdr {
 struct linger {
     int l_onoff;
     int l_linger;
+};
+
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
 };
 
 #define SCM_RIGHTS 1

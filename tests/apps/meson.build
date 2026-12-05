@@ -62,6 +62,7 @@ silt_check_app_names = [
   'check-m4a',
   'check-m4b',
   'check-m7a',
+  'check-m7b',
   'check-pager-smp',
   'check-pipes',
   'check-signals',
@@ -93,6 +94,27 @@ foreach app_name : silt_check_app_names
       '@INPUT@', silt_crt_pic, silt_crypto_so, silt_libc_so, libgcc_path,
     ]
     app_extra_deps += [silt_crypto_so]
+  elif app_name == 'check-m7b'
+    app_extra_c_args = [
+      '-I' + source_root / 'ports/libffi/include',
+      '-I' + source_root / 'vendor/libffi-3.4.6/src/aarch64',
+      '-I' + source_root / 'ports/wayland/include',
+      '-I' + source_root / 'vendor/wayland-1.23.1/src',
+      '-I' + meson.project_build_root() / 'ports/wayland',
+      '-I' + source_root / 'vendor/libxkbcommon-1.7.0/include',
+      '-Wno-unused-parameter',
+    ]
+    app_link_inputs = [
+      '@INPUT@', silt_crt_pic,
+      silt_wayland_client_so, silt_wayland_server_so,
+      silt_libffi_so, silt_xkbcommon_so,
+      silt_libc_so, libgcc_path,
+    ]
+    app_extra_deps += [
+      silt_wayland_client_so, silt_wayland_server_so,
+      silt_libffi_so, silt_xkbcommon_so,
+      wayland_client_protocol_h, wayland_server_protocol_h,
+    ]
   elif app_name == 'check-signals'
     app_link_inputs = [
       '@INPUT@', session_object, exec_check_object,
@@ -166,6 +188,21 @@ test(
     '--lib', silt_crypto_so,
     '--lib', silt_libc_so,
     silt_app_targets['check-m4b'],
+  ],
+)
+
+test(
+  'm7b-wayland-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_wayland_client_so,
+    '--lib', silt_wayland_server_so,
+    '--lib', silt_libffi_so,
+    '--lib', silt_xkbcommon_so,
+    '--lib', silt_libc_so,
+    silt_app_targets['check-m7b'],
   ],
 )
 

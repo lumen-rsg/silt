@@ -204,8 +204,10 @@ def run_host_ssh_pty(args: list[str], interactions: list[tuple[bytes, bytes]],
                         break
                     output.extend(chunk)
                 break
-        rc = proc.poll()
-        if rc is None:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining if remaining > 0 else 0.1)
+        except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
             raise TimeoutError(f'PTY ssh timed out: {output.decode(errors="replace")}')

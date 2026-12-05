@@ -1,0 +1,14 @@
+#pragma once
+
+#define PACKAGE "wayland"
+#define PACKAGE_VERSION "1.23.1"
+
+#define HAVE_ACCEPT4 1
+#define HAVE_BROKEN_MSG_CMSG_CLOEXEC 0
+#undef HAVE_MEMFD_CREATE
+#define HAVE_MKOSTEMP 1
+#undef HAVE_POSIX_FALLOCATE
+#define HAVE_STRNDUP 1
+#undef HAVE_SYS_PRCTL_H
+#undef HAVE_SYS_UCRED_H
+#define HAVE_XUCRED_CR_PID 0

@@ -393,3 +393,8 @@ int fchown(int descriptor, uid_t owner, gid_t group) {
     errno = ENOSYS;
     return -1;
 }
+
+int flock(int fd, int operation) {
+    (void)operation;
+    return silt_fd_get(fd) ? 0 : -1;
+}

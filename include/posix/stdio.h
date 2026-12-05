@@ -64,6 +64,7 @@ extern FILE* stderr;
 FILE* fopen(const char* path, const char* mode);
 FILE* fdopen(int descriptor, const char* mode);
 FILE* freopen(const char* path, const char* mode, FILE* stream);
+FILE* open_memstream(char** bufp, size_t* sizep);
 int fgetc(FILE* stream);
 int getc(FILE* stream);
 int getchar(void);

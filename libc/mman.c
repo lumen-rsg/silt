@@ -77,3 +77,35 @@ int munmap(void* address, size_t length) {
     }
     return 0;
 }
+
+int msync(void* address, size_t length, int flags) {
+    (void)flags;
+    if (!address || length == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    NevaStatus st = sys_msync(address, length, 0, NEVA_DEADLINE_INFINITE);
+    if (st == NEVA_STATUS_INVALID_ARGUMENT || st == NEVA_STATUS_FAULT) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+int mprotect(void* address, size_t length, int protection) {
+    if (!address || length == 0 || length > SIZE_MAX - (USER_PAGE_SIZE - 1U)) {
+        errno = EINVAL;
+        return -1;
+    }
+    VmProt prot = 0;
+    if (protection & PROT_READ) prot |= VM_PROT_READ;
+    if (protection & PROT_WRITE) prot |= VM_PROT_WRITE;
+    if (protection & PROT_EXEC) prot |= VM_PROT_EXEC;
+    size_t aligned = (length + USER_PAGE_SIZE - 1U)
+        & ~(size_t)(USER_PAGE_SIZE - 1U);
+    if (sys_mprotect(address, aligned, prot) != NEVA_STATUS_OK) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}

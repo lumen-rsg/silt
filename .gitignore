@@ -11,3 +11,6 @@ __pycache__/
 /vendor/zlib-*/
 /vendor/libressl-*/
 /vendor/openssh-*/
+/vendor/libffi-*/
+/vendor/wayland-*/
+/vendor/libxkbcommon-*/

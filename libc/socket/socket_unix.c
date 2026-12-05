@@ -51,7 +51,7 @@ void silt_unix_close_listener(SiltOpenDescription* desc) {
 static int parse_unix_addr(const void* addr_ptr, uint32_t addrlen,
                            char normalized[NEVA_FS_PATH_MAX + 1U]) {
     if (!addr_ptr) { errno = EFAULT; return -1; }
-    if (addrlen < sizeof(sa_family_t) + 2U
+    if (addrlen < sizeof(sa_family_t) + 1U
         || addrlen > sizeof(struct sockaddr_un)) {
         errno = EINVAL;
         return -1;
@@ -61,11 +61,16 @@ static int parse_unix_addr(const void* addr_ptr, uint32_t addrlen,
     size_t max_len = addrlen - offsetof(struct sockaddr_un, sun_path);
     size_t len = 0;
     while (len < max_len && un->sun_path[len] != '\0') len++;
-    if (len == 0 || len == max_len || un->sun_path[0] == '\0') {
+    if (len == 0 || un->sun_path[0] == '\0') {
         errno = EINVAL;
         return -1;
     }
-    return silt_fd_normalize_path(un->sun_path, normalized);
+    char raw[sizeof(un->sun_path) + 1U];
+    for (size_t i = 0; i < len; ++i) {
+        raw[i] = un->sun_path[i];
+    }
+    raw[len] = '\0';
+    return silt_fd_normalize_path(raw, normalized);
 }
 
 int silt_unix_socket(int type) {

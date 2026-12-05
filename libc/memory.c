@@ -133,6 +133,17 @@ char* strdup(const char* string) {
     return copy;
 }
 
+char* strndup(const char* string, size_t max_len) {
+    size_t len = 0;
+    while (len < max_len && string[len] != '\0') len++;
+    char* copy = malloc(len + 1U);
+    if (copy) {
+        if (len > 0) memcpy(copy, string, len);
+        copy[len] = '\0';
+    }
+    return copy;
+}
+
 void* calloc(size_t count, size_t size) {
     if (count == 0 || size == 0) return malloc(1U);
     if (count > SIZE_MAX / size) {

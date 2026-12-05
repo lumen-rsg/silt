@@ -17,6 +17,12 @@ typedef struct SiltStream {
     int eof;
     int ungetc_byte;
     int dynamic;
+    int is_memstream;
+    char** mem_bufp;
+    size_t* mem_sizep;
+    char* mem_buf;
+    size_t mem_len;
+    size_t mem_cap;
     size_t rpos;
     size_t rlen;
     unsigned char rbuf[4096];

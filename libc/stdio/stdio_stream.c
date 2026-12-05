@@ -103,13 +103,25 @@ void clearerr(FILE* stream) {
 int fflush(FILE* stream) {
     // Output is unbuffered. A prior error remains sticky without failing fflush.
     if (!stream) return 0;
-    if (silt_stream_state(stream)->descriptor < 0) { errno = EBADF; return EOF; }
+    SiltStream* state = silt_stream_state(stream);
+    if (state->is_memstream) {
+        if (state->mem_bufp) *state->mem_bufp = state->mem_buf;
+        if (state->mem_sizep) *state->mem_sizep = state->mem_len;
+        return 0;
+    }
+    if (state->descriptor < 0) { errno = EBADF; return EOF; }
     return 0;
 }
 
 int fclose(FILE* stream) {
     SiltStream* state = silt_stream_state(stream);
-    int result = close(state->descriptor);
+    int result = 0;
+    if (state->is_memstream) {
+        if (state->mem_bufp) *state->mem_bufp = state->mem_buf;
+        if (state->mem_sizep) *state->mem_sizep = state->mem_len;
+    } else {
+        result = close(state->descriptor);
+    }
     state->descriptor = -1;
     if (state->dynamic) {
         if (g_dynamic_streams == state) {
@@ -147,6 +159,36 @@ FILE* fdopen(int descriptor, const char* mode) {
     state->descriptor = descriptor;
     state->ungetc_byte = -1;
     state->dynamic = 1;
+    state->next = g_dynamic_streams;
+    g_dynamic_streams = state;
+    return &state->opaque;
+}
+
+FILE* open_memstream(char** bufp, size_t* sizep) {
+    if (!bufp || !sizep) {
+        errno = EINVAL;
+        return NULL;
+    }
+    SiltStream* state = calloc(1U, sizeof(*state));
+    char* initial = malloc(64U);
+    if (!state || !initial) {
+        free(initial);
+        free(state);
+        errno = ENOMEM;
+        return NULL;
+    }
+    initial[0] = '\0';
+    state->descriptor = -1;
+    state->ungetc_byte = -1;
+    state->dynamic = 1;
+    state->is_memstream = 1;
+    state->mem_bufp = bufp;
+    state->mem_sizep = sizep;
+    state->mem_buf = initial;
+    state->mem_len = 0;
+    state->mem_cap = 64U;
+    *bufp = initial;
+    *sizep = 0;
     state->next = g_dynamic_streams;
     g_dynamic_streams = state;
     return &state->opaque;

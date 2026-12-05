@@ -157,6 +157,9 @@ silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
 silt_lib_names += ['ld-silt.so.1']
 subdir('libs/libsilt')
 subdir('ports/zlib')
+subdir('ports/libffi')
+subdir('ports/wayland')
+subdir('ports/libxkbcommon')
 subdir('ports/libressl')
 subdir('ports/dash')
 subdir('ports/coreutils')
@@ -171,8 +174,11 @@ rootfs_sources = files(
   'rootfs/boot/c1/long',
   'rootfs/boot/c1/empty',
   'rootfs/usr/share/licenses/coreutils/COPYING',
+  'rootfs/usr/share/licenses/libffi/LICENSE',
   'rootfs/usr/share/licenses/libressl/COPYING',
+  'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
   'rootfs/usr/share/licenses/openssh/LICENCE',
+  'rootfs/usr/share/licenses/wayland/COPYING',
   'rootfs/usr/share/licenses/zlib/LICENSE',
   'rootfs/boot/dash-d2.sh',
   'rootfs/boot/d5-conformance.sh',

@@ -54,8 +54,21 @@ typedef void (*sighandler_t)(int signal_number);
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 
+#define SA_SIGINFO 0x0004
+#define SA_NODEFER 0x40000000
+
+typedef struct {
+    int si_signo;
+    int si_errno;
+    int si_code;
+    void* si_addr;
+} siginfo_t;
+
 struct sigaction {
-    sighandler_t sa_handler;
+    union {
+        sighandler_t sa_handler;
+        void (*sa_sigaction)(int, siginfo_t*, void*);
+    };
     sigset_t sa_mask;
     int sa_flags;
 };

@@ -1,0 +1,7 @@
+{
+  "name": "libxkbcommon",
+  "version": "1.7.0",
+  "source_url": "https://xkbcommon.org/download/libxkbcommon-1.7.0.tar.xz",
+  "sha256": "65782f0a10a4b455af9c6baab7040e2f537520caa2ec2092805cdfd36863b247",
+  "license": "MIT"
+}
