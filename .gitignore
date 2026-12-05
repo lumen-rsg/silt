@@ -14,3 +14,4 @@ __pycache__/
 /vendor/libffi-*/
 /vendor/wayland-*/
 /vendor/libxkbcommon-*/
+/vendor/musl-*/

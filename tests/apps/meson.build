@@ -423,3 +423,56 @@ check_dynlink_app = custom_target(
 )
 silt_app_targets += {'check-dynlink': check_dynlink_app}
 silt_app_names += ['check-dynlink']
+
+check_musl_obj = custom_target(
+  'silt-check-musl-object',
+  input: ['check-musl.c', musl_gen_headers],
+  output: 'silt_check_musl.o',
+  depfile: 'silt_check_musl.o.d',
+  command: [
+    clang_tls,
+    '--target=aarch64-linux-musl',
+    '-std=gnu11',
+    '-D_GNU_SOURCE',
+    '-ffreestanding',
+    '-nostdinc',
+    '-fPIE',
+    '-Os',
+    '-Wall',
+    '-Wextra',
+    '-Werror',
+    '-fstack-protector-strong',
+    '-ffile-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + source_root + '=.',
+    musl_public_inc_flags,
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
+  ],
+)
+
+check_musl_app = custom_target(
+  'silt-check-musl-app',
+  input: [check_musl_obj, silt_musl_crt_objs, silt_musl_so, ld_silt_so],
+  output: 'check-musl.elf',
+  command: [
+    cross_cc,
+    silt_dyn_pie_link_args,
+    '@INPUT@',
+    libgcc_path,
+    '-o', '@OUTPUT@',
+  ],
+)
+silt_app_targets += {'check-musl': check_musl_app}
+silt_app_names += ['check-musl']
+
+test(
+  'm8b-musl-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    check_musl_app,
+  ],
+)

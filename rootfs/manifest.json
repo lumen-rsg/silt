@@ -11,6 +11,7 @@
     "check-m4b",
     "check-m7a",
     "check-m7b",
+    "check-musl",
     "check-pager-smp",
     "check-pipes",
     "check-signals",
@@ -45,6 +46,7 @@
     "libdyn_mid.so",
     "libdyn_plugin.so",
     "libffi.so.8",
+    "libmusl_silt.so.1",
     "libssh.so.1",
     "libwayland-client.so.0",
     "libwayland-server.so.0",
@@ -78,6 +80,7 @@
     "etc/ssh/sshd_config",
     "usr/share/licenses/coreutils/COPYING",
     "usr/share/licenses/libressl/COPYING",
+    "usr/share/licenses/musl/COPYRIGHT",
     "usr/share/licenses/openssh/LICENCE",
     "usr/share/licenses/zlib/LICENSE"
   ],

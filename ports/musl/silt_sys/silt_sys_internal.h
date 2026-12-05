@@ -1,0 +1,313 @@
+#pragma once
+
+#include "byte_stream.h"
+#include "filesystem_service.h"
+#include "libneva.h"
+#include "process_image.h"
+#include "tty.h"
+
+// Capture Neva's native signal numbers before undefining so musl's <signal.h>
+// defines Linux AArch64 signal numbers without macro redefinition warnings.
+enum {
+    NEVA_NATIVE_SIGUSR1 = SIGUSR1,
+    NEVA_NATIVE_SIGUSR2 = SIGUSR2,
+    NEVA_NATIVE_SIGCHLD = SIGCHLD,
+    NEVA_NATIVE_SIGCONT = SIGCONT,
+    NEVA_NATIVE_SIGSTOP = SIGSTOP,
+    NEVA_NATIVE_SIGTSTP = SIGTSTP,
+    NEVA_NATIVE_SIGTTIN = SIGTTIN,
+    NEVA_NATIVE_SIGTTOU = SIGTTOU,
+};
+
+#undef SIGUSR1
+#undef SIGUSR2
+#undef SIGCHLD
+#undef SIGCONT
+#undef SIGSTOP
+#undef SIGTSTP
+#undef SIGTTIN
+#undef SIGTTOU
+#undef SIG_DFL
+#undef SIG_IGN
+#undef SIG_ERR
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/epoll.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/utsname.h>
+#include <termios.h>
+#include <time.h>
+
+#define SILT_SYS_FD_MAX   64
+#define SILT_SYS_DESC_MAX 64
+#define SILT_SYS_IO_BYTES 4096U
+#define SILT_SYS_SHM_MAX  16U
+
+typedef enum {
+    SILT_SYS_FREE = 0,
+    SILT_SYS_TTY,
+    SILT_SYS_NULL,
+    SILT_SYS_FILE,
+    SILT_SYS_DIRECTORY,
+    SILT_SYS_PIPE_READ,
+    SILT_SYS_PIPE_WRITE,
+    SILT_SYS_PTY_SLAVE,
+    SILT_SYS_PTY_MASTER,
+    SILT_SYS_URANDOM,
+    SILT_SYS_ZERO,
+    SILT_SYS_SOCKET,
+    SILT_SYS_SOCKETPAIR,
+    SILT_SYS_SHM,
+    SILT_SYS_UNIX_UNBOUND,
+    SILT_SYS_UNIX_LISTEN,
+    SILT_SYS_EVENTFD,
+    SILT_SYS_TIMERFD,
+    SILT_SYS_EPOLL,
+    SILT_SYS_SIGNALFD,
+} SiltSysKind;
+
+typedef struct {
+    SiltSysKind kind;
+    uint32_t handle;
+    uint32_t aux_handle;
+    uint32_t rights;
+    uint32_t references;
+    int status_flags;
+    uint8_t dir_writable;
+    uint64_t offset;
+    uint64_t aux_value;
+    char path[NEVA_FS_PATH_MAX + 1U];
+} SiltSysDesc;
+
+typedef struct {
+    uint8_t desc_idx; // 1-based index into g_silt_sys_descs, 0 = closed
+    uint8_t fd_flags; // FD_CLOEXEC
+} SiltSysFd;
+
+extern SiltSysFd g_silt_sys_fds[SILT_SYS_FD_MAX];
+extern SiltSysDesc g_silt_sys_descs[SILT_SYS_DESC_MAX];
+extern int g_silt_sys_fd_ready;
+extern char g_silt_sys_cwd[NEVA_FS_PATH_MAX + 1U];
+extern mode_t g_silt_sys_umask;
+
+// Startup & exec handoff
+void silt_sys_startup_init(uintptr_t exec_info_addr,
+                           char*** envp_out, size_t* envc_out);
+int silt_sys_fd_export(SiltExecInfoV3* info);
+void silt_sys_fd_exit(void);
+void silt_sys_fd_after_fork_parent(void);
+
+// FD table helpers (sys_fd.c)
+void silt_sys_fd_init(void);
+int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
+                        int status_flags, const char* path);
+int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags);
+int silt_sys_fd_capacity(int required);
+SiltSysDesc* silt_sys_fd_get(int fd, int* err_out);
+void silt_sys_desc_release(int desc_idx);
+void silt_sys_fd_sync_cloexec(int desc_idx);
+int silt_sys_status_errno(NevaStatus status);
+
+long silt_sys_close(int fd);
+long silt_sys_dup(int oldfd);
+long silt_sys_dup3(int oldfd, int newfd, int flags);
+long silt_sys_fcntl(int fd, int cmd, long arg);
+long silt_sys_pipe2(int pipefd[2], int flags);
+long silt_sys_lseek(int fd, off_t offset, int whence);
+long silt_sys_read(int fd, void* buf, size_t count);
+long silt_sys_write(int fd, const void* buf, size_t count);
+long silt_sys_readv(int fd, const struct iovec* iov, int iovcnt);
+long silt_sys_writev(int fd, const struct iovec* iov, int iovcnt);
+long silt_sys_pread64(int fd, void* buf, size_t count, off_t offset);
+long silt_sys_pwrite64(int fd, const void* buf, size_t count, off_t offset);
+long silt_sys_ioctl(int fd, unsigned long req, long arg);
+long silt_sys_getdents64(int fd, void* dirp, unsigned int count);
+long silt_sys_stream_io(uint32_t handle, int status_flags, void* buf,
+                        size_t count, int writing);
+
+// Filesystem helpers (sys_fs.c)
+uint32_t silt_sys_fs_root(void);
+int silt_sys_normalize_path(const char* path, char out[NEVA_FS_PATH_MAX + 1U]);
+int silt_sys_resolve_at_path(int dirfd, const char* path,
+                             char out[NEVA_FS_PATH_MAX + 1U]);
+NevaServiceResult silt_sys_resolve_path(const char* path, uint32_t flags,
+                                        uint32_t rights);
+int silt_sys_query_file(uint32_t handle, NevaRemoteFileInfoV1* info);
+long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode);
+long silt_sys_fstat(int fd, struct stat* st);
+long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags);
+long silt_sys_faccessat(int dirfd, const char* path, int mode, int flags);
+long silt_sys_mkdirat(int dirfd, const char* path, mode_t mode);
+long silt_sys_unlinkat(int dirfd, const char* path, int flags);
+long silt_sys_renameat2(int olddirfd, const char* oldpath,
+                        int newdirfd, const char* newpath, unsigned int flags);
+long silt_sys_linkat(int olddirfd, const char* oldpath,
+                     int newdirfd, const char* newpath, int flags);
+long silt_sys_symlinkat(const char* target, int newdirfd, const char* linkpath);
+long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz);
+long silt_sys_fchmod(int fd, mode_t mode);
+long silt_sys_fchmodat(int dirfd, const char* path, mode_t mode, int flags);
+long silt_sys_fchown(int fd, uid_t owner, gid_t group);
+long silt_sys_fchownat(int dirfd, const char* path, uid_t owner, gid_t group,
+                       int flags);
+long silt_sys_ftruncate(int fd, off_t length);
+long silt_sys_truncate(const char* path, off_t length);
+long silt_sys_fallocate(int fd, int mode, off_t offset, off_t len);
+long silt_sys_fsync(int fd);
+long silt_sys_fstatfs(int fd, struct statfs* buf);
+long silt_sys_statfs(const char* path, struct statfs* buf);
+long silt_sys_getcwd(char* buf, size_t size);
+long silt_sys_chdir(const char* path);
+long silt_sys_fchdir(int fd);
+long silt_sys_umask(mode_t mask);
+long silt_sys_utimensat(int dirfd, const char* path,
+                        const struct timespec times[2], int flags);
+long silt_sys_flock(int fd, int op);
+long silt_sys_mknodat(int dirfd, const char* path, mode_t mode, dev_t dev);
+
+// SHM helpers (sys_mem.c)
+int silt_sys_shm_open_path(const char* path, int flags);
+int silt_sys_shm_unlink_path(const char* path);
+long silt_sys_shm_ftruncate(SiltSysDesc* desc, off_t length);
+long silt_sys_shm_io(SiltSysDesc* desc, void* buf, size_t len, int writing,
+                     off_t* offset_override);
+
+// Memory syscalls (sys_mem.c)
+long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
+                   off_t offset);
+long silt_sys_munmap(void* addr, size_t len);
+long silt_sys_mprotect(void* addr, size_t len, int prot);
+long silt_sys_msync(void* addr, size_t len, int flags);
+long silt_sys_madvise(void* addr, size_t len, int advice);
+long silt_sys_brk(uintptr_t addr);
+long silt_sys_memfd_create(const char* name, unsigned int flags);
+
+// TTY helpers (sys_tty.c)
+int silt_sys_open_terminal(const char* path, int flags, uint64_t identity,
+                           int master);
+int silt_sys_pty_path_identity(const char* path, uint64_t* identity);
+void silt_sys_fill_terminal_stat(const NevaTtyMetadataV1* meta,
+                                 struct stat* st);
+int silt_sys_tty_is_controlling(uint32_t tty);
+long silt_sys_tty_read(uint32_t tty, void* buf, size_t len, int status_flags);
+long silt_sys_tty_write(uint32_t tty, const void* buf, size_t len,
+                        int status_flags);
+long silt_sys_pty_io(uint32_t master, void* buf, size_t len, int status_flags,
+                     int writing);
+long silt_sys_tty_ioctl(int fd, SiltSysDesc* desc, unsigned long req, long arg);
+
+// Network & AF_UNIX helpers (sys_net.c)
+long silt_sys_socket(int domain, int type, int protocol);
+long silt_sys_socketpair(int domain, int type, int protocol, int sv[2]);
+long silt_sys_bind(int fd, const struct sockaddr* addr, socklen_t addrlen);
+long silt_sys_listen(int fd, int backlog);
+long silt_sys_accept4(int fd, struct sockaddr* addr, socklen_t* addrlen,
+                      int flags);
+long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen);
+long silt_sys_getsockname(int fd, struct sockaddr* addr, socklen_t* addrlen);
+long silt_sys_getpeername(int fd, struct sockaddr* addr, socklen_t* addrlen);
+long silt_sys_setsockopt(int fd, int level, int optname, const void* optval,
+                         socklen_t optlen);
+long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
+                         socklen_t* optlen);
+long silt_sys_sendto(int fd, const void* buf, size_t len, int flags,
+                     const struct sockaddr* addr, socklen_t addrlen);
+long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
+                       struct sockaddr* addr, socklen_t* addrlen);
+long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags);
+long silt_sys_recvmsg(int fd, struct msghdr* msg, int flags);
+long silt_sys_shutdown(int fd, int how);
+void silt_sys_socket_addref(int sock_id);
+void silt_sys_socket_close_id(int sock_id);
+long silt_sys_socket_read_id(int sock_id, int status_flags, void* buf, size_t len);
+long silt_sys_socket_write_id(int sock_id, int status_flags, const void* buf,
+                              size_t len);
+void silt_sys_unix_close_listener(SiltSysDesc* desc);
+int silt_sys_socket_poll_ready(int sock_id, short events, short* revents_out,
+                               int* waitable_out);
+uint32_t silt_sys_socket_dup_wait_event(void);
+int silt_sys_unix_listen_poll_ready(SiltSysDesc* desc, short events,
+                                    short* revents_out, int* waitable_out);
+
+// Event/poll/signalfd helpers (sys_event.c)
+int silt_sys_desc_poll_ready(int fd, short events, short* revents_out,
+                             int* waitable_out);
+uint32_t silt_sys_desc_dup_wait_event(int fd, short events);
+long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
+                    const sigset_t* sigmask, size_t sigsetsize);
+long silt_sys_pselect6(int nfds, void* rfds, void* wfds, void* efds,
+                       const struct timespec* ts, const void* sigmask_arg);
+long silt_sys_epoll_create1(int flags);
+long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev);
+long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
+                          int timeout, const sigset_t* sigmask, size_t sigsetsize);
+long silt_sys_eventfd2(unsigned int initval, int flags);
+long silt_sys_timerfd_create(int clockid, int flags);
+long silt_sys_timerfd_settime(int fd, int flags, const struct itimerspec* new_v,
+                              struct itimerspec* old_v);
+long silt_sys_timerfd_gettime(int fd, struct itimerspec* curr_v);
+long silt_sys_signalfd4(int fd, const sigset_t* mask, size_t sigsetsize,
+                        int flags);
+long silt_sys_eventfd_io(SiltSysDesc* desc, void* buf, size_t len, int writing);
+long silt_sys_timerfd_read(SiltSysDesc* desc, void* buf, size_t len);
+long silt_sys_signalfd_read(SiltSysDesc* desc, void* buf, size_t len);
+void silt_sys_epoll_release(uint32_t handle);
+void silt_sys_timerfd_release(uint32_t handle);
+void silt_sys_signalfd_release(uint32_t handle);
+uint64_t silt_sys_signalfd_watched_mask(void);
+
+// Signal number translation (sys_proc.c)
+int silt_linux_to_neva_sig(int linux_sig);
+int silt_neva_to_linux_sig(int neva_sig);
+uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask);
+
+// Process & signal syscalls (sys_proc.c)
+long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
+                    int* ctid);
+long silt_sys_execve(const char* pathname, char* const argv[],
+                     char* const envp[]);
+long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage);
+long silt_sys_kill(pid_t pid, int sig);
+long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
+                           size_t sigsetsize);
+long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
+                             size_t sigsetsize);
+long silt_sys_rt_sigsuspend(const sigset_t* mask, size_t sigsetsize);
+long silt_sys_setpgid(pid_t pid, pid_t pgid);
+long silt_sys_getpgid(pid_t pid);
+long silt_sys_setsid(void);
+long silt_sys_getsid(pid_t pid);
+long silt_sys_getgroups(int size, gid_t list[]);
+long silt_sys_setgroups(size_t size, const gid_t list[]);
+long silt_sys_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid);
+long silt_sys_futex(volatile int* uaddr, int op, int val,
+                    const struct timespec* ts);
+void silt_sys_children_clear_in_child(void);
+
+// Time, RNG, & misc syscalls (sys_time_misc.c)
+uint64_t silt_sys_now_ns(void);
+long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp);
+long silt_sys_clock_getres(clockid_t clk_id, struct timespec* res);
+long silt_sys_clock_nanosleep(clockid_t clk_id, int flags,
+                              const struct timespec* req, struct timespec* rem);
+long silt_sys_nanosleep(const struct timespec* req, struct timespec* rem);
+long silt_sys_gettimeofday(struct timeval* tv, void* tz);
+long silt_sys_setitimer(int which, const struct itimerval* new_v,
+                        struct itimerval* old_v);
+long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags);
+long silt_sys_uname(struct utsname* buf);
+long silt_sys_prlimit64(pid_t pid, unsigned int resource, const void* new_rlim,
+                        void* old_rlim);

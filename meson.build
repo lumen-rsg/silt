@@ -159,6 +159,7 @@ silt_lib_names += ['libc.so.1']
 subdir('ldso')
 silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
 silt_lib_names += ['ld-silt.so.1']
+subdir('ports/musl')
 subdir('libs/libsilt')
 subdir('ports/zlib')
 subdir('ports/libffi')
@@ -182,6 +183,7 @@ rootfs_sources = files(
   'rootfs/usr/share/licenses/libffi/LICENSE',
   'rootfs/usr/share/licenses/libressl/COPYING',
   'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
+  'rootfs/usr/share/licenses/musl/COPYRIGHT',
   'rootfs/usr/share/licenses/openssh/LICENCE',
   'rootfs/usr/share/licenses/wayland/COPYING',
   'rootfs/usr/share/licenses/wayland-protocols/COPYING',

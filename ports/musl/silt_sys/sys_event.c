@@ -1,0 +1,664 @@
+#include "silt_sys_internal.h"
+
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/select.h>
+#include <sys/timerfd.h>
+
+#define SILT_EPOLL_MAX 16U
+#define SILT_TIMER_MAX 16U
+#define SILT_SFD_MAX   8U
+
+typedef struct {
+    int in_use;
+    int fd;
+    uint32_t events;
+    epoll_data_t data;
+} SiltEpollEntry;
+
+typedef struct {
+    int active;
+    SiltEpollEntry entries[SILT_SYS_FD_MAX];
+} SiltEpollInst;
+
+typedef struct {
+    int active;
+    uint64_t deadline_ns;
+    uint64_t interval_ns;
+    int armed;
+} SiltTimerInst;
+
+typedef struct {
+    int active;
+    uint64_t mask_bits;
+    uint32_t event_handle;
+} SiltSfdInst;
+
+static SiltEpollInst g_epolls[SILT_EPOLL_MAX];
+static SiltTimerInst g_timers[SILT_TIMER_MAX];
+static SiltSfdInst g_sfds[SILT_SFD_MAX];
+static volatile uint64_t g_sfd_pending;
+
+static void sfd_signal_catcher(int neva_sig) {
+    int sig = silt_neva_to_linux_sig(neva_sig);
+    if (sig <= 0 || sig >= 64) return;
+    uint64_t bit = 1ULL << (unsigned int)(sig - 1);
+    g_sfd_pending |= bit;
+    for (uint32_t i = 0; i < SILT_SFD_MAX; i++) {
+        if (g_sfds[i].active && (g_sfds[i].mask_bits & bit) != 0
+            && g_sfds[i].event_handle) {
+            (void)sys_event_signal(g_sfds[i].event_handle, 1);
+        }
+    }
+}
+
+uint64_t silt_sys_signalfd_watched_mask(void) {
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < SILT_SFD_MAX; i++) {
+        if (g_sfds[i].active) m |= g_sfds[i].mask_bits;
+    }
+    return m;
+}
+
+void silt_sys_epoll_release(uint32_t handle) {
+    if (handle >= 1U && handle <= SILT_EPOLL_MAX) {
+        g_epolls[handle - 1U] = (SiltEpollInst){ 0 };
+    }
+}
+
+void silt_sys_timerfd_release(uint32_t handle) {
+    if (handle >= 1U && handle <= SILT_TIMER_MAX) {
+        g_timers[handle - 1U] = (SiltTimerInst){ 0 };
+    }
+}
+
+void silt_sys_signalfd_release(uint32_t handle) {
+    if (handle >= 1U && handle <= SILT_SFD_MAX) {
+        uint32_t ev = g_sfds[handle - 1U].event_handle;
+        g_sfds[handle - 1U] = (SiltSfdInst){ 0 };
+        if (ev) (void)sys_handle_close(ev);
+        (void)silt_sys_rt_sigprocmask(2 /* SIG_SETMASK */, NULL, NULL,
+                                      sizeof(uint64_t));
+    }
+}
+
+long silt_sys_eventfd2(unsigned int initval, int flags) {
+    if ((flags & ~(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) != 0) return -EINVAL;
+    if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
+    int64_t ev_res = sys_event_create(0, UINT64_MAX);
+    if (ev_res <= 0) return -ENOMEM;
+    uint32_t ev = (uint32_t)ev_res;
+    int status_flags = O_RDWR | ((flags & EFD_NONBLOCK) ? O_NONBLOCK : 0)
+        | ((flags & EFD_SEMAPHORE) ? EFD_SEMAPHORE : 0);
+    int d = silt_sys_desc_alloc(
+        SILT_SYS_EVENTFD, ev, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE,
+        status_flags, NULL);
+    if (d < 0) { (void)sys_handle_close(ev); return d; }
+    g_silt_sys_descs[d].aux_value = (uint64_t)initval;
+    if (initval > 0) (void)sys_event_signal(ev, 1);
+    int fd = silt_sys_fd_alloc_from(d, 0, (flags & EFD_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) { silt_sys_desc_release(d); return fd; }
+    silt_sys_fd_sync_cloexec(d);
+    return fd;
+}
+
+long silt_sys_eventfd_io(SiltSysDesc* d, void* buf, size_t len, int writing) {
+    if (!d || d->kind != SILT_SYS_EVENTFD) return -EBADF;
+    if (len < sizeof(uint64_t)) return -EINVAL;
+    if (writing) {
+        uint64_t val = 0;
+        memcpy(&val, buf, sizeof(val));
+        if (val == UINT64_MAX) return -EINVAL;
+        if (val == 0) return sizeof(uint64_t);
+        if (d->aux_value > UINT64_MAX - 1U - val) return -EAGAIN;
+        d->aux_value += val;
+        if (d->aux_value > 0 && d->handle) (void)sys_event_signal(d->handle, 1);
+        return sizeof(uint64_t);
+    }
+    if (d->aux_value == 0) {
+        if (d->status_flags & O_NONBLOCK) return -EAGAIN;
+        while (d->aux_value == 0) {
+            if (d->handle) (void)sys_event_wait(d->handle, NEVA_DEADLINE_INFINITE, 0);
+            else sys_sleep(5);
+        }
+    }
+    uint64_t out = (d->status_flags & EFD_SEMAPHORE) ? 1ULL : d->aux_value;
+    d->aux_value -= out;
+    if (d->aux_value == 0 && d->handle) {
+        while (sys_event_wait(d->handle, 0, EVENT_WAIT_NONBLOCK) == NEVA_STATUS_OK) {}
+    }
+    memcpy(buf, &out, sizeof(out));
+    return sizeof(uint64_t);
+}
+
+long silt_sys_timerfd_create(int clockid, int flags) {
+    if (clockid != CLOCK_MONOTONIC && clockid != CLOCK_REALTIME) return -EINVAL;
+    if ((flags & ~(TFD_CLOEXEC | TFD_NONBLOCK)) != 0) return -EINVAL;
+    if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
+    int slot = -1;
+    for (uint32_t i = 0; i < SILT_TIMER_MAX; i++) {
+        if (!g_timers[i].active) {
+            g_timers[i] = (SiltTimerInst){ .active = 1 };
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) return -EMFILE;
+    int d = silt_sys_desc_alloc(
+        SILT_SYS_TIMERFD, (uint32_t)(slot + 1), 0,
+        O_RDONLY | ((flags & TFD_NONBLOCK) ? O_NONBLOCK : 0), NULL);
+    if (d < 0) { g_timers[slot] = (SiltTimerInst){ 0 }; return d; }
+    int fd = silt_sys_fd_alloc_from(d, 0, (flags & TFD_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) { silt_sys_desc_release(d); return fd; }
+    return fd;
+}
+
+static uint64_t ts_to_ns(const struct timespec* ts) {
+    return (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+}
+
+long silt_sys_timerfd_settime(int fd, int flags, const struct itimerspec* new_v,
+                              struct itimerspec* old_v) {
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (d->kind != SILT_SYS_TIMERFD || d->handle == 0 || d->handle > SILT_TIMER_MAX) {
+        return -EINVAL;
+    }
+    if (!new_v) return -EFAULT;
+    SiltTimerInst* t = &g_timers[d->handle - 1U];
+    if (old_v) (void)silt_sys_timerfd_gettime(fd, old_v);
+    uint64_t val = ts_to_ns(&new_v->it_value);
+    t->interval_ns = ts_to_ns(&new_v->it_interval);
+    if (val == 0) {
+        t->armed = 0;
+        t->deadline_ns = 0;
+    } else {
+        t->armed = 1;
+        t->deadline_ns = (flags & TFD_TIMER_ABSTIME) ? val : silt_sys_now_ns() + val;
+    }
+    return 0;
+}
+
+long silt_sys_timerfd_gettime(int fd, struct itimerspec* curr_v) {
+    if (!curr_v) return -EFAULT;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (d->kind != SILT_SYS_TIMERFD || d->handle == 0 || d->handle > SILT_TIMER_MAX) {
+        return -EINVAL;
+    }
+    SiltTimerInst* t = &g_timers[d->handle - 1U];
+    memset(curr_v, 0, sizeof(*curr_v));
+    if (t->armed) {
+        uint64_t now = silt_sys_now_ns();
+        uint64_t rem = t->deadline_ns > now ? t->deadline_ns - now : 1ULL;
+        curr_v->it_value.tv_sec = (time_t)(rem / 1000000000ULL);
+        curr_v->it_value.tv_nsec = (long)(rem % 1000000000ULL);
+    }
+    curr_v->it_interval.tv_sec = (time_t)(t->interval_ns / 1000000000ULL);
+    curr_v->it_interval.tv_nsec = (long)(t->interval_ns % 1000000000ULL);
+    return 0;
+}
+
+long silt_sys_timerfd_read(SiltSysDesc* d, void* buf, size_t len) {
+    if (!d || d->kind != SILT_SYS_TIMERFD || d->handle == 0 || d->handle > SILT_TIMER_MAX) {
+        return -EINVAL;
+    }
+    if (len < sizeof(uint64_t)) return -EINVAL;
+    SiltTimerInst* t = &g_timers[d->handle - 1U];
+    if (!t->armed) return -EAGAIN;
+    uint64_t now = silt_sys_now_ns();
+    if (now < t->deadline_ns) {
+        if (d->status_flags & O_NONBLOCK) return -EAGAIN;
+        uint64_t wait_ms = (t->deadline_ns - now + 999999ULL) / 1000000ULL;
+        sys_sleep((uint32_t)(wait_ms > UINT32_MAX ? UINT32_MAX : wait_ms));
+        now = silt_sys_now_ns();
+    }
+    uint64_t exp = 1;
+    if (t->interval_ns > 0) {
+        exp += (now - t->deadline_ns) / t->interval_ns;
+        t->deadline_ns += exp * t->interval_ns;
+    } else {
+        t->armed = 0;
+        t->deadline_ns = 0;
+    }
+    memcpy(buf, &exp, sizeof(exp));
+    return sizeof(uint64_t);
+}
+
+long silt_sys_signalfd4(int fd, const sigset_t* mask, size_t sigsetsize,
+                        int flags) {
+    if (!mask) return -EFAULT;
+    if (sigsetsize != sizeof(uint64_t)) return -EINVAL;
+    if ((flags & ~(SFD_NONBLOCK | SFD_CLOEXEC)) != 0) return -EINVAL;
+
+    uint64_t m = 0;
+    memcpy(&m, mask, sizeof(m));
+    m &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+
+    SiltSfdInst* inst = NULL;
+    int ret_fd = fd;
+    if (fd == -1) {
+        if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
+        int slot = -1;
+        for (uint32_t i = 0; i < SILT_SFD_MAX; i++) {
+            if (!g_sfds[i].active) { slot = (int)i; break; }
+        }
+        if (slot < 0) return -EMFILE;
+        int64_t ev_res = sys_event_create(0, UINT64_MAX);
+        if (ev_res <= 0) return -ENOMEM;
+        uint32_t ev = (uint32_t)ev_res;
+        g_sfds[slot] = (SiltSfdInst){
+            .active = 1, .mask_bits = m, .event_handle = ev,
+        };
+        int d = silt_sys_desc_alloc(
+            SILT_SYS_SIGNALFD, (uint32_t)(slot + 1), 0,
+            O_RDONLY | ((flags & SFD_NONBLOCK) ? O_NONBLOCK : 0), NULL);
+        if (d < 0) {
+            g_sfds[slot] = (SiltSfdInst){ 0 };
+            (void)sys_handle_close(ev);
+            return d;
+        }
+        ret_fd = silt_sys_fd_alloc_from(d, 0, (flags & SFD_CLOEXEC) ? FD_CLOEXEC : 0);
+        if (ret_fd < 0) { silt_sys_desc_release(d); return ret_fd; }
+        inst = &g_sfds[slot];
+    } else {
+        SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+        if (!d) return -EBADF;
+        if (d->kind != SILT_SYS_SIGNALFD || d->handle == 0 || d->handle > SILT_SFD_MAX) {
+            return -EINVAL;
+        }
+        inst = &g_sfds[d->handle - 1U];
+        inst->mask_bits = m;
+    }
+
+    for (int sig = 1; sig < 32; sig++) {
+        if ((m & (1ULL << (unsigned int)(sig - 1))) != 0) {
+            (void)sys_signal_action(
+                silt_linux_to_neva_sig(sig),
+                (sighandler_t)(uintptr_t)sfd_signal_catcher, 0, 1, NULL);
+        }
+    }
+    if ((g_sfd_pending & m) != 0 && inst->event_handle) {
+        (void)sys_event_signal(inst->event_handle, 1);
+    }
+    (void)silt_sys_rt_sigprocmask(2 /* SIG_SETMASK */, NULL, NULL,
+                                  sizeof(sigset_t));
+    return ret_fd;
+}
+
+long silt_sys_signalfd_read(SiltSysDesc* d, void* buf, size_t len) {
+    if (!d || d->kind != SILT_SYS_SIGNALFD || d->handle == 0 || d->handle > SILT_SFD_MAX) {
+        return -EINVAL;
+    }
+    if (len < sizeof(struct signalfd_siginfo)) return -EINVAL;
+    SiltSfdInst* inst = &g_sfds[d->handle - 1U];
+
+    uint64_t avail = g_sfd_pending & inst->mask_bits;
+    if (avail == 0) {
+        if (d->status_flags & O_NONBLOCK) return -EAGAIN;
+        while ((g_sfd_pending & inst->mask_bits) == 0) {
+            if (inst->event_handle) {
+                (void)sys_event_wait(inst->event_handle, NEVA_DEADLINE_INFINITE, 0);
+            } else {
+                sys_sleep(5);
+            }
+        }
+        avail = g_sfd_pending & inst->mask_bits;
+    }
+
+    int sig = 1;
+    while (sig < 32 && (avail & (1ULL << (unsigned int)(sig - 1))) == 0) sig++;
+    if (sig >= 32) return -EAGAIN;
+
+    g_sfd_pending &= ~(1ULL << (unsigned int)(sig - 1));
+    if ((g_sfd_pending & inst->mask_bits) == 0 && inst->event_handle) {
+        while (sys_event_wait(inst->event_handle, 0, EVENT_WAIT_NONBLOCK) == NEVA_STATUS_OK) {}
+    }
+
+    struct signalfd_siginfo si;
+    memset(&si, 0, sizeof(si));
+    si.ssi_signo = (uint32_t)sig;
+    memcpy(buf, &si, sizeof(si));
+    return sizeof(si);
+}
+
+int silt_sys_desc_poll_ready(int fd, short events, short* revents_out,
+                             int* waitable_out) {
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) {
+        if (revents_out) *revents_out = POLLNVAL;
+        if (waitable_out) *waitable_out = 0;
+        return -EBADF;
+    }
+    short rev = 0;
+    int waitable = 0;
+    switch (d->kind) {
+        case SILT_SYS_NULL:
+        case SILT_SYS_ZERO:
+        case SILT_SYS_URANDOM:
+        case SILT_SYS_FILE:
+        case SILT_SYS_SHM:
+            rev = (short)(events & (POLLIN | POLLOUT));
+            break;
+        case SILT_SYS_TTY:
+        case SILT_SYS_PTY_SLAVE: {
+            NevaServiceResult res = sys_service_call(
+                d->handle, PTY_SLAVE_RPC_QUERY, NEVA_TTY_QUERY_READINESS,
+                0, 0, 0, NEVA_DEADLINE_INFINITE);
+            if ((int64_t)res.value < 0) rev |= POLLERR;
+            else {
+                if ((events & POLLIN) && (res.value & NEVA_TTY_READY_READABLE)) rev |= POLLIN;
+                if ((events & POLLOUT) && (res.value & NEVA_TTY_READY_WRITABLE)) rev |= POLLOUT;
+                if (res.value & NEVA_TTY_READY_HUNG_UP) rev |= POLLHUP;
+            }
+            waitable = 1;
+            break;
+        }
+        case SILT_SYS_PTY_MASTER: {
+            NevaServiceResult res = sys_service_call(
+                d->handle, PTY_MASTER_RPC_QUERY, NEVA_TTY_QUERY_READINESS,
+                0, 0, 0, NEVA_DEADLINE_INFINITE);
+            if ((int64_t)res.value < 0) rev |= POLLERR;
+            else {
+                if ((events & POLLIN) && (res.value & NEVA_TTY_READY_READABLE)) rev |= POLLIN;
+                if ((events & POLLOUT) && (res.value & NEVA_TTY_READY_WRITABLE)) rev |= POLLOUT;
+                if (res.value & NEVA_TTY_READY_HUNG_UP) rev |= POLLHUP;
+            }
+            waitable = 1;
+            break;
+        }
+        case SILT_SYS_PIPE_READ:
+        case SILT_SYS_PIPE_WRITE: {
+            int64_t r = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+            if (r < 0) {
+                rev |= POLLERR;
+            } else {
+                if ((events & POLLIN) && (r & NEVA_BYTE_STREAM_READABLE)) rev |= POLLIN;
+                if ((events & POLLOUT) && (r & NEVA_BYTE_STREAM_WRITABLE)) rev |= POLLOUT;
+                if (r & NEVA_BYTE_STREAM_PEER_CLOSED) {
+                    rev |= (d->kind == SILT_SYS_PIPE_WRITE) ? POLLERR : POLLHUP;
+                }
+            }
+            waitable = 1;
+            break;
+        }
+        case SILT_SYS_SOCKETPAIR: {
+            if (events & POLLIN) {
+                int64_t r = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+                if (r < 0) rev |= POLLERR;
+                else {
+                    if (r & NEVA_BYTE_STREAM_READABLE) rev |= POLLIN;
+                    if (r & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLHUP;
+                }
+            }
+            if ((events & POLLOUT) && d->aux_handle) {
+                int64_t w = (int64_t)sys_rpc(d->aux_handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+                if (w < 0) rev |= POLLERR;
+                else if (w & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLERR;
+                else if (w & NEVA_BYTE_STREAM_WRITABLE) rev |= POLLOUT;
+            }
+            waitable = 1;
+            break;
+        }
+        case SILT_SYS_SOCKET:
+            (void)silt_sys_socket_poll_ready((int)d->handle, events, &rev, &waitable);
+            break;
+        case SILT_SYS_UNIX_LISTEN:
+            (void)silt_sys_unix_listen_poll_ready(d, events, &rev, &waitable);
+            break;
+        case SILT_SYS_EVENTFD:
+            if ((events & POLLIN) && d->aux_value > 0) rev |= POLLIN;
+            if ((events & POLLOUT) && d->aux_value < UINT64_MAX - 1U) rev |= POLLOUT;
+            waitable = 1;
+            break;
+        case SILT_SYS_TIMERFD:
+            if (d->handle >= 1U && d->handle <= SILT_TIMER_MAX) {
+                SiltTimerInst* t = &g_timers[d->handle - 1U];
+                if ((events & POLLIN) && t->armed && silt_sys_now_ns() >= t->deadline_ns) {
+                    rev |= POLLIN;
+                }
+            }
+            waitable = 1;
+            break;
+        case SILT_SYS_SIGNALFD:
+            if (d->handle >= 1U && d->handle <= SILT_SFD_MAX) {
+                if ((events & POLLIN)
+                    && (g_sfd_pending & g_sfds[d->handle - 1U].mask_bits) != 0) {
+                    rev |= POLLIN;
+                }
+            }
+            waitable = 1;
+            break;
+        default:
+            rev = POLLNVAL;
+            break;
+    }
+    if (revents_out) *revents_out = rev;
+    if (waitable_out) *waitable_out = waitable;
+    return 0;
+}
+
+uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
+    (void)events;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return NEVA_INVALID_HANDLE;
+    if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE) {
+        NevaServiceResult r = sys_service_call(
+            d->handle, PTY_SLAVE_RPC_DUP_STATE_EVENT, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        return r.status == NEVA_STATUS_OK ? r.handle : NEVA_INVALID_HANDLE;
+    }
+    if (d->kind == SILT_SYS_PTY_MASTER) {
+        NevaServiceResult r = sys_service_call(
+            d->handle, PTY_MASTER_RPC_DUP_STATE_EVENT, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        return r.status == NEVA_STATUS_OK ? r.handle : NEVA_INVALID_HANDLE;
+    }
+    if (d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE) {
+        int64_t ev = (int64_t)sys_rpc(
+            d->handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+        return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : NEVA_INVALID_HANDLE;
+    }
+    if (d->kind == SILT_SYS_SOCKETPAIR) {
+        uint32_t h = (events & POLLOUT) && d->aux_handle ? d->aux_handle : d->handle;
+        int64_t ev = (int64_t)sys_rpc(
+            h, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+        return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : NEVA_INVALID_HANDLE;
+    }
+    if (d->kind == SILT_SYS_SOCKET) return silt_sys_socket_dup_wait_event();
+    if (d->kind == SILT_SYS_EVENTFD && d->handle) {
+        return sys_handle_dup(d->handle, HANDLE_RIGHT_READ);
+    }
+    if (d->kind == SILT_SYS_SIGNALFD && d->handle >= 1U && d->handle <= SILT_SFD_MAX) {
+        uint32_t ev = g_sfds[d->handle - 1U].event_handle;
+        return ev ? sys_handle_dup(ev, HANDLE_RIGHT_READ) : NEVA_INVALID_HANDLE;
+    }
+    return NEVA_INVALID_HANDLE;
+}
+
+long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
+                    const sigset_t* sigmask, size_t sigsetsize) {
+    (void)sigmask; (void)sigsetsize;
+    if (nfds > 0 && !fds) return -EFAULT;
+    uint64_t timeout_ns = ts ? ts_to_ns(ts) : UINT64_MAX;
+    uint64_t deadline = timeout_ns == UINT64_MAX ? UINT64_MAX : silt_sys_now_ns() + timeout_ns;
+
+    for (;;) {
+        int ready = 0;
+        for (nfds_t i = 0; i < nfds; i++) {
+            fds[i].revents = 0;
+            if (fds[i].fd < 0) continue;
+            short rev = 0;
+            (void)silt_sys_desc_poll_ready(fds[i].fd, fds[i].events, &rev, NULL);
+            fds[i].revents = rev;
+            if (rev != 0) ready++;
+        }
+        if (ready > 0 || timeout_ns == 0) return ready;
+
+        uint64_t now = silt_sys_now_ns();
+        if (deadline != UINT64_MAX && now >= deadline) return 0;
+
+        uint32_t events[SILT_SYS_FD_MAX];
+        size_t ev_count = 0;
+        for (nfds_t i = 0; i < nfds && ev_count < SILT_SYS_FD_MAX; i++) {
+            if (fds[i].fd < 0) continue;
+            uint32_t h = silt_sys_desc_dup_wait_event(fds[i].fd, fds[i].events);
+            if (h) events[ev_count++] = h;
+        }
+        uint64_t step_ns = 2000000ULL;
+        if (deadline != UINT64_MAX && deadline - now < step_ns) step_ns = deadline - now;
+        if (ev_count > 0) {
+            (void)sys_event_wait(events[0], now + step_ns, 0);
+            for (size_t i = 0; i < ev_count; i++) (void)sys_handle_close(events[i]);
+        } else {
+            uint32_t ms = (uint32_t)((step_ns + 999999ULL) / 1000000ULL);
+            sys_sleep(ms > 0 ? ms : 1U);
+        }
+    }
+}
+
+long silt_sys_pselect6(int nfds, void* rfds_p, void* wfds_p, void* efds_p,
+                       const struct timespec* ts, const void* sigmask_arg) {
+    (void)sigmask_arg;
+    if (nfds < 0 || nfds > SILT_SYS_FD_MAX) return -EINVAL;
+    fd_set* rfds = (fd_set*)rfds_p;
+    fd_set* wfds = (fd_set*)wfds_p;
+    fd_set* efds = (fd_set*)efds_p;
+
+    struct pollfd pfds[SILT_SYS_FD_MAX];
+    nfds_t count = 0;
+    for (int fd = 0; fd < nfds; fd++) {
+        short ev = 0;
+        if (rfds && FD_ISSET(fd, rfds)) ev |= POLLIN;
+        if (wfds && FD_ISSET(fd, wfds)) ev |= POLLOUT;
+        if (efds && FD_ISSET(fd, efds)) ev |= POLLPRI;
+        if (ev) pfds[count++] = (struct pollfd){ .fd = fd, .events = ev };
+    }
+    long rc = silt_sys_ppoll(pfds, count, ts, NULL, 0);
+    if (rc < 0) return rc;
+    if (rfds) FD_ZERO(rfds);
+    if (wfds) FD_ZERO(wfds);
+    if (efds) FD_ZERO(efds);
+    int total_bits = 0;
+    for (nfds_t i = 0; i < count; i++) {
+        if (rfds && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+            FD_SET(pfds[i].fd, rfds);
+            total_bits++;
+        }
+        if (wfds && (pfds[i].revents & (POLLOUT | POLLERR))) {
+            FD_SET(pfds[i].fd, wfds);
+            total_bits++;
+        }
+        if (efds && (pfds[i].revents & POLLPRI)) {
+            FD_SET(pfds[i].fd, efds);
+            total_bits++;
+        }
+    }
+    return total_bits;
+}
+
+long silt_sys_epoll_create1(int flags) {
+    if ((flags & ~EPOLL_CLOEXEC) != 0) return -EINVAL;
+    if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
+    int slot = -1;
+    for (uint32_t i = 0; i < SILT_EPOLL_MAX; i++) {
+        if (!g_epolls[i].active) {
+            g_epolls[i] = (SiltEpollInst){ .active = 1 };
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) return -EMFILE;
+    int d = silt_sys_desc_alloc(SILT_SYS_EPOLL, (uint32_t)(slot + 1), 0, O_RDONLY, NULL);
+    if (d < 0) { g_epolls[slot] = (SiltEpollInst){ 0 }; return d; }
+    int fd = silt_sys_fd_alloc_from(d, 0, (flags & EPOLL_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) { silt_sys_desc_release(d); return fd; }
+    return fd;
+}
+
+long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
+    SiltSysDesc* ed = silt_sys_fd_get(epfd, NULL);
+    if (!ed) return -EBADF;
+    if (ed->kind != SILT_SYS_EPOLL || ed->handle == 0 || ed->handle > SILT_EPOLL_MAX) {
+        return -EINVAL;
+    }
+    if (fd == epfd || !silt_sys_fd_get(fd, NULL)) return fd == epfd ? -EINVAL : -EBADF;
+    SiltEpollInst* inst = &g_epolls[ed->handle - 1U];
+
+    int found = -1, free_idx = -1;
+    for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
+        if (inst->entries[i].in_use && inst->entries[i].fd == fd) { found = i; break; }
+        if (!inst->entries[i].in_use && free_idx < 0) free_idx = i;
+    }
+    if (op == EPOLL_CTL_ADD) {
+        if (!ev) return -EFAULT;
+        if (found >= 0) return -EEXIST;
+        if (free_idx < 0) return -ENOMEM;
+        inst->entries[free_idx] = (SiltEpollEntry){
+            .in_use = 1, .fd = fd, .events = ev->events, .data = ev->data,
+        };
+        return 0;
+    }
+    if (op == EPOLL_CTL_MOD) {
+        if (!ev) return -EFAULT;
+        if (found < 0) return -ENOENT;
+        inst->entries[found].events = ev->events;
+        inst->entries[found].data = ev->data;
+        return 0;
+    }
+    if (op == EPOLL_CTL_DEL) {
+        if (found < 0) return -ENOENT;
+        inst->entries[found] = (SiltEpollEntry){ 0 };
+        return 0;
+    }
+    return -EINVAL;
+}
+
+long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
+                          int timeout, const sigset_t* sigmask, size_t sigsetsize) {
+    (void)sigmask; (void)sigsetsize;
+    if (maxevents <= 0) return -EINVAL;
+    if (!events) return -EFAULT;
+    SiltSysDesc* ed = silt_sys_fd_get(epfd, NULL);
+    if (!ed) return -EBADF;
+    if (ed->kind != SILT_SYS_EPOLL || ed->handle == 0 || ed->handle > SILT_EPOLL_MAX) {
+        return -EINVAL;
+    }
+    SiltEpollInst* inst = &g_epolls[ed->handle - 1U];
+
+    struct pollfd pfds[SILT_SYS_FD_MAX];
+    int entry_idx[SILT_SYS_FD_MAX];
+    nfds_t count = 0;
+    for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
+        if (!inst->entries[i].in_use) continue;
+        short pev = 0;
+        if (inst->entries[i].events & EPOLLIN) pev |= POLLIN;
+        if (inst->entries[i].events & EPOLLOUT) pev |= POLLOUT;
+        if (inst->entries[i].events & EPOLLPRI) pev |= POLLPRI;
+        pfds[count] = (struct pollfd){ .fd = inst->entries[i].fd, .events = pev };
+        entry_idx[count++] = i;
+    }
+
+    struct timespec ts;
+    const struct timespec* tsp = NULL;
+    if (timeout >= 0) {
+        ts.tv_sec = timeout / 1000;
+        ts.tv_nsec = (long)(timeout % 1000) * 1000000L;
+        tsp = &ts;
+    }
+    long rc = silt_sys_ppoll(pfds, count, tsp, NULL, 0);
+    if (rc <= 0) return rc;
+
+    int out = 0;
+    for (nfds_t i = 0; i < count && out < maxevents; i++) {
+        if (pfds[i].revents == 0) continue;
+        SiltEpollEntry* e = &inst->entries[entry_idx[i]];
+        uint32_t rev = 0;
+        if (pfds[i].revents & POLLIN) rev |= EPOLLIN;
+        if (pfds[i].revents & POLLOUT) rev |= EPOLLOUT;
+        if (pfds[i].revents & POLLHUP) rev |= EPOLLHUP;
+        if (pfds[i].revents & POLLERR) rev |= EPOLLERR;
+        if (rev != 0) {
+            events[out++] = (struct epoll_event){ .events = rev, .data = e->data };
+        }
+    }
+    return out;
+}
