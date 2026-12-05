@@ -7,18 +7,20 @@ endif
 
 libffi_includes = include_directories(
   'include',
-  '../../include/posix',
   '../../vendor/libffi-3.4.6/include',
   '../../vendor/libffi-3.4.6/src/aarch64',
 )
 
-libffi_sources = files(
-  '../../vendor/libffi-3.4.6/src/prep_cif.c',
-  '../../vendor/libffi-3.4.6/src/types.c',
-  '../../vendor/libffi-3.4.6/src/raw_api.c',
-  '../../vendor/libffi-3.4.6/src/closures.c',
-  '../../vendor/libffi-3.4.6/src/aarch64/ffi.c',
-)
+libffi_sources = [
+  files(
+    '../../vendor/libffi-3.4.6/src/prep_cif.c',
+    '../../vendor/libffi-3.4.6/src/types.c',
+    '../../vendor/libffi-3.4.6/src/raw_api.c',
+    '../../vendor/libffi-3.4.6/src/closures.c',
+    '../../vendor/libffi-3.4.6/src/aarch64/ffi.c',
+  ),
+  musl_gen_headers,
+]
 
 libffi_c_args = [
   '-march=armv8-a',
@@ -35,7 +37,7 @@ libffi_c_args = [
   '-Wno-unused-function',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
-]
+] + musl_gcc_inc_flags
 
 libffi_asm_obj = custom_target(
   'silt-libffi-sysv-obj',
@@ -79,11 +81,12 @@ silt_libffi_so = custom_target(
     silt_libffi,
     '-Wl,--no-whole-archive',
     '@INPUT@',
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_libffi, silt_libc_so],
+  depends: [silt_libffi, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 silt_lib_targets += {'libffi.so.8': silt_libffi_so}

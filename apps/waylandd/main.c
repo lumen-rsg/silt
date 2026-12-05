@@ -1,10 +1,18 @@
 #include "waylandd.h"
 
+#include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 static volatile sig_atomic_t g_running = 1;
+
+static void waylandd_wl_log(const char* fmt, va_list ap) {
+    char buf[256];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    waylandd_log(buf);
+}
 
 static void on_term_signal(int sig) {
     (void)sig;
@@ -12,6 +20,7 @@ static void on_term_signal(int sig) {
 }
 
 int main(void) {
+    wl_log_set_handler_server(waylandd_wl_log);
     signal(SIGTERM, on_term_signal);
     signal(SIGINT, on_term_signal);
     setenv("XDG_RUNTIME_DIR", "/var/lib/wayland", 1);
@@ -34,7 +43,10 @@ int main(void) {
     }
 
     if (wl_display_add_socket(comp.display, "wayland-0") < 0) {
-        waylandd_log("waylandd: failed to bind wayland-0");
+        char err_msg[96];
+        snprintf(err_msg, sizeof(err_msg),
+                 "waylandd: failed to bind wayland-0 (errno=%d)", errno);
+        waylandd_log(err_msg);
         return 1;
     }
 

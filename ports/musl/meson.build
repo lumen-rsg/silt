@@ -34,6 +34,31 @@ musl_public_inc_flags = [
   '-isystem', musl_vendor_dir / 'include',
 ]
 
+musl_gcc_builtin_inc = run_command(
+  cross_cc, '-print-file-name=include', check: true,
+).stdout().strip()
+
+musl_gcc_inc_flags = [
+  '-nostdinc',
+] + musl_public_inc_flags + [
+  '-isystem', musl_gcc_builtin_inc,
+]
+
+musl_app_c_args = [
+  '-march=armv8-a',
+  '-ffreestanding',
+  '-nostdlib',
+  '-Os',
+  '-Wall',
+  '-Wextra',
+  '-Werror',
+  '-std=gnu11',
+  '-D_GNU_SOURCE',
+  '-fstack-protector-strong',
+  '-ffile-prefix-map=' + meson.project_source_root() + '=.',
+  '-fdebug-prefix-map=' + meson.project_source_root() + '=.',
+] + musl_gcc_inc_flags
+
 musl_core_lib = custom_target(
   'musl-core-lib',
   input: [musl_gen_headers, files('override/syscall_arch.h')],

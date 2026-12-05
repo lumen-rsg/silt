@@ -1,6 +1,8 @@
-waylandd_c_args = silt_app_c_args + [
+waylandd_c_args = musl_app_c_args + [
   '-fPIE',
   '-Wno-unused-parameter',
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
   '-I' + source_root / 'ports/wayland/include',
   '-I' + source_root / 'vendor/wayland-1.23.1/src',
   '-I' + meson.project_build_root() / 'ports/wayland',
@@ -25,7 +27,7 @@ foreach src_name : waylandd_sources
   waylandd_objects += [
     custom_target(
       'silt-waylandd-' + src_name.underscorify(),
-      input: [src_name, xdg_shell_server_h, wayland_server_protocol_h],
+      input: [src_name, xdg_shell_server_h, wayland_server_protocol_h, musl_gen_headers],
       output: obj_name,
       depfile: obj_name + '.d',
       command: [
@@ -46,20 +48,22 @@ waylandd_app = custom_target(
     cross_cc,
   ] + silt_dyn_pie_link_args + [
     '@INPUT@',
-    silt_crt_pic,
+    silt_musl_crt_objs,
     silt_wayland_server_so,
     silt_xkbcommon_so,
     silt_libffi_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
   depends: [
-    silt_crt_pic,
+    silt_musl_crt_objs,
     silt_wayland_server_so,
     silt_xkbcommon_so,
     silt_libffi_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
   ],
   build_by_default: true,
 )

@@ -32,7 +32,6 @@ wayland_protocol_c = custom_target(
 wayland_includes = include_directories(
   '.',
   'include',
-  '../../include/posix',
   '../../vendor/wayland-1.23.1/src',
   '../libffi/include',
   '../../vendor/libffi-3.4.6/src/aarch64',
@@ -45,6 +44,7 @@ wayland_c_args = [
   '-fno-builtin',
   '-fPIC',
   '-Os',
+  '-D_GNU_SOURCE',
   '-fstack-protector-strong',
   '-ffunction-sections',
   '-fdata-sections',
@@ -55,7 +55,7 @@ wayland_c_args = [
   '-Wno-deprecated-declarations',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
-]
+] + musl_gcc_inc_flags
 
 silt_wayland_private = static_library(
   'silt-wayland-private',
@@ -68,6 +68,7 @@ silt_wayland_private = static_library(
     wayland_protocol_c,
     wayland_client_protocol_h,
     wayland_server_protocol_h,
+    musl_gen_headers,
   ],
   include_directories: wayland_includes,
   c_args: wayland_c_args,
@@ -79,6 +80,7 @@ silt_wayland_client = static_library(
   [
     files('../../vendor/wayland-1.23.1/src/wayland-client.c'),
     wayland_client_protocol_h,
+    musl_gen_headers,
   ],
   include_directories: wayland_includes,
   c_args: wayland_c_args,
@@ -94,6 +96,7 @@ silt_wayland_server = static_library(
       '../../vendor/wayland-1.23.1/src/event-loop.c',
     ),
     wayland_server_protocol_h,
+    musl_gen_headers,
   ],
   include_directories: wayland_includes,
   c_args: wayland_c_args,
@@ -114,11 +117,12 @@ silt_wayland_client_so = custom_target(
     silt_wayland_private,
     '-Wl,--no-whole-archive',
     silt_libffi_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_wayland_client, silt_wayland_private, silt_libffi_so, silt_libc_so],
+  depends: [silt_wayland_client, silt_wayland_private, silt_libffi_so, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 
@@ -136,11 +140,12 @@ silt_wayland_server_so = custom_target(
     silt_wayland_private,
     '-Wl,--no-whole-archive',
     silt_libffi_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_wayland_server, silt_wayland_private, silt_libffi_so, silt_libc_so],
+  depends: [silt_wayland_server, silt_wayland_private, silt_libffi_so, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 

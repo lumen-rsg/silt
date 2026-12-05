@@ -6,7 +6,7 @@
 
 static uint32_t acquire_own_group(void) {
     NevaStartupHandleV1 proc;
-    if (neva_startup_find("self", &proc) != NEVA_STATUS_OK || !proc.handle) {
+    if (neva_startup_find("process", &proc) != NEVA_STATUS_OK || !proc.handle) {
         return NEVA_INVALID_HANDLE;
     }
     int64_t g = (int64_t)sys_rpc(proc.handle, PROCESS_RPC_DUP_GROUP, 0, 0);
@@ -80,7 +80,8 @@ int silt_sys_pty_path_identity(const char* path, uint64_t* identity) {
         if (*p < '0' || *p > '9') return -1;
         v = v * 10U + (uint64_t)(*p - '0');
     }
-    *identity = v + 1U;
+    if (v == 0) return -1;
+    *identity = v;
     return 0;
 }
 
@@ -94,6 +95,17 @@ void silt_sys_fill_terminal_stat(const NevaTtyMetadataV1* meta, struct stat* st)
     st->st_gid = meta->gid;
     st->st_rdev = meta->terminal_id;
     st->st_blksize = 4096;
+}
+
+static uint64_t resolve_pty_identity(uint64_t identity) {
+    if ((identity >> 32) != 0) return identity;
+    for (int i = 0; i < SILT_SYS_DESC_MAX; i++) {
+        if (g_silt_sys_descs[i].kind == SILT_SYS_PTY_MASTER
+            && (uint32_t)g_silt_sys_descs[i].aux_value == (uint32_t)identity) {
+            return g_silt_sys_descs[i].aux_value;
+        }
+    }
+    return identity;
 }
 
 int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int master) {
@@ -119,6 +131,11 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
             return d;
         }
         g_silt_sys_descs[d].aux_value = meta.terminal_id;
+        NevaServiceResult sres = sys_service_call(
+            h, PTY_MASTER_RPC_GET_SLAVE_ID, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        if ((int64_t)sres.value > 0) {
+            g_silt_sys_descs[d].aux_value = sres.value;
+        }
         int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
         if (fd < 0) {
             silt_sys_desc_release(d);
@@ -128,6 +145,7 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
         return fd;
     }
     if (identity != 0) {
+        identity = resolve_pty_identity(identity);
         NevaTtyMetadataV1 meta = { 0 };
         if (pty_query_meta(identity, &meta) < 0) return -ENOENT;
         uint32_t h = pty_open_handle(identity, flags, 0);
@@ -289,7 +307,7 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
         return -ENOTTY;
     }
     uint32_t tty = d->handle;
-    switch (req) {
+    switch ((uint32_t)req) {
         case TCGETS: {
             struct termios* t = (struct termios*)(uintptr_t)arg;
             if (!t) return -EFAULT;
@@ -374,7 +392,7 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
             if (!ws) return -EFAULT;
             NevaServiceResult res = sys_service_call(
                 tty, PTY_SLAVE_RPC_GET_WINDOW, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-            if (res.status == NEVA_STATUS_OK && res.value != 0) {
+            if ((int64_t)res.value > 0) {
                 ws->ws_row = (unsigned short)(res.value >> 32);
                 ws->ws_col = (unsigned short)res.value;
             } else {
@@ -400,7 +418,7 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
             NevaServiceResult res = sys_service_call(
                 tty, PTY_SLAVE_RPC_GET_FOREGROUND, 0, 0, 0, 0,
                 NEVA_DEADLINE_INFINITE);
-            if (res.status != NEVA_STATUS_OK) return -ENOTTY;
+            if ((int64_t)res.value < 0) return -ENOTTY;
             *pgrp = (pid_t)res.value;
             return 0;
         }
@@ -412,10 +430,37 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
         case TIOCGPTN: {
             unsigned int* ptn = (unsigned int*)(uintptr_t)arg;
             if (!ptn) return -EFAULT;
+            if (d->kind == SILT_SYS_PTY_MASTER) {
+                NevaServiceResult sres = sys_service_call(
+                    tty, PTY_MASTER_RPC_GET_SLAVE_ID, 0, 0, 0, 0,
+                    NEVA_DEADLINE_INFINITE);
+                if ((int64_t)sres.value > 0) {
+                    *ptn = (unsigned int)sres.value;
+                    return 0;
+                }
+            }
             *ptn = (unsigned int)d->aux_value;
             return 0;
         }
-        case TIOCSPTLCK:
+        case TIOCSPTLCK: {
+            if (d->kind == SILT_SYS_PTY_MASTER) {
+                const int* lock = (const int*)(uintptr_t)arg;
+                if (lock && *lock == 0) {
+                    uint32_t group = acquire_own_group();
+                    if (!group) return -EACCES;
+                    NevaStatus gst = sys_service_call(
+                        tty, PTY_MASTER_RPC_GRANT, 0, 0, group, 0,
+                        NEVA_DEADLINE_INFINITE).status;
+                    (void)sys_handle_close(group);
+                    if (gst != NEVA_STATUS_OK) return -EACCES;
+                    NevaStatus ust = sys_service_call(
+                        tty, PTY_MASTER_RPC_UNLOCK, 0, 0, 0, 0,
+                        NEVA_DEADLINE_INFINITE).status;
+                    if (ust != NEVA_STATUS_OK) return -EIO;
+                }
+            }
+            return 0;
+        }
         case TIOCSCTTY:
             return 0;
         default:

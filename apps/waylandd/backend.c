@@ -5,6 +5,7 @@
 #include "libneva.h"
 #include "service.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -94,7 +95,15 @@ void waylandd_backend_notify_ready(void) {
 }
 
 void waylandd_log(const char* msg) {
-    neva_println(msg);
+    if (!msg) return;
+    NevaStartupHandleV1 rec;
+    uint32_t con = 1U;
+    if (neva_startup_find("console", &rec) == NEVA_STATUS_OK && rec.handle) {
+        con = rec.handle;
+    }
+    size_t len = strlen(msg);
+    if (len > 0) (void)sys_rpc(con, CONSOLE_RPC_PRINT, (uintptr_t)msg, len);
+    (void)sys_rpc(con, CONSOLE_RPC_PUTC, '\n', 0);
 }
 
 uint32_t waylandd_backend_uptime_ms(WaylanddCompositor* comp) {

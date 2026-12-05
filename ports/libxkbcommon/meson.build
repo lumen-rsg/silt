@@ -21,7 +21,6 @@ xkbcommon_parser = custom_target(
 
 xkbcommon_includes = include_directories(
   '.',
-  '../../include/posix',
   '../../vendor/libxkbcommon-1.7.0/include',
   '../../vendor/libxkbcommon-1.7.0/src',
   '../../vendor/libxkbcommon-1.7.0/src/xkbcomp',
@@ -61,6 +60,7 @@ xkbcommon_sources = [
     '../../vendor/libxkbcommon-1.7.0/src/utils.c',
   ),
   xkbcommon_parser,
+  musl_gen_headers,
 ]
 
 xkbcommon_c_args = [
@@ -81,7 +81,7 @@ xkbcommon_c_args = [
   '-Wno-missing-field-initializers',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
-]
+] + musl_gcc_inc_flags
 
 silt_xkbcommon = static_library(
   'silt-xkbcommon',
@@ -103,11 +103,12 @@ silt_xkbcommon_so = custom_target(
     '-Wl,--whole-archive',
     silt_xkbcommon,
     '-Wl,--no-whole-archive',
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_xkbcommon, silt_libc_so],
+  depends: [silt_xkbcommon, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 

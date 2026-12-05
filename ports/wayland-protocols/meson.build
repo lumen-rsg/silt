@@ -23,12 +23,12 @@ xdg_shell_protocol_c = custom_target(
 
 xdg_shell_protocol_o = custom_target(
   'xdg-shell-protocol-o',
-  input: [xdg_shell_protocol_c, xdg_shell_client_h, wayland_client_protocol_h],
+  input: [xdg_shell_protocol_c, xdg_shell_client_h, wayland_client_protocol_h, musl_gen_headers],
   output: 'xdg-shell-protocol.o',
   depfile: 'xdg-shell-protocol.o.d',
   command: [
     cross_cc,
-  ] + silt_app_c_args + [
+  ] + musl_app_c_args + [
     '-fPIC',
     '-Wno-unused-parameter',
     '-I' + source_root / 'ports/wayland/include',

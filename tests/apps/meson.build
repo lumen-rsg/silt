@@ -105,14 +105,16 @@ foreach app_name : silt_check_app_names
       '-Wno-unused-parameter',
     ]
     app_link_inputs = [
-      '@INPUT@', silt_crt_pic,
+      '@INPUT@', silt_musl_crt_objs,
       silt_wayland_client_so, silt_wayland_server_so,
       silt_libffi_so, silt_xkbcommon_so,
-      silt_libc_so, libgcc_path,
+      silt_musl_so, ld_silt_so, libgcc_path,
     ]
     app_extra_deps += [
+      silt_musl_crt_objs,
       silt_wayland_client_so, silt_wayland_server_so,
       silt_libffi_so, silt_xkbcommon_so,
+      silt_musl_so, ld_silt_so,
       wayland_client_protocol_h, wayland_server_protocol_h,
     ]
   elif app_name == 'check-signals'
@@ -134,17 +136,19 @@ foreach app_name : silt_check_app_names
     ]
   endif
 
+  app_base_c_args = app_name == 'check-m7b' ? musl_app_c_args : silt_app_c_args
+  app_obj_inputs = app_name == 'check-m7b' ? [app_name + '.c', musl_gen_headers] : [app_name + '.c']
   app_object = custom_target(
     'silt-' + app_name + '-object',
-    input: app_name + '.c',
+    input: app_obj_inputs,
     output: 'silt_' + app_name + '.o',
     depfile: 'silt_' + app_name + '.o.d',
     command: [
       cross_cc,
-    ] + silt_app_c_args + app_extra_c_args + [
+    ] + app_base_c_args + app_extra_c_args + [
       '-fPIE',
       '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-      '-c', '@INPUT@', '-o', '@OUTPUT@',
+      '-c', '@INPUT0@', '-o', '@OUTPUT@',
     ],
   )
   app_target = custom_target(
@@ -201,7 +205,8 @@ test(
     '--lib', silt_wayland_server_so,
     '--lib', silt_libffi_so,
     '--lib', silt_xkbcommon_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     silt_app_targets['check-m7b'],
   ],
 )
@@ -215,7 +220,8 @@ test(
     '--lib', silt_wayland_server_so,
     '--lib', silt_xkbcommon_so,
     '--lib', silt_libffi_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     silt_app_targets['waylandd'],
   ],
 )
@@ -228,7 +234,8 @@ test(
     '--nm', cross_nm.full_path(),
     '--lib', silt_wayland_client_so,
     '--lib', silt_libffi_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     silt_app_targets['wl-simple-shm'],
   ],
 )
@@ -242,7 +249,8 @@ test(
     '--lib', silt_wayland_client_so,
     '--lib', silt_xkbcommon_so,
     '--lib', silt_libffi_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     silt_app_targets['wl-term'],
   ],
 )

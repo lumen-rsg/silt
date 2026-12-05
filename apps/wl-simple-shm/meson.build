@@ -1,4 +1,4 @@
-wl_simple_shm_c_args = silt_app_c_args + [
+wl_simple_shm_c_args = musl_app_c_args + [
   '-fPIE',
   '-Wno-unused-parameter',
   '-I' + source_root / 'ports/wayland/include',
@@ -10,7 +10,7 @@ wl_simple_shm_c_args = silt_app_c_args + [
 
 wl_simple_shm_o = custom_target(
   'silt-wl-simple-shm-object',
-  input: ['main.c', xdg_shell_client_h, wayland_client_protocol_h],
+  input: ['main.c', xdg_shell_client_h, wayland_client_protocol_h, musl_gen_headers],
   output: 'silt_wl_simple_shm.o',
   depfile: 'silt_wl_simple_shm.o.d',
   command: [
@@ -29,18 +29,20 @@ wl_simple_shm_app = custom_target(
     cross_cc,
   ] + silt_dyn_pie_link_args + [
     '@INPUT@',
-    silt_crt_pic,
+    silt_musl_crt_objs,
     silt_wayland_client_so,
     silt_libffi_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
   depends: [
-    silt_crt_pic,
+    silt_musl_crt_objs,
     silt_wayland_client_so,
     silt_libffi_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
   ],
   build_by_default: true,
 )

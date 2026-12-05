@@ -499,21 +499,49 @@ long silt_sys_rt_sigsuspend(const sigset_t* mask, size_t sigsetsize) {
     return -EINTR;
 }
 
+static uint32_t proc_handle_for(pid_t pid) {
+    if (pid == 0 || pid == (pid_t)sys_getpid()) {
+        NevaStartupHandleV1 rec;
+        return neva_startup_find("process", &rec) == NEVA_STATUS_OK
+            ? rec.handle : NEVA_INVALID_HANDLE;
+    }
+    int idx = child_find(pid);
+    return idx >= 0 ? g_children[idx].handle : NEVA_INVALID_HANDLE;
+}
+
 long silt_sys_setpgid(pid_t pid, pid_t pgid) {
-    (void)pid; (void)pgid;
-    return 0;
+    if (pid < 0 || pgid < 0) return -EINVAL;
+    uint32_t h = proc_handle_for(pid);
+    if (!h) return -ESRCH;
+    int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_SETPGID, (uint64_t)pgid, 0);
+    return r == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno((NevaStatus)r);
 }
 
 long silt_sys_getpgid(pid_t pid) {
-    return pid == 0 ? (long)sys_getpid() : (long)pid;
+    if (pid < 0) return -EINVAL;
+    uint32_t h = proc_handle_for(pid);
+    uint32_t selector = h ? 0U : (uint32_t)pid;
+    if (!h && pid > 0) h = proc_handle_for(0);
+    if (!h) return -ESRCH;
+    int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_GETPGID, selector, 0);
+    return r > 0 ? (long)r : -silt_sys_status_errno((NevaStatus)r);
 }
 
 long silt_sys_setsid(void) {
-    return (long)sys_getpid();
+    uint32_t h = proc_handle_for(0);
+    if (!h) return -ESRCH;
+    int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_SETSID, 0, 0);
+    return r > 0 ? (long)r : -silt_sys_status_errno((NevaStatus)r);
 }
 
 long silt_sys_getsid(pid_t pid) {
-    return pid == 0 ? (long)sys_getpid() : (long)pid;
+    if (pid < 0) return -EINVAL;
+    uint32_t h = proc_handle_for(pid);
+    uint32_t selector = h ? 0U : (uint32_t)pid;
+    if (!h && pid > 0) h = proc_handle_for(0);
+    if (!h) return -ESRCH;
+    int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_GETSID, selector, 0);
+    return r > 0 ? (long)r : -silt_sys_status_errno((NevaStatus)r);
 }
 
 long silt_sys_getgroups(int size, gid_t list[]) {

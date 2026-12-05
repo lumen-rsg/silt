@@ -55,6 +55,7 @@ int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
 }
 
 int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags) {
+    silt_sys_fd_init();
     if (min_fd < 0) min_fd = 0;
     for (int fd = min_fd; fd < SILT_SYS_FD_MAX; fd++) {
         if (g_silt_sys_fds[fd].desc_idx != 0) continue;
@@ -68,6 +69,7 @@ int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags) {
 }
 
 int silt_sys_fd_capacity(int required) {
+    silt_sys_fd_init();
     for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
         if (!g_silt_sys_fds[fd].desc_idx && --required == 0) return 0;
     }
@@ -388,16 +390,13 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
     if (count == 0) return 0;
 
     uint64_t offset = offset_override ? (uint64_t)*offset_override : d->offset;
+    NevaRemoteFileInfoV1 info = { 0 };
+    int info_rc = silt_sys_query_file(d->handle, &info);
+    if (info_rc < 0) return info_rc;
     if (!writing) {
-        NevaRemoteFileInfoV1 info = { 0 };
-        int rc = silt_sys_query_file(d->handle, &info);
-        if (rc < 0) return rc;
         if (offset >= info.byte_size) return 0;
         if (count > info.byte_size - offset) count = (size_t)(info.byte_size - offset);
     } else if (!offset_override && (d->status_flags & O_APPEND) != 0) {
-        NevaRemoteFileInfoV1 info = { 0 };
-        int rc = silt_sys_query_file(d->handle, &info);
-        if (rc < 0) return rc;
         offset = info.byte_size;
     }
 
@@ -425,6 +424,8 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
             .data_region_handle = transfer,
             .data_offset = 0,
             .data_length = (uint32_t)chunk,
+            .expected_change_generation = info.change_generation,
+            .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
         };
         uint32_t method = writing ? REMOTE_FILE_RPC_WRITE_AT : REMOTE_FILE_RPC_READ_AT;
         NevaServiceResult res = sys_service_call(

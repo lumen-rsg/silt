@@ -23,9 +23,17 @@ static uint32_t g_tcpip_ep;
 static uint32_t tcpip_endpoint(void) {
     if (g_tcpip_ep) return g_tcpip_ep;
     NevaStartupHandleV1 rec;
-    if (neva_startup_find("net", &rec) == NEVA_STATUS_OK && rec.handle) {
-        g_tcpip_ep = rec.handle;
+    if (neva_startup_find("tcpip", &rec) != NEVA_STATUS_OK || !rec.handle) {
+        return NEVA_INVALID_HANDLE;
     }
+    NevaServiceResult resolved = sys_service_call(
+        rec.handle, SERVICE_ACTIVATION_RPC_RESOLVE, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    if (resolved.status != NEVA_STATUS_OK || !resolved.handle) {
+        return NEVA_INVALID_HANDLE;
+    }
+    (void)sys_handle_set_flags(resolved.handle, HANDLE_FLAG_CLOEXEC);
+    g_tcpip_ep = resolved.handle;
     return g_tcpip_ep;
 }
 
@@ -296,8 +304,9 @@ long silt_sys_bind(int fd, const struct sockaddr* addr, socklen_t addrlen) {
         int64_t reg = (int64_t)sys_ipc_call(
             ep, TCPIP_RENDEZVOUS_REGISTER, cookie[0], cookie[1], listen_w);
         (void)sys_handle_close(listen_w);
-        if (reg != NEVA_STATUS_OK
-            || silt_sys_write(mfd, cookie, sizeof(cookie)) != (long)sizeof(cookie)) {
+        long wrc = (reg == NEVA_STATUS_OK)
+            ? silt_sys_write(mfd, cookie, sizeof(cookie)) : -1;
+        if (reg != NEVA_STATUS_OK || wrc != (long)sizeof(cookie)) {
             if (reg == NEVA_STATUS_OK) {
                 (void)sys_ipc_call(ep, TCPIP_RENDEZVOUS_UNREGISTER, cookie[0], cookie[1], 0);
             }
