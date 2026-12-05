@@ -175,7 +175,11 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
             && !context->logical_net;
         int want_blk = entry->device_class == NEVA_DEVICE_BLOCK
             && context->logical_block_count < 4U;
-        if (!want_net && !want_blk) continue;
+        int want_disp = entry->device_class == NEVA_DEVICE_DISPLAY
+            && !context->logical_display;
+        int want_inp = entry->device_class == NEVA_DEVICE_INPUT
+            && context->logical_input_count < 4U;
+        if (!want_net && !want_blk && !want_disp && !want_inp) continue;
 
         NevaDeviceManagerOpenV1 open_req = {
             .magic = NEVA_DEVMGR_OPEN_MAGIC,
@@ -195,8 +199,13 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
         }
         if (want_net) {
             context->logical_net = opened.handle;
-        } else {
+        } else if (want_blk) {
             context->logical_block[context->logical_block_count++] =
+                opened.handle;
+        } else if (want_disp) {
+            context->logical_display = opened.handle;
+        } else {
+            context->logical_input[context->logical_input_count++] =
                 opened.handle;
         }
     }

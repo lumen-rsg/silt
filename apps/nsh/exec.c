@@ -334,3 +334,19 @@ void nsh_launch_sshd(void) {
     (void)nsh_exec_vmo_vector(root, sshd_vmo, sshd_args, sizeof(sshd_args), 4);
     sys_exit(127);
 }
+
+void nsh_launch_waylandd(void) {
+    NevaStartupHandleV1 root_record;
+    uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
+        ? root_record.handle : NEVA_INVALID_HANDLE;
+    if (!root) sys_exit(127);
+    uint32_t waylandd_vmo = nsh_open_exec_vmo(root, "/bin/waylandd");
+    if (!waylandd_vmo) {
+        neva_println("waylandd.service: FAIL open /bin/waylandd");
+        sys_exit(127);
+    }
+    static const char waylandd_args[] = "/bin/waylandd";
+    (void)nsh_exec_vmo_vector(
+        root, waylandd_vmo, waylandd_args, sizeof(waylandd_args), 1);
+    sys_exit(127);
+}

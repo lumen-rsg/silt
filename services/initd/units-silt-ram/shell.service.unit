@@ -24,5 +24,6 @@ Credential=factory=session.factory|rpc+admin|move
 Root=empty
 PrivateTmp=yes
 ReadOnly=/bin,/lib,/boot,/test.txt,/etc/passwd,/etc/group,/etc/os-release,/etc/motd,/etc/profile
-Directory=/etc
+ReadOnlyNoExec=/var/lib/wayland
+Directory=/etc,/var,/var/lib
 StateDirectory=/var/lib/shell

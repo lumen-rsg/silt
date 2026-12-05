@@ -55,6 +55,7 @@ typedef struct {
     uint64_t job_control_id;
     uint32_t session_leader;
     uint32_t owner_uid;
+    uint32_t state_event;
     uint8_t posix;
     uint8_t granted;
     uint8_t unlocked;
@@ -86,8 +87,10 @@ static inline uint64_t uptime_ms(void) {
     return sys_rpc(g_system, SYSTEM_RPC_UPTIME, 0, 0);
 }
 
-static inline void state_changed(void) {
-    (void)sys_event_signal(g_state_event, 1);
+static inline void tty_state_changed(TtyState* tty) {
+    uint32_t ev = (tty && !tty->uart && tty_owner(tty)->state_event)
+        ? tty_owner(tty)->state_event : g_state_event;
+    (void)sys_event_signal(ev, 4);
 }
 
 // line_discipline.c
@@ -108,7 +111,7 @@ uint32_t ttyd_mint_slave(uint64_t object_id, int client, uint32_t access);
 uint32_t ttyd_mint_master(uint64_t object_id);
 NevaStatus ttyd_reply_handle(const NevaServiceInvocation* call,
                              uint32_t handle);
-void ttyd_reply_state_event(const NevaServiceInvocation* call);
+void ttyd_reply_state_event(const NevaServiceInvocation* call, TtyState* tty);
 void ttyd_reply_metadata(const NevaServiceInvocation* call, TtyState* tty,
                          int master);
 NevaStatus ttyd_caller_group(const NevaServiceInvocation* call,

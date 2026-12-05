@@ -77,6 +77,7 @@ static void expire_master_leases(void) {
                 tty->terminal_id, NEVA_OBJECT_TYPE_PTY_SLAVE);
             if (masters == 0) ttyd_hangup(tty);
             if (masters == 0 && slaves == 0) {
+                if (owner->state_event) (void)sys_handle_close(owner->state_event);
                 memset(tty, 0, sizeof(*tty)); memset(owner, 0, sizeof(*owner));
             }
         } else if (!tty->hung_up && now - tty->last_heartbeat_ms > NEVA_TTY_MASTER_LEASE_MS) {

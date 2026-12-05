@@ -206,6 +206,47 @@ test(
   ],
 )
 
+test(
+  'm7c-waylandd-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_wayland_server_so,
+    '--lib', silt_xkbcommon_so,
+    '--lib', silt_libffi_so,
+    '--lib', silt_libc_so,
+    silt_app_targets['waylandd'],
+  ],
+)
+
+test(
+  'm7c-wl-simple-shm-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_wayland_client_so,
+    '--lib', silt_libffi_so,
+    '--lib', silt_libc_so,
+    silt_app_targets['wl-simple-shm'],
+  ],
+)
+
+test(
+  'm7c-wl-term-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_wayland_client_so,
+    '--lib', silt_xkbcommon_so,
+    '--lib', silt_libffi_so,
+    '--lib', silt_libc_so,
+    silt_app_targets['wl-term'],
+  ],
+)
+
 dyn_c_args = [
   '-march=armv8-a',
   '-ffreestanding',

@@ -95,7 +95,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
             else if (kind == 1 && call->arg0 == 1) result |= NEVA_TTY_READ_RECORD_END;
         }
         if (result == 0 && tty->eof_pending) tty->eof_pending = 0;
-        if (result >= 0) state_changed();
+        if (result >= 0) tty_state_changed(tty);
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)result, 0);
     } else if (call->method == PTY_SLAVE_RPC_WRITE) {
@@ -112,7 +112,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)(int64_t)status, 0);
     } else if (call->method == PTY_SLAVE_RPC_DUP_STATE_EVENT) {
-        ttyd_reply_state_event(call);
+        ttyd_reply_state_event(call, tty);
     } else if (call->method == PTY_SLAVE_RPC_GET_ATTRIBUTES) {
         uint64_t controls = tty->attributes.erase
             | ((uint64_t)tty->attributes.kill << 8)
@@ -151,7 +151,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
                     tty->input.head = tty->input.count = tty->edit_length = tty->eof_pending = 0;
                 }
                 if (call->arg0 & NEVA_TTY_FLUSH_OUTPUT) tty->output.head = tty->output.count = 0;
-                state_changed();
+                tty_state_changed(tty);
             }
         }
         (void)sys_service_reply(g_binding, call->invocation, (uint64_t)(int64_t)status, 0);
@@ -195,7 +195,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
             }
             tty->attributes = *attributes;
             tty->flags = attributes->flags;
-            state_changed();
+            tty_state_changed(tty);
         }
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)(int64_t)status, 0);
@@ -226,7 +226,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
             if (tty->foreground_group) (void)sys_handle_close(tty->foreground_group);
             tty->foreground_group = retained;
             tty->foreground_generation = target.generation;
-            state_changed();
+            tty_state_changed(tty);
         }
         (void)sys_service_reply(g_binding, call->invocation, (uint64_t)(int64_t)status, 0);
     } else if (call->method == PTY_SLAVE_RPC_SET_FOREGROUND) {
@@ -276,7 +276,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
             tty->foreground_generation =
                 foreground_request->expected_group_generation;
             tty->session_id = foreground_request->session_id;
-            state_changed();
+            tty_state_changed(tty);
         } else {
             if (durable_group) (void)sys_handle_close(durable_group);
             if (leader) (void)sys_handle_close(leader);

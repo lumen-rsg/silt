@@ -51,6 +51,8 @@ neva_formatter = neva_source_root / 'tools/mknevfs.py'
 neva_devd = neva_build_root / 'adapters/drivers/devd.elf'
 neva_drv_virtio_net = neva_build_root / 'adapters/drivers/drv-virtio-net.elf'
 neva_drv_ram_blk = neva_build_root / 'adapters/drivers/drv-ram-blk.elf'
+neva_drv_virtio_gpu = neva_build_root / 'adapters/drivers/drv-virtio-gpu.elf'
+neva_drv_virtio_input = neva_build_root / 'adapters/drivers/drv-virtio-input.elf'
 foreach required : [
   neva_crt0,
   neva_libneva,
@@ -61,6 +63,8 @@ foreach required : [
   neva_devd,
   neva_drv_virtio_net,
   neva_drv_ram_blk,
+  neva_drv_virtio_gpu,
+  neva_drv_virtio_input,
 ]
   if not fs.is_file(required)
     error('required Neva SDK artifact is missing: ' + required)
@@ -159,6 +163,7 @@ subdir('libs/libsilt')
 subdir('ports/zlib')
 subdir('ports/libffi')
 subdir('ports/wayland')
+subdir('ports/wayland-protocols')
 subdir('ports/libxkbcommon')
 subdir('ports/libressl')
 subdir('ports/dash')
@@ -179,6 +184,7 @@ rootfs_sources = files(
   'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
   'rootfs/usr/share/licenses/openssh/LICENCE',
   'rootfs/usr/share/licenses/wayland/COPYING',
+  'rootfs/usr/share/licenses/wayland-protocols/COPYING',
   'rootfs/usr/share/licenses/zlib/LICENSE',
   'rootfs/boot/dash-d2.sh',
   'rootfs/boot/d5-conformance.sh',

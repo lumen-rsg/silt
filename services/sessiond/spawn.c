@@ -20,7 +20,7 @@ NevaDomainLimitsV1 sessiond_limits(uint32_t flags) {
         .max_reserved_pages = 16384,
         .max_committed_private_pages = 2048,
         .max_resident_pages = 4096,
-        .max_shared_mapped_pages = 512,
+        .max_shared_mapped_pages = 2048,
         .max_pinned_pages = 128,
     };
 }

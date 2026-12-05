@@ -74,7 +74,7 @@ void ttyd_serve_master(const NevaServiceInvocation* call) {
         int64_t result = ttyd_output_pop(tty, &byte) == 0
             ? (int64_t)NEVA_TTY_BYTE_ENCODE(byte)
             : tty->hung_up || slave_closed ? NEVA_STATUS_IO : NEVA_STATUS_WOULD_BLOCK;
-        if (result > 0) state_changed();
+        if (result > 0) tty_state_changed(tty);
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)result, 0);
     } else if (call->method == PTY_MASTER_RPC_SET_WINDOW) {
@@ -86,7 +86,7 @@ void ttyd_serve_master(const NevaServiceInvocation* call) {
         if (status == NEVA_STATUS_OK) {
             tty->rows = rows;
             tty->columns = columns;
-            state_changed();
+            tty_state_changed(tty);
         }
         (void)sys_service_reply(g_binding, call->invocation,
                                 (uint64_t)(int64_t)status, 0);
@@ -100,7 +100,7 @@ void ttyd_serve_master(const NevaServiceInvocation* call) {
                                 tty->hung_up ? NEVA_STATUS_PEER_CLOSED
                                              : NEVA_STATUS_OK, 0);
     } else if (call->method == PTY_MASTER_RPC_DUP_STATE_EVENT) {
-        ttyd_reply_state_event(call);
+        ttyd_reply_state_event(call, tty);
     } else if (call->method == PTY_MASTER_RPC_QUERY_STATS) {
         (void)sys_service_reply(
             g_binding, call->invocation,

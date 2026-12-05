@@ -69,9 +69,11 @@ NevaStatus ttyd_reply_handle(const NevaServiceInvocation* call, uint32_t handle)
     return status;
 }
 
-void ttyd_reply_state_event(const NevaServiceInvocation* call) {
+void ttyd_reply_state_event(const NevaServiceInvocation* call, TtyState* tty) {
+    uint32_t ev = (tty && !tty->uart && tty_owner(tty)->state_event)
+        ? tty_owner(tty)->state_event : g_state_event;
     uint32_t duplicate = sys_handle_dup(
-        g_state_event, HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
+        ev, HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
     ttyd_reply_handle(call, duplicate);
 }
 
@@ -168,7 +170,7 @@ static void open_posix_slave(const NevaServiceInvocation* call, TtyState* tty, u
                 tty->session_id = own.session_id;
                 tty->foreground_group = foreground; foreground = 0;
                 tty->foreground_generation = own.generation;
-                state_changed();
+                tty_state_changed(tty);
             }
         }
     } else {
@@ -239,18 +241,30 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
         }
         for (uint32_t i = 0; i < NEVA_TTY_MAX_PAIRS; i++) {
             if (g_pairs[i].active) continue;
+            int64_t ev = sys_event_create(0, UINT64_MAX);
+            if (ev <= 0 || ev > UINT32_MAX) {
+                (void)sys_service_reply(
+                    g_binding, call->invocation,
+                    (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
+                return;
+            }
             uint64_t terminal_id = g_next_terminal_id;
             g_next_terminal_id += 2;
             ttyd_init(&g_pairs[i], terminal_id, 0);
             g_pair_owners[i] = (TtyOwnership){ .posix = call->arg0 == NEVA_TTY_CREATE_POSIX,
-                .owner_uid = identity.uid, .minimum = 1, .quit = 0x1c,
+                .owner_uid = identity.uid, .state_event = (uint32_t)ev,
+                .minimum = 1, .quit = 0x1c,
                 .input_flags = NEVA_TTY_INPUT_CR_TO_NL };
             if (g_pair_owners[i].posix) {
                 g_pairs[i].flags |= NEVA_TTY_FLAG_ECHO_ERASE | NEVA_TTY_FLAG_ECHO_KILL
                     | NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR;
             }
             uint32_t master = ttyd_mint_master(terminal_id - 1U);
-            if (!master) memset(&g_pairs[i], 0, sizeof(g_pairs[i]));
+            if (!master) {
+                (void)sys_handle_close((uint32_t)ev);
+                memset(&g_pairs[i], 0, sizeof(g_pairs[i]));
+                memset(&g_pair_owners[i], 0, sizeof(g_pair_owners[i]));
+            }
             ttyd_reply_handle(call, master);
             return;
         }

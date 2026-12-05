@@ -30,6 +30,9 @@ typedef struct {
     uint32_t logical_net;
     uint32_t logical_block[4];
     uint32_t logical_block_count;
+    uint32_t logical_display;
+    uint32_t logical_input[4];
+    uint32_t logical_input_count;
     uint32_t rescue_process;
     uint32_t rescue_domain;
     uint32_t virtual_cookie;

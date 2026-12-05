@@ -32,7 +32,10 @@
     "true",
     "uname",
     "vi",
-    "whoami"
+    "waylandd",
+    "whoami",
+    "wl-simple-shm",
+    "wl-term"
   ],
   "libraries": [
     "ld-silt.so.1",

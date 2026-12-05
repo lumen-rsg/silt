@@ -101,7 +101,7 @@ NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
         }
         (void)output_push(tty, &bytes[i], 1);
     }
-    state_changed();
+    tty_state_changed(tty);
     return NEVA_STATUS_OK;
 }
 
@@ -133,7 +133,7 @@ static NevaStatus tty_commit_edit(TtyState* tty, int newline) {
         tty_owner(tty)->input_kind[last] = 1;
     }
     tty->edit_length = 0;
-    state_changed();
+    tty_state_changed(tty);
     return NEVA_STATUS_OK;
 }
 
@@ -171,13 +171,13 @@ NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte) {
                  byte == tty->attributes.intr
                     ? interrupt_echo : byte == tty->attributes.susp ? suspend_echo : quit_echo,
                  3);
-        state_changed();
+        tty_state_changed(tty);
         return NEVA_STATUS_OK;
     }
     if ((tty->flags & NEVA_TTY_FLAG_CANONICAL) == 0) {
         if (input_push(tty, byte) < 0) return NEVA_STATUS_WOULD_BLOCK;
         tty_echo(tty, &byte, 1);
-        state_changed();
+        tty_state_changed(tty);
         return NEVA_STATUS_OK;
     }
     if (tty->attributes.erase && byte == tty->attributes.erase) {
@@ -203,7 +203,7 @@ NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte) {
             if (input_push(tty, 0) < 0) return NEVA_STATUS_WOULD_BLOCK;
             uint32_t last = (tty->input.head + tty->input.count - 1U) % NEVA_TTY_INPUT_CAPACITY;
             tty_owner(tty)->input_kind[last] = 2;
-            state_changed();
+            tty_state_changed(tty);
             return NEVA_STATUS_OK;
         }
         return tty_commit_edit(tty, 0);
@@ -266,7 +266,7 @@ void ttyd_detach_session(TtyState* tty, int signal_leader) {
         (void)sys_handle_close(tty->foreground_group);
         tty->foreground_group = 0;
     }
-    state_changed();
+    tty_state_changed(tty);
 }
 
 void ttyd_hangup(TtyState* tty) {

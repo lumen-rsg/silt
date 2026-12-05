@@ -5,6 +5,8 @@ USER=session
 LOGNAME=session
 LC_ALL=C
 PS1='silt$ '
-export PATH HOME SHELL USER LOGNAME LC_ALL PS1
+XDG_RUNTIME_DIR=/var/lib/wayland
+WAYLAND_DISPLAY=wayland-0
+export PATH HOME SHELL USER LOGNAME LC_ALL PS1 XDG_RUNTIME_DIR WAYLAND_DISPLAY
 umask 022
 cd "$HOME" || cd / || return 1

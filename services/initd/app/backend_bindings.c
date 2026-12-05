@@ -16,7 +16,7 @@ static uint32_t create_user_factory(uint32_t factory) {
             .max_reserved_pages = 16384,
             .max_committed_private_pages = 2048,
             .max_resident_pages = 4096,
-            .max_shared_mapped_pages = 512,
+            .max_shared_mapped_pages = 2048,
             .max_pinned_pages = 128,
         },
     };
@@ -57,6 +57,21 @@ int initd_provider_handle(InitCapabilityBackend* context,
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "devmgr.blk3")) {
         *handle = context->logical_block[3];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.disp0")) {
+        *handle = context->logical_display;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.input0")) {
+        *handle = context->logical_input[0];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.input1")) {
+        *handle = context->logical_input[1];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.input2")) {
+        *handle = context->logical_input[2];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.input3")) {
+        *handle = context->logical_input[3];
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "session.factory")) {
         if (!context->user_factory[capability->unit]) {

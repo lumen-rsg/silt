@@ -4,6 +4,9 @@ void main(int argc, char* argv[]) {
     if (argc == 1 && strcmp(argv[0], "sshd-launch") == 0) {
         nsh_launch_sshd();
     }
+    if (argc == 1 && strcmp(argv[0], "waylandd-launch") == 0) {
+        nsh_launch_waylandd();
+    }
     if (argc == 2 && strcmp(argv[1], "c7-exec-probe") == 0) {
         sys_exit(0);
     }
