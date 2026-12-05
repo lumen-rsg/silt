@@ -6,7 +6,6 @@
 #include "initd/supervisor.h"
 #include "libneva.h"
 #include "block_service.h"
-#include "device_abi.h"
 #include "device_service.h"
 #include "filesystem_service.h"
 #include "named.h"
@@ -25,7 +24,6 @@
 #define SYSTEM_RPC_VM_FAILURE_ARM 0xF100U
 #define SYSTEM_RPC_VM_FAILURE_STATE 0xF101U
 #define AUTH_LOGIN 1U
-#define INITD_SCRATCH_BLOCK_INDEX 3U
 
 extern InitManifest g_manifest;
 extern InitSupervisor g_supervisor;
@@ -73,8 +71,6 @@ int initd_verify_account_namespace_restart(void);
 int initd_verify_auth_account_consumer(void);
 
 // verify_devices.c
-int initd_verify_block_reset_restart(void);
 int initd_verify_filesystem_restarts(void);
-int initd_verify_b7_driver_restarts(void);
 int initd_verify_tty_restart(void);
 int initd_run_vm_failure_service(void);

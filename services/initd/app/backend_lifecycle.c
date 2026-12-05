@@ -268,17 +268,6 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         goto spawned_fail;
     }
     context->process_pid[unit] = process_info.process_id;
-    if (initd_unit_name_is(manifest, unit, "tcpip.service")) {
-        for (uint16_t candidate = 0; candidate < manifest->unit_count;
-             candidate++) {
-            if (!initd_unit_name_is(manifest, candidate, "netd.service")) {
-                continue;
-            }
-            (void)sys_handle_close(context->activation_remote[candidate]);
-            context->activation_remote[candidate] = 0;
-            break;
-        }
-    }
     (void)sys_handle_close(domain);
     context->domain[unit] = 0;
     *process_cookie = (uint32_t)process;

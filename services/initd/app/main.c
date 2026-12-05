@@ -94,15 +94,6 @@ void main(void) {
             sys_exit(1);
         }
         neva_println("B3_ACTIVATION_RESTART: PASS");
-        int block_restart = initd_verify_block_reset_restart();
-        if (block_restart < 0) {
-            neva_print("B4_RESET_RESTART: FAIL stage=");
-            neva_print_int((uint64_t)(-block_restart));
-            neva_putc('\n');
-            sys_exit(1);
-        }
-        neva_println("B4_RESET_RESTART: stale/inflight/rebind PASS");
-        neva_println("B5_BLOCK_RESTART_RECOVERY: namespace/data PASS");
         int filesystem_restart = initd_verify_filesystem_restarts();
         if (filesystem_restart < 0) {
             neva_print("B5_PROVIDER_RESTART: FAIL stage=");
@@ -130,14 +121,6 @@ void main(void) {
             neva_println("B6_AUTH_ACCOUNT_CONSUMER: FAIL");
             sys_exit(1);
         }
-        int b7_restart = initd_verify_b7_driver_restarts();
-        if (b7_restart < 0) {
-            neva_print("B7_DRIVER_RESTART: FAIL stage=");
-            neva_print_int((uint64_t)(-b7_restart));
-            neva_putc('\n');
-            sys_exit(1);
-        }
-        neva_println("B7_DRIVER_RESTART: reset/ring/consumer PASS");
         if (initd_verify_tty_restart() < 0) {
             neva_println("C8_TTY_RESTART: FAIL");
             sys_exit(1);

@@ -67,7 +67,6 @@ silt_initd_app = custom_target(
 initd_silt_ram_units = files(
   'units/auth.endpoint.unit',
   'units/auth.service.unit',
-  'units/netd.service.unit',
   'units/nevfsfs.service.unit',
   'units/provision.service.unit',
   'units/root.mount.unit',
@@ -80,7 +79,6 @@ initd_silt_ram_units = files(
   'units-silt-ram/named.service.unit',
   'units-silt-ram/sshd.service.unit',
   'units-silt-ram/shell.service.unit',
-  'units-silt-ram/blockd.service.unit',
 )
 
 silt_initd_unitc = files('tools/unitc.py')
@@ -94,13 +92,11 @@ silt_initd_ram_manifest = custom_target(
 silt_initd_test_units = files(
   'units/auth.endpoint.unit',
   'units/auth.service.unit',
-  'units/blockd.service.unit',
   'units/block-client.service.unit',
   'units/default.target.unit',
   'units/ext4fs.service.unit',
   'units/fat32fs.service.unit',
   'units/named.service.unit',
-  'units/netd.service.unit',
   'units/nevfsfs.service.unit',
   'units/provision.service.unit',
   'units/root.mount.unit',

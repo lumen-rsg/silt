@@ -43,8 +43,20 @@ int initd_provider_handle(InitCapabilityBackend* context,
                    manifest, capability->provider, "bootstrap.system")) {
         *handle = context->system;
     } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "bootstrap.devices")) {
-        *handle = context->devices;
+                   manifest, capability->provider, "devmgr.net0")) {
+        *handle = context->logical_net;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.blk0")) {
+        *handle = context->logical_block[0];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.blk1")) {
+        *handle = context->logical_block[1];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.blk2")) {
+        *handle = context->logical_block[2];
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.blk3")) {
+        *handle = context->logical_block[3];
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "session.factory")) {
         if (!context->user_factory[capability->unit]) {
@@ -93,24 +105,6 @@ int initd_provider_handle(InitCapabilityBackend* context,
             }
         }
     } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "blockd.volume")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_executable_is(manifest, unit, "blockd")) {
-                *handle = context->activation_remote[unit];
-                break;
-            }
-        }
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "blockd.fat32")) {
-        *handle = context->block_volume[1];
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "blockd.ext4")) {
-        *handle = context->block_volume[2];
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "blockd.nevfs")) {
-        *handle = context->block_volume[3];
-    } else if (init_manifest_string_equals(
                    manifest, capability->provider, "fsd.fat32")) {
         *handle = NEVA_INVALID_HANDLE;
         for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
@@ -139,25 +133,6 @@ int initd_provider_handle(InitCapabilityBackend* context,
         *handle = NEVA_INVALID_HANDLE;
         for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
             if (initd_unit_name_is(manifest, unit, "vfsd.service")) {
-                *handle = context->activation_remote[unit];
-            }
-        }
-    } else if (init_manifest_string_equals(
-                   manifest, capability->provider, "netd.driver")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_name_is(manifest, unit, "netd.service")) {
-                if (!context->activation_remote[unit]) {
-                    context->activation_remote[unit] = initd_mint_remote_v2(
-                        context->activation_port[unit],
-                        NEVA_OBJECT_TYPE_REMOTE_OBJECT,
-                        NEVA_NET_DRIVER_INTERFACE_ID, 1,
-                        (1U << (NET_DRIVER_RPC_QUERY - 1U))
-                            | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U))
-                            | (1U << (NET_DRIVER_RPC_KICK - 1U))
-                            | (1U << (NET_DRIVER_RPC_CLOSE - 1U)),
-                        NEVA_REMOTE_FLAG_ALLOW_ASYNC);
-                }
                 *handle = context->activation_remote[unit];
             }
         }

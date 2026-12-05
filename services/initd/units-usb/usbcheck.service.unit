@@ -13,7 +13,7 @@ StartTimeoutMs=30000
 StopTimeoutMs=3000
 
 [Capabilities]
-Require=console=bootstrap.console|write+rpc,devices=bootstrap.devices|enumerate+inspect+admin+rpc,system=bootstrap.system|read+rpc
+Require=console=bootstrap.console|write+rpc,system=bootstrap.system|read+rpc
 
 [Filesystem]
 Root=empty

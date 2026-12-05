@@ -46,7 +46,18 @@ neva_crt0 = neva_build_root / 'apps/crt0.o'
 neva_libneva = neva_build_root / 'apps/libneva.a'
 neva_user_linker = neva_source_root / 'apps/user.ld'
 neva_formatter = neva_source_root / 'tools/mknevfs.py'
-foreach required : [neva_crt0, neva_libneva, neva_user_linker, neva_formatter]
+neva_devd = neva_build_root / 'adapters/drivers/devd.elf'
+neva_drv_virtio_net = neva_build_root / 'adapters/drivers/drv-virtio-net.elf'
+neva_drv_ram_blk = neva_build_root / 'adapters/drivers/drv-ram-blk.elf'
+foreach required : [
+  neva_crt0,
+  neva_libneva,
+  neva_user_linker,
+  neva_formatter,
+  neva_devd,
+  neva_drv_virtio_net,
+  neva_drv_ram_blk,
+]
   if not fs.is_file(required)
     error('required Neva SDK artifact is missing: ' + required)
   endif
@@ -192,6 +203,24 @@ test(
   'silt-no-app-asm',
   python,
   args: [files('tools/check_no_app_asm.py'), '--root', source_root],
+)
+
+silt_no_hw_in_silt_check = custom_target(
+  'silt-no-hw-in-silt-check',
+  output: 'silt_no_hw_in_silt.stamp',
+  command: [
+    python,
+    files('tools/check_no_hw_in_silt.py'),
+    '--root', source_root,
+    '--stamp', '@OUTPUT@',
+  ],
+  build_always_stale: true,
+  build_by_default: true,
+)
+test(
+  'silt-no-hw-in-silt',
+  python,
+  args: [files('tools/check_no_hw_in_silt.py'), '--root', source_root],
 )
 
 run_target(

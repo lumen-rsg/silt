@@ -1,8 +1,8 @@
 [Unit]
 Name=ext4fs.service
 Type=service
-Requires=blockd.service
-After=blockd.service
+Requires=root.mount
+After=root.mount
 CriticalAction=rescue
 
 [Service]
@@ -19,7 +19,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|write+rpc,volume=blockd.ext4|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,volume=devmgr.blk1|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=empty

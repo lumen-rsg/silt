@@ -10,7 +10,7 @@ typedef struct {
     uint32_t console;
     uint32_t system;
     uint32_t credential;
-    uint32_t devices;
+    uint32_t devmgr;
     uint32_t init_domain;
     uint32_t process[INITD_MAX_UNITS];
     uint32_t process_pid[INITD_MAX_UNITS];
@@ -27,7 +27,9 @@ typedef struct {
     uint32_t job_control[INITD_MAX_UNITS];
     uint32_t boot_ready;
     uint32_t unit_namespace[INITD_MAX_UNITS];
-    uint32_t block_volume[4];
+    uint32_t logical_net;
+    uint32_t logical_block[4];
+    uint32_t logical_block_count;
     uint32_t rescue_process;
     uint32_t rescue_domain;
     uint32_t virtual_cookie;

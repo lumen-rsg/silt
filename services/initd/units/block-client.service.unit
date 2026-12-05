@@ -1,8 +1,8 @@
 [Unit]
 Name=block-client.service
 Type=service
-Requires=blockd.service,auth.service
-After=blockd.service,auth.service
+Requires=auth.service
+After=auth.service
 CriticalAction=rescue
 
 [Service]
@@ -18,7 +18,7 @@ StartLimitBurst=1
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|write+rpc,volume=blockd.volume|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,volume=devmgr.blk3|write+rpc+inspect+transfer
 
 [Filesystem]
 Root=empty

@@ -138,6 +138,71 @@ static InitStatus prepare_control(InitCapabilityBackend* context) {
     return INIT_STATUS_OK;
 }
 
+static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
+    NevaDeviceManagerInfoV1 info = {0};
+    NevaServiceResult q_res = sys_service_call(
+        context->devmgr, DEVMGR_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+        NEVA_DEADLINE_INFINITE);
+    if (q_res.status != NEVA_STATUS_OK
+        || info.magic != NEVA_DEVMGR_INFO_MAGIC) {
+        return INIT_STATUS_BACKEND;
+    }
+    if (info.device_count == 0) return INIT_STATUS_OK;
+
+    struct {
+        NevaDeviceManagerListV1 header;
+        NevaLogicalDeviceEntryV1 entries[16];
+    } listing = {
+        .header = {
+            .magic = NEVA_DEVMGR_LIST_MAGIC,
+            .version = NEVA_LOGICAL_DEVICE_ABI_VERSION,
+            .size = sizeof(NevaDeviceManagerListV1),
+            .expected_generation = info.generation,
+            .filter_class = NEVA_DEVICE_OTHER,
+            .entry_capacity = 16,
+        },
+    };
+    NevaServiceResult l_res = sys_service_call(
+        context->devmgr, DEVMGR_RPC_LIST,
+        (uint64_t)(uintptr_t)&listing, 0, 0, sizeof(listing),
+        NEVA_DEADLINE_INFINITE);
+    if (l_res.status != NEVA_STATUS_OK) return INIT_STATUS_BACKEND;
+
+    for (uint16_t i = 0; i < listing.header.entry_count; i++) {
+        const NevaLogicalDeviceEntryV1* entry = &listing.entries[i];
+        int want_net = entry->device_class == NEVA_DEVICE_NETWORK
+            && !context->logical_net;
+        int want_blk = entry->device_class == NEVA_DEVICE_BLOCK
+            && context->logical_block_count < 4U;
+        if (!want_net && !want_blk) continue;
+
+        NevaDeviceManagerOpenV1 open_req = {
+            .magic = NEVA_DEVMGR_OPEN_MAGIC,
+            .version = NEVA_LOGICAL_DEVICE_ABI_VERSION,
+            .size = sizeof(open_req),
+            .expected_logical_id = entry->logical_id,
+            .expected_generation = info.generation,
+            .requested_rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER,
+        };
+        NevaServiceResult opened = sys_service_call(
+            context->devmgr, DEVMGR_RPC_OPEN,
+            (uint64_t)(uintptr_t)&open_req, 0, 0, sizeof(open_req),
+            NEVA_DEADLINE_INFINITE);
+        if (opened.status != NEVA_STATUS_OK || !opened.handle) {
+            return INIT_STATUS_BACKEND;
+        }
+        if (want_net) {
+            context->logical_net = opened.handle;
+        } else {
+            context->logical_block[context->logical_block_count++] =
+                opened.handle;
+        }
+    }
+    return INIT_STATUS_OK;
+}
+
 InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                          const InitManifest* manifest) {
     if (!context || !manifest) return INIT_STATUS_INVALID_ARGUMENT;
@@ -149,13 +214,16 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     context->console = initd_startup_handle("console", 0);
     context->system = initd_startup_handle("system", 0);
     context->credential = initd_startup_handle("credential", 0);
-    context->devices = initd_startup_handle(
-        "devices", NEVA_OBJECT_TYPE_DEVICE_CATALOG);
+    context->devmgr = initd_startup_handle(
+        "devmgr", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     context->init_domain = initd_startup_handle(
         "domain", NEVA_OBJECT_TYPE_SERVICE_DOMAIN);
     if (!context->factory || !context->bundle || !context->console
         || !context->system || !context->credential
-        || !context->devices || !context->init_domain) {
+        || !context->devmgr || !context->init_domain) {
+        return INIT_STATUS_BACKEND;
+    }
+    if (acquire_logical_devices(context) != INIT_STATUS_OK) {
         return INIT_STATUS_BACKEND;
     }
     int64_t ready = sys_event_create(0, 1);
@@ -214,21 +282,15 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         if (initd_unit_executable_is(manifest, unit, "authd")
             || initd_unit_executable_is(manifest, unit, "tcpipd")
-            || initd_unit_executable_is(manifest, unit, "netd")
-            || initd_unit_executable_is(manifest, unit, "blockd")
             || initd_unit_executable_is(manifest, unit, "fsd")
             || initd_unit_executable_is(manifest, unit, "vfsd")
             || initd_unit_executable_is(manifest, unit, "ttyd")) {
-            int is_blockd = initd_unit_executable_is(manifest, unit, "blockd");
             int is_fsd = initd_unit_executable_is(manifest, unit, "fsd");
             int is_vfsd = initd_unit_executable_is(manifest, unit, "vfsd");
-            int is_netd = initd_unit_executable_is(manifest, unit, "netd");
             int is_authd = initd_unit_executable_is(manifest, unit, "authd");
             int is_ttyd = initd_unit_executable_is(manifest, unit, "ttyd");
-            uint64_t interface_id = is_blockd ? NEVA_BLOCK_VOLUME_INTERFACE_ID
-                : is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
+            uint64_t interface_id = is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
                 : is_vfsd ? NEVA_NAMESPACE_INTERFACE_ID
-                : is_netd ? NEVA_NET_DRIVER_INTERFACE_ID
                 : is_authd ? NEVA_AUTH_INTERFACE_ID
                 : is_ttyd ? NEVA_TTY_CONTROLLER_INTERFACE_ID
                 : NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
@@ -236,13 +298,12 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                 context->factory, interface_id,
                 NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
             context->activation_remote[unit] =
-                (is_blockd || is_fsd || is_vfsd || is_netd || is_ttyd)
+                (is_fsd || is_vfsd || is_ttyd)
                 ? initd_mint_remote_v2(
                       context->activation_port[unit],
                       is_ttyd ? NEVA_OBJECT_TYPE_TTY_CONTROLLER
                       : is_fsd ? NEVA_OBJECT_TYPE_MOUNT_PROVIDER
-                             : is_vfsd ? NEVA_OBJECT_TYPE_NAMESPACE_VIEW
-                                       : NEVA_OBJECT_TYPE_REMOTE_OBJECT,
+                               : NEVA_OBJECT_TYPE_NAMESPACE_VIEW,
                       interface_id, 1,
                       is_ttyd
                           ? neva_tty_method_mask(TTY_CONTROLLER_RPC_QUERY)
@@ -251,17 +312,6 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                 | neva_tty_method_mask(
                                       TTY_CONTROLLER_RPC_CREATE_PTY)
                                 | neva_tty_method_mask(TTY_CONTROLLER_RPC_DUP_CLIENT)
-                      : is_netd
-                          ? (1U << (NET_DRIVER_RPC_QUERY - 1U))
-                                | (1U << (NET_DRIVER_RPC_OPEN_RING - 1U))
-                                | (1U << (NET_DRIVER_RPC_KICK - 1U))
-                                | (1U << (NET_DRIVER_RPC_CLOSE - 1U))
-                          : is_blockd
-                          ? (1U << (BLOCK_VOLUME_RPC_QUERY - 1U))
-                                | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
-                                | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
-                                | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U))
-                                | (1U << (BLOCK_VOLUME_RPC_QUEUE_STATS - 1U))
                           : is_fsd
                           ? (1U << (MOUNT_PROVIDER_RPC_QUERY - 1U))
                                 | (1U << (MOUNT_PROVIDER_RPC_OPEN_ROOT - 1U))
@@ -280,24 +330,6 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
             if (!context->activation_port[unit]
                 || !context->activation_remote[unit]) {
                 return INIT_STATUS_BACKEND;
-            }
-            if (is_blockd) {
-                context->block_volume[0] = context->activation_remote[unit];
-                for (uint32_t volume = 1; volume < 4; volume++) {
-                    context->block_volume[volume] = initd_mint_remote_v2(
-                        context->activation_port[unit],
-                        NEVA_OBJECT_TYPE_REMOTE_OBJECT, interface_id,
-                        volume + 1U,
-                        (1U << (BLOCK_VOLUME_RPC_QUERY - 1U))
-                            | (1U << (BLOCK_VOLUME_RPC_OPEN_QUEUE - 1U))
-                            | (1U << (BLOCK_VOLUME_RPC_FLUSH - 1U))
-                            | (1U << (BLOCK_VOLUME_RPC_DISCARD - 1U))
-                            | (1U << (BLOCK_VOLUME_RPC_QUEUE_STATS - 1U)),
-                        NEVA_REMOTE_FLAG_ALLOW_ASYNC);
-                    if (!context->block_volume[volume]) {
-                        return INIT_STATUS_BACKEND;
-                    }
-                }
             }
         }
     }
@@ -322,8 +354,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                 || manifest->fs_rule_count) return INIT_STATUS_BACKEND;
             continue;
         }
-        if (initd_unit_executable_is(manifest, unit, "netd")
-            || initd_unit_executable_is(manifest, unit, "ttyd")) {
+        if (initd_unit_executable_is(manifest, unit, "ttyd")) {
             // Root=empty with no filesystem rules is represented by absence of
             // a namespace capability. This also avoids retaining a useless
             // initd handle across driver restarts.
