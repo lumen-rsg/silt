@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "test_arch.h"
 #include "../../libc/cleanup.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -18,16 +19,6 @@ static volatile sig_atomic_t g_seen;
 static volatile sig_atomic_t g_nested_ok;
 static uint32_t g_process;
 static uint32_t g_inherited;
-
-// Keep this handler alone on a complete RX page. Registration must not depend
-// on some unrelated function having brought its instruction page into RAM.
-extern void cleanup_cold_handler(int sig);
-__asm__(".pushsection .text.cleanup_cold, \"ax\"\n"
-        ".balign 4096\n.global cleanup_cold_handler\n"
-        ".type cleanup_cold_handler, %function\ncleanup_cold_handler:\n"
-        "mov x0, #0\nmov x8, #4\nsvc #0\nb .\n"
-        ".size cleanup_cold_handler, .-cleanup_cold_handler\n"
-        ".balign 4096\n.popsection\n");
 
 static int capacity(void) {
     uint32_t handles[128];

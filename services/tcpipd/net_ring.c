@@ -53,11 +53,11 @@ int tcpip_net_send(const uint8_t* frame, uint32_t len) {
         .data_offset = offset,
     };
     if (g_net_packet_id == 0) g_net_packet_id = 1;
-    __asm__ volatile("dmb ish" ::: "memory");
+    neva_memory_barrier();
     g_net_ring->tx_producer++;
     NevaServiceResult kicked = sys_service_call(
         g_net_h, NET_DRIVER_RPC_KICK, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    __asm__ volatile("dmb ish" ::: "memory");
+    neva_memory_barrier();
     return kicked.status == NEVA_STATUS_OK
             && descriptors[slot].status == NEVA_STATUS_OK
         ? 0 : -1;
@@ -69,7 +69,7 @@ int tcpip_net_recv(uint8_t* buf, uint32_t size) {
         (void)sys_service_call(g_net_h, NET_DRIVER_RPC_KICK, 0, 0, 0, 0,
                                NEVA_DEADLINE_INFINITE);
     }
-    __asm__ volatile("dmb ish" ::: "memory");
+    neva_memory_barrier();
     if (g_net_ring->rx_consumer == g_net_ring->rx_producer) return 0;
     uint32_t slot = g_net_ring->rx_consumer % NEVA_PACKET_RING_DEPTH;
     NevaPacketDescriptorV1* descriptors =

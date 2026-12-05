@@ -122,7 +122,7 @@ static inline uint32_t virtio_net_header_bytes(void) {
 }
 
 static inline void memory_barrier(void) {
-    __asm__ volatile("dmb ish" ::: "memory");
+    neva_memory_barrier();
 }
 
 static inline uint32_t reg_read(uint32_t offset) {

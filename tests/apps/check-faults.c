@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "test_arch.h"
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -14,26 +15,13 @@ static volatile sig_atomic_t g_received;
 static jmp_buf g_escape;
 
 static void fault(int kind) {
-    uintptr_t zero = 0;
-    if (kind == READ) __asm__ volatile("ldr wzr, [%0]" : : "r"(zero) : "memory");
-    if (kind == WRITE) __asm__ volatile("str wzr, [%0]" : : "r"(zero) : "memory");
-    if (kind == EXECUTE) __asm__ volatile("blr %0" : : "r"(zero) : "x30", "memory");
-    if (kind == READ_ONLY) {
-        uintptr_t code = (uintptr_t)fault;
-        __asm__ volatile("str wzr, [%0]" : : "r"(code) : "memory");
-    }
-    if (kind == NON_EXECUTABLE) {
-        uint32_t code[4] = { 0xd65f03c0U, 0, 0, 0 }; // ret, on a writable NX stack
-        __asm__ volatile("blr %0" : : "r"(code) : "x30", "memory");
-    }
-    if (kind == ILLEGAL) __asm__ volatile(".inst 0x00000000" : : : "memory");
-    if (kind == ALIGNMENT) {
-        uint64_t storage[2] = { 0, 0 };
-        uintptr_t unaligned = (uintptr_t)storage + 1;
-        uint64_t value;
-        // Exclusive accesses require natural alignment even with SCTLR.A=0.
-        __asm__ volatile("ldxr %0, [%1]" : "=&r"(value) : "r"(unaligned) : "memory");
-    }
+    if (kind == READ) silt_test_trigger_read_fault();
+    if (kind == WRITE) silt_test_trigger_write_fault();
+    if (kind == EXECUTE) silt_test_trigger_exec_fault();
+    if (kind == READ_ONLY) silt_test_trigger_ro_write_fault((uintptr_t)fault);
+    if (kind == NON_EXECUTABLE) silt_test_trigger_nx_exec_fault();
+    if (kind == ILLEGAL) silt_test_trigger_illegal_insn();
+    if (kind == ALIGNMENT) silt_test_trigger_alignment_fault();
     _exit(99);
 }
 

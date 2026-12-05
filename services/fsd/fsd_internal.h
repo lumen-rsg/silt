@@ -139,7 +139,7 @@ typedef struct {
 } FsdState;
 
 static inline void fsd_barrier(void) {
-    __asm__ volatile("dmb ish" ::: "memory");
+    neva_memory_barrier();
 }
 
 static inline uint16_t fsd_read_le16(const uint8_t* bytes) {

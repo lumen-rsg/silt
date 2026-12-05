@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "byte_stream.h"
+#include "test_arch.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -23,7 +24,7 @@ static void die_without_libc(int how) {
     if (how == 0) {
         (void)raise(SIGKILL);
     } else if (how == 1) {
-        __asm__ volatile("br xzr" : : : "memory");
+        silt_test_trigger_crash();
     } else {
         sys_exit(0);
     }

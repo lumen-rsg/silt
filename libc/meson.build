@@ -24,13 +24,13 @@ silt_libc_sources = files(
   'random.c',
   'resource.c',
   'runtime.c',
-  'setjmp.S',
+  'arch/' + silt_arch + '/setjmp.S',
   'socket.c',
   'startup.c',
   'syslog.c',
   'terminal.c',
   'time.c',
-  'crt0.S',
+  'arch/' + silt_arch + '/crt0.S',
 )
 silt_libc_c_args = [
   '-march=armv8-a',

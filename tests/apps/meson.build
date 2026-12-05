@@ -20,6 +20,36 @@ exec_check_object = custom_target(
   ],
 )
 
+test_fault_probes_object = custom_target(
+  'silt-test-fault-probes-object',
+  input: '../arch/' + silt_arch + '/fault_probes.c',
+  output: 'silt_test_fault_probes.o',
+  depfile: 'silt_test_fault_probes.o.d',
+  command: [cross_cc] + silt_app_c_args + [
+    '-I' + source_root / 'tests/arch',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
+test_cold_handler_object = custom_target(
+  'silt-test-cold-handler-object',
+  input: '../arch/' + silt_arch + '/cold_handler.S',
+  output: 'silt_test_cold_handler.o',
+  depfile: 'silt_test_cold_handler.o.d',
+  command: [
+    cross_cc,
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-Wall',
+    '-Wextra',
+    '-Werror',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
 silt_check_app_names = [
   'check-cleanup',
   'check-faults',
@@ -61,6 +91,18 @@ foreach app_name : silt_check_app_names
   elif app_name == 'check-signals'
     app_link_inputs = [
       '@INPUT@', session_object, exec_check_object,
+      '--start-group', silt_libc, neva_libneva, '--end-group',
+    ]
+  elif app_name == 'check-faults' or app_name == 'check-pipes'
+    app_extra_c_args = ['-I' + source_root / 'tests/arch']
+    app_link_inputs = [
+      '@INPUT@', test_fault_probes_object,
+      '--start-group', silt_libc, neva_libneva, '--end-group',
+    ]
+  elif app_name == 'check-cleanup'
+    app_extra_c_args = ['-I' + source_root / 'tests/arch']
+    app_link_inputs = [
+      '@INPUT@', test_cold_handler_object,
       '--start-group', silt_libc, neva_libneva, '--end-group',
     ]
   endif

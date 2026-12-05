@@ -180,7 +180,7 @@ static inline void reg_write(BlockDevice* device, uint32_t offset,
 }
 
 static inline void memory_barrier(void) {
-    __asm__ volatile("dmb ish" ::: "memory");
+    neva_memory_barrier();
 }
 
 // main.c

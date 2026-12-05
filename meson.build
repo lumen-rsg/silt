@@ -20,6 +20,13 @@ cross_nm = find_program('nm', native: false)
 libgcc_path = run_command(cross_cc, '-print-libgcc-file-name', check: true).stdout().strip()
 
 source_root = meson.current_source_dir()
+silt_arch_map = {
+  'aarch64': 'arm64',
+  'arm': 'armhf',
+  'x86_64': 'x64',
+  'riscv64': 'riscv',
+}
+silt_arch = silt_arch_map[host_machine.cpu_family()]
 dash_root = source_root / 'vendor/dash-0.5.13.5'
 dash_src = dash_root / 'src'
 neva_source_dir = get_option('neva_source_dir')
@@ -168,6 +175,24 @@ silt_rootfs = custom_target(
 
 subdir('services')
 subdir('tests')
+
+silt_no_app_asm_check = custom_target(
+  'silt-no-app-asm-check',
+  output: 'silt_no_app_asm.stamp',
+  command: [
+    python,
+    files('tools/check_no_app_asm.py'),
+    '--root', source_root,
+    '--stamp', '@OUTPUT@',
+  ],
+  build_always_stale: true,
+  build_by_default: true,
+)
+test(
+  'silt-no-app-asm',
+  python,
+  args: [files('tools/check_no_app_asm.py'), '--root', source_root],
+)
 
 run_target(
   'run',

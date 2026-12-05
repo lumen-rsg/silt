@@ -14,7 +14,7 @@ silt_true_object = custom_target(
 # Keep that dedicated probe image minimal; it does not use descriptors.
 silt_true_app = custom_target(
   'silt-true-app',
-  input: silt_true_object,
+  input: [silt_true_object, libsilt_true_probes_object],
   output: 'true.elf',
   command: [
     cross_ld,

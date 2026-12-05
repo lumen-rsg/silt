@@ -10,3 +10,21 @@ libsilt_process_object = custom_target(
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],
 )
+
+libsilt_true_probes_object = custom_target(
+  'silt-libsilt-true-probes-object',
+  input: 'arch/' + silt_arch + '/true_probes.S',
+  output: 'silt_libsilt_true_probes.o',
+  depfile: 'silt_libsilt_true_probes.o.d',
+  command: [
+    cross_cc,
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-Wall',
+    '-Wextra',
+    '-Werror',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)

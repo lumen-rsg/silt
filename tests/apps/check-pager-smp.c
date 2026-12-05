@@ -102,8 +102,8 @@ enum { CHILDREN = 6 };
 // Concurrent first fetches must coalesce or retry, never become SIGBUS.
 __attribute__((noinline, noclone, used, aligned(4096)))
 static unsigned cold_page(unsigned value) {
-    __asm__ volatile("" : "+r"(value) : : "memory");
-    return value ^ 0x55U;
+    volatile unsigned v = value;
+    return v ^ 0x55U;
 }
 
 __attribute__((aligned(4096)))

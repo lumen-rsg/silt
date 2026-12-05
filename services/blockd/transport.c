@@ -102,16 +102,11 @@ static int setup_transport(BlockDevice* device) {
 #if NEVA_SILT_SD
 static uint32_t sd_read(void* context, uint32_t offset) {
     BlockDevice* block = context;
-    uintptr_t address = (uintptr_t)block->registers + offset;
-    uint32_t value;
-    // The confined MMIO fault ABI accepts this exact 32-bit instruction form.
-    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(address) : "memory");
-    return value;
+    return neva_mmio_read32((uintptr_t)block->registers + offset);
 }
 static void sd_write(void* context, uint32_t offset, uint32_t value) {
     BlockDevice* block = context;
-    uintptr_t address = (uintptr_t)block->registers + offset;
-    __asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(address) : "memory");
+    neva_mmio_write32((uintptr_t)block->registers + offset, value);
 }
 static uint64_t sd_milliseconds(void* context) {
     BlockDevice* block = context;
@@ -121,7 +116,7 @@ static void sd_relax(void* context) {
     (void)context;
     // A command completes in microseconds. Timer IRQs still preempt this poll;
     // a scheduler round trip for each status check needlessly delays the FIFO.
-    __asm__ volatile("yield" ::: "memory");
+    neva_cpu_relax();
 }
 static int sd_failure(BlockDevice* block, const char* stage) {
     neva_print("SILT_SD: command="); neva_print_int(block->sd.command);
