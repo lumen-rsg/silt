@@ -45,6 +45,33 @@ foreach required : [neva_crt0, neva_libneva, neva_user_linker, neva_formatter]
   endif
 endforeach
 
+neva_service_c_args = [
+  '-march=armv8-a',
+  '-ffreestanding',
+  '-nostdlib',
+  '-O2',
+  '-Wall',
+  '-std=c2x',
+  '-fstack-protector-strong',
+  '-ffile-prefix-map=' + source_root + '=.',
+  '-fdebug-prefix-map=' + source_root + '=.',
+  '-fdebug-prefix-map=' + meson.current_build_dir() + '=build',
+  '-I' + neva_source_root / 'apps',
+  '-I' + neva_source_root / 'ports',
+  '-I' + source_root / 'services/initd/include',
+  '-I' + source_root / 'apps',
+  '-DNEVA_SILT_RAM=1',
+  '-DNEVA_SILT_SD=0',
+  '-DNEVA_SILT_MINIMAL=1',
+  '-DNEVA_USB_SERVICE=0',
+]
+neva_service_link_args = [
+  '-z', 'max-page-size=4096',
+  '-T', neva_user_linker,
+  '-nostdlib',
+  '-static',
+]
+
 dash_sources = files(
   'vendor/dash-0.5.13.5/src/alias.c',
   'vendor/dash-0.5.13.5/src/arith_yacc.c',
@@ -472,6 +499,82 @@ silt_app_targets += {'sshd-auth': sshd_auth_app}
 silt_app_names += ['sshd-auth']
 
 rootfs_manifest = files('rootfs/manifest.json')
+silt_nsh_process_object = custom_target(
+  'silt-nsh-process-object',
+  input: 'apps/libsilt/process.c',
+  output: 'silt_nsh_process.o',
+  depfile: 'silt_nsh_process.o.d',
+  command: [
+    cross_cc,
+  ] + neva_service_c_args + [
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+silt_nsh_object = custom_target(
+  'silt-nsh-object',
+  input: 'apps/nsh/shell.c',
+  output: 'silt_nsh.o',
+  depfile: 'silt_nsh.o.d',
+  command: [
+    cross_cc,
+  ] + neva_service_c_args + [
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+silt_nsh_app = custom_target(
+  'silt-nsh-app',
+  input: [silt_nsh_object, silt_nsh_process_object],
+  output: 'shell.elf',
+  command: [
+    cross_ld,
+  ] + neva_service_link_args + [
+    neva_crt0, '@INPUT@', neva_libneva, '-o', '@OUTPUT@',
+  ],
+)
+
+neva_unique_apps = [
+  ['terminal', 'apps/gui/terminal.c', ['-I' + source_root / 'apps/gui']],
+  ['wm', 'apps/gui/wm.c', ['-I' + source_root / 'apps/gui']],
+  ['guitest', 'apps/gui/guitest.c', ['-I' + source_root / 'apps/gui']],
+  ['login', 'apps/auth/login.c', []],
+  ['passwd', 'apps/auth/passwd.c', []],
+  ['su', 'apps/auth/su.c', []],
+  ['adduser', 'apps/auth/adduser.c', []],
+  ['kmsg', 'apps/util/kmsg.c', []],
+  ['fastfetch', 'apps/util/fastfetch.c', []],
+]
+silt_unique_app_targets = {}
+foreach app_spec : neva_unique_apps
+  uname = app_spec[0]
+  usrc = app_spec[1]
+  uargs = app_spec[2]
+  uobj = custom_target(
+    'silt-unique-' + uname + '-object',
+    input: usrc,
+    output: 'silt_unique_' + uname + '.o',
+    depfile: 'silt_unique_' + uname + '.o.d',
+    command: [
+      cross_cc,
+    ] + neva_service_c_args + uargs + [
+      '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+      '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+  )
+  uapp = custom_target(
+    'silt-unique-' + uname + '-app',
+    input: uobj,
+    output: uname + '.elf',
+    command: [
+      cross_ld,
+    ] + neva_service_link_args + [
+      neva_crt0, '@INPUT@', neva_libneva, '-o', '@OUTPUT@',
+    ],
+  )
+  silt_unique_app_targets += {uname: uapp}
+endforeach
+
 rootfs_sources = files(
   'rootfs/boot/c1/lines',
   'rootfs/boot/c1/binary',
@@ -506,9 +609,9 @@ rootfs_command = [
   '--staging', source_root / 'rootfs',
   '--output', '@OUTPUT@',
 ]
-rootfs_dependencies = []
+rootfs_dependencies = [silt_nsh_app]
 rootfs_app_names = ['dash', 'nsh'] + silt_app_names
-rootfs_app_targets = {'dash': dash_app, 'nsh': neva_build_root / 'apps/shell.elf'} + silt_app_targets
+rootfs_app_targets = {'dash': dash_app, 'nsh': silt_nsh_app} + silt_app_targets
 foreach app_name : rootfs_app_names
   rootfs_command += ['--app', app_name, rootfs_app_targets[app_name]]
   if app_name != 'nsh'
@@ -519,12 +622,14 @@ endforeach
 silt_rootfs = custom_target(
   'silt-rootfs',
   input: rootfs_sources,
-  depend_files: [rootfs_manifest, neva_build_root / 'apps/shell.elf', neva_formatter],
+  depend_files: [rootfs_manifest, neva_formatter],
   output: 'silt-rootfs.img',
   command: rootfs_command,
   depends: rootfs_dependencies,
   build_by_default: true,
 )
+
+subdir('services')
 
 test(
   'd5-linux-profile', python,

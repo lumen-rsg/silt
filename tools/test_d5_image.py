@@ -53,7 +53,7 @@ def build_command(neva_source, neva_build, silt_build, staging, output):
                str(neva_source/'tools/mknevfs.py'), '--manifest', str(manifest),
                '--staging', str(staging), '--output', str(output)]
     for app in json.loads(manifest.read_text())['applications']:
-        binary = neva_build/'apps/shell.elf' if app == 'nsh' else silt_build/(app+'.elf')
+        binary = silt_build/'shell.elf' if app == 'nsh' else silt_build/(app+'.elf')
         command += ['--app', app, str(binary)]
     return command
 
@@ -73,7 +73,7 @@ def main():
     assert image.lookup('/bin/sh') == dash
     assert struct.unpack_from('<H', image.inode(dash), 34)[0] == 2
     assert image.contents(dash) == (args.silt_build/'dash.elf').read_bytes()
-    assert image.contents(image.lookup('/bin/nsh')) == (args.neva_build/'apps/shell.elf').read_bytes()
+    assert image.contents(image.lookup('/bin/nsh')) == (args.silt_build/'shell.elf').read_bytes()
     executable_paths = ['bin/'+app for app in manifest['applications']] + ['bin/sh']
     for path in executable_paths + manifest['executable_paths']:
         assert struct.unpack_from('<H', image.inode(image.lookup(path)), 0)[0] & 0o777 == 0o755
