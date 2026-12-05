@@ -135,7 +135,9 @@ static void* test_malloc(size_t bytes) { return allocation_fails ? NULL : malloc
 #define write transport_write
 #define close transport_close
 #define malloc test_malloc
-#include "../libc/stdio.c"
+#include "../libc/stdio/stdio_stream.c"
+#include "../libc/stdio/stdio_io.c"
+#include "../libc/stdio/stdio_scanf.c"
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 int main(void) {
