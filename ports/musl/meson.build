@@ -61,7 +61,11 @@ musl_app_c_args = [
 
 musl_core_lib = custom_target(
   'musl-core-lib',
-  input: [musl_gen_headers, files('override/syscall_arch.h')],
+  input: [
+    musl_gen_headers,
+    files('override/syscall_arch.h'),
+    files('tools/build_musl_core.py'),
+  ],
   output: 'libmusl_core.a',
   command: [
     python3_prog,
@@ -78,6 +82,8 @@ musl_core_lib = custom_target(
 )
 
 silt_musl_sys_sources = [
+  'getpwent_a.c',
+  'silt_ext.c',
   'silt_musl_runtime.c',
   'sys_dispatch.c',
   'sys_event.c',
@@ -109,9 +115,9 @@ silt_musl_sys_cflags = [
   '-isystem', musl_vendor_dir / 'include',
   '-I', musl_override_dir,
   '-I', meson.current_source_dir() / 'silt_sys',
-  '-I', meson.project_source_root() / 'libc',
-  '-I', neva_source_root / 'apps',
-  '-I', neva_source_root / 'ports',
+  '-idirafter', meson.project_source_root() / 'libc',
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
 ]
 
 silt_musl_sys_objs = []

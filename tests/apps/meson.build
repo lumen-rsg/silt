@@ -83,17 +83,17 @@ foreach app_name : silt_check_app_names
       '-DSTDC',
     ]
     app_link_inputs = [
-      '@INPUT@', silt_crt_pic, silt_zlib_so, silt_libc_so, libgcc_path,
+      '@INPUT@', silt_musl_crt_objs, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     ]
-    app_extra_deps += [silt_zlib_so]
+    app_extra_deps += [silt_musl_crt_objs, silt_zlib_so, silt_musl_so, ld_silt_so]
   elif app_name == 'check-m4b'
     app_extra_c_args = [
       '-isystem', libressl_include_dir,
     ]
     app_link_inputs = [
-      '@INPUT@', silt_crt_pic, silt_crypto_so, silt_libc_so, libgcc_path,
+      '@INPUT@', silt_musl_crt_objs, silt_crypto_so, silt_musl_so, ld_silt_so, libgcc_path,
     ]
-    app_extra_deps += [silt_crypto_so]
+    app_extra_deps += [silt_musl_crt_objs, silt_crypto_so, silt_musl_so, ld_silt_so]
   elif app_name == 'check-m7b'
     app_extra_c_args = [
       '-I' + source_root / 'ports/libffi/include',
@@ -136,8 +136,8 @@ foreach app_name : silt_check_app_names
     ]
   endif
 
-  app_base_c_args = app_name == 'check-m7b' ? musl_app_c_args : silt_app_c_args
-  app_obj_inputs = app_name == 'check-m7b' ? [app_name + '.c', musl_gen_headers] : [app_name + '.c']
+  app_base_c_args = (app_name == 'check-m7b' or app_name == 'check-m4a' or app_name == 'check-m4b') ? musl_app_c_args : silt_app_c_args
+  app_obj_inputs = (app_name == 'check-m7b' or app_name == 'check-m4a' or app_name == 'check-m4b') ? [app_name + '.c', musl_gen_headers] : [app_name + '.c']
   app_object = custom_target(
     'silt-' + app_name + '-object',
     input: app_obj_inputs,
@@ -178,7 +178,8 @@ test(
     files('../../tools/audit_dash_link.py'),
     '--nm', cross_nm.full_path(),
     '--lib', silt_zlib_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     silt_app_targets['check-m4a'],
   ],
 )
@@ -190,7 +191,8 @@ test(
     files('../../tools/audit_dash_link.py'),
     '--nm', cross_nm.full_path(),
     '--lib', silt_crypto_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     silt_app_targets['check-m4b'],
   ],
 )

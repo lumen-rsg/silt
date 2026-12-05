@@ -160,12 +160,11 @@ void silt_sys_desc_release(int desc_idx) {
     } else if (d->kind == SILT_SYS_DIRECTORY) {
         if (d->aux_handle) (void)sys_shm_unmap(d->aux_handle);
         if (d->handle) (void)sys_handle_close(d->handle);
-    } else if ((d->kind == SILT_SYS_FILE || d->kind == SILT_SYS_PIPE_READ
-                || d->kind == SILT_SYS_PIPE_WRITE || d->kind == SILT_SYS_PTY_SLAVE
-                || d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_SOCKETPAIR
-                || d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_EVENTFD)
-               && d->handle) {
-        (void)sys_handle_close(d->handle);
+    } else if (d->kind == SILT_SYS_FILE || d->kind == SILT_SYS_PIPE_READ
+               || d->kind == SILT_SYS_PIPE_WRITE || d->kind == SILT_SYS_PTY_SLAVE
+               || d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_SOCKETPAIR
+               || d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_EVENTFD) {
+        if (d->handle) (void)sys_handle_close(d->handle);
         if ((d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_EVENTFD)
             && d->aux_handle) {
             (void)sys_handle_close(d->aux_handle);
@@ -677,8 +676,9 @@ static uint32_t handle_for_export(const SiltSysDesc* d) {
     if (d->kind == SILT_SYS_FILE || d->kind == SILT_SYS_DIRECTORY
         || d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE
         || d->kind == SILT_SYS_PTY_SLAVE || d->kind == SILT_SYS_PTY_MASTER
-        || d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_SHM
-        || d->kind == SILT_SYS_UNIX_LISTEN || d->kind == SILT_SYS_EVENTFD) {
+        || d->kind == SILT_SYS_SOCKET || d->kind == SILT_SYS_SOCKETPAIR
+        || d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_UNIX_LISTEN
+        || d->kind == SILT_SYS_EVENTFD) {
         return d->handle;
     }
     if (d->kind == SILT_SYS_TTY) return neva_tty_handle();

@@ -19,6 +19,14 @@ enum {
     NEVA_NATIVE_SIGTTOU = SIGTTOU,
 };
 
+#undef SIGHUP
+#undef SIGINT
+#undef SIGQUIT
+#undef SIGILL
+#undef SIGBUS
+#undef SIGKILL
+#undef SIGSEGV
+#undef SIGTERM
 #undef SIGUSR1
 #undef SIGUSR2
 #undef SIGCHLD
@@ -198,6 +206,8 @@ long silt_sys_memfd_create(const char* name, unsigned int flags);
 int silt_sys_open_terminal(const char* path, int flags, uint64_t identity,
                            int master);
 int silt_sys_pty_path_identity(const char* path, uint64_t* identity);
+void silt_sys_pty_record_identity(uint64_t identity);
+int silt_sys_pty_stat_path(const char* path, struct stat* st);
 void silt_sys_fill_terminal_stat(const NevaTtyMetadataV1* meta,
                                  struct stat* st);
 int silt_sys_tty_is_controlling(uint32_t tty);

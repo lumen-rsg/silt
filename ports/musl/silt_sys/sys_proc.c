@@ -7,6 +7,12 @@
 #ifndef WNOHANG
 #define WNOHANG 1
 #endif
+#ifndef WUNTRACED
+#define WUNTRACED 2
+#endif
+#ifndef WCONTINUED
+#define WCONTINUED 8
+#endif
 
 #define SILT_CHILD_MAX 32U
 
@@ -338,6 +344,10 @@ long silt_sys_execve(const char* pathname, char* const argv[],
 }
 
 static int encode_wait_status(const NevaWaitResult* res) {
+    if (res->kind == WAIT_KIND_STOPPED) {
+        return ((int)(res->exit_status & 0xFF) << 8) | 0x7F;
+    }
+    if (res->kind == WAIT_KIND_CONTINUED) return 0xFFFF;
     if (res->termination_signal != 0) {
         return silt_neva_to_linux_sig((int)(res->termination_signal & 0x7FU)) & 0x7F;
     }
@@ -346,8 +356,14 @@ static int encode_wait_status(const NevaWaitResult* res) {
 
 long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
     (void)rusage;
+    if ((options & ~(WNOHANG | WUNTRACED | WCONTINUED)) != 0 || pid == 0 || pid < -1) {
+        return -EINVAL;
+    }
     uint64_t deadline = (options & WNOHANG) ? 0 : NEVA_DEADLINE_INFINITE;
     uint32_t flags = WAIT_REPORT_EXITED;
+    if (options & WUNTRACED) flags |= WAIT_REPORT_STOPPED;
+    if (options & WCONTINUED) flags |= WAIT_REPORT_CONTINUED;
+    if (options & WNOHANG) flags |= WAIT_NOHANG;
 
     if (pid > 0) {
         int idx = child_find(pid);
@@ -358,9 +374,10 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
                 || res.status == NEVA_STATUS_TIMED_OUT) {
                 return 0;
             }
+            if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
             if (res.status != NEVA_STATUS_OK) return -ECHILD;
             if (wstatus) *wstatus = encode_wait_status(&res);
-            child_remove(idx);
+            if (res.kind == WAIT_KIND_EXITED) child_remove(idx);
             return (long)pid;
         }
         return -ECHILD;
@@ -368,19 +385,29 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
 
     int any_child = 0;
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
-        if (g_children[i].in_use) { any_child = 1; break; }
+        if (!g_children[i].in_use) continue;
+        any_child = 1;
+        NevaWaitResult res = sys_wait_capability(
+            g_children[i].handle, flags | WAIT_NOHANG, 0);
+        if (res.status == NEVA_STATUS_OK) {
+            pid_t cpid = (pid_t)res.child_pid;
+            if (wstatus) *wstatus = encode_wait_status(&res);
+            if (res.kind == WAIT_KIND_EXITED) child_remove((int)i);
+            return (long)cpid;
+        }
+        if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
     }
     if (!any_child) return -ECHILD;
+    if (options & WNOHANG) return 0;
 
-    NevaWaitResult res = sys_wait_raw(0, flags, deadline);
-    if (res.status == NEVA_STATUS_WOULD_BLOCK
-        || res.status == NEVA_STATUS_TIMED_OUT) {
-        return 0;
-    }
+    NevaWaitResult res = sys_wait_raw(0, flags & ~WAIT_NOHANG, NEVA_DEADLINE_INFINITE);
+    if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
     if (res.status != NEVA_STATUS_OK) return -ECHILD;
-    int idx = child_find((pid_t)res.child_pid);
-    if (idx >= 0) child_remove(idx);
     if (wstatus) *wstatus = encode_wait_status(&res);
+    if (res.kind == WAIT_KIND_EXITED) {
+        int idx = child_find((pid_t)res.child_pid);
+        if (idx >= 0) child_remove(idx);
+    }
     return (long)res.child_pid;
 }
 
@@ -423,6 +450,17 @@ uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask) {
     return out;
 }
 
+static uint64_t silt_neva_to_linux_sigmask(uint32_t neva_mask) {
+    uint64_t out = 0;
+    for (int ns = 1; ns < 32; ns++) {
+        if ((neva_mask & (1U << (unsigned int)ns)) != 0) {
+            int ls = silt_neva_to_linux_sig(ns);
+            if (ls > 0 && ls < 64) out |= (1ULL << (unsigned int)(ls - 1));
+        }
+    }
+    return out;
+}
+
 long silt_sys_kill(pid_t pid, int sig) {
     if (sig < 0 || sig >= 32) return -EINVAL;
     int neva_sig = silt_linux_to_neva_sig(sig);
@@ -460,7 +498,7 @@ long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
         out->handler = (void (*)(int))(uintptr_t)prev;
         out->flags = 0;
         out->restorer = NULL;
-        out->mask = old_mask;
+        out->mask = silt_neva_to_linux_sigmask(old_mask);
     }
     return 0;
 }
@@ -468,7 +506,9 @@ long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
 long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
                              size_t sigsetsize) {
     if (sigsetsize < sizeof(uint64_t)) return -EINVAL;
-    if (oldset) *oldset = g_user_sigmask;
+    size_t copy_bytes = sigsetsize < sizeof(g_user_sigmask)
+        ? sigsetsize : sizeof(g_user_sigmask);
+    if (oldset) memcpy(oldset, &g_user_sigmask, copy_bytes);
 
     if (set) {
         uint64_t incoming = 0;
@@ -560,15 +600,27 @@ long silt_sys_setgroups(size_t size, const gid_t list[]) {
 
 long silt_sys_setresuid(uid_t ruid, uid_t euid, uid_t suid) {
     (void)suid;
-    if (ruid != (uid_t)-1 && neva_setuid(ruid) != NEVA_STATUS_OK) return -EPERM;
-    if (euid != (uid_t)-1 && neva_seteuid(euid) != NEVA_STATUS_OK) return -EPERM;
+    if (ruid != (uid_t)-1 && ruid != neva_getuid()
+        && neva_setuid(ruid) != NEVA_STATUS_OK) {
+        return -EPERM;
+    }
+    if (euid != (uid_t)-1 && euid != neva_geteuid()
+        && neva_seteuid(euid) != NEVA_STATUS_OK) {
+        return -EPERM;
+    }
     return 0;
 }
 
 long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
     (void)sgid;
-    if (rgid != (gid_t)-1 && neva_setgid(rgid) != NEVA_STATUS_OK) return -EPERM;
-    if (egid != (gid_t)-1 && neva_setegid(egid) != NEVA_STATUS_OK) return -EPERM;
+    if (rgid != (gid_t)-1 && rgid != neva_getgid()
+        && neva_setgid(rgid) != NEVA_STATUS_OK) {
+        return -EPERM;
+    }
+    if (egid != (gid_t)-1 && egid != neva_getegid()
+        && neva_setegid(egid) != NEVA_STATUS_OK) {
+        return -EPERM;
+    }
     return 0;
 }
 

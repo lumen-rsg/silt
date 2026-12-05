@@ -436,7 +436,6 @@ libressl_crypto_sources = files(
 
 libressl_includes = include_directories(
   'include',
-  '../../include/posix',
   '../../vendor/libressl-4.4.1/include',
   '../../vendor/libressl-4.4.1/include/compat',
   '../../vendor/libressl-4.4.1/crypto',
@@ -499,7 +498,7 @@ libressl_c_args = [
   '-DHAVE_TIMEGM=1',
   '-D__BEGIN_HIDDEN_DECLS=',
   '-D__END_HIDDEN_DECLS=',
-  '-DSIGWINCH=28',
+  '-D_GNU_SOURCE',
   '-Wno-unused-parameter',
   '-Wno-sign-compare',
   '-Wno-pointer-sign',
@@ -510,11 +509,11 @@ libressl_c_args = [
   '-Wno-cast-function-type',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
-]
+] + musl_gcc_inc_flags
 
 silt_crypto = static_library(
   'silt-crypto',
-  libressl_crypto_sources,
+  [libressl_crypto_sources, musl_gen_headers],
   include_directories: libressl_includes,
   c_args: libressl_c_args,
   install: false,
@@ -532,11 +531,12 @@ silt_crypto_so = custom_target(
     '-Wl,--whole-archive',
     silt_crypto,
     '-Wl,--no-whole-archive',
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crypto, silt_libc_so],
+  depends: [silt_crypto, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 silt_lib_targets += {'libcrypto.so.1': silt_crypto_so}

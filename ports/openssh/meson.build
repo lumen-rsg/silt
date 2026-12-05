@@ -9,7 +9,7 @@ openssh_includes = include_directories(
   '.',
   '../../vendor/openssh-10.6p2',
   '../../vendor/openssh-10.6p2/openbsd-compat',
-  '../../include/posix',
+  '../../include/silt',
   '../libressl/include',
   '../../vendor/libressl-4.4.1/include',
   '../../vendor/zlib-1.3.1',
@@ -44,7 +44,7 @@ openssh_c_args = [
   '-Wno-unterminated-string-initialization',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
-]
+] + musl_gcc_inc_flags
 
 openbsd_compat_sources = files(
   '../../vendor/openssh-10.6p2/openbsd-compat/arc4random.c',
@@ -237,6 +237,7 @@ silt_openbsd_compat = static_library(
   openbsd_compat_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -245,6 +246,7 @@ silt_ssh = static_library(
   libssh_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -253,6 +255,7 @@ silt_ssh_keygen_lib = static_library(
   ssh_keygen_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -261,6 +264,7 @@ silt_ssh_client_lib = static_library(
   ssh_client_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -331,6 +335,7 @@ silt_sshd_lib = static_library(
   sshd_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -339,6 +344,7 @@ silt_sshd_common_lib = static_library(
   sshd_common_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -347,6 +353,7 @@ silt_sshd_session_lib = static_library(
   sshd_session_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -355,6 +362,7 @@ silt_sshd_auth_lib = static_library(
   sshd_auth_sources,
   include_directories: openssh_includes,
   c_args: openssh_c_args,
+  dependencies: musl_headers_dep,
   install: false,
 )
 
@@ -372,11 +380,12 @@ silt_ssh_so = custom_target(
     '-Wl,--no-whole-archive',
     silt_crypto_so,
     silt_zlib_so,
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_ssh, silt_openbsd_compat, silt_crypto_so, silt_zlib_so, silt_libc_so],
+  depends: [silt_ssh, silt_openbsd_compat, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 silt_lib_targets += {'libssh.so.1': silt_ssh_so}
@@ -392,11 +401,11 @@ ssh_keygen_app = custom_target(
   'silt-ssh-keygen-app',
   output: 'ssh-keygen.elf',
   command: [cross_cc] + openssh_pie_args + [
-    '-Wl,--start-group', silt_crt_pic, silt_ssh_keygen_lib, '-Wl,--end-group',
-    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so, libgcc_path,
+    '-Wl,--start-group', silt_musl_crt_objs, silt_ssh_keygen_lib, '-Wl,--end-group',
+    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_ssh_keygen_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_ssh_keygen_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so],
 )
 test('ssh-keygen-linked-symbol-closure', python,
   args: [
@@ -405,7 +414,8 @@ test('ssh-keygen-linked-symbol-closure', python,
     '--lib', silt_ssh_so,
     '--lib', silt_crypto_so,
     '--lib', silt_zlib_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     ssh_keygen_app,
   ])
 silt_app_targets += {'ssh-keygen': ssh_keygen_app}
@@ -415,11 +425,11 @@ ssh_app = custom_target(
   'silt-ssh-app',
   output: 'ssh.elf',
   command: [cross_cc] + openssh_pie_args + [
-    '-Wl,--start-group', silt_crt_pic, silt_ssh_client_lib, '-Wl,--end-group',
-    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so, libgcc_path,
+    '-Wl,--start-group', silt_musl_crt_objs, silt_ssh_client_lib, '-Wl,--end-group',
+    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_ssh_client_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_ssh_client_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so],
 )
 test('ssh-linked-symbol-closure', python,
   args: [
@@ -428,7 +438,8 @@ test('ssh-linked-symbol-closure', python,
     '--lib', silt_ssh_so,
     '--lib', silt_crypto_so,
     '--lib', silt_zlib_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     ssh_app,
   ])
 silt_app_targets += {'ssh': ssh_app}
@@ -438,11 +449,11 @@ sshd_app = custom_target(
   'silt-sshd-app',
   output: 'sshd.elf',
   command: [cross_cc] + openssh_pie_args + [
-    '-Wl,--start-group', silt_crt_pic, silt_sshd_lib, silt_sshd_common_lib, '-Wl,--end-group',
-    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so, libgcc_path,
+    '-Wl,--start-group', silt_musl_crt_objs, silt_sshd_lib, silt_sshd_common_lib, '-Wl,--end-group',
+    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_sshd_lib, silt_sshd_common_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_sshd_lib, silt_sshd_common_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so],
 )
 test('sshd-linked-symbol-closure', python,
   args: [
@@ -451,7 +462,8 @@ test('sshd-linked-symbol-closure', python,
     '--lib', silt_ssh_so,
     '--lib', silt_crypto_so,
     '--lib', silt_zlib_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     sshd_app,
   ])
 silt_app_targets += {'sshd': sshd_app}
@@ -461,11 +473,11 @@ sshd_session_app = custom_target(
   'silt-sshd-session-app',
   output: 'sshd-session.elf',
   command: [cross_cc] + openssh_pie_args + [
-    '-Wl,--start-group', silt_crt_pic, silt_sshd_session_lib, silt_sshd_common_lib, '-Wl,--end-group',
-    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so, libgcc_path,
+    '-Wl,--start-group', silt_musl_crt_objs, silt_sshd_session_lib, silt_sshd_common_lib, '-Wl,--end-group',
+    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_sshd_session_lib, silt_sshd_common_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_sshd_session_lib, silt_sshd_common_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so],
 )
 test('sshd-session-linked-symbol-closure', python,
   args: [
@@ -474,7 +486,8 @@ test('sshd-session-linked-symbol-closure', python,
     '--lib', silt_ssh_so,
     '--lib', silt_crypto_so,
     '--lib', silt_zlib_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     sshd_session_app,
   ])
 silt_app_targets += {'sshd-session': sshd_session_app}
@@ -484,11 +497,11 @@ sshd_auth_app = custom_target(
   'silt-sshd-auth-app',
   output: 'sshd-auth.elf',
   command: [cross_cc] + openssh_pie_args + [
-    '-Wl,--start-group', silt_crt_pic, silt_sshd_auth_lib, silt_sshd_common_lib, '-Wl,--end-group',
-    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so, libgcc_path,
+    '-Wl,--start-group', silt_musl_crt_objs, silt_sshd_auth_lib, silt_sshd_common_lib, '-Wl,--end-group',
+    silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_sshd_auth_lib, silt_sshd_common_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_sshd_auth_lib, silt_sshd_common_lib, silt_ssh_so, silt_crypto_so, silt_zlib_so, silt_musl_so, ld_silt_so],
 )
 test('sshd-auth-linked-symbol-closure', python,
   args: [
@@ -497,7 +510,8 @@ test('sshd-auth-linked-symbol-closure', python,
     '--lib', silt_ssh_so,
     '--lib', silt_crypto_so,
     '--lib', silt_zlib_so,
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     sshd_auth_app,
   ])
 silt_app_targets += {'sshd-auth': sshd_auth_app}

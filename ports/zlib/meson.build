@@ -20,7 +20,6 @@ zlib_sources = files(
 )
 
 zlib_includes = include_directories(
-  '../../include/posix',
   '../../vendor/zlib-1.3.1',
 )
 
@@ -42,11 +41,11 @@ zlib_c_args = [
   '-Wno-implicit-fallthrough',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
-]
+] + musl_gcc_inc_flags
 
 silt_zlib = static_library(
   'silt-z',
-  zlib_sources,
+  [zlib_sources, musl_gen_headers],
   include_directories: zlib_includes,
   c_args: zlib_c_args,
   install: false,
@@ -64,11 +63,12 @@ silt_zlib_so = custom_target(
     '-Wl,--whole-archive',
     silt_zlib,
     '-Wl,--no-whole-archive',
-    silt_libc_so,
+    silt_musl_so,
+    ld_silt_so,
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_zlib, silt_libc_so],
+  depends: [silt_zlib, silt_musl_so, ld_silt_so],
   build_by_default: true,
 )
 silt_lib_targets += {'libz.so.1': silt_zlib_so}

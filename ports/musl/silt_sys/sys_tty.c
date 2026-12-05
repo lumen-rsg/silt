@@ -97,15 +97,48 @@ void silt_sys_fill_terminal_stat(const NevaTtyMetadataV1* meta, struct stat* st)
     st->st_blksize = 4096;
 }
 
+static uint64_t g_known_pty_ids[16];
+
+void silt_sys_pty_record_identity(uint64_t identity) {
+    if ((identity >> 32) == 0) return;
+    for (size_t i = 0; i < 16; i++) {
+        if (g_known_pty_ids[i] == identity) return;
+    }
+    for (size_t i = 0; i < 16; i++) {
+        if (g_known_pty_ids[i] == 0) {
+            g_known_pty_ids[i] = identity;
+            return;
+        }
+    }
+    g_known_pty_ids[0] = identity;
+}
+
 static uint64_t resolve_pty_identity(uint64_t identity) {
     if ((identity >> 32) != 0) return identity;
     for (int i = 0; i < SILT_SYS_DESC_MAX; i++) {
-        if (g_silt_sys_descs[i].kind == SILT_SYS_PTY_MASTER
+        if ((g_silt_sys_descs[i].kind == SILT_SYS_PTY_MASTER
+             || g_silt_sys_descs[i].kind == SILT_SYS_PTY_SLAVE)
             && (uint32_t)g_silt_sys_descs[i].aux_value == (uint32_t)identity) {
             return g_silt_sys_descs[i].aux_value;
         }
     }
+    for (size_t i = 0; i < 16; i++) {
+        if (g_known_pty_ids[i] != 0
+            && (uint32_t)g_known_pty_ids[i] == (uint32_t)identity) {
+            return g_known_pty_ids[i];
+        }
+    }
     return identity;
+}
+
+int silt_sys_pty_stat_path(const char* path, struct stat* st) {
+    uint64_t id = 0;
+    if (silt_sys_pty_path_identity(path, &id) != 0) return 1;
+    id = resolve_pty_identity(id);
+    NevaTtyMetadataV1 meta = { 0 };
+    if (pty_query_meta(id, &meta) < 0) return -ENOENT;
+    silt_sys_fill_terminal_stat(&meta, st);
+    return 0;
 }
 
 int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int master) {
@@ -136,6 +169,7 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
         if ((int64_t)sres.value > 0) {
             g_silt_sys_descs[d].aux_value = sres.value;
         }
+        silt_sys_pty_record_identity(g_silt_sys_descs[d].aux_value);
         int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
         if (fd < 0) {
             silt_sys_desc_release(d);
@@ -158,7 +192,9 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
             (void)sys_handle_close(h);
             return d;
         }
-        g_silt_sys_descs[d].aux_value = meta.terminal_id;
+        g_silt_sys_descs[d].aux_value = identity;
+        silt_sys_pty_record_identity(identity);
+        silt_sys_pty_record_identity(meta.terminal_id);
         int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
         if (fd < 0) {
             silt_sys_desc_release(d);
@@ -167,17 +203,26 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
         silt_sys_fd_sync_cloexec(d);
         return fd;
     }
-    uint32_t tty = neva_tty_handle();
+    uint32_t tty = pty_open_handle(0, flags, 0);
+    SiltSysKind kind = SILT_SYS_PTY_SLAVE;
+    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
+    if (!tty) {
+        tty = neva_tty_handle();
+        kind = SILT_SYS_TTY;
+        rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
+    }
     if (!tty) return -ENXIO;
-    int d = silt_sys_desc_alloc(
-        SILT_SYS_TTY, tty, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
-        status_flags, path);
-    if (d < 0) return d;
+    int d = silt_sys_desc_alloc(kind, tty, rights, status_flags, path);
+    if (d < 0) {
+        if (kind == SILT_SYS_PTY_SLAVE) (void)sys_handle_close(tty);
+        return d;
+    }
     int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
     if (fd < 0) {
         silt_sys_desc_release(d);
         return fd;
     }
+    if (kind == SILT_SYS_PTY_SLAVE) silt_sys_fd_sync_cloexec(d);
     return fd;
 }
 
@@ -334,7 +379,10 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
             if (flags.value & NEVA_TTY_FLAG_ECHO_NEWLINE) t->c_lflag |= ECHONL;
             if (flags.value & NEVA_TTY_FLAG_OPOST) t->c_oflag |= OPOST;
             if (flags.value & NEVA_TTY_FLAG_ONLCR) t->c_oflag |= ONLCR;
-            t->c_iflag = (tcflag_t)input_flags.value;
+            if (input_flags.value & 1U) t->c_iflag |= ICRNL;
+            if (input_flags.value & 2U) t->c_iflag |= INLCR;
+            if (input_flags.value & 4U) t->c_iflag |= IGNCR;
+            if (input_flags.value & 8U) t->c_iflag |= ISTRIP;
             t->c_cc[VERASE] = (cc_t)controls.value;
             t->c_cc[VKILL] = (cc_t)(controls.value >> 8);
             t->c_cc[VEOF] = (cc_t)(controls.value >> 16);
@@ -366,7 +414,10 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
                 .minimum = t->c_cc[VMIN],
                 .timeout_deciseconds = t->c_cc[VTIME],
                 .quit = t->c_cc[VQUIT],
-                .input_flags = (uint8_t)(t->c_iflag & (ICRNL | INLCR | IGNCR | ISTRIP)),
+                .input_flags = (uint8_t)(((t->c_iflag & ICRNL) ? 1U : 0U)
+                                         | ((t->c_iflag & INLCR) ? 2U : 0U)
+                                         | ((t->c_iflag & IGNCR) ? 4U : 0U)
+                                         | ((t->c_iflag & ISTRIP) ? 8U : 0U)),
             };
             if (t->c_lflag & ICANON) nreq.base.flags |= NEVA_TTY_FLAG_CANONICAL;
             if (t->c_lflag & ECHO) nreq.base.flags |= NEVA_TTY_FLAG_ECHO;
@@ -435,6 +486,7 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
                     tty, PTY_MASTER_RPC_GET_SLAVE_ID, 0, 0, 0, 0,
                     NEVA_DEADLINE_INFINITE);
                 if ((int64_t)sres.value > 0) {
+                    silt_sys_pty_record_identity(sres.value);
                     *ptn = (unsigned int)sres.value;
                     return 0;
                 }

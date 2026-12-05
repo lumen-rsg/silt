@@ -425,6 +425,8 @@ long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags
         st->st_nlink = 1;
         return 0;
     }
+    int prc = silt_sys_pty_stat_path(norm, st);
+    if (prc <= 0) return prc;
     uint32_t rflags = (flags & AT_SYMLINK_NOFOLLOW) ? NEVA_RESOLVE_FLAG_NOFOLLOW : 0;
     NevaServiceResult res = silt_sys_resolve_path(
         norm, rflags, HANDLE_RIGHT_METADATA_READ);
@@ -654,7 +656,59 @@ long silt_sys_symlinkat(const char* target, int newdirfd, const char* linkpath) 
 }
 
 long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) {
-    (void)buf; (void)bufsiz;
+    if (!path || !buf) return -EFAULT;
+    char norm[NEVA_FS_PATH_MAX + 1U];
+    int nrc = silt_sys_resolve_at_path(dirfd, path, norm);
+    if (nrc < 0) return nrc;
+
+    if (strncmp(norm, "/proc/self/fd/", 14U) == 0 && norm[14] != '\0') {
+        unsigned long tfd_ul = 0;
+        for (const char* p = norm + 14; *p; p++) {
+            if (*p < '0' || *p > '9') return -ENOENT;
+            tfd_ul = tfd_ul * 10UL + (unsigned long)(*p - '0');
+            if (tfd_ul >= SILT_SYS_FD_MAX) return -ENOENT;
+        }
+        SiltSysDesc* d = silt_sys_fd_get((int)tfd_ul, NULL);
+        if (!d) return -ENOENT;
+
+        char target[NEVA_FS_PATH_MAX + 1U];
+        if (d->kind == SILT_SYS_PTY_SLAVE) {
+            uint64_t tid = d->aux_value;
+            if (tid == 0) {
+                NevaTtyMetadataV1 meta = { 0 };
+                if (sys_service_call(
+                        d->handle, PTY_SLAVE_RPC_GET_METADATA,
+                        (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
+                        NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
+                    tid = meta.terminal_id;
+                }
+            }
+            if (tid == 0) return -ENOENT;
+            silt_sys_pty_record_identity(tid);
+            memcpy(target, "/dev/pts/", 9U);
+            char rev[24];
+            size_t rlen = 0;
+            uint64_t v = tid;
+            do {
+                rev[rlen++] = (char)('0' + (v % 10ULL));
+                v /= 10ULL;
+            } while (v != 0 && rlen < sizeof(rev));
+            size_t pos = 9U;
+            while (rlen > 0) target[pos++] = rev[--rlen];
+            target[pos] = '\0';
+        } else if (d->kind == SILT_SYS_TTY) {
+            strcpy(target, "/dev/tty");
+        } else if (d->path[0] != '\0') {
+            strcpy(target, d->path);
+        } else {
+            return -ENOENT;
+        }
+        size_t len = strlen(target);
+        size_t n = len < bufsiz ? len : bufsiz;
+        memcpy(buf, target, n);
+        return (long)n;
+    }
+
     struct stat st;
     int rc = (int)silt_sys_newfstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW);
     if (rc < 0) return rc;
@@ -814,6 +868,10 @@ long silt_sys_chdir(const char* path) {
     char norm[NEVA_FS_PATH_MAX + 1U];
     int rc = silt_sys_normalize_path(path, norm);
     if (rc < 0) return rc;
+    if (strcmp(norm, "/") == 0) {
+        strcpy(g_silt_sys_cwd, norm);
+        return 0;
+    }
     NevaServiceResult res = silt_sys_resolve_path(
         norm, NEVA_RESOLVE_FLAG_DIRECTORY,
         HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
