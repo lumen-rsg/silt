@@ -1,37 +1,37 @@
 session_object = custom_target(
   'silt-session-check-object',
-  input: 'check-sessions.c',
+  input: ['check-sessions.c', musl_gen_headers],
   output: 'silt_session_checks.o',
   depfile: 'silt_session_checks.o.d',
-  command: [cross_cc] + silt_app_c_args + [
+  command: [cross_cc] + silt_musl_app_c_args + [
     '-fPIE',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 
 exec_check_object = custom_target(
   'silt-exec-check-object',
-  input: 'check-exec.c',
+  input: ['check-exec.c', musl_gen_headers],
   output: 'silt_exec_checks.o',
   depfile: 'silt_exec_checks.o.d',
-  command: [cross_cc] + silt_app_c_args + [
+  command: [cross_cc] + silt_musl_app_c_args + [
     '-fPIE',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 
 test_fault_probes_object = custom_target(
   'silt-test-fault-probes-object',
-  input: '../arch/' + silt_arch + '/fault_probes.c',
+  input: ['../arch/' + silt_arch + '/fault_probes.c', musl_gen_headers],
   output: 'silt_test_fault_probes.o',
   depfile: 'silt_test_fault_probes.o.d',
-  command: [cross_cc] + silt_app_c_args + [
+  command: [cross_cc] + silt_musl_app_c_args + [
     '-fPIE',
     '-I' + source_root / 'tests/arch',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 
@@ -71,9 +71,9 @@ silt_check_app_names = [
 
 foreach app_name : silt_check_app_names
   app_extra_c_args = []
-  app_extra_deps = [silt_crt_pic, silt_libc_so]
+  app_extra_deps = [silt_musl_crt_objs, silt_musl_so, ld_silt_so]
   app_link_inputs = [
-    '@INPUT@', silt_crt_pic, silt_libc_so, libgcc_path,
+    '@INPUT@', silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path,
   ]
   if app_name == 'check-m4a'
     app_extra_c_args = [
@@ -85,7 +85,7 @@ foreach app_name : silt_check_app_names
     app_link_inputs = [
       '@INPUT@', silt_musl_crt_objs, silt_zlib_so, silt_musl_so, ld_silt_so, libgcc_path,
     ]
-    app_extra_deps += [silt_musl_crt_objs, silt_zlib_so, silt_musl_so, ld_silt_so]
+    app_extra_deps += [silt_zlib_so]
   elif app_name == 'check-m4b'
     app_extra_c_args = [
       '-isystem', libressl_include_dir,
@@ -93,7 +93,7 @@ foreach app_name : silt_check_app_names
     app_link_inputs = [
       '@INPUT@', silt_musl_crt_objs, silt_crypto_so, silt_musl_so, ld_silt_so, libgcc_path,
     ]
-    app_extra_deps += [silt_musl_crt_objs, silt_crypto_so, silt_musl_so, ld_silt_so]
+    app_extra_deps += [silt_crypto_so]
   elif app_name == 'check-m7b'
     app_extra_c_args = [
       '-I' + source_root / 'ports/libffi/include',
@@ -111,33 +111,31 @@ foreach app_name : silt_check_app_names
       silt_musl_so, ld_silt_so, libgcc_path,
     ]
     app_extra_deps += [
-      silt_musl_crt_objs,
       silt_wayland_client_so, silt_wayland_server_so,
       silt_libffi_so, silt_xkbcommon_so,
-      silt_musl_so, ld_silt_so,
       wayland_client_protocol_h, wayland_server_protocol_h,
     ]
   elif app_name == 'check-signals'
     app_link_inputs = [
       '@INPUT@', session_object, exec_check_object,
-      silt_crt_pic, silt_libc_so, libgcc_path,
+      silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path,
     ]
   elif app_name == 'check-faults' or app_name == 'check-pipes'
     app_extra_c_args = ['-I' + source_root / 'tests/arch']
     app_link_inputs = [
       '@INPUT@', test_fault_probes_object,
-      silt_crt_pic, silt_libc_so, libgcc_path,
+      silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path,
     ]
   elif app_name == 'check-cleanup'
     app_extra_c_args = ['-I' + source_root / 'tests/arch']
     app_link_inputs = [
       '@INPUT@', test_cold_handler_object,
-      silt_crt_pic, silt_libc_so, libgcc_path,
+      silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path,
     ]
   endif
 
-  app_base_c_args = (app_name == 'check-m7b' or app_name == 'check-m4a' or app_name == 'check-m4b') ? musl_app_c_args : silt_app_c_args
-  app_obj_inputs = (app_name == 'check-m7b' or app_name == 'check-m4a' or app_name == 'check-m4b') ? [app_name + '.c', musl_gen_headers] : [app_name + '.c']
+  app_base_c_args = (app_name == 'check-m7b' or app_name == 'check-m4a' or app_name == 'check-m4b') ? musl_app_c_args : silt_musl_app_c_args
+  app_obj_inputs = [app_name + '.c', musl_gen_headers]
   app_object = custom_target(
     'silt-' + app_name + '-object',
     input: app_obj_inputs,
@@ -258,13 +256,6 @@ test(
 )
 
 clang_tls = find_program('clang', native: true)
-gcc_builtin_inc = run_command(cross_cc, '-print-file-name=include', check: true).stdout().strip()
-gcc_newlib_inc = run_command(
-  python, '-c',
-  'from pathlib import Path; import sys; print((Path(sys.argv[1]).resolve().parent.parent / "aarch64-none-elf/include").resolve())',
-  cross_cc.full_path(),
-  check: true,
-).stdout().strip()
 
 dyn_c_args = [
   '-march=armv8-a',
@@ -277,9 +268,9 @@ dyn_c_args = [
   '-Wpedantic',
   '-Werror',
   '-std=c2x',
-  '-I' + source_root / 'include/posix',
-  '-I' + neva_source_root / 'apps',
-  '-I' + neva_source_root / 'ports',
+] + musl_gcc_inc_flags + [
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
 ]
 
 dyn_tls_pic_c_args = [
@@ -293,23 +284,22 @@ dyn_tls_pic_c_args = [
   '-Wpedantic',
   '-Werror',
   '-std=c2x',
-  '-I' + source_root / 'include/posix',
-  '-I' + neva_source_root / 'apps',
-  '-I' + neva_source_root / 'ports',
-  '-isystem', gcc_newlib_inc,
-  '-isystem', gcc_builtin_inc,
+] + musl_public_inc_flags + [
+  '-idirafter', musl_gcc_builtin_inc,
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
 ]
 
 libdyn_base_obj = custom_target(
   'silt-libdyn-base-obj',
-  input: 'dynlib/libdyn_base.c',
+  input: ['dynlib/libdyn_base.c', musl_gen_headers],
   output: 'libdyn_base.o',
   depfile: 'libdyn_base.o.d',
   command: [
     clang_tls,
   ] + dyn_tls_pic_c_args + [
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 
@@ -331,7 +321,7 @@ silt_lib_names += ['libdyn_base.so']
 
 libdyn_mid_so = custom_target(
   'silt-libdyn-mid-so',
-  input: ['dynlib/libdyn_mid.c', libdyn_base_so],
+  input: ['dynlib/libdyn_mid.c', libdyn_base_so, musl_gen_headers],
   output: 'libdyn_mid.so',
   depfile: 'libdyn_mid.so.d',
   command: [
@@ -349,14 +339,14 @@ silt_lib_names += ['libdyn_mid.so']
 
 libdyn_plugin_obj = custom_target(
   'silt-libdyn-plugin-obj',
-  input: 'dynlib/libdyn_plugin.c',
+  input: ['dynlib/libdyn_plugin.c', musl_gen_headers],
   output: 'libdyn_plugin.o',
   depfile: 'libdyn_plugin.o.d',
   command: [
     clang_tls,
   ] + dyn_tls_pic_c_args + [
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 
@@ -378,7 +368,7 @@ silt_lib_names += ['libdyn_plugin.so']
 
 check_dynlink_obj = custom_target(
   'silt-check-dynlink-object',
-  input: 'check-dynlink.c',
+  input: ['check-dynlink.c', musl_gen_headers],
   output: 'silt_check_dynlink.o',
   depfile: 'silt_check_dynlink.o.d',
   command: [
@@ -393,24 +383,24 @@ check_dynlink_obj = custom_target(
     '-Wpedantic',
     '-Werror',
     '-std=c2x',
+    '-D_GNU_SOURCE',
     '-D_READ_WRITE_RETURN_TYPE=long',
     '-fstack-protector-strong',
     '-ffile-prefix-map=' + source_root + '=.',
     '-fdebug-prefix-map=' + source_root + '=.',
+  ] + musl_public_inc_flags + [
+    '-idirafter', musl_gcc_builtin_inc,
     '-I' + source_root / 'include/silt',
-    '-I' + source_root / 'include/posix',
-    '-I' + neva_source_root / 'apps',
-    '-I' + neva_source_root / 'ports',
-    '-isystem', gcc_newlib_inc,
-    '-isystem', gcc_builtin_inc,
+    '-idirafter', neva_source_root / 'apps',
+    '-idirafter', neva_source_root / 'ports',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 
 check_dynlink_app = custom_target(
   'silt-check-dynlink-app',
-  input: [check_dynlink_obj, libdyn_mid_so, libdyn_base_so, ld_silt_so, silt_libc_so],
+  input: [check_dynlink_obj, libdyn_mid_so, libdyn_base_so, silt_musl_so, ld_silt_so],
   output: 'check-dynlink.elf',
   command: [
     cross_cc,
@@ -421,7 +411,7 @@ check_dynlink_app = custom_target(
     '-Wl,--export-dynamic',
     '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
     '@INPUT0@',
-    silt_crt_pic,
+    silt_musl_crt_objs,
     '@INPUT1@',
     '@INPUT2@',
     '@INPUT3@',
@@ -429,7 +419,7 @@ check_dynlink_app = custom_target(
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic],
+  depends: [silt_musl_crt_objs],
 )
 silt_app_targets += {'check-dynlink': check_dynlink_app}
 silt_app_names += ['check-dynlink']

@@ -153,9 +153,6 @@ silt_unique_app_targets = {}
 silt_lib_targets = {}
 silt_lib_names = []
 
-subdir('libc')
-silt_lib_targets += {'libc.so.1': silt_libc_so}
-silt_lib_names += ['libc.so.1']
 subdir('ldso')
 silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
 silt_lib_names += ['ld-silt.so.1']
@@ -219,9 +216,11 @@ rootfs_sources = files(
   'rootfs/boot/check-shebang.sh',
   'rootfs/boot/session',
   'rootfs/boot/session.sh',
+  'rootfs/etc/hosts',
   'rootfs/etc/profile',
   'rootfs/etc/motd',
   'rootfs/etc/os-release',
+  'rootfs/etc/services',
 )
 rootfs_command = [
   python,

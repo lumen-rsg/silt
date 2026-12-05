@@ -61,7 +61,7 @@ static int run_checks(int argc, char* argv[]) {
     child = fork();
     if (child == 0) {
         sys_sleep(20);
-        NevaStatus sent = (NevaStatus)(int64_t)sys_rpc(parent_signal, PROCESS_RPC_SIGNAL, SIGUSR1, 0);
+        NevaStatus sent = (NevaStatus)(int64_t)sys_rpc(parent_signal, PROCESS_RPC_SIGNAL, 16 /* Neva SIGUSR1 */, 0);
         _exit(sent == NEVA_STATUS_OK ? 0 : 22);
     }
     if (child < 0 || sigsuspend(&empty) != -1 || errno != EINTR || g_received != 2) return 14;

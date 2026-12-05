@@ -1,4 +1,4 @@
-__errno
+__errno_location
 _exit
 abort
 atoi
@@ -22,11 +22,9 @@ getpgrp
 getpid
 getppid
 getuid
+htonl
 isalnum
-isalpha
 isatty
-isdigit
-isspace
 iswblank
 iswctype
 iswspace

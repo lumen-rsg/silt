@@ -137,6 +137,21 @@ foreach src : silt_musl_sys_sources
   )
 endforeach
 
+silt_musl_setjmp_obj = custom_target(
+  'silt-musl-setjmp',
+  input: 'silt_sys/setjmp_silt.S',
+  output: 'setjmp_silt.o',
+  command: [
+    clang_musl,
+    '--target=aarch64-linux-musl',
+    '-fPIC',
+    '-Wa,--noexecstack',
+    '-c', '@INPUT@',
+    '-o', '@OUTPUT@',
+  ],
+  build_by_default: true,
+)
+
 silt_musl_crt0_obj = custom_target(
   'silt-musl-crt0',
   input: 'silt_sys/crt0.S',
@@ -180,6 +195,7 @@ silt_musl_so = custom_target(
   input: [
     musl_core_lib,
     silt_musl_sys_objs,
+    silt_musl_setjmp_obj,
     ld_silt_so,
     neva_libneva_arch_syscall_pic,
     neva_libneva_pic,
@@ -194,6 +210,7 @@ silt_musl_so = custom_target(
     '-Wl,--whole-archive',
     musl_core_lib,
     silt_musl_sys_objs,
+    silt_musl_setjmp_obj,
     '-Wl,--no-whole-archive',
     ld_silt_so,
     neva_libneva_arch_syscall_pic,

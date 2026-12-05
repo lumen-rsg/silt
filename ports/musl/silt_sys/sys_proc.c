@@ -20,15 +20,39 @@ typedef struct {
     int in_use;
     pid_t pid;
     uint32_t handle;
+    uint32_t group;
+    pid_t pgid;
+    uint8_t suspended;
+    uint8_t constructing;
 } SiltSysChild;
 
 static SiltSysChild g_children[SILT_CHILD_MAX];
 static sigset_t g_user_sigmask;
+static uint32_t g_pipeline_group;
+static pid_t g_pipeline_leader;
+static int g_pipeline_active;
+static int g_pipeline_foreground;
+static int g_job_enabled;
+static int g_job_foreground;
 
-static int child_insert(pid_t pid, uint32_t handle) {
+static int child_insert(pid_t pid, uint32_t handle, int suspended) {
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
         if (!g_children[i].in_use) {
-            g_children[i] = (SiltSysChild){ .in_use = 1, .pid = pid, .handle = handle };
+            uint32_t retained_group = g_pipeline_group
+                ? sys_handle_dup(g_pipeline_group,
+                                 HANDLE_RIGHT_RPC | HANDLE_RIGHT_INSPECT
+                                     | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_TRANSFER)
+                : 0;
+            if (g_pipeline_group && !retained_group) return -1;
+            g_children[i] = (SiltSysChild){
+                .in_use = 1,
+                .pid = pid,
+                .handle = handle,
+                .group = retained_group,
+                .pgid = g_pipeline_leader,
+                .suspended = (uint8_t)suspended,
+                .constructing = (uint8_t)suspended,
+            };
             return 0;
         }
     }
@@ -45,16 +69,128 @@ static int child_find(pid_t pid) {
 static void child_remove(int idx) {
     if (idx < 0 || (uint32_t)idx >= SILT_CHILD_MAX) return;
     if (g_children[idx].handle) (void)sys_handle_close(g_children[idx].handle);
+    if (g_children[idx].group) (void)sys_handle_close(g_children[idx].group);
     g_children[idx] = (SiltSysChild){ 0 };
 }
 
 void silt_sys_children_clear_in_child(void) {
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
-        if (g_children[i].in_use && g_children[i].handle) {
-            (void)sys_handle_close(g_children[i].handle);
+        if (g_children[i].in_use) {
+            if (g_children[i].handle) (void)sys_handle_close(g_children[i].handle);
+            if (g_children[i].group) (void)sys_handle_close(g_children[i].group);
         }
         g_children[i] = (SiltSysChild){ 0 };
     }
+    if (g_pipeline_group) (void)sys_handle_close(g_pipeline_group);
+    g_pipeline_group = NEVA_INVALID_HANDLE;
+    g_pipeline_leader = 0;
+    g_pipeline_active = 0;
+    g_pipeline_foreground = 0;
+    g_job_enabled = 0;
+}
+
+static int pipeline_attach(uint32_t process, pid_t pid) {
+    NevaStatus status = (NevaStatus)(int64_t)sys_rpc(
+        process, PROCESS_RPC_SETPGID,
+        g_pipeline_group ? (uint64_t)g_pipeline_leader : 0, 0);
+    if (status != NEVA_STATUS_OK) return -1;
+    if (!g_pipeline_group) {
+        int64_t group = (int64_t)sys_rpc(process, PROCESS_RPC_DUP_GROUP, 0, 0);
+        if (group <= 0 || group > UINT32_MAX) return -1;
+        g_pipeline_group = (uint32_t)group;
+        g_pipeline_leader = pid;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+void silt_pipeline_abort(void) {
+    g_pipeline_active = 0;
+    g_pipeline_foreground = 0;
+    g_job_enabled = 0;
+    for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
+        SiltSysChild* child = &g_children[i];
+        if (child->in_use && child->handle && child->constructing) {
+            (void)sys_rpc(child->handle, PROCESS_RPC_TERMINATE, 127, 0);
+        }
+    }
+    for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
+        SiltSysChild* child = &g_children[i];
+        if (!child->in_use || !child->handle || !child->constructing) continue;
+        NevaWaitResult waited;
+        do {
+            waited = sys_wait_capability(
+                child->handle, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
+        } while (waited.status == NEVA_STATUS_INTERRUPTED);
+        child_remove((int)i);
+    }
+    if (g_pipeline_group) (void)sys_handle_close(g_pipeline_group);
+    g_pipeline_group = NEVA_INVALID_HANDLE;
+    g_pipeline_leader = 0;
+}
+
+__attribute__((visibility("default")))
+void silt_pipeline_begin(void) {
+    if (g_pipeline_active || g_pipeline_group) silt_pipeline_abort();
+    g_pipeline_active = 1;
+    g_pipeline_foreground = 0;
+}
+
+__attribute__((visibility("default")))
+int silt_pipeline_end(void) {
+    if (g_pipeline_foreground && g_pipeline_group
+        && silt_sys_controlling_set_foreground(g_pipeline_group) != NEVA_STATUS_OK) {
+        silt_pipeline_abort();
+        errno = EIO;
+        return -1;
+    }
+    for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
+        SiltSysChild* child = &g_children[i];
+        if (!child->in_use || !child->handle || !child->constructing || !child->suspended) {
+            continue;
+        }
+        if ((NevaStatus)(int64_t)sys_rpc(child->handle, PROCESS_RPC_RESUME, 0, 0)
+            != NEVA_STATUS_OK) {
+            silt_pipeline_abort();
+            errno = EAGAIN;
+            return -1;
+        }
+        child->suspended = 0;
+    }
+    for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
+        g_children[i].constructing = 0;
+    }
+    g_pipeline_foreground = 0;
+    g_pipeline_active = 0;
+    if (g_pipeline_group) (void)sys_handle_close(g_pipeline_group);
+    g_pipeline_group = NEVA_INVALID_HANDLE;
+    g_pipeline_leader = 0;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+void silt_job_prepare(int group, int foreground) {
+    g_job_enabled = group >= 0;
+    g_job_foreground = foreground;
+}
+
+__attribute__((visibility("default")))
+int silt_job_finish(int pid) {
+    int idx = child_find((pid_t)pid);
+    if (idx < 0) { errno = ECHILD; return -1; }
+    if (g_job_enabled && g_job_foreground && g_children[idx].group) {
+        if (g_pipeline_active) {
+            g_pipeline_foreground = 1;
+        } else if (silt_sys_controlling_set_foreground(g_children[idx].group)
+                   != NEVA_STATUS_OK) {
+            silt_pipeline_abort();
+            errno = EIO;
+            return -1;
+        }
+    }
+    int result = g_pipeline_active ? 0 : silt_pipeline_end();
+    g_job_enabled = 0;
+    return result;
 }
 
 long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
@@ -71,8 +207,17 @@ long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
         if (res.child_process_handle) (void)sys_handle_close(res.child_process_handle);
         return -EAGAIN;
     }
+    if ((g_pipeline_active || g_job_enabled)
+        && pipeline_attach(res.child_process_handle, (pid_t)res.child_pid) < 0) {
+        (void)sys_rpc(res.child_process_handle, PROCESS_RPC_TERMINATE, 127, 0);
+        (void)sys_wait_capability(res.child_process_handle, WAIT_REPORT_EXITED,
+                                  NEVA_DEADLINE_INFINITE);
+        (void)sys_handle_close(res.child_process_handle);
+        return -EAGAIN;
+    }
+    int suspended = g_pipeline_active || g_job_enabled;
     if (res.child_pid > INT32_MAX
-        || child_insert((pid_t)res.child_pid, res.child_process_handle) < 0) {
+        || child_insert((pid_t)res.child_pid, res.child_process_handle, suspended) < 0) {
         (void)sys_rpc(res.child_process_handle, PROCESS_RPC_TERMINATE, 127, 0);
         (void)sys_wait_capability(res.child_process_handle, WAIT_REPORT_EXITED,
                                   NEVA_DEADLINE_INFINITE);
@@ -80,7 +225,8 @@ long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
         return -EAGAIN;
     }
     silt_sys_fd_after_fork_parent();
-    if ((NevaStatus)(int64_t)sys_rpc(
+    if (!suspended
+        && (NevaStatus)(int64_t)sys_rpc(
             res.child_process_handle, PROCESS_RPC_RESUME, 0, 0) != NEVA_STATUS_OK) {
         int idx = child_find((pid_t)res.child_pid);
         (void)sys_rpc(res.child_process_handle, PROCESS_RPC_TERMINATE, 127, 0);
@@ -163,26 +309,43 @@ static int elf_find_interp(uint32_t vmo, char* out, size_t cap) {
     return found ? 1 : 0;
 }
 
-static uint32_t resolve_exec_vmo(const char* path, char hdr[128]) {
+static uint32_t resolve_exec_vmo(const char* path, char hdr[128], int* err_out) {
     char norm[NEVA_FS_PATH_MAX + 1U];
-    if (silt_sys_normalize_path(path, norm) < 0) return NEVA_INVALID_HANDLE;
+    int nrc = silt_sys_normalize_path(path, norm);
+    if (nrc < 0) {
+        if (err_out) *err_out = nrc;
+        return NEVA_INVALID_HANDLE;
+    }
     NevaServiceResult file = silt_sys_resolve_path(
         norm, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
             | HANDLE_RIGHT_METADATA_READ);
-    if (file.status != NEVA_STATUS_OK || !file.handle) return NEVA_INVALID_HANDLE;
+    if (file.status != NEVA_STATUS_OK || !file.handle) {
+        if (err_out) *err_out = -silt_sys_status_errno(file.status);
+        return NEVA_INVALID_HANDLE;
+    }
 
     NevaRemoteFileInfoV1 finfo = { 0 };
-    if (silt_sys_query_file(file.handle, &finfo) < 0
+    int qrc = silt_sys_query_file(file.handle, &finfo);
+    if (qrc < 0 || !(finfo.rights & HANDLE_RIGHT_EXECUTE_MAP)
         || (finfo.mode & 0111U) == 0) {
         (void)sys_handle_close(file.handle);
+        if (err_out) *err_out = -EACCES;
         return NEVA_INVALID_HANDLE;
     }
     if (hdr) {
         memset(hdr, 0, 128);
+        uint32_t read_len = finfo.byte_size < 128U
+            ? (uint32_t)finfo.byte_size : 128U;
+        if (read_len == 0) {
+            (void)sys_handle_close(file.handle);
+            if (err_out) *err_out = -ENOEXEC;
+            return NEVA_INVALID_HANDLE;
+        }
         uint32_t shm = sys_shm_create(USER_PAGE_SIZE);
         void* mapping = shm ? sys_shm_map(shm) : (void*)-1;
         uint32_t transfer = mapping != (void*)-1 ? sys_handle_dup(
             shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+        NevaServiceResult rd = { .status = NEVA_STATUS_NO_MEMORY };
         if (transfer) {
             NevaFileIoV1 req = {
                 .magic = NEVA_FILE_IO_MAGIC,
@@ -191,33 +354,52 @@ static uint32_t resolve_exec_vmo(const char* path, char hdr[128]) {
                 .offset = 0,
                 .data_region_handle = transfer,
                 .data_offset = 0,
-                .data_length = 128,
+                .data_length = read_len,
+                .expected_change_generation = finfo.change_generation,
+                .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
             };
-            NevaServiceResult rd = sys_service_call(
+            rd = sys_service_call(
                 file.handle, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&req,
                 0, transfer, sizeof(req), NEVA_DEADLINE_INFINITE);
-            if (rd.status == NEVA_STATUS_OK && rd.value > 0) {
-                size_t n = rd.value > 128 ? 128 : (size_t)rd.value;
+            if (rd.status == NEVA_STATUS_OK) {
+                size_t n = (rd.value > 0 && rd.value <= read_len)
+                    ? (size_t)rd.value : read_len;
                 memcpy(hdr, mapping, n);
             }
             (void)sys_handle_close(transfer);
         }
         if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
         else if (shm) (void)sys_handle_close(shm);
+        if (rd.status != NEVA_STATUS_OK) {
+            (void)sys_handle_close(file.handle);
+            if (err_out) *err_out = -silt_sys_status_errno(rd.status);
+            return NEVA_INVALID_HANDLE;
+        }
+        if (memcmp(hdr, "\177ELF", 4) != 0) {
+            (void)sys_handle_close(file.handle);
+            if (err_out) *err_out = -ENOEXEC;
+            return NEVA_INVALID_HANDLE;
+        }
     }
 
     NevaServiceResult pager = sys_service_call(
         file.handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(file.handle);
-    if (pager.status != NEVA_STATUS_OK || !pager.handle) return NEVA_INVALID_HANDLE;
+    if (pager.status != NEVA_STATUS_OK || !pager.handle) {
+        if (err_out) *err_out = -silt_sys_status_errno(pager.status);
+        return NEVA_INVALID_HANDLE;
+    }
 
     NevaServiceResult vmo = sys_service_call(
         pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(pager.handle);
-    return (vmo.status == NEVA_STATUS_OK && vmo.handle)
-        ? vmo.handle : NEVA_INVALID_HANDLE;
+    if (vmo.status != NEVA_STATUS_OK || !vmo.handle) {
+        if (err_out) *err_out = -silt_sys_status_errno(vmo.status);
+        return NEVA_INVALID_HANDLE;
+    }
+    return vmo.handle;
 }
 
 static int build_argv_buf(char* const argv[], char* buf, size_t cap,
@@ -226,13 +408,15 @@ static int build_argv_buf(char* const argv[], char* buf, size_t cap,
     uint16_t cnt = 0;
     if (argv) {
         while (argv[cnt]) {
+            if (cnt >= 128U) return -E2BIG;
             size_t l = strlen(argv[cnt]) + 1U;
-            if (pos + l > cap) return -E2BIG;
+            if (l > cap - pos) return -E2BIG;
             memcpy(buf + pos, argv[cnt], l);
             pos += l;
             cnt++;
         }
     }
+    if (cnt == 0) return -EINVAL;
     *len_out = pos;
     *cnt_out = cnt;
     return 0;
@@ -257,65 +441,71 @@ static int pack_envp(SiltExecInfoV3* info, char* const envp[]) {
 long silt_sys_execve(const char* pathname, char* const argv[],
                      char* const envp[]) {
     if (!pathname) return -EFAULT;
-    char header[128];
-    uint32_t vmo = resolve_exec_vmo(pathname, header);
-    if (!vmo) return -ENOENT;
-
-    if (header[0] == '#' && header[1] == '!') {
-        size_t pos = 2;
-        while (pos < 128 && (header[pos] == ' ' || header[pos] == '\t')) pos++;
-        size_t start = pos;
-        while (pos < 128 && header[pos] != '\n' && header[pos] != '\r'
-               && header[pos] != ' ' && header[pos] != '\t' && header[pos] != '\0') {
-            pos++;
-        }
-        if (pos == start) { (void)sys_handle_close(vmo); return -ENOEXEC; }
-        char interp[128];
-        memcpy(interp, header + start, pos - start);
-        interp[pos - start] = '\0';
-        (void)sys_handle_close(vmo);
-
-        char* new_argv[64];
-        size_t argc = 0;
-        new_argv[argc++] = interp;
-        new_argv[argc++] = (char*)(uintptr_t)pathname;
-        if (argv) {
-            for (size_t i = 1; argv[i] && argc + 1U < 64U; i++) {
-                new_argv[argc++] = argv[i];
-            }
-        }
-        new_argv[argc] = NULL;
-        return silt_sys_execve(interp, new_argv, envp);
-    }
-
-    char interp_path[128];
-    int has_interp = elf_find_interp(vmo, interp_path, sizeof(interp_path));
-    if (has_interp < 0) { (void)sys_handle_close(vmo); return -ENOEXEC; }
-
-    uint32_t exec_vmo = vmo;
-    uint32_t dyn_app_vmo = 0;
-    if (has_interp == 1) {
-        uint32_t ldso_vmo = resolve_exec_vmo(interp_path, NULL);
-        if (!ldso_vmo) { (void)sys_handle_close(vmo); return -ENOENT; }
-        if (sys_handle_set_flags(vmo, 0) != NEVA_STATUS_OK) {
-            (void)sys_handle_close(ldso_vmo);
-            (void)sys_handle_close(vmo);
-            return -ENOEXEC;
-        }
-        exec_vmo = ldso_vmo;
-        dyn_app_vmo = vmo;
-    }
-
-    char argv_buf[4096];
+    char argv_buf[127];
     size_t argv_len = 0;
     uint16_t argv_cnt = 0;
     char* fallback_argv[2] = { (char*)(uintptr_t)pathname, NULL };
     int arc = build_argv_buf(argv ? argv : fallback_argv, argv_buf,
                              sizeof(argv_buf), &argv_len, &argv_cnt);
-    if (arc < 0) {
-        (void)sys_handle_close(exec_vmo);
-        if (dyn_app_vmo) (void)sys_handle_close(dyn_app_vmo);
-        return arc;
+    if (arc < 0) return arc;
+
+    char rewritten[127];
+    char current_path[NEVA_FS_PATH_MAX + 1U];
+    if (strlen(pathname) >= sizeof(current_path)) return -ENAMETOOLONG;
+    strcpy(current_path, pathname);
+
+    SiltCleanup exec_guard;
+    uint32_t exec_vmo = 0;
+    for (unsigned depth = 0; ; depth++) {
+        char header[128];
+        int resolve_err = -ENOENT;
+        uint32_t mask = silt_cleanup_begin(&exec_guard);
+        exec_vmo = silt_cleanup_adopt(
+            &exec_guard, resolve_exec_vmo(current_path, header, &resolve_err));
+        silt_cleanup_ready(mask);
+        if (exec_vmo) break;
+        silt_cleanup_end(&exec_guard);
+        if (resolve_err != -ENOEXEC || header[0] != '#' || header[1] != '!') {
+            return resolve_err;
+        }
+        if (depth == 4) return -ELOOP;
+        size_t end = 2;
+        while (end < sizeof(header) && header[end] && header[end] != '\n') end++;
+        if (end == sizeof(header) || header[end] != '\n') return -ENOEXEC;
+        while (end > 2 && (header[end - 1] == ' ' || header[end - 1] == '\t')) end--;
+        header[end] = '\0';
+        char* interp = header + 2;
+        while (*interp == ' ' || *interp == '\t') interp++;
+        char* option = interp;
+        while (*option && *option != ' ' && *option != '\t') option++;
+        if (*option) *option++ = '\0';
+        while (*option == ' ' || *option == '\t') option++;
+        if (*interp != '/') return -ENOEXEC;
+
+        char* next_argv[129];
+        unsigned next_cnt = 0;
+        next_argv[next_cnt++] = interp;
+        if (*option) next_argv[next_cnt++] = option;
+        next_argv[next_cnt++] = current_path;
+        size_t cursor = strlen(argv_buf) + 1U;
+        for (unsigned i = 1; i < argv_cnt; i++) {
+            if (next_cnt >= 128U) return -E2BIG;
+            next_argv[next_cnt++] = argv_buf + cursor;
+            cursor += strlen(argv_buf + cursor) + 1U;
+        }
+        next_argv[next_cnt] = NULL;
+        arc = build_argv_buf(next_argv, rewritten, sizeof(rewritten),
+                             &argv_len, &argv_cnt);
+        if (arc < 0) return arc;
+        strcpy(current_path, interp);
+        memcpy(argv_buf, rewritten, argv_len);
+    }
+
+    char interp_path[128];
+    int has_interp = elf_find_interp(exec_vmo, interp_path, sizeof(interp_path));
+    if (has_interp < 0) {
+        silt_cleanup_end(&exec_guard);
+        return -ENOEXEC;
     }
 
     SiltExecInfoV3 info;
@@ -323,29 +513,48 @@ long silt_sys_execve(const char* pathname, char* const argv[],
     info.magic = SILT_EXEC_INFO_MAGIC;
     info.version = SILT_EXEC_INFO_VERSION;
     info.total_size = sizeof(info);
-    if (dyn_app_vmo) {
-        info.dyn_flags = SILT_EXEC_DYN_FLAG_PRESENT;
-        info.dyn_exec_vmo = dyn_app_vmo;
-    }
 
     int rc = pack_envp(&info, envp);
     if (rc == 0) rc = silt_sys_fd_export(&info);
     if (rc < 0) {
-        (void)sys_handle_close(exec_vmo);
-        if (dyn_app_vmo) (void)sys_handle_close(dyn_app_vmo);
+        silt_cleanup_end(&exec_guard);
         return rc;
     }
 
-    (void)sys_exec_image(exec_vmo, argv_buf, argv_len, argv_cnt, &info,
-                         sizeof(info));
-    (void)sys_handle_close(exec_vmo);
-    if (dyn_app_vmo) (void)sys_handle_close(dyn_app_vmo);
+    if (has_interp == 1) {
+        SiltCleanup interp_guard;
+        int interp_err = -ENOENT;
+        uint32_t interp_mask = silt_cleanup_begin(&interp_guard);
+        uint32_t ldso_vmo = silt_cleanup_adopt(
+            &interp_guard, resolve_exec_vmo(interp_path, NULL, &interp_err));
+        silt_cleanup_ready(interp_mask);
+        if (!ldso_vmo) {
+            silt_cleanup_end(&interp_guard);
+            silt_cleanup_end(&exec_guard);
+            return interp_err ? interp_err : -ENOEXEC;
+        }
+        if (sys_handle_set_flags(exec_vmo, 0) != NEVA_STATUS_OK) {
+            silt_cleanup_end(&interp_guard);
+            silt_cleanup_end(&exec_guard);
+            return -ENOEXEC;
+        }
+        info.dyn_flags |= SILT_EXEC_DYN_FLAG_PRESENT;
+        info.dyn_exec_vmo = exec_vmo;
+        (void)sys_exec_image(ldso_vmo, argv_buf, argv_len, argv_cnt, &info,
+                             sizeof(info));
+        silt_cleanup_end(&interp_guard);
+    } else {
+        (void)sys_exec_image(exec_vmo, argv_buf, argv_len, argv_cnt, &info,
+                             sizeof(info));
+    }
+    silt_cleanup_end(&exec_guard);
     return -ENOEXEC;
 }
 
 static int encode_wait_status(const NevaWaitResult* res) {
     if (res->kind == WAIT_KIND_STOPPED) {
-        return ((int)(res->exit_status & 0xFF) << 8) | 0x7F;
+        int lsig = silt_neva_to_linux_sig((int)(res->exit_status & 0x7FU));
+        return ((lsig & 0xFF) << 8) | 0x7F;
     }
     if (res->kind == WAIT_KIND_CONTINUED) return 0xFFFF;
     if (res->termination_signal != 0) {
@@ -413,6 +622,8 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
 
 int silt_linux_to_neva_sig(int sig) {
     switch (sig) {
+        case 16: return 0; // Linux SIGSTKFLT (must not alias Neva SIGUSR1=16)
+        case 23: return 0; // Linux SIGURG (must not alias Neva SIGTTOU=23)
         case SIGUSR1: return NEVA_NATIVE_SIGUSR1;
         case SIGUSR2: return NEVA_NATIVE_SIGUSR2;
         case SIGCHLD: return NEVA_NATIVE_SIGCHLD;
@@ -421,12 +632,14 @@ int silt_linux_to_neva_sig(int sig) {
         case SIGTSTP: return NEVA_NATIVE_SIGTSTP;
         case SIGTTIN: return NEVA_NATIVE_SIGTTIN;
         case SIGTTOU: return NEVA_NATIVE_SIGTTOU;
-        default: return sig;
+        default: return (sig > 0 && sig < 24) ? sig : 0;
     }
 }
 
 int silt_neva_to_linux_sig(int neva_sig) {
     switch (neva_sig) {
+        case 10: return 0; // Unused in Neva (must not alias Linux SIGUSR1=10)
+        case 12: return 0; // Unused in Neva (must not alias Linux SIGUSR2=12)
         case NEVA_NATIVE_SIGUSR1: return SIGUSR1;
         case NEVA_NATIVE_SIGUSR2: return SIGUSR2;
         case NEVA_NATIVE_SIGCHLD: return SIGCHLD;
@@ -435,7 +648,7 @@ int silt_neva_to_linux_sig(int neva_sig) {
         case NEVA_NATIVE_SIGTSTP: return SIGTSTP;
         case NEVA_NATIVE_SIGTTIN: return SIGTTIN;
         case NEVA_NATIVE_SIGTTOU: return SIGTTOU;
-        default: return neva_sig;
+        default: return (neva_sig > 0 && neva_sig < 24) ? neva_sig : 0;
     }
 }
 
@@ -444,7 +657,7 @@ uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask) {
     for (int s = 1; s < 32; s++) {
         if ((linux_mask & (1ULL << (unsigned int)(s - 1))) != 0) {
             int ns = silt_linux_to_neva_sig(s);
-            if (ns > 0 && ns < 32) out |= (1U << (unsigned int)ns);
+            if (ns > 0 && ns < 24) out |= (1U << (unsigned int)ns);
         }
     }
     return out;
@@ -452,7 +665,7 @@ uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask) {
 
 static uint64_t silt_neva_to_linux_sigmask(uint32_t neva_mask) {
     uint64_t out = 0;
-    for (int ns = 1; ns < 32; ns++) {
+    for (int ns = 1; ns < 24; ns++) {
         if ((neva_mask & (1U << (unsigned int)ns)) != 0) {
             int ls = silt_neva_to_linux_sig(ns);
             if (ls > 0 && ls < 64) out |= (1ULL << (unsigned int)(ls - 1));
@@ -461,82 +674,19 @@ static uint64_t silt_neva_to_linux_sigmask(uint32_t neva_mask) {
     return out;
 }
 
-long silt_sys_kill(pid_t pid, int sig) {
-    if (sig < 0 || sig >= 32) return -EINVAL;
-    int neva_sig = silt_linux_to_neva_sig(sig);
-    int idx = child_find(pid);
-    if (idx >= 0 && g_children[idx].handle) {
-        NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
-            g_children[idx].handle, PROCESS_RPC_SIGNAL, (uint64_t)neva_sig, 0);
-        return st == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(st);
+static void (*g_user_handlers[32])(int);
+static unsigned long g_user_sigflags[32];
+
+static void silt_signal_trampoline(int neva_sig) {
+    int linux_sig = silt_neva_to_linux_sig(neva_sig);
+    if (linux_sig <= 0 || linux_sig >= 32) return;
+    void (*fn)(int) = g_user_handlers[linux_sig];
+    if ((g_user_sigflags[linux_sig] & SA_RESETHAND) != 0) {
+        g_user_handlers[linux_sig] = NULL;
+        g_user_sigflags[linux_sig] = 0;
+        (void)sys_signal_action(neva_sig, (sighandler_t)0, 0, 1, NULL);
     }
-    int rc = sys_kill((uint32_t)pid, neva_sig);
-    return rc == 0 ? 0 : -EPERM;
-}
-
-typedef struct {
-    void (*handler)(int);
-    unsigned long flags;
-    void (*restorer)(void);
-    uint64_t mask;
-} SiltKSigaction;
-
-long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
-                           size_t sigsetsize) {
-    if (sig <= 0 || sig >= 32 || sigsetsize < sizeof(uint64_t)) return -EINVAL;
-    int neva_sig = silt_linux_to_neva_sig(sig);
-    const SiltKSigaction* in = (const SiltKSigaction*)act;
-    SiltKSigaction* out = (SiltKSigaction*)oldact;
-
-    uint32_t new_mask = in ? silt_linux_to_neva_sigmask(in->mask) : 0;
-    uint32_t old_mask = 0;
-    sighandler_t new_h = in ? (sighandler_t)(uintptr_t)in->handler : (sighandler_t)0;
-    sighandler_t prev = sys_signal_action(
-        neva_sig, new_h, new_mask, in != NULL, out ? &old_mask : NULL);
-    if (prev == (sighandler_t)(uintptr_t)-1) return -EINVAL;
-    if (out) {
-        out->handler = (void (*)(int))(uintptr_t)prev;
-        out->flags = 0;
-        out->restorer = NULL;
-        out->mask = silt_neva_to_linux_sigmask(old_mask);
-    }
-    return 0;
-}
-
-long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
-                             size_t sigsetsize) {
-    if (sigsetsize < sizeof(uint64_t)) return -EINVAL;
-    size_t copy_bytes = sigsetsize < sizeof(g_user_sigmask)
-        ? sigsetsize : sizeof(g_user_sigmask);
-    if (oldset) memcpy(oldset, &g_user_sigmask, copy_bytes);
-
-    if (set) {
-        uint64_t incoming = 0;
-        uint64_t cur = 0;
-        memcpy(&incoming, set, sizeof(incoming));
-        memcpy(&cur, &g_user_sigmask, sizeof(cur));
-        if (how == 0 /* SIG_BLOCK */) cur |= incoming;
-        else if (how == 1 /* SIG_UNBLOCK */) cur &= ~incoming;
-        else if (how == 2 /* SIG_SETMASK */) cur = incoming;
-        else return -EINVAL;
-        memcpy(&g_user_sigmask, &cur, sizeof(cur));
-    }
-
-    uint64_t u_mask = 0;
-    memcpy(&u_mask, &g_user_sigmask, sizeof(u_mask));
-    uint32_t kernel_mask = silt_linux_to_neva_sigmask(
-        u_mask & ~silt_sys_signalfd_watched_mask());
-    (void)sys_signal_mask(2 /* SIG_SETMASK */, kernel_mask);
-    return 0;
-}
-
-long silt_sys_rt_sigsuspend(const sigset_t* mask, size_t sigsetsize) {
-    if (!mask || sigsetsize < sizeof(uint64_t)) return -EINVAL;
-    uint64_t m = 0;
-    memcpy(&m, mask, sizeof(m));
-    (void)sys_signal_suspend(
-        silt_linux_to_neva_sigmask(m & ~silt_sys_signalfd_watched_mask()));
-    return -EINTR;
+    if (fn) fn(linux_sig);
 }
 
 static uint32_t proc_handle_for(pid_t pid) {
@@ -549,12 +699,205 @@ static uint32_t proc_handle_for(pid_t pid) {
     return idx >= 0 ? g_children[idx].handle : NEVA_INVALID_HANDLE;
 }
 
+long silt_sys_getppid(void) {
+    uint32_t h = proc_handle_for(0);
+    NevaProcessInfoV1 info = { 0 };
+    if (!h || (NevaStatus)(int64_t)sys_rpc(
+            h, PROCESS_RPC_QUERY, (uint64_t)(uintptr_t)&info, sizeof(info))
+        != NEVA_STATUS_OK) {
+        return 0;
+    }
+    return (long)info.parent_process_id;
+}
+
+static uint32_t silt_sys_group_acquire(pid_t process_group) {
+    uint32_t process = proc_handle_for(0);
+    if (process_group != 0
+        && (int64_t)sys_rpc(process, PROCESS_RPC_GETPGID, 0, 0) != process_group) {
+        process = 0;
+        for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
+            uint32_t child = g_children[i].in_use ? g_children[i].handle : 0;
+            if (child && (int64_t)sys_rpc(child, PROCESS_RPC_GETPGID, 0, 0) == process_group) {
+                process = child;
+                break;
+            }
+        }
+    }
+    uint32_t selector = process ? 0U : (uint32_t)process_group;
+    if (!process) process = proc_handle_for(0);
+    int64_t group = process
+        ? (int64_t)sys_rpc(process, PROCESS_RPC_DUP_GROUP, selector, 0) : 0;
+    return (group > 0 && group <= UINT32_MAX) ? (uint32_t)group : 0;
+}
+
+uint32_t silt_sys_group_acquire_guarded(SiltCleanup* cleanup, pid_t process_group) {
+    uint32_t mask = silt_cleanup_begin(cleanup);
+    (void)silt_cleanup_adopt(cleanup, silt_sys_group_acquire(process_group));
+    silt_cleanup_ready(mask);
+    return cleanup->handle;
+}
+
+long silt_sys_kill(pid_t pid, int sig) {
+    if (sig < 0 || sig >= 32) return -EINVAL;
+    int neva_sig = silt_linux_to_neva_sig(sig);
+    if (pid <= 0 && pid != -1 && pid != INT32_MIN) {
+        pid_t pg = -pid;
+        SiltCleanup cleanup;
+        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, pg);
+        if (!group) {
+            silt_cleanup_end(&cleanup);
+            return -ESRCH;
+        }
+        NevaProcessGroupInfoV1 info = { 0 };
+        NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_QUERY, (uint64_t)(uintptr_t)&info, sizeof(info));
+        if (st == NEVA_STATUS_OK) {
+            st = (NevaStatus)(int64_t)sys_rpc(
+                group, PROCESS_GROUP_RPC_SIGNAL, (uint64_t)neva_sig, info.generation);
+        }
+        silt_cleanup_end(&cleanup);
+        return st == NEVA_STATUS_OK ? 0 : -ESRCH;
+    }
+    if (pid <= 0) return -ENOSYS;
+    if (pid == (pid_t)sys_getpid()) {
+        uint32_t h = proc_handle_for(0);
+        if (!h) return -ESRCH;
+        NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
+            h, PROCESS_RPC_SIGNAL, (uint64_t)neva_sig, 0);
+        if (st == NEVA_STATUS_OK) return 0;
+        return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -ESRCH;
+    }
+    int idx = child_find(pid);
+    if (idx >= 0 && g_children[idx].handle) {
+        NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
+            g_children[idx].handle, PROCESS_RPC_SIGNAL, (uint64_t)neva_sig, 0);
+        if (st == NEVA_STATUS_OK) return 0;
+        return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL
+            : st == NEVA_STATUS_ACCESS_DENIED ? -EPERM : -ESRCH;
+    }
+    int rc = sys_kill((uint32_t)pid, neva_sig);
+    if (rc == 0) return 0;
+    return rc == NEVA_STATUS_ACCESS_DENIED ? -EPERM
+        : rc == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -ESRCH;
+}
+
+typedef struct {
+    void (*handler)(int);
+    unsigned long flags;
+    void (*restorer)(void);
+    uint64_t mask;
+} SiltKSigaction;
+
+long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
+                           size_t sigsetsize) {
+    if (sig <= 0 || sig >= 32 || sigsetsize < sizeof(uint64_t)) return -EINVAL;
+    const SiltKSigaction* in = (const SiltKSigaction*)act;
+    SiltKSigaction* out = (SiltKSigaction*)oldact;
+    if (in && (sig == SIGKILL || sig == SIGSTOP)) return -EINVAL;
+
+    int neva_sig = silt_linux_to_neva_sig(sig);
+    uint32_t new_mask = in ? silt_linux_to_neva_sigmask(in->mask) : 0;
+    uint32_t old_mask = 0;
+
+    void (*prev_user)(int) = g_user_handlers[sig];
+    unsigned long prev_flags = g_user_sigflags[sig];
+
+    sighandler_t new_h = (sighandler_t)0;
+    if (in) {
+        if ((uintptr_t)in->handler == (uintptr_t)SIG_DFL
+            || (uintptr_t)in->handler == (uintptr_t)SIG_IGN) {
+            new_h = (sighandler_t)(uintptr_t)in->handler;
+            g_user_handlers[sig] = NULL;
+            g_user_sigflags[sig] = 0;
+        } else {
+            g_user_handlers[sig] = in->handler;
+            g_user_sigflags[sig] = in->flags;
+            new_h = (sighandler_t)silt_signal_trampoline;
+        }
+    }
+
+    sighandler_t prev = sys_signal_action(
+        neva_sig, new_h, new_mask, in != NULL, out ? &old_mask : NULL);
+    if (prev == (sighandler_t)(uintptr_t)-1) {
+        if (in) {
+            g_user_handlers[sig] = prev_user;
+            g_user_sigflags[sig] = prev_flags;
+        }
+        return -EINVAL;
+    }
+    if (out) {
+        if (prev == (sighandler_t)silt_signal_trampoline) {
+            out->handler = prev_user;
+            out->flags = prev_flags;
+        } else {
+            out->handler = (void (*)(int))(uintptr_t)prev;
+            out->flags = 0;
+        }
+        out->restorer = NULL;
+        out->mask = silt_neva_to_linux_sigmask(old_mask);
+    }
+    return 0;
+}
+
+long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
+                             size_t sigsetsize) {
+    if (sigsetsize < sizeof(uint64_t)) return -EINVAL;
+    size_t copy_bytes = sigsetsize < sizeof(g_user_sigmask)
+        ? sigsetsize : sizeof(g_user_sigmask);
+    uint64_t unblockable = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
+    uint64_t u_mask = 0;
+    memcpy(&u_mask, &g_user_sigmask, sizeof(u_mask));
+    uint32_t kmask = (uint32_t)sys_signal_mask(3, 0);
+    uint64_t live_mask = (silt_neva_to_linux_sigmask(kmask)
+                          | (u_mask & silt_sys_signalfd_watched_mask()))
+                         & ~unblockable;
+    if (oldset) {
+        memset(oldset, 0, copy_bytes);
+        memcpy(oldset, &live_mask,
+               copy_bytes < sizeof(live_mask) ? copy_bytes : sizeof(live_mask));
+    }
+
+    if (set) {
+        uint64_t incoming = 0;
+        memcpy(&incoming, set, sizeof(incoming));
+        incoming &= ~unblockable;
+        uint64_t cur = live_mask;
+        if (how == 0 /* SIG_BLOCK */) cur |= incoming;
+        else if (how == 1 /* SIG_UNBLOCK */) cur &= ~incoming;
+        else if (how == 2 /* SIG_SETMASK */) cur = incoming;
+        else return -EINVAL;
+        cur &= ~unblockable;
+        memcpy(&g_user_sigmask, &cur, sizeof(cur));
+        uint32_t kernel_mask = silt_linux_to_neva_sigmask(
+            cur & ~silt_sys_signalfd_watched_mask());
+        (void)sys_signal_mask(2 /* SIG_SETMASK */, kernel_mask);
+    }
+    return 0;
+}
+
+long silt_sys_rt_sigsuspend(const sigset_t* mask, size_t sigsetsize) {
+    if (!mask || sigsetsize < sizeof(uint64_t)) return -EINVAL;
+    uint64_t m = 0;
+    memcpy(&m, mask, sizeof(m));
+    (void)sys_signal_suspend(
+        silt_linux_to_neva_sigmask(m & ~silt_sys_signalfd_watched_mask()));
+    return -EINTR;
+}
+
+static long process_group_error(int64_t status) {
+    return status == NEVA_STATUS_ACCESS_DENIED ? -EPERM
+        : status == NEVA_STATUS_BUSY ? -EACCES
+        : status == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL
+        : (status == NEVA_STATUS_NO_MEMORY || status == NEVA_STATUS_LIMIT_REACHED)
+            ? -EAGAIN : -ESRCH;
+}
+
 long silt_sys_setpgid(pid_t pid, pid_t pgid) {
     if (pid < 0 || pgid < 0) return -EINVAL;
     uint32_t h = proc_handle_for(pid);
     if (!h) return -ESRCH;
     int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_SETPGID, (uint64_t)pgid, 0);
-    return r == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno((NevaStatus)r);
+    return r == NEVA_STATUS_OK ? 0 : process_group_error(r);
 }
 
 long silt_sys_getpgid(pid_t pid) {
@@ -564,14 +907,14 @@ long silt_sys_getpgid(pid_t pid) {
     if (!h && pid > 0) h = proc_handle_for(0);
     if (!h) return -ESRCH;
     int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_GETPGID, selector, 0);
-    return r > 0 ? (long)r : -silt_sys_status_errno((NevaStatus)r);
+    return r > 0 ? (long)r : process_group_error(r);
 }
 
 long silt_sys_setsid(void) {
     uint32_t h = proc_handle_for(0);
     if (!h) return -ESRCH;
     int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_SETSID, 0, 0);
-    return r > 0 ? (long)r : -silt_sys_status_errno((NevaStatus)r);
+    return r > 0 ? (long)r : process_group_error(r);
 }
 
 long silt_sys_getsid(pid_t pid) {
@@ -581,7 +924,7 @@ long silt_sys_getsid(pid_t pid) {
     if (!h && pid > 0) h = proc_handle_for(0);
     if (!h) return -ESRCH;
     int64_t r = (int64_t)sys_rpc(h, PROCESS_RPC_GETSID, selector, 0);
-    return r > 0 ? (long)r : -silt_sys_status_errno((NevaStatus)r);
+    return r > 0 ? (long)r : process_group_error(r);
 }
 
 long silt_sys_getgroups(int size, gid_t list[]) {

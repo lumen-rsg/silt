@@ -14,7 +14,10 @@ import subprocess
 SVC_RE = re.compile(r'\bsvc\b')
 
 EXCLUDED_REL = {
+    'src/misc/pty.c',
     'src/process/aarch64/vfork.s',
+    'src/setjmp/aarch64/longjmp.s',
+    'src/setjmp/aarch64/setjmp.s',
     'src/signal/aarch64/restore.s',
     'src/thread/aarch64/clone.s',
     'src/thread/aarch64/syscall_cp.s',

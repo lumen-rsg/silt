@@ -1004,7 +1004,10 @@ long silt_sys_chdir(const char* path) {
     if (res.status != NEVA_STATUS_OK || !res.handle) {
         return -silt_sys_status_errno(res.status);
     }
+    NevaDirectoryInfoV1 dinfo = { 0 };
+    int dq = query_dir(res.handle, &dinfo);
     (void)sys_handle_close(res.handle);
+    if (dq < 0) return -ENOTDIR;
     strcpy(g_silt_sys_cwd, norm);
     return 0;
 }

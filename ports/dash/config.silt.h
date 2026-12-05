@@ -38,6 +38,7 @@
 
 #define HAVE_F_DUPFD_CLOEXEC 0
 #define HAVE_MEMFD_CREATE 1
+#define HAVE_TEE 1
 #define SIZEOF_INTMAX_T 8
 #define SIZEOF_LONG_LONG_INT 8
 #define USE_MEMFD_CREATE 0
@@ -53,9 +54,21 @@
 
 // Silt uses one 64-bit file ABI. dash retains these compatibility names for
 // libc variants that expose separate large-file entry points.
+#ifndef dirent64
 #define dirent64 dirent
+#endif
+#ifndef fstat64
 #define fstat64 fstat
+#endif
+#ifndef lstat64
 #define lstat64 lstat
+#endif
+#ifndef open64
 #define open64 open
+#endif
+#ifndef readdir64
 #define readdir64 readdir
+#endif
+#ifndef stat64
 #define stat64 stat
+#endif

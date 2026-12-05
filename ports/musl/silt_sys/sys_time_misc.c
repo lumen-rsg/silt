@@ -1,6 +1,7 @@
 #include "silt_sys_internal.h"
 
 #include <string.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 
 static uint32_t g_sys_handle;
@@ -113,7 +114,7 @@ long silt_sys_setitimer(int which, const struct itimerval* new_v,
 }
 
 long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags) {
-    (void)flags;
+    if ((flags & ~(GRND_NONBLOCK | GRND_RANDOM)) != 0) return -EINVAL;
     if (!buf && buflen > 0) return -EFAULT;
     if (buflen == 0) return 0;
 

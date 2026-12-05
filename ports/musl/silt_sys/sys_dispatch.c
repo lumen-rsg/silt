@@ -209,7 +209,7 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_gettid:
             return (long)sys_getpid();
         case SYS_getppid:
-            return (long)sys_getpid() > 1L ? 1L : 0L;
+            return silt_sys_getppid();
         case SYS_getuid:
             return (long)neva_getuid();
         case SYS_geteuid:

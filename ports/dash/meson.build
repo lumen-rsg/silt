@@ -34,7 +34,7 @@ dash_sources = files(
 )
 
 dash_includes = include_directories(
-  '../../include/posix',
+  '../../include/silt',
   '.',
   '../../vendor/dash-0.5.13.5/src',
   '../../vendor/dash-0.5.13.5/src/bltin',
@@ -52,13 +52,14 @@ dash_c_args = [
   '-Wno-unused-parameter',
   '-Wno-sign-compare',
   '-Wno-discarded-qualifiers',
-]
+] + musl_gcc_inc_flags
 
 dash_port_archive = static_library(
   'silt-dash-port',
   dash_sources,
   include_directories: dash_includes,
   c_args: dash_c_args,
+  dependencies: [musl_headers_dep],
   install: false,
 )
 
@@ -66,10 +67,10 @@ dash_app = custom_target(
   'silt-dash-app',
   output: 'dash.elf',
   command: [cross_cc] + silt_dyn_pie_link_args + [
-    '-Wl,--start-group', silt_crt_pic, dash_port_archive, '-Wl,--end-group',
-    silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
+    silt_musl_crt_objs, dash_port_archive,
+    silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, dash_port_archive, silt_libc_so],
+  depends: [silt_musl_crt_objs, dash_port_archive, silt_musl_so, ld_silt_so],
 )
 
 test(
@@ -87,7 +88,8 @@ test(
   args: [
     files('../../tools/audit_dash_link.py'),
     '--nm', cross_nm.full_path(),
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     dash_app,
   ],
 )

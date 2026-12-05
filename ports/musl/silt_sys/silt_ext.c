@@ -1,5 +1,6 @@
 #include "silt_sys_internal.h"
 #include "auth-helpers.h"
+#include "neva_abi.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -87,4 +88,62 @@ void int_to_str_buf(uint64_t val, char* buf, int bufsize) {
         buf[out++] = tmp[--pos];
     }
     buf[out] = '\0';
+}
+
+__attribute__((visibility("default")))
+SiltCleanup* g_silt_cleanup_head;
+
+__attribute__((visibility("default")))
+uint32_t silt_cleanup_begin(SiltCleanup* cleanup) {
+    uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
+    *cleanup = (SiltCleanup){ .previous = g_silt_cleanup_head };
+    g_silt_cleanup_head = cleanup;
+    return mask;
+}
+
+__attribute__((visibility("default")))
+uint32_t silt_cleanup_adopt(SiltCleanup* cleanup, uint32_t handle) {
+    if (g_silt_cleanup_head != cleanup || cleanup->handle) sys_exit(127);
+    if (handle && sys_handle_set_flags(handle, HANDLE_FLAG_CLOEXEC) != NEVA_STATUS_OK) {
+        (void)sys_handle_close(handle);
+        handle = 0;
+    }
+    cleanup->handle = handle;
+    return handle;
+}
+
+__attribute__((visibility("default")))
+void silt_cleanup_ready(uint32_t mask) {
+    (void)sys_signal_mask(2, mask);
+}
+
+static void silt_cleanup_pop(void) {
+    SiltCleanup* cleanup = g_silt_cleanup_head;
+    g_silt_cleanup_head = cleanup->previous;
+    uint32_t handle = cleanup->handle;
+    cleanup->handle = 0;
+    if (handle) (void)sys_handle_close(handle);
+}
+
+__attribute__((visibility("default")))
+void silt_cleanup_end(SiltCleanup* cleanup) {
+    uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
+    if (g_silt_cleanup_head != cleanup) sys_exit(127);
+    silt_cleanup_pop();
+    silt_cleanup_ready(mask);
+}
+
+__attribute__((visibility("default")))
+void silt_cleanup_unwind(SiltCleanup* checkpoint) {
+    uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
+    SiltCleanup* cursor = g_silt_cleanup_head;
+    while (cursor && cursor != checkpoint) cursor = cursor->previous;
+    if (cursor != checkpoint) sys_exit(127);
+    while (g_silt_cleanup_head != checkpoint) silt_cleanup_pop();
+    silt_cleanup_ready(mask);
+}
+
+__attribute__((visibility("default")))
+void silt_sys_signal_unwind(uintptr_t target_sp) {
+    (void)neva_arch_syscall1(SYS_SIGNAL_UNWIND, target_sp);
 }

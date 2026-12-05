@@ -223,7 +223,7 @@ static int wait_checks(int operation, int jumping) {
             for (int retry = 0; retry < 2000; retry++) {
                 sys_sleep(1);
                 if (sys_event_wait((uint32_t)ack, 0, 0) == NEVA_STATUS_OK) { acknowledged = 1; break; }
-                if ((NevaStatus)(int64_t)sys_rpc(parent, PROCESS_RPC_SIGNAL, SIGUSR1, 0)
+                if ((NevaStatus)(int64_t)sys_rpc(parent, PROCESS_RPC_SIGNAL, 16 /* Neva SIGUSR1 */, 0)
                     != NEVA_STATUS_OK) _exit(82);
             }
             if (!acknowledged) _exit(83);

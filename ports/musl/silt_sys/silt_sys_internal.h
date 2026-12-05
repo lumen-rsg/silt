@@ -1,6 +1,7 @@
 #pragma once
 
 #include "byte_stream.h"
+#include "cleanup.h"
 #include "filesystem_service.h"
 #include "libneva.h"
 #include "process_image.h"
@@ -58,8 +59,8 @@ enum {
 #include <termios.h>
 #include <time.h>
 
-#define SILT_SYS_FD_MAX   64
-#define SILT_SYS_DESC_MAX 64
+#define SILT_SYS_FD_MAX   32
+#define SILT_SYS_DESC_MAX 32
 #define SILT_SYS_IO_BYTES 4096U
 #define SILT_SYS_SHM_MAX  16U
 
@@ -211,6 +212,8 @@ int silt_sys_pty_stat_path(const char* path, struct stat* st);
 void silt_sys_fill_terminal_stat(const NevaTtyMetadataV1* meta,
                                  struct stat* st);
 int silt_sys_tty_is_controlling(uint32_t tty);
+NevaStatus silt_sys_tty_set_foreground(uint32_t tty, uint32_t group);
+NevaStatus silt_sys_controlling_set_foreground(uint32_t group);
 long silt_sys_tty_read(uint32_t tty, void* buf, size_t len, int status_flags);
 long silt_sys_tty_write(uint32_t tty, const void* buf, size_t len,
                         int status_flags);
@@ -284,6 +287,9 @@ int silt_neva_to_linux_sig(int neva_sig);
 uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask);
 
 // Process & signal syscalls (sys_proc.c)
+long silt_sys_getppid(void);
+uint32_t silt_sys_group_acquire_guarded(SiltCleanup* cleanup, pid_t process_group);
+void silt_sys_signal_unwind(uintptr_t target_sp);
 long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
                     int* ctid);
 long silt_sys_execve(const char* pathname, char* const argv[],

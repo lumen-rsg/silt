@@ -666,15 +666,145 @@ long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
 
 long silt_sys_sendto(int fd, const void* buf, size_t len, int flags,
                      const struct sockaddr* addr, socklen_t addrlen) {
-    (void)flags; (void)addr; (void)addrlen;
-    return silt_sys_write(fd, buf, len);
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (!buf && len > 0) return -EFAULT;
+    if (!addr) {
+        if (d->kind != SILT_SYS_SOCKET) return silt_sys_write(fd, buf, len);
+    }
+    if (d->kind != SILT_SYS_SOCKET) {
+        return addr ? -EISCONN : silt_sys_write(fd, buf, len);
+    }
+    uint32_t ep = tcpip_endpoint();
+    if (!ep) return -EACCES;
+    int sock_id = (int)d->handle;
+
+    if (addr) {
+        if (addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
+        if (sin->sin_family != AF_INET) return -EAFNOSUPPORT;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        uint16_t port = ntohs(sin->sin_port);
+        uint32_t chunk = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
+        uint8_t bounce[TCPIP_IPC_CHUNK];
+        if (chunk > 0) memcpy(bounce, buf, chunk);
+        uint64_t packed = ((uint64_t)ip << 32)
+                        | ((uint64_t)((uint32_t)sock_id & 0xFFFFU) << 16)
+                        | (uint64_t)port;
+        int64_t rc = (int64_t)sys_ipc_call_buf(
+            ep, TCPIP_SENDTO, bounce, chunk, packed, 0);
+        if (rc < 0) return tcpip_errno(rc);
+        return (long)rc;
+    }
+
+    int nonblock = (d->status_flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
+    size_t sent = 0;
+    while (sent < len) {
+        uint32_t chunk = (len - sent) > TCPIP_IPC_CHUNK
+            ? TCPIP_IPC_CHUNK : (uint32_t)(len - sent);
+        uint8_t bounce[TCPIP_IPC_CHUNK];
+        memcpy(bounce, (const uint8_t*)buf + sent, chunk);
+        int64_t rc = (int64_t)tcpip_send(ep, sock_id, bounce, chunk);
+        if (rc > 0) {
+            sent += (size_t)rc;
+            if ((size_t)rc < chunk) break;
+            continue;
+        }
+        if (rc == NEVA_STATUS_WOULD_BLOCK) {
+            if (sent > 0) break;
+            if (nonblock) return -EAGAIN;
+            sys_sleep(5);
+            continue;
+        }
+        if (sent > 0) break;
+        if (rc == NEVA_STATUS_PEER_CLOSED && !(flags & MSG_NOSIGNAL)) {
+            (void)silt_sys_kill((pid_t)sys_getpid(), SIGPIPE);
+            return -EPIPE;
+        }
+        return tcpip_errno(rc);
+    }
+    return (long)sent;
 }
 
 long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
                        struct sockaddr* addr, socklen_t* addrlen) {
-    (void)flags;
-    if (addr && addrlen) *addrlen = 0;
-    return silt_sys_read(fd, buf, len);
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (!buf && len > 0) return -EFAULT;
+    if (d->kind != SILT_SYS_SOCKET) {
+        if (addr && addrlen) *addrlen = 0;
+        return silt_sys_read(fd, buf, len);
+    }
+    uint32_t ep = tcpip_endpoint();
+    if (!ep) return -EACCES;
+    int sock_id = (int)d->handle;
+    int nonblock = (d->status_flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
+    uint64_t arg1 = (uint64_t)((uint32_t)sock_id & 0xFFFFU)
+                  | ((flags & MSG_PEEK) ? (1ULL << 16) : 0ULL);
+
+    if (addr) {
+        uint8_t tmp[sizeof(NevaTcpipUdpHeaderV1) + TCPIP_IPC_CHUNK];
+        uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
+        uint32_t req_len = (uint32_t)sizeof(NevaTcpipUdpHeaderV1) + max_pay;
+        uint32_t ev = silt_sys_socket_dup_wait_event();
+        for (;;) {
+            int64_t rc = (int64_t)sys_ipc_call_buf(
+                ep, TCPIP_RECVFROM, tmp, req_len, arg1, 0);
+            if (rc >= 0) {
+                if (ev) (void)sys_handle_close(ev);
+                NevaTcpipUdpHeaderV1 hdr;
+                memcpy(&hdr, tmp, sizeof(hdr));
+                uint32_t copy = (uint32_t)rc;
+                if (copy > len) copy = (uint32_t)len;
+                if (copy > 0) memcpy(buf, tmp + sizeof(hdr), copy);
+                fill_sockaddr_in(addr, addrlen, hdr.src_ip, hdr.src_port);
+                return (long)copy;
+            }
+            if (rc == NEVA_STATUS_WOULD_BLOCK && !nonblock) {
+                if (ev) {
+                    (void)sys_event_wait(ev, silt_sys_now_ns() + 50000000ULL, 0);
+                } else {
+                    sys_sleep(5);
+                }
+                continue;
+            }
+            if (ev) (void)sys_handle_close(ev);
+            return tcpip_errno(rc);
+        }
+    }
+
+    if (len == 0) return 0;
+    size_t got = 0;
+    int waitall = (flags & MSG_WAITALL) && !(flags & MSG_PEEK);
+    uint32_t ev = silt_sys_socket_dup_wait_event();
+    while (got < len) {
+        uint32_t chunk = (len - got) > TCPIP_IPC_CHUNK
+            ? TCPIP_IPC_CHUNK : (uint32_t)(len - got);
+        int64_t rc = (int64_t)sys_ipc_call_buf(
+            ep, TCPIP_RECV, (uint8_t*)buf + got, chunk, arg1, 0);
+        if (rc > 0) {
+            got += (size_t)rc;
+            if (!waitall || got >= len) break;
+            continue;
+        }
+        if (rc == 0) break;
+        if (rc == NEVA_STATUS_WOULD_BLOCK) {
+            if (got > 0 && !waitall) break;
+            if (nonblock) {
+                if (got > 0) break;
+                if (ev) (void)sys_handle_close(ev);
+                return -EAGAIN;
+            }
+            if (ev) (void)sys_event_wait(ev, silt_sys_now_ns() + 50000000ULL, 0);
+            else sys_sleep(5);
+            continue;
+        }
+        if (got > 0) break;
+        if (ev) (void)sys_handle_close(ev);
+        return tcpip_errno(rc);
+    }
+    if (ev) (void)sys_handle_close(ev);
+    return (long)got;
 }
 
 static uint64_t pack_fd_tag(const SiltSysDesc* target) {

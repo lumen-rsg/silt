@@ -18,21 +18,36 @@ static uint32_t tty_controller_handle(void) {
     if (neva_startup_find("catalog", &catalog) != NEVA_STATUS_OK || !catalog.handle) {
         return NEVA_INVALID_HANDLE;
     }
-    uint32_t group = acquire_own_group();
-    if (!group) return NEVA_INVALID_HANDLE;
+    SiltCleanup cleanup;
+    uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+    if (!group) {
+        silt_cleanup_end(&cleanup);
+        return NEVA_INVALID_HANDLE;
+    }
     NevaServiceResult res = sys_service_call(
         catalog.handle, SESSION_CONTROL_RPC_DUP_TTY_CONTROLLER,
         0, 0, group, 0, NEVA_DEADLINE_INFINITE);
-    (void)sys_handle_close(group);
+    silt_cleanup_end(&cleanup);
     return res.status == NEVA_STATUS_OK ? res.handle : NEVA_INVALID_HANDLE;
 }
 
-static uint32_t pty_open_handle(uint64_t identity, int flags, int master) {
-    uint32_t controller = tty_controller_handle();
-    if (!controller) return NEVA_INVALID_HANDLE;
-    uint32_t group = acquire_own_group();
+static uint32_t pty_open_handle(uint64_t identity, int flags, int master,
+                                int* err_out) {
+    SiltCleanup ctrl_guard;
+    uint32_t mask = silt_cleanup_begin(&ctrl_guard);
+    uint32_t controller = silt_cleanup_adopt(&ctrl_guard, tty_controller_handle());
+    silt_cleanup_ready(mask);
+    if (!controller) {
+        silt_cleanup_end(&ctrl_guard);
+        if (err_out) *err_out = -ENXIO;
+        return NEVA_INVALID_HANDLE;
+    }
+    SiltCleanup grp_guard;
+    uint32_t group = silt_sys_group_acquire_guarded(&grp_guard, 0);
     if (!group) {
-        (void)sys_handle_close(controller);
+        silt_cleanup_end(&grp_guard);
+        silt_cleanup_end(&ctrl_guard);
+        if (err_out) *err_out = -ENXIO;
         return NEVA_INVALID_HANDLE;
     }
     uint32_t method = master ? TTY_CONTROLLER_RPC_CREATE_PTY
@@ -46,30 +61,56 @@ static uint32_t pty_open_handle(uint64_t identity, int flags, int master) {
     }
     NevaServiceResult res = sys_service_call(
         controller, method, arg0, arg1, group, 0, NEVA_DEADLINE_INFINITE);
-    (void)sys_handle_close(group);
-    (void)sys_handle_close(controller);
-    return res.status == NEVA_STATUS_OK ? res.handle : NEVA_INVALID_HANDLE;
+    silt_cleanup_end(&grp_guard);
+    silt_cleanup_end(&ctrl_guard);
+    if (res.status != NEVA_STATUS_OK || !res.handle) {
+        if (err_out) {
+            *err_out = res.status == NEVA_STATUS_ACCESS_DENIED ? -EACCES
+                : res.status == NEVA_STATUS_LIMIT_REACHED ? -ENOSPC
+                : res.status == NEVA_STATUS_NO_MEMORY ? -ENOMEM
+                : identity ? -ENOENT : -ENXIO;
+        }
+        return NEVA_INVALID_HANDLE;
+    }
+    return res.handle;
 }
 
 static int pty_query_meta(uint64_t identity, NevaTtyMetadataV1* meta) {
     if (!meta) return -1;
-    uint32_t controller = tty_controller_handle();
-    if (!controller) return -1;
+    SiltCleanup ctrl_guard;
+    uint32_t mask = silt_cleanup_begin(&ctrl_guard);
+    uint32_t controller = silt_cleanup_adopt(&ctrl_guard, tty_controller_handle());
+    silt_cleanup_ready(mask);
+    if (!controller) {
+        silt_cleanup_end(&ctrl_guard);
+        return -1;
+    }
     NevaServiceResult res = sys_service_call(
         controller, TTY_CONTROLLER_RPC_STAT_SLAVE, (uint64_t)(uintptr_t)meta,
         identity, 0, sizeof(*meta), NEVA_DEADLINE_INFINITE);
-    (void)sys_handle_close(controller);
+    silt_cleanup_end(&ctrl_guard);
     return res.status == NEVA_STATUS_OK ? 0 : -1;
 }
 
-static NevaStatus tty_wait_state(uint32_t handle, uint32_t method, uint64_t epoch) {
+static NevaStatus tty_wait_state_until(uint32_t handle, uint32_t method,
+                                       uint64_t epoch, uint64_t deadline) {
+    SiltCleanup cleanup;
+    uint32_t mask = silt_cleanup_begin(&cleanup);
     NevaServiceResult ev = sys_service_call(
         handle, method, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    if (ev.status != NEVA_STATUS_OK) return ev.status;
-    if (!ev.handle) return NEVA_STATUS_IO;
-    NevaStatus st = sys_event_wait_epoch(ev.handle, NEVA_DEADLINE_INFINITE, epoch);
-    (void)sys_handle_close(ev.handle);
+    ev.handle = silt_cleanup_adopt(&cleanup, ev.handle);
+    silt_cleanup_ready(mask);
+    NevaStatus st = ev.status;
+    if (st == NEVA_STATUS_OK) {
+        st = ev.handle ? sys_event_wait_epoch(ev.handle, deadline, epoch)
+            : NEVA_STATUS_IO;
+    }
+    silt_cleanup_end(&cleanup);
     return st;
+}
+
+static NevaStatus tty_wait_state(uint32_t handle, uint32_t method, uint64_t epoch) {
+    return tty_wait_state_until(handle, method, epoch, NEVA_DEADLINE_INFINITE);
 }
 
 int silt_sys_pty_path_identity(const char* path, uint64_t* identity) {
@@ -89,7 +130,7 @@ void silt_sys_fill_terminal_stat(const NevaTtyMetadataV1* meta, struct stat* st)
     memset(st, 0, sizeof(*st));
     st->st_dev = 1;
     st->st_ino = meta->terminal_id;
-    st->st_mode = meta->mode ? meta->mode : (S_IFCHR | 0620);
+    st->st_mode = S_IFCHR | (meta->mode ? (meta->mode & 07777U) : 0620);
     st->st_nlink = 1;
     st->st_uid = meta->uid;
     st->st_gid = meta->gid;
@@ -145,8 +186,9 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
     int fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     int status_flags = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
     if (master) {
-        uint32_t h = pty_open_handle(0, flags, 1);
-        if (!h) return -ENODEV;
+        int err = -ENODEV;
+        uint32_t h = pty_open_handle(0, flags, 1, &err);
+        if (!h) return err;
         NevaTtyMetadataV1 meta = { 0 };
         NevaServiceResult mres = sys_service_call(
             h, PTY_MASTER_RPC_GET_METADATA, (uint64_t)(uintptr_t)&meta,
@@ -175,6 +217,8 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
             silt_sys_desc_release(d);
             return fd;
         }
+        (void)sys_rpc(h, REMOTE_OBJECT_RPC_SET_OPEN_FLAGS,
+            (flags & O_NONBLOCK) ? NEVA_REMOTE_OPEN_NONBLOCK : 0, 0);
         silt_sys_fd_sync_cloexec(d);
         return fd;
     }
@@ -182,8 +226,9 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
         identity = resolve_pty_identity(identity);
         NevaTtyMetadataV1 meta = { 0 };
         if (pty_query_meta(identity, &meta) < 0) return -ENOENT;
-        uint32_t h = pty_open_handle(identity, flags, 0);
-        if (!h) return -EACCES;
+        int err = -EACCES;
+        uint32_t h = pty_open_handle(identity, flags, 0, &err);
+        if (!h) return err;
         int d = silt_sys_desc_alloc(
             SILT_SYS_PTY_SLAVE, h,
             HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
@@ -200,21 +245,20 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
             silt_sys_desc_release(d);
             return fd;
         }
+        (void)sys_rpc(h, REMOTE_OBJECT_RPC_SET_OPEN_FLAGS,
+            (flags & O_NONBLOCK) ? NEVA_REMOTE_OPEN_NONBLOCK : 0, 0);
         silt_sys_fd_sync_cloexec(d);
         return fd;
     }
-    uint32_t tty = pty_open_handle(0, flags, 0);
-    SiltSysKind kind = SILT_SYS_PTY_SLAVE;
-    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
-    if (!tty) {
-        tty = neva_tty_handle();
-        kind = SILT_SYS_TTY;
-        rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC;
-    }
-    if (!tty) return -ENXIO;
-    int d = silt_sys_desc_alloc(kind, tty, rights, status_flags, path);
+    int err = -ENXIO;
+    uint32_t tty = pty_open_handle(0, flags, 0, &err);
+    if (!tty) return err;
+    int d = silt_sys_desc_alloc(
+        SILT_SYS_PTY_SLAVE, tty,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+        status_flags, path);
     if (d < 0) {
-        if (kind == SILT_SYS_PTY_SLAVE) (void)sys_handle_close(tty);
+        (void)sys_handle_close(tty);
         return d;
     }
     int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
@@ -222,12 +266,97 @@ int silt_sys_open_terminal(const char* path, int flags, uint64_t identity, int m
         silt_sys_desc_release(d);
         return fd;
     }
-    if (kind == SILT_SYS_PTY_SLAVE) silt_sys_fd_sync_cloexec(d);
+    silt_sys_fd_sync_cloexec(d);
     return fd;
 }
 
 int silt_sys_tty_is_controlling(uint32_t tty) {
-    return tty != NEVA_INVALID_HANDLE && tty == neva_tty_handle();
+    if (!tty) return 0;
+    SiltCleanup cleanup;
+    uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+    NevaProcessGroupInfoV1 own = { 0 }, foreground = { 0 };
+    NevaStatus status = group ? (NevaStatus)(int64_t)sys_rpc(
+        group, PROCESS_GROUP_RPC_QUERY, (uintptr_t)&own, sizeof(own))
+        : NEVA_STATUS_NOT_FOUND;
+    if (status == NEVA_STATUS_OK) {
+        status = sys_service_call(
+            tty, PTY_SLAVE_RPC_GET_FOREGROUND_INFO,
+            (uintptr_t)&foreground, 0, 0, sizeof(foreground),
+            NEVA_DEADLINE_INFINITE).status;
+    }
+    silt_cleanup_end(&cleanup);
+    return status == NEVA_STATUS_OK
+        && own.session_id == foreground.session_id
+        && own.job_control_id == foreground.job_control_id;
+}
+
+NevaStatus silt_sys_tty_set_foreground(uint32_t tty, uint32_t group) {
+    NevaProcessGroupInfoV1 info = { 0 };
+    if (!tty || !group || (NevaStatus)(int64_t)sys_rpc(
+            group, PROCESS_GROUP_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    SiltCleanup cleanup;
+    uint32_t mask = silt_cleanup_begin(&cleanup);
+    (void)silt_cleanup_adopt(&cleanup, sys_handle_dup(
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_TRANSFER));
+    silt_cleanup_ready(mask);
+    if (!cleanup.handle) {
+        silt_cleanup_end(&cleanup);
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    NevaStartupHandleV1 catalog;
+    NevaServiceResult query = sys_service_call(
+        tty, PTY_SLAVE_RPC_QUERY, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    NevaServiceResult result;
+    if ((int64_t)query.value >= 0 && (query.value & NEVA_TTY_STATE_UART)
+        && neva_startup_find("catalog", &catalog) == NEVA_STATUS_OK) {
+        result = sys_service_call(
+            catalog.handle, SESSION_CONTROL_RPC_SET_FOREGROUND,
+            info.generation, info.session_id, cleanup.handle, 0,
+            NEVA_DEADLINE_INFINITE);
+    } else {
+        SiltCleanup own_cleanup;
+        uint32_t own = silt_sys_group_acquire_guarded(&own_cleanup, 0);
+        NevaTtyForegroundClientV1 request = {
+            .magic = NEVA_TTY_CONTROL_MAGIC,
+            .version = NEVA_TTY_ABI_VERSION,
+            .size = sizeof(request),
+            .caller_group_handle = own,
+            .target_group_handle = cleanup.handle,
+            .target_generation = info.generation,
+            .session_id = info.session_id,
+        };
+        result = own ? sys_service_call_pair(
+            tty, PTY_SLAVE_RPC_SET_FOREGROUND_CLIENT,
+            (uintptr_t)&request, 0, own, cleanup.handle, sizeof(request),
+            NEVA_DEADLINE_INFINITE)
+            : (NevaServiceResult){ .status = NEVA_STATUS_ACCESS_DENIED };
+        silt_cleanup_end(&own_cleanup);
+    }
+    silt_cleanup_end(&cleanup);
+    return result.status;
+}
+
+NevaStatus silt_sys_controlling_set_foreground(uint32_t group) {
+    SiltCleanup cleanup;
+    uint32_t mask = silt_cleanup_begin(&cleanup);
+    uint32_t tty = silt_cleanup_adopt(
+        &cleanup, pty_open_handle(0, O_RDWR | O_NOCTTY, 0, NULL));
+    silt_cleanup_ready(mask);
+    NevaStatus status = tty ? silt_sys_tty_set_foreground(tty, group)
+        : NEVA_STATUS_NOT_FOUND;
+    silt_cleanup_end(&cleanup);
+    return status;
+}
+
+static int tty_is_fg_self(uint32_t tty) {
+    NevaServiceResult result = sys_service_call(
+        tty, PTY_SLAVE_RPC_GET_FOREGROUND, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    return (int64_t)result.value > 0
+        && (pid_t)result.value == (pid_t)silt_sys_getpgid(0);
 }
 
 long silt_sys_tty_read(uint32_t tty, void* buf, size_t len, int status_flags) {
@@ -238,32 +367,51 @@ long silt_sys_tty_read(uint32_t tty, void* buf, size_t len, int status_flags) {
     uint64_t epoch = sys_signal_epoch();
     NevaServiceResult attrs = sys_service_call(
         tty, PTY_SLAVE_RPC_GET_ATTRIBUTES, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    int canonical = (int64_t)attrs.value >= 0
-        && (attrs.value & NEVA_TTY_FLAG_CANONICAL) != 0;
+    if ((int64_t)attrs.value < 0) return -silt_sys_status_errno(attrs.status);
+    int canonical = (attrs.value & NEVA_TTY_FLAG_CANONICAL) != 0;
+    NevaServiceResult timing = sys_service_call(
+        tty, PTY_SLAVE_RPC_GET_ATTRIBUTES, 2, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if ((int64_t)timing.value < 0) return -silt_sys_status_errno(timing.status);
+    uint32_t minimum = (uint8_t)timing.value;
+    uint64_t timeout = (uint8_t)(timing.value >> 8) * 100000000ULL;
+    uint64_t deadline = !canonical && !minimum && timeout
+        ? silt_sys_now_ns() + timeout : NEVA_DEADLINE_INFINITE;
+
     while (done < len) {
-        uint32_t group = acquire_own_group();
+        SiltCleanup cleanup;
+        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
         NevaServiceResult res = sys_service_call(
             tty, PTY_SLAVE_RPC_READ, 1, 0, group, 0, NEVA_DEADLINE_INFINITE);
-        if (group) (void)sys_handle_close(group);
+        silt_cleanup_end(&cleanup);
         if ((int64_t)res.value > 0) {
             out[done++] = NEVA_TTY_BYTE_DECODE(res.value);
             if (canonical && (res.value & NEVA_TTY_READ_RECORD_END)) break;
+            if (!canonical && !(status_flags & O_NONBLOCK) && minimum && done >= minimum) break;
+            if (!canonical && minimum && timeout) deadline = silt_sys_now_ns() + timeout;
             continue;
         }
         if (res.status == NEVA_STATUS_OK) break;
+        if (res.status == NEVA_STATUS_ACCESS_DENIED) {
+            if (sys_signal_epoch() != epoch) {
+                return done > 0 ? (long)done : -EINTR;
+            }
+            if (tty_is_fg_self(tty)) continue;
+            return done > 0 ? (long)done : -EIO;
+        }
         if (res.status == NEVA_STATUS_WOULD_BLOCK) {
-            if (done > 0) break;
-            if (status_flags & O_NONBLOCK) return -EAGAIN;
-            NevaStatus wst = tty_wait_state(tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, epoch);
+            if (status_flags & O_NONBLOCK) return done > 0 ? (long)done : -EAGAIN;
+            if (!canonical && !minimum && (!timeout || done > 0)) return (long)done;
+            NevaStatus wst = tty_wait_state_until(
+                tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, epoch, deadline);
+            if (wst == NEVA_STATUS_TIMED_OUT && !canonical) return (long)done;
             if (wst == NEVA_STATUS_OK || wst == NEVA_STATUS_PEER_RESTARTED) continue;
-            return wst == NEVA_STATUS_INTERRUPTED ? -EINTR : -EIO;
+            return done > 0 ? (long)done
+                : (wst == NEVA_STATUS_INTERRUPTED ? -EINTR : -EIO);
         }
         if (res.status == NEVA_STATUS_INTERRUPTED) {
-            if (done > 0) break;
-            return -EINTR;
+            return done > 0 ? (long)done : -EINTR;
         }
-        if (done > 0) break;
-        return -EIO;
+        return done > 0 ? (long)done : -EIO;
     }
     return (long)done;
 }
@@ -279,11 +427,12 @@ long silt_sys_tty_write(uint32_t tty, const void* buf, size_t len, int status_fl
         if (chunk > max_chunk) chunk = max_chunk;
         uint8_t payload[NEVA_TTY_IO_MAX];
         memcpy(payload, bytes + sent, chunk);
-        uint32_t group = acquire_own_group();
+        SiltCleanup cleanup;
+        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
         NevaServiceResult res = sys_service_call(
             tty, PTY_SLAVE_RPC_WRITE, (uint64_t)(uintptr_t)payload, 0, group,
             (uint32_t)chunk, NEVA_DEADLINE_INFINITE);
-        if (group) (void)sys_handle_close(group);
+        silt_cleanup_end(&cleanup);
         if (res.status == NEVA_STATUS_OK) {
             sent += chunk;
             continue;
@@ -343,6 +492,33 @@ long silt_sys_pty_io(uint32_t master, void* buf, size_t len, int status_flags,
         }
     }
     return (long)count;
+}
+
+static long tty_control_rpc(uint32_t tty, uint32_t method, uint32_t arg) {
+    uint64_t epoch = sys_signal_epoch();
+    for (;;) {
+        SiltCleanup cleanup;
+        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+        if (!group) {
+            silt_cleanup_end(&cleanup);
+            return -EPERM;
+        }
+        NevaStatus status = sys_service_call(
+            tty, method, arg, 0, group, 0, NEVA_DEADLINE_INFINITE).status;
+        silt_cleanup_end(&cleanup);
+        if (status == NEVA_STATUS_INTERRUPTED && sys_signal_epoch() == epoch) {
+            continue;
+        }
+        if (status == NEVA_STATUS_WOULD_BLOCK) {
+            status = tty_wait_state(tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, epoch);
+            if (status == NEVA_STATUS_OK || status == NEVA_STATUS_PEER_RESTARTED) {
+                continue;
+            }
+        }
+        if (status == NEVA_STATUS_OK) return 0;
+        return status == NEVA_STATUS_INTERRUPTED ? -EINTR
+            : status == NEVA_STATUS_ACCESS_DENIED ? -EACCES : -EIO;
+    }
 }
 
 long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
@@ -429,14 +605,40 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
             if (t->c_lflag & ECHONL) nreq.base.flags |= NEVA_TTY_FLAG_ECHO_NEWLINE;
             if (t->c_oflag & OPOST) nreq.base.flags |= NEVA_TTY_FLAG_OPOST;
             if (t->c_oflag & ONLCR) nreq.base.flags |= NEVA_TTY_FLAG_ONLCR;
-            uint32_t group = acquire_own_group();
-            if (!group) return -EPERM;
-            NevaServiceResult res = sys_service_call(
-                tty, PTY_SLAVE_RPC_SET_ATTRIBUTES_V2,
-                (uint64_t)(uintptr_t)&nreq, (uint64_t)action,
-                group, sizeof(nreq), NEVA_DEADLINE_INFINITE);
-            (void)sys_handle_close(group);
-            return res.status == NEVA_STATUS_OK ? 0 : -ENOTTY;
+            uint64_t epoch = sys_signal_epoch();
+            for (;;) {
+                SiltCleanup cleanup;
+                uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+                if (!group) {
+                    silt_cleanup_end(&cleanup);
+                    return -EPERM;
+                }
+                NevaStatus status = sys_service_call(
+                    tty, PTY_SLAVE_RPC_SET_ATTRIBUTES_V2,
+                    (uint64_t)(uintptr_t)&nreq, (uint64_t)action,
+                    group, sizeof(nreq), NEVA_DEADLINE_INFINITE).status;
+                silt_cleanup_end(&cleanup);
+                if (status == NEVA_STATUS_INTERRUPTED && sys_signal_epoch() == epoch) {
+                    continue;
+                }
+                if (status == NEVA_STATUS_WOULD_BLOCK) {
+                    status = tty_wait_state(tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, epoch);
+                    if (status == NEVA_STATUS_OK || status == NEVA_STATUS_PEER_RESTARTED) {
+                        continue;
+                    }
+                }
+                if (status == NEVA_STATUS_OK) return 0;
+                return status == NEVA_STATUS_INTERRUPTED ? -EINTR
+                    : status == NEVA_STATUS_ACCESS_DENIED ? -EACCES : -EIO;
+            }
+        }
+        case TCFLSH: {
+            if (arg < TCIFLUSH || arg > TCIOFLUSH) return -EINVAL;
+            return tty_control_rpc(tty, PTY_SLAVE_RPC_FLUSH, (uint32_t)arg + 1U);
+        }
+        case TCSBRK: {
+            if (arg != 0) return tty_control_rpc(tty, PTY_SLAVE_RPC_DRAIN, 0);
+            return 0;
         }
         case TIOCGWINSZ: {
             struct winsize* ws = (struct winsize*)(uintptr_t)arg;
@@ -461,11 +663,14 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
             NevaServiceResult res = sys_service_call(
                 tty, PTY_MASTER_RPC_SET_WINDOW, packed, 0, 0, 0,
                 NEVA_DEADLINE_INFINITE);
-            return res.status == NEVA_STATUS_OK ? 0 : -ENOTTY;
+            if (res.status == NEVA_STATUS_OK) return 0;
+            return res.status == NEVA_STATUS_INTERRUPTED ? -EINTR
+                : res.status == NEVA_STATUS_ACCESS_DENIED ? -EACCES : -EIO;
         }
         case TIOCGPGRP: {
             pid_t* pgrp = (pid_t*)(uintptr_t)arg;
             if (!pgrp) return -EFAULT;
+            if (!silt_sys_tty_is_controlling(tty)) return -ENOTTY;
             NevaServiceResult res = sys_service_call(
                 tty, PTY_SLAVE_RPC_GET_FOREGROUND, 0, 0, 0, 0,
                 NEVA_DEADLINE_INFINITE);
@@ -475,7 +680,32 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
         }
         case TIOCSPGRP: {
             const pid_t* pgrp = (const pid_t*)(uintptr_t)arg;
-            if (!pgrp || *pgrp <= 0) return -EINVAL;
+            if (!pgrp) return -EFAULT;
+            if (!silt_sys_tty_is_controlling(tty)) return -ENOTTY;
+            if (*pgrp <= 0) return -EINVAL;
+            SiltCleanup cleanup;
+            uint32_t group = silt_sys_group_acquire_guarded(&cleanup, *pgrp);
+            if (!group) {
+                silt_cleanup_end(&cleanup);
+                return -EPERM;
+            }
+            uint64_t epoch = sys_signal_epoch();
+            NevaStatus status;
+            do {
+                status = silt_sys_tty_set_foreground(tty, group);
+            } while (status == NEVA_STATUS_INTERRUPTED && sys_signal_epoch() == epoch);
+            silt_cleanup_end(&cleanup);
+            if (status == NEVA_STATUS_ACCESS_DENIED) return -EPERM;
+            if (status == NEVA_STATUS_INTERRUPTED) return -EINTR;
+            return status == NEVA_STATUS_OK ? 0 : -EIO;
+        }
+        case TIOCGSID: {
+            pid_t* sid = (pid_t*)(uintptr_t)arg;
+            if (!sid) return -EFAULT;
+            if (!silt_sys_tty_is_controlling(tty)) return -ENOTTY;
+            long s = silt_sys_getsid(0);
+            if (s < 0) return s;
+            *sid = (pid_t)s;
             return 0;
         }
         case TIOCGPTN: {
@@ -518,4 +748,96 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
         default:
             return -ENOTTY;
     }
+}
+
+__attribute__((visibility("default")))
+uint32_t silt_descriptor_tty(int descriptor) {
+    SiltSysDesc* d = silt_sys_fd_get(descriptor, NULL);
+    if (!d) {
+        errno = EBADF;
+        return 0;
+    }
+    if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE) {
+        return d->handle;
+    }
+    errno = ENOTTY;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int posix_openpt(int flags) {
+    long fd = silt_sys_openat(AT_FDCWD, "/dev/ptmx", flags, 0);
+    if (fd < 0) {
+        errno = (int)(-fd);
+        return -1;
+    }
+    return (int)fd;
+}
+
+__attribute__((visibility("default")))
+int grantpt(int fd) {
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) {
+        errno = EBADF;
+        return -1;
+    }
+    if (d->kind != SILT_SYS_PTY_MASTER || !d->handle) {
+        errno = EINVAL;
+        return -1;
+    }
+    SiltCleanup cleanup;
+    uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+    if (!group) {
+        silt_cleanup_end(&cleanup);
+        errno = EACCES;
+        return -1;
+    }
+    NevaStatus gst = sys_service_call(
+        d->handle, PTY_MASTER_RPC_GRANT, 0, 0, group, 0,
+        NEVA_DEADLINE_INFINITE).status;
+    silt_cleanup_end(&cleanup);
+    if (gst != NEVA_STATUS_OK) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int unlockpt(int fd) {
+    int unlock = 0;
+    long rc = silt_sys_ioctl(fd, TIOCSPTLCK, (long)(uintptr_t)&unlock);
+    if (rc < 0) {
+        errno = (int)(-rc);
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int __ptsname_r(int fd, char* buf, size_t len) {
+    unsigned int pty = 0;
+    long rc = silt_sys_ioctl(fd, TIOCGPTN, (long)(uintptr_t)&pty);
+    if (rc < 0) return (int)(-rc);
+    if (!buf) return ERANGE;
+    char tmp[32];
+    memcpy(tmp, "/dev/pts/", 9U);
+    char rev[20];
+    size_t rlen = 0;
+    unsigned int v = pty;
+    do {
+        rev[rlen++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    } while (v != 0 && rlen < sizeof(rev));
+    size_t pos = 9U;
+    while (rlen > 0) tmp[pos++] = rev[--rlen];
+    tmp[pos] = '\0';
+    if (pos >= len) return ERANGE;
+    memcpy(buf, tmp, pos + 1U);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int ptsname_r(int fd, char* buf, size_t len) {
+    return __ptsname_r(fd, buf, len);
 }

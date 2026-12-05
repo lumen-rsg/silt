@@ -249,9 +249,24 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
             g_silt_sys_fds[fd].fd_flags = (arg & FD_CLOEXEC) ? FD_CLOEXEC : 0;
             silt_sys_fd_sync_cloexec(desc);
             return 0;
-        case F_GETFL:
-            return (long)d->status_flags;
+        case F_GETFL: {
+            int sf = d->status_flags;
+            if (d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_PTY_SLAVE) {
+                int64_t rflags = (int64_t)sys_rpc(
+                    d->handle, REMOTE_OBJECT_RPC_GET_OPEN_FLAGS, 0, 0);
+                if (rflags < 0) return -EIO;
+                sf = (sf & ~O_NONBLOCK)
+                    | ((rflags & NEVA_REMOTE_OPEN_NONBLOCK) ? O_NONBLOCK : 0);
+            }
+            return (long)sf;
+        }
         case F_SETFL: {
+            if (d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_PTY_SLAVE) {
+                int64_t st = (int64_t)sys_rpc(
+                    d->handle, REMOTE_OBJECT_RPC_SET_OPEN_FLAGS,
+                    (arg & O_NONBLOCK) ? NEVA_REMOTE_OPEN_NONBLOCK : 0, 0);
+                if (st < 0) return -EIO;
+            }
             int mutable_mask = O_APPEND | O_NONBLOCK;
             d->status_flags = (d->status_flags & ~mutable_mask)
                 | ((int)arg & mutable_mask);
@@ -276,7 +291,8 @@ long silt_sys_pipe2(int pipefd[2], int flags) {
     int status_flags = (flags & O_NONBLOCK) ? O_NONBLOCK : 0;
     int fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     int r_desc = silt_sys_desc_alloc(
-        SILT_SYS_PIPE_READ, reader, HANDLE_RIGHT_READ,
+        SILT_SYS_PIPE_READ, reader,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER,
         O_RDONLY | status_flags, NULL);
     if (r_desc < 0) {
         (void)sys_handle_close(reader);
@@ -284,7 +300,8 @@ long silt_sys_pipe2(int pipefd[2], int flags) {
         return r_desc;
     }
     int w_desc = silt_sys_desc_alloc(
-        SILT_SYS_PIPE_WRITE, writer, HANDLE_RIGHT_WRITE,
+        SILT_SYS_PIPE_WRITE, writer,
+        HANDLE_RIGHT_RPC | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER,
         O_WRONLY | status_flags, NULL);
     if (w_desc < 0) {
         silt_sys_desc_release(r_desc);
@@ -353,30 +370,39 @@ long silt_sys_stream_io(uint32_t handle, int status_flags, void* buf,
     int nonblock = (status_flags & O_NONBLOCK) != 0;
     size_t done = 0;
     uint64_t epoch = sys_signal_epoch();
+    uint8_t bounce[NEVA_BYTE_STREAM_IO_MAX];
     while (done < count) {
         size_t chunk = count - done;
         if (chunk > NEVA_BYTE_STREAM_IO_MAX) chunk = NEVA_BYTE_STREAM_IO_MAX;
         uint32_t method = writing ? BYTE_STREAM_RPC_WRITE : BYTE_STREAM_RPC_READ;
-        uint64_t addr = (uintptr_t)buf + done;
+        if (writing) memcpy(bounce, (const uint8_t*)buf + done, chunk);
+        uint64_t addr = (uintptr_t)bounce;
         int64_t res = (int64_t)sys_rpc(handle, method, addr, chunk);
         if (res == NEVA_STATUS_WOULD_BLOCK) {
             if (nonblock) return done > 0 ? (long)done : -EAGAIN;
+            SiltCleanup cleanup;
+            uint32_t mask = silt_cleanup_begin(&cleanup);
             int64_t ev = (int64_t)sys_rpc(
                 handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+            if (ev > 0 && ev <= UINT32_MAX) {
+                ev = (int64_t)silt_cleanup_adopt(&cleanup, (uint32_t)ev);
+            }
+            silt_cleanup_ready(mask);
             if (ev <= 0 || ev > UINT32_MAX) {
+                silt_cleanup_end(&cleanup);
                 return done > 0 ? (long)done : -EIO;
             }
             res = (int64_t)sys_rpc(handle, method, addr, chunk);
             if (res == NEVA_STATUS_WOULD_BLOCK) {
                 NevaStatus st = sys_event_wait_epoch(
                     (uint32_t)ev, NEVA_DEADLINE_INFINITE, epoch);
-                (void)sys_handle_close((uint32_t)ev);
+                silt_cleanup_end(&cleanup);
                 if (st == NEVA_STATUS_OK) continue;
                 return done > 0 ? (long)done
                     : ((st == NEVA_STATUS_INTERRUPTED || st == NEVA_STATUS_CANCELLED)
                         ? -EINTR : -silt_sys_status_errno(st));
             }
-            (void)sys_handle_close((uint32_t)ev);
+            silt_cleanup_end(&cleanup);
         }
         if (res < 0) {
             if (res == NEVA_STATUS_PEER_CLOSED) {
@@ -388,7 +414,10 @@ long silt_sys_stream_io(uint32_t handle, int status_flags, void* buf,
             }
             return done > 0 ? (long)done : -silt_sys_status_errno((NevaStatus)res);
         }
-        if (!writing) return (long)res;
+        if (!writing) {
+            if (res > 0) memcpy((uint8_t*)buf + done, bounce, (size_t)res);
+            return (long)res;
+        }
         if (res == 0) break;
         done += (size_t)res;
     }
