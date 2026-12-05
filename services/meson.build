@@ -264,3 +264,97 @@ silt_ram_boot_bundle = custom_target(
   ],
   build_by_default: true,
 )
+
+service_host_c_args = ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-UNDEBUG']
+
+silt_initd_test_units = files(
+  'initd/units/auth.endpoint.unit',
+  'initd/units/auth.service.unit',
+  'initd/units/blockd.service.unit',
+  'initd/units/block-client.service.unit',
+  'initd/units/compositor.endpoint.unit',
+  'initd/units/compositor.service.unit',
+  'initd/units/default.target.unit',
+  'initd/units/ext4fs.service.unit',
+  'initd/units/fat32fs.service.unit',
+  'initd/units/named.service.unit',
+  'initd/units/netd.service.unit',
+  'initd/units/nevfsfs.service.unit',
+  'initd/units/provision.service.unit',
+  'initd/units/root.mount.unit',
+  'initd/units/shell.service.unit',
+  'initd/units/tcpip.endpoint.unit',
+  'initd/units/tcpip.service.unit',
+  'initd/units/terminal.service.unit',
+  'initd/units/tty.endpoint.unit',
+  'initd/units/ttyd.service.unit',
+  'initd/units/vfs-client.service.unit',
+  'initd/units/vfsd.service.unit',
+  'initd/units/vm-failure.service.unit',
+)
+silt_initd_unitc = files('initd/tools/unitc.py')
+silt_initd_test_manifest = custom_target(
+  'silt-initd-test-manifest',
+  input: silt_initd_test_units,
+  output: 'silt-initd-test.manifest',
+  command: [python, silt_initd_unitc, '--output', '@OUTPUT@', '@INPUT@'],
+)
+silt_initd_core_test = executable(
+  'silt_initd_core_test',
+  files(
+    'initd/src/manifest.c',
+    'initd/src/transaction.c',
+    'initd/src/supervisor.c',
+    'initd/tests/initd_core_test.c',
+  ),
+  native: true,
+  c_args: service_host_c_args + ['-I' + neva_source_root / 'ports'],
+  include_directories: include_directories('initd/include'),
+  install: false,
+)
+test(
+  'initd-core',
+  silt_initd_core_test,
+  args: [silt_initd_test_manifest],
+  suite: ['silt', 'services'],
+)
+test(
+  'initd-unitc',
+  python,
+  args: [
+    files('initd/tests/test_unitc.py'),
+    silt_initd_unitc,
+    source_root / 'services/initd/units',
+  ],
+  suite: ['silt', 'services'],
+)
+
+silt_dw_sd_test = executable(
+  'silt_dw_sd_test',
+  files('blockd/test_dw_sd.c', 'blockd/dw_sd.c'),
+  native: true,
+  c_args: service_host_c_args,
+  include_directories: include_directories('blockd'),
+  install: false,
+)
+test('dw-sd-protocol', silt_dw_sd_test, suite: ['silt', 'services'])
+
+silt_fsd_tree_test = executable(
+  'silt_fsd_tree_test',
+  files('fsd/test_fsd_tree.c', 'fsd/fsd_tree.c'),
+  native: true,
+  c_args: service_host_c_args,
+  include_directories: include_directories('fsd'),
+  install: false,
+)
+test('fsd-tree', silt_fsd_tree_test, suite: ['silt', 'services'])
+
+silt_net_packet_test = executable(
+  'silt_net_packet_test',
+  files('tcpipd/test_net_packet.c', 'tcpipd/net_packet.c'),
+  native: true,
+  c_args: service_host_c_args,
+  include_directories: include_directories('tcpipd'),
+  install: false,
+)
+test('net-packet', silt_net_packet_test, suite: ['silt', 'services'])
