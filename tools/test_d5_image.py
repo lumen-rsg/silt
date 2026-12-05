@@ -46,14 +46,27 @@ class Image:
         return ino
 
 
-def build_command(neva_source, neva_build, silt_build, staging, output):
+def find_app_binary(silt_build, app):
+    name = 'shell.elf' if app == 'nsh' else app + '.elf'
+    direct = silt_build / name
+    if direct.is_file():
+        return direct
+    for base in (silt_build / 'apps', silt_build / 'tests' / 'apps', silt_build / 'ports'):
+        if base.is_dir():
+            for match in base.rglob(name):
+                if match.is_file():
+                    return match
+    raise FileNotFoundError(f'missing {name} under {silt_build}')
+
+
+def build_command(neva_source, neva_build, silt_build, staging, output, app_map):
     root = Path(__file__).resolve().parent.parent
     manifest = root/'rootfs/manifest.json'
     command = [sys.executable, str(root/'tools/build_rootfs.py'), '--formatter',
                str(neva_source/'tools/mknevfs.py'), '--manifest', str(manifest),
                '--staging', str(staging), '--output', str(output)]
     for app in json.loads(manifest.read_text())['applications']:
-        binary = silt_build/'shell.elf' if app == 'nsh' else silt_build/(app+'.elf')
+        binary = app_map[app] if app in app_map else find_app_binary(silt_build, app)
         command += ['--app', app, str(binary)]
     return command
 
@@ -63,7 +76,9 @@ def main():
     parser.add_argument('--neva-source', type=Path, required=True)
     parser.add_argument('--neva-build', type=Path, required=True)
     parser.add_argument('--silt-build', type=Path, required=True)
+    parser.add_argument('--app', nargs=2, action='append', default=[], metavar=('NAME', 'PATH'))
     args = parser.parse_args()
+    app_map = {name: Path(path) for name, path in args.app}
     root = Path(__file__).resolve().parent.parent
     image_path = args.silt_build/'silt-rootfs.img'
     image = Image(image_path)
@@ -72,8 +87,10 @@ def main():
     dash = image.lookup('/bin/dash')
     assert image.lookup('/bin/sh') == dash
     assert struct.unpack_from('<H', image.inode(dash), 34)[0] == 2
-    assert image.contents(dash) == (args.silt_build/'dash.elf').read_bytes()
-    assert image.contents(image.lookup('/bin/nsh')) == (args.silt_build/'shell.elf').read_bytes()
+    dash_bin = app_map['dash'] if 'dash' in app_map else find_app_binary(args.silt_build, 'dash')
+    nsh_bin = app_map['nsh'] if 'nsh' in app_map else find_app_binary(args.silt_build, 'nsh')
+    assert image.contents(dash) == dash_bin.read_bytes()
+    assert image.contents(image.lookup('/bin/nsh')) == nsh_bin.read_bytes()
     executable_paths = ['bin/'+app for app in manifest['applications']] + ['bin/sh']
     for path in executable_paths + manifest['executable_paths']:
         assert struct.unpack_from('<H', image.inode(image.lookup(path)), 0)[0] & 0o777 == 0o755
@@ -82,7 +99,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='silt-d5-image-') as tmp:
         rebuilt = Path(tmp)/'rootfs.img'
         subprocess.run(build_command(args.neva_source, args.neva_build, args.silt_build,
-                                     root/'rootfs', rebuilt), check=True, stdout=subprocess.PIPE)
+                                     root/'rootfs', rebuilt, app_map), check=True, stdout=subprocess.PIPE)
         assert rebuilt.read_bytes() == image_path.read_bytes()
     print('D5 image: shared sh/dash inode, exact executable bytes, modes and deterministic rebuild PASS')
 

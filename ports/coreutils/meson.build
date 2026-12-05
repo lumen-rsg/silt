@@ -216,3 +216,17 @@ coreutils_support = static_library(
   install: false,
 )
 # Keep output at the build root, like all manifest application inputs.
+coreutils_app = custom_target(
+  'silt-coreutils-app',
+  output: 'coreutils.elf',
+  command: [cross_ld] + silt_app_link_args + [
+    '-S',
+    '--start-group', coreutils_commands, coreutils_support, silt_libc, neva_libneva, libgcc_path,
+    '--end-group', '-o', '@OUTPUT@',
+  ],
+  depends: coreutils_commands + [coreutils_support, silt_libc],
+)
+test('coreutils-linked-symbol-closure', python,
+  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), coreutils_app])
+silt_app_targets += {'coreutils': coreutils_app}
+silt_app_names += ['coreutils']

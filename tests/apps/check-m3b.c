@@ -1,5 +1,5 @@
 #include "libneva.h"
-#include "../libc/dns-helpers.h"
+#include "../../libc/dns-helpers.h"
 
 #include <arpa/inet.h>
 #include <errno.h>

@@ -1,5 +1,5 @@
 #include "runtime.h"
-#include "../libc/cleanup.h"
+#include "../../libc/cleanup.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>

@@ -7,7 +7,7 @@
 //
 
 #include "libneva.h"
-#include "libsilt/libsilt.h"
+#include "libsilt.h"
 #include "filesystem_service.h"
 #include "named.h"
 #include "session_control.h"

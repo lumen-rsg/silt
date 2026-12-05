@@ -1,0 +1,110 @@
+session_object = custom_target(
+  'silt-session-check-object',
+  input: 'check-sessions.c',
+  output: 'silt_session_checks.o',
+  depfile: 'silt_session_checks.o.d',
+  command: [cross_cc] + silt_app_c_args + [
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
+exec_check_object = custom_target(
+  'silt-exec-check-object',
+  input: 'check-exec.c',
+  output: 'silt_exec_checks.o',
+  depfile: 'silt_exec_checks.o.d',
+  command: [cross_cc] + silt_app_c_args + [
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
+silt_check_app_names = [
+  'check-cleanup',
+  'check-faults',
+  'check-m3a',
+  'check-m3b',
+  'check-m4a',
+  'check-m4b',
+  'check-pager-smp',
+  'check-pipes',
+  'check-signals',
+  'check-terminal',
+]
+
+foreach app_name : silt_check_app_names
+  app_extra_c_args = []
+  app_extra_deps = []
+  app_link_inputs = [
+    '@INPUT@', '--start-group', silt_libc, neva_libneva, '--end-group',
+  ]
+  if app_name == 'check-m4a'
+    app_extra_c_args = [
+      '-isystem', zlib_include_dir,
+      '-DZ_HAVE_STDARG_H=1',
+      '-DZ_HAVE_UNISTD_H=1',
+      '-DSTDC',
+    ]
+    app_link_inputs = [
+      '@INPUT@', '--start-group', silt_zlib, silt_libc, neva_libneva, '--end-group',
+    ]
+    app_extra_deps = [silt_zlib]
+  elif app_name == 'check-m4b'
+    app_extra_c_args = [
+      '-isystem', libressl_include_dir,
+    ]
+    app_link_inputs = [
+      '@INPUT@', '--start-group', silt_crypto, silt_libc, neva_libneva, '--end-group',
+    ]
+    app_extra_deps = [silt_crypto]
+  elif app_name == 'check-signals'
+    app_link_inputs = [
+      '@INPUT@', session_object, exec_check_object,
+      '--start-group', silt_libc, neva_libneva, '--end-group',
+    ]
+  endif
+
+  app_object = custom_target(
+    'silt-' + app_name + '-object',
+    input: app_name + '.c',
+    output: 'silt_' + app_name + '.o',
+    depfile: 'silt_' + app_name + '.o.d',
+    command: [
+      cross_cc,
+    ] + silt_app_c_args + app_extra_c_args + [
+      '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+      '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+  )
+  app_target = custom_target(
+    'silt-' + app_name + '-app',
+    input: app_object,
+    output: app_name + '.elf',
+    command: [cross_ld] + silt_app_link_args + app_link_inputs + ['-o', '@OUTPUT@'],
+    depends: app_extra_deps,
+  )
+  silt_app_targets += {app_name: app_target}
+  silt_app_names += [app_name]
+endforeach
+
+session_reference = executable(
+  'silt-session-linux-reference',
+  'check-sessions.c',
+  native: true,
+  c_args: ['-DSILT_REFERENCE_HOST', '-Wall', '-Wextra', '-Werror'],
+  install: false,
+)
+test('session-linux-pty-reference', session_reference, timeout: 30)
+
+test(
+  'zlib-linked-symbol-closure',
+  python,
+  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4a']],
+)
+
+test(
+  'libcrypto-linked-symbol-closure',
+  python,
+  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4b']],
+)
