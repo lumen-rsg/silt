@@ -193,7 +193,9 @@ int ldso_load_library(LdsoState* state, const char* name,
 
 int ldso_relocate_and_protect_from(LdsoState* state, size_t first_index) {
     if (!state) return -1;
-    for (size_t i = first_index; i < state->object_count; i++) {
+    // Relocate dependencies before main (Slot 0) so R_AARCH64_COPY in main
+    // reads already-relocated data from shared libraries (e.g. environ).
+    for (size_t i = state->object_count; i-- > first_index;) {
         LdsoObject* obj = &state->objects[i];
         if (!obj->used || obj->relocated) continue;
         if (ldso_relocate_object(state, obj, ldso_resolve_symbol) < 0) {

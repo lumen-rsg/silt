@@ -10,6 +10,7 @@ foreach source_name : ['buffer', 'render', 'file_io', 'modes', 'main']
       command: [
         cross_cc,
       ] + silt_app_c_args + [
+        '-fPIE',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
         '-c', '@INPUT@', '-o', '@OUTPUT@',
       ],
@@ -22,11 +23,11 @@ app_target = custom_target(
   input: vi_objects,
   output: 'vi.elf',
   command: [
-    cross_ld,
-  ] + silt_app_link_args + [
-    '@INPUT@', '--start-group', silt_libc, neva_libneva, '--end-group',
-    '-o', '@OUTPUT@',
+    cross_cc,
+  ] + silt_dyn_pie_link_args + [
+    '@INPUT@', silt_crt_pic, silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
   ],
+  depends: [silt_crt_pic, silt_libc_so],
 )
 silt_app_targets += {'vi': app_target}
 silt_app_names += ['vi']

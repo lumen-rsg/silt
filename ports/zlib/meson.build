@@ -29,6 +29,7 @@ zlib_c_args = [
   '-ffreestanding',
   '-nostdlib',
   '-fno-builtin',
+  '-fPIC',
   '-Os',
   '-fstack-protector-strong',
   '-ffunction-sections',
@@ -50,5 +51,27 @@ silt_zlib = static_library(
   c_args: zlib_c_args,
   install: false,
 )
+
+silt_zlib_so = custom_target(
+  'silt-zlib-so',
+  output: 'libz.so.1',
+  command: [
+    cross_cc,
+  ] + silt_dyn_so_link_args + [
+    '-Wl,-soname,libz.so.1',
+    '-Wl,--no-undefined',
+    '-Wl,--exclude-libs,libgcc.a',
+    '-Wl,--whole-archive',
+    silt_zlib,
+    '-Wl,--no-whole-archive',
+    silt_libc_so,
+    libgcc_path,
+    '-o', '@OUTPUT@',
+  ],
+  depends: [silt_zlib, silt_libc_so],
+  build_by_default: true,
+)
+silt_lib_targets += {'libz.so.1': silt_zlib_so}
+silt_lib_names += ['libz.so.1']
 
 zlib_include_dir = zlib_root

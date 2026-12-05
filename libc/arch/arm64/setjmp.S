@@ -15,8 +15,9 @@ setjmp:
     stp d10, d11, [x0, #120]
     stp d12, d13, [x0, #136]
     stp d14, d15, [x0, #152]
-    adrp x2, g_silt_cleanup_head
-    ldr x2, [x2, :lo12:g_silt_cleanup_head]
+    adrp x2, :got:g_silt_cleanup_head
+    ldr x2, [x2, :got_lo12:g_silt_cleanup_head]
+    ldr x2, [x2]
     str x2, [x0, #168]
     mov x0, #0
     ret

@@ -117,6 +117,29 @@ silt_app_link_args = [
   '-nostdlib',
   '-static',
 ]
+silt_dyn_so_link_args = [
+  '-shared',
+  '-nostdlib',
+  '-Wl,-z,relro',
+  '-Wl,-z,now',
+  '-Wl,-z,max-page-size=4096',
+  '-Wl,-z,separate-code',
+  '-Wl,--hash-style=both',
+  '-Wl,-S',
+]
+silt_dyn_pie_link_args = [
+  '-pie',
+  '-nostdlib',
+  '-Wl,-e,_start',
+  '-Wl,--dynamic-linker=/lib/ld-silt.so.1',
+  '-Wl,-z,relro',
+  '-Wl,-z,now',
+  '-Wl,-z,max-page-size=4096',
+  '-Wl,-z,separate-code',
+  '-Wl,--hash-style=both',
+  '-Wl,--gc-sections',
+  '-Wl,-S',
+]
 
 silt_app_targets = {}
 silt_app_names = []
@@ -125,6 +148,8 @@ silt_lib_targets = {}
 silt_lib_names = []
 
 subdir('libc')
+silt_lib_targets += {'libc.so.1': silt_libc_so}
+silt_lib_names += ['libc.so.1']
 subdir('ldso')
 silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
 silt_lib_names += ['ld-silt.so.1']
@@ -253,9 +278,9 @@ summary(
     'dash version': '0.5.13.5',
     'dash mode': 'D5 /bin/sh release',
     'coreutils': 'GNU 9.11 C2b-2b: 40 commands including mv, chmod and stat',
-    'zlib': '1.3.1 (static freestanding libsilt-z)',
-    'libcrypto': 'LibreSSL 4.4.1 (static freestanding libsilt-crypto)',
-    'openssh': '10.6p2 (M5c-2: libssh + ssh-keygen + ssh + sshd + sshd.service)',
+    'zlib': '1.3.1 (shared /lib/libz.so.1)',
+    'libcrypto': 'LibreSSL 4.4.1 (shared /lib/libcrypto.so.1)',
+    'openssh': '10.6p2 (M6c: shared /lib/libssh.so.1 + dynamic PIE ssh/sshd)',
     'job control': 'enabled through capability-scoped process groups and ttyd',
     'line editing': 'disabled (dash SMALL configuration)',
     'Neva source': neva_source_dir,

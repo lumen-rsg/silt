@@ -93,11 +93,14 @@ int nsh_exec(uint32_t root, const char* name,
         ? sys_fork_capability() : (NevaForkResult){ .child_pid = -1 };
     if (fork_result.child_pid == 0) {
         (void)sys_kill(sys_getpid(), SIGSTOP);
-        if (!use_self && neva_prepare_exec_vmo(executable.handle) < 0) {
-            sys_exit(127);
+        if (use_self) {
+            sys_exec_handle_vector(
+                executable.handle, arguments, argument_length, argument_count);
+        } else {
+            (void)nsh_exec_vmo_vector(
+                root, executable.handle, arguments, argument_length,
+                argument_count);
         }
-        sys_exec_handle_vector(
-            executable.handle, arguments, argument_length, argument_count);
         sys_exit(127);
     }
     int result = -1;
@@ -225,7 +228,7 @@ void nsh_start_session(uint32_t root, uint32_t group,
     }
 }
 
-static uint32_t open_exec_vmo(uint32_t root, const char* path) {
+uint32_t nsh_open_exec_vmo(uint32_t root, const char* path) {
     uint32_t file = nsh_resolve(
         root, path, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
                          | HANDLE_RIGHT_METADATA_READ);
@@ -255,7 +258,7 @@ void nsh_launch_sshd(void) {
         sys_exit(1);
     }
 
-    uint32_t keygen_vmo = open_exec_vmo(root, "/bin/ssh-keygen");
+    uint32_t keygen_vmo = nsh_open_exec_vmo(root, "/bin/ssh-keygen");
     if (!keygen_vmo) {
         neva_println("sshd.service: FAIL open /bin/ssh-keygen");
         sys_exit(127);
@@ -264,9 +267,8 @@ void nsh_launch_sshd(void) {
         "/bin/ssh-keygen\0-q\0-t\0ed25519\0-N\0\0-f\0/tmp/ssh_host_ed25519_key";
     NevaForkResult forked = sys_fork_capability();
     if (forked.child_pid == 0) {
-        if (neva_prepare_exec_vmo(keygen_vmo) < 0) sys_exit(127);
-        sys_exec_handle_vector(
-            keygen_vmo, keygen_args, sizeof(keygen_args), 8);
+        (void)nsh_exec_vmo_vector(
+            root, keygen_vmo, keygen_args, sizeof(keygen_args), 8);
         sys_exit(127);
     }
     (void)sys_handle_close(keygen_vmo);
@@ -322,14 +324,13 @@ void nsh_launch_sshd(void) {
     else if (shm) (void)sys_handle_close(shm);
     if (pub) (void)sys_handle_close(pub);
 
-    uint32_t sshd_vmo = open_exec_vmo(root, "/bin/sshd");
+    uint32_t sshd_vmo = nsh_open_exec_vmo(root, "/bin/sshd");
     if (!sshd_vmo) {
         neva_println("sshd.service: FAIL open /bin/sshd");
         sys_exit(127);
     }
     neva_println("SSHD_SERVICE: starting /bin/sshd on port 22");
     static const char sshd_args[] = "/bin/sshd\0-D\0-f\0/etc/ssh/sshd_config";
-    if (neva_prepare_exec_vmo(sshd_vmo) < 0) sys_exit(127);
-    sys_exec_handle_vector(sshd_vmo, sshd_args, sizeof(sshd_args), 4);
+    (void)nsh_exec_vmo_vector(root, sshd_vmo, sshd_args, sizeof(sshd_args), 4);
     sys_exit(127);
 }

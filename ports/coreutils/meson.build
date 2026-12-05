@@ -3,7 +3,7 @@ if not fs.is_file(coreutils_root / '.silt-prepared')
   error('run python3 tools/prepare_coreutils.py before configuring')
 endif
 coreutils_includes = include_directories('.', '../../include/posix', '../../vendor/coreutils-9.11/lib')
-coreutils_args = silt_libc_c_args + ['-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable', '-Wno-maybe-uninitialized']
+coreutils_args = silt_libc_c_args + ['-fPIE', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable', '-Wno-maybe-uninitialized']
 coreutils_commands = []
 foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'printf', 'seq', 'sort', 'mkdir', 'rmdir', 'touch', 'sync']
   coreutils_commands += static_library(
@@ -219,14 +219,18 @@ coreutils_support = static_library(
 coreutils_app = custom_target(
   'silt-coreutils-app',
   output: 'coreutils.elf',
-  command: [cross_ld] + silt_app_link_args + [
-    '-S',
-    '--start-group', coreutils_commands, coreutils_support, silt_libc, neva_libneva, libgcc_path,
-    '--end-group', '-o', '@OUTPUT@',
+  command: [cross_cc] + silt_dyn_pie_link_args + [
+    '-Wl,--start-group', silt_crt_pic, coreutils_commands, coreutils_support, '-Wl,--end-group',
+    silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: coreutils_commands + [coreutils_support, silt_libc],
+  depends: coreutils_commands + [silt_crt_pic, coreutils_support, silt_libc_so],
 )
 test('coreutils-linked-symbol-closure', python,
-  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), coreutils_app])
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_libc_so,
+    coreutils_app,
+  ])
 silt_app_targets += {'coreutils': coreutils_app}
 silt_app_names += ['coreutils']

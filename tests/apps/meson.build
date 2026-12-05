@@ -4,6 +4,7 @@ session_object = custom_target(
   output: 'silt_session_checks.o',
   depfile: 'silt_session_checks.o.d',
   command: [cross_cc] + silt_app_c_args + [
+    '-fPIE',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],
@@ -15,6 +16,7 @@ exec_check_object = custom_target(
   output: 'silt_exec_checks.o',
   depfile: 'silt_exec_checks.o.d',
   command: [cross_cc] + silt_app_c_args + [
+    '-fPIE',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],
@@ -26,6 +28,7 @@ test_fault_probes_object = custom_target(
   output: 'silt_test_fault_probes.o',
   depfile: 'silt_test_fault_probes.o.d',
   command: [cross_cc] + silt_app_c_args + [
+    '-fPIE',
     '-I' + source_root / 'tests/arch',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '-c', '@INPUT@', '-o', '@OUTPUT@',
@@ -42,6 +45,7 @@ test_cold_handler_object = custom_target(
     '-march=armv8-a',
     '-ffreestanding',
     '-nostdlib',
+    '-fPIC',
     '-Wall',
     '-Wextra',
     '-Werror',
@@ -65,9 +69,9 @@ silt_check_app_names = [
 
 foreach app_name : silt_check_app_names
   app_extra_c_args = []
-  app_extra_deps = []
+  app_extra_deps = [silt_crt_pic, silt_libc_so]
   app_link_inputs = [
-    '@INPUT@', '--start-group', silt_libc, neva_libneva, '--end-group',
+    '@INPUT@', silt_crt_pic, silt_libc_so, libgcc_path,
   ]
   if app_name == 'check-m4a'
     app_extra_c_args = [
@@ -77,33 +81,33 @@ foreach app_name : silt_check_app_names
       '-DSTDC',
     ]
     app_link_inputs = [
-      '@INPUT@', '--start-group', silt_zlib, silt_libc, neva_libneva, '--end-group',
+      '@INPUT@', silt_crt_pic, silt_zlib_so, silt_libc_so, libgcc_path,
     ]
-    app_extra_deps = [silt_zlib]
+    app_extra_deps += [silt_zlib_so]
   elif app_name == 'check-m4b'
     app_extra_c_args = [
       '-isystem', libressl_include_dir,
     ]
     app_link_inputs = [
-      '@INPUT@', '--start-group', silt_crypto, silt_libc, neva_libneva, '--end-group',
+      '@INPUT@', silt_crt_pic, silt_crypto_so, silt_libc_so, libgcc_path,
     ]
-    app_extra_deps = [silt_crypto]
+    app_extra_deps += [silt_crypto_so]
   elif app_name == 'check-signals'
     app_link_inputs = [
       '@INPUT@', session_object, exec_check_object,
-      '--start-group', silt_libc, neva_libneva, '--end-group',
+      silt_crt_pic, silt_libc_so, libgcc_path,
     ]
   elif app_name == 'check-faults' or app_name == 'check-pipes'
     app_extra_c_args = ['-I' + source_root / 'tests/arch']
     app_link_inputs = [
       '@INPUT@', test_fault_probes_object,
-      '--start-group', silt_libc, neva_libneva, '--end-group',
+      silt_crt_pic, silt_libc_so, libgcc_path,
     ]
   elif app_name == 'check-cleanup'
     app_extra_c_args = ['-I' + source_root / 'tests/arch']
     app_link_inputs = [
       '@INPUT@', test_cold_handler_object,
-      '--start-group', silt_libc, neva_libneva, '--end-group',
+      silt_crt_pic, silt_libc_so, libgcc_path,
     ]
   endif
 
@@ -115,6 +119,7 @@ foreach app_name : silt_check_app_names
     command: [
       cross_cc,
     ] + silt_app_c_args + app_extra_c_args + [
+      '-fPIE',
       '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
       '-c', '@INPUT@', '-o', '@OUTPUT@',
     ],
@@ -123,7 +128,7 @@ foreach app_name : silt_check_app_names
     'silt-' + app_name + '-app',
     input: app_object,
     output: app_name + '.elf',
-    command: [cross_ld] + silt_app_link_args + app_link_inputs + ['-o', '@OUTPUT@'],
+    command: [cross_cc] + silt_dyn_pie_link_args + app_link_inputs + ['-o', '@OUTPUT@'],
     depends: app_extra_deps,
   )
   silt_app_targets += {app_name: app_target}
@@ -142,13 +147,25 @@ test('session-linux-pty-reference', session_reference, timeout: 30)
 test(
   'zlib-linked-symbol-closure',
   python,
-  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4a']],
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_zlib_so,
+    '--lib', silt_libc_so,
+    silt_app_targets['check-m4a'],
+  ],
 )
 
 test(
   'libcrypto-linked-symbol-closure',
   python,
-  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4b']],
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_crypto_so,
+    '--lib', silt_libc_so,
+    silt_app_targets['check-m4b'],
+  ],
 )
 
 dyn_c_args = [
@@ -237,7 +254,7 @@ check_dynlink_obj = custom_target(
 
 check_dynlink_app = custom_target(
   'silt-check-dynlink-app',
-  input: [check_dynlink_obj, libdyn_mid_so, libdyn_base_so, ld_silt_so],
+  input: [check_dynlink_obj, libdyn_mid_so, libdyn_base_so, ld_silt_so, silt_libc_so],
   output: 'check-dynlink.elf',
   command: [
     cross_cc,
@@ -248,16 +265,15 @@ check_dynlink_app = custom_target(
     '-Wl,--export-dynamic',
     '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
     '@INPUT0@',
-    '-Wl,--start-group',
-    silt_libc_pic,
-    neva_libneva_pic,
-    '-Wl,--end-group',
+    silt_crt_pic,
     '@INPUT1@',
     '@INPUT2@',
     '@INPUT3@',
+    '@INPUT4@',
     libgcc_path,
     '-o', '@OUTPUT@',
   ],
+  depends: [silt_crt_pic],
 )
 silt_app_targets += {'check-dynlink': check_dynlink_app}
 silt_app_names += ['check-dynlink']

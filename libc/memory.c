@@ -115,6 +115,17 @@ char* strcpy(char* destination, const char* source) {
     return result;
 }
 
+char* strncpy(char* destination, const char* source, size_t count) {
+    size_t i = 0;
+    for (; i < count && source[i] != '\0'; i++) {
+        destination[i] = source[i];
+    }
+    for (; i < count; i++) {
+        destination[i] = '\0';
+    }
+    return destination;
+}
+
 char* strdup(const char* string) {
     size_t size = strlen(string) + 1U;
     char* copy = malloc(size);

@@ -45,6 +45,7 @@ dash_c_args = [
   '-ffreestanding',
   '-nostdlib',
   '-fno-builtin',
+  '-fPIE',
   '-DBSD=1',
   '-DSHELL=1',
   '-include', source_root / 'ports/dash/config.silt.h',
@@ -64,11 +65,11 @@ dash_port_archive = static_library(
 dash_app = custom_target(
   'silt-dash-app',
   output: 'dash.elf',
-  command: [cross_ld] + silt_app_link_args + [
-    '--start-group', dash_port_archive, silt_libc, neva_libneva, '--end-group',
-    '-o', '@OUTPUT@',
+  command: [cross_cc] + silt_dyn_pie_link_args + [
+    '-Wl,--start-group', silt_crt_pic, dash_port_archive, '-Wl,--end-group',
+    silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: [dash_port_archive, silt_libc],
+  depends: [silt_crt_pic, dash_port_archive, silt_libc_so],
 )
 
 test(
@@ -83,7 +84,12 @@ test(
 test(
   'dash-linked-symbol-closure',
   python,
-  args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), dash_app],
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_libc_so,
+    dash_app,
+  ],
 )
 
 test(

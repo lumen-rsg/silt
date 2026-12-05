@@ -34,9 +34,13 @@
   ],
   "libraries": [
     "ld-silt.so.1",
+    "libc.so.1",
+    "libcrypto.so.1",
     "libdyn_base.so",
     "libdyn_mid.so",
-    "libdyn_plugin.so"
+    "libdyn_plugin.so",
+    "libssh.so.1",
+    "libz.so.1"
   ],
   "required_paths": [
     "boot/c1/binary",

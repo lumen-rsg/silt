@@ -223,11 +223,16 @@ def run_m5c_service(neva_source: Path, kernel: Path, smp: int, output_dir: Path)
     try:
         if not session.read_until(SESSION_PROMPT, timeout=90):
             raise TimeoutError('guest did not reach shell prompt')
+        if (b'SSHD_SERVICE: starting /bin/sshd on port 22' not in session.output
+                and not session.read_until(
+                    b'SSHD_SERVICE: starting /bin/sshd on port 22',
+                    timeout=90)):
+            raise TimeoutError('sshd.service did not start /bin/sshd')
 
         boot_text = session.output.decode('utf-8', errors='replace').replace('\r\n', '\n')
         assert 'initd: ready unit=sshd.service' in boot_text, boot_text
         assert 'SSHD_SERVICE: starting /bin/sshd on port 22' in boot_text, boot_text
-        m = re.search(r'^SSHD_HOSTKEY:\s+(ssh-ed25519\s+\S+)', boot_text, re.M)
+        m = re.search(r'SSHD_HOSTKEY:\s+(ssh-ed25519\s+\S+)', boot_text)
         assert m, f'missing SSHD_HOSTKEY line in boot output:\n{boot_text}'
         hk_pub = m.group(1).strip()
         print('[m5c-service] boot + initd ready unit=sshd.service: PASS')

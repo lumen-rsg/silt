@@ -54,3 +54,9 @@ int nsh_exec(uint32_t root, const char* name,
 void nsh_start_session(uint32_t root, uint32_t group,
                        ShellJob jobs[SHELL_JOB_MAX]);
 void nsh_launch_sshd(void);
+
+// dyn_exec.c
+uint32_t nsh_open_exec_vmo(uint32_t root, const char* path);
+int nsh_exec_vmo_vector(uint32_t root, uint32_t vmo,
+                        const char* arguments, size_t argument_length,
+                        uint16_t argument_count);

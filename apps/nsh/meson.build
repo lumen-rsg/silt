@@ -1,5 +1,5 @@
 silt_nsh_objects = []
-foreach source_name : ['jobs', 'self_tests', 'exec', 'main']
+foreach source_name : ['jobs', 'self_tests', 'exec', 'dyn_exec', 'main']
   output_name = 'silt_nsh_' + source_name + '.o'
   silt_nsh_objects += [
     custom_target(
@@ -11,6 +11,7 @@ foreach source_name : ['jobs', 'self_tests', 'exec', 'main']
         cross_cc,
       ] + neva_service_c_args + [
         '-I' + source_root / 'libs/libsilt',
+        '-I' + source_root / 'libc',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
         '-c', '@INPUT@', '-o', '@OUTPUT@',
       ],
