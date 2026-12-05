@@ -21,9 +21,26 @@ int silt_descriptor_poll_ready(int descriptor, short events,
     case SILT_DESCRIPTION_URANDOM:
     case SILT_DESCRIPTION_FILE:
     case SILT_DESCRIPTION_DIRECTORY:
+    case SILT_DESCRIPTION_SHM:
         rev = (short)(events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM));
         *revents_out = rev;
         return 0;
+    case SILT_DESCRIPTION_UNIX_UNBOUND:
+        *revents_out = POLLHUP;
+        return 0;
+    case SILT_DESCRIPTION_UNIX_LISTEN: {
+        int64_t r = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+        if (r < 0) { *revents_out = POLLERR; return 0; }
+        if (r & NEVA_BYTE_STREAM_READABLE) rev |= (short)(events & (POLLIN | POLLRDNORM));
+        if (r & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLHUP;
+        *revents_out = rev;
+        *waitable_out = (rev == 0) ? 1 : 0;
+        return 0;
+    }
+    case SILT_DESCRIPTION_EVENTFD:
+        return silt_eventfd_poll_ready(desc, events, revents_out, waitable_out);
+    case SILT_DESCRIPTION_TIMERFD:
+        return silt_timerfd_poll_ready(desc, events, revents_out, waitable_out);
     case SILT_DESCRIPTION_PIPE_READ: {
         int64_t r = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
         if (r < 0) {
@@ -122,7 +139,9 @@ uint32_t silt_descriptor_dup_wait_event(int descriptor, short events) {
     }
     SiltOpenDescription* desc = &g_silt_descriptions[g_silt_descriptors[descriptor].description - 1U];
     if (desc->kind == SILT_DESCRIPTION_PIPE_READ
-        || desc->kind == SILT_DESCRIPTION_PIPE_WRITE) {
+        || desc->kind == SILT_DESCRIPTION_PIPE_WRITE
+        || desc->kind == SILT_DESCRIPTION_UNIX_LISTEN
+        || desc->kind == SILT_DESCRIPTION_EVENTFD) {
         int64_t ev = (int64_t)sys_rpc(
             desc->handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
         return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : 0;

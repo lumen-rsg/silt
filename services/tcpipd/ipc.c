@@ -10,7 +10,9 @@ static int socket_alloc(void) {
 void tcpip_handle_request(IpcMessage* msg) {
     uint32_t method = msg->method;
     uint8_t* ipc_buf = (uint8_t*)USER_IPCBUF_BASE;
-    if (msg->handle != 0) (void)sys_handle_close(msg->handle);
+    if (msg->handle != 0 && method != TCPIP_RENDEZVOUS_REGISTER) {
+        (void)sys_handle_close(msg->handle);
+    }
 
     switch (method) {
     case TCPIP_SOCKET: {
@@ -500,6 +502,27 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
         g_sockets[idx].refcount++;
         sys_ipc_reply(0, 0);
+        break;
+    }
+
+    case TCPIP_RENDEZVOUS_REGISTER: {
+        int64_t rc = tcpip_rendezvous_register(
+            msg->arg0, msg->arg1, msg->handle);
+        sys_ipc_reply((uint64_t)rc, 0);
+        break;
+    }
+
+    case TCPIP_RENDEZVOUS_LOOKUP: {
+        uint32_t dup = NEVA_INVALID_HANDLE;
+        int64_t rc = tcpip_rendezvous_lookup(msg->arg0, msg->arg1, &dup);
+        sys_ipc_reply((uint64_t)rc, dup);
+        if (dup) (void)sys_handle_close(dup);
+        break;
+    }
+
+    case TCPIP_RENDEZVOUS_UNREGISTER: {
+        int64_t rc = tcpip_rendezvous_unregister(msg->arg0, msg->arg1);
+        sys_ipc_reply((uint64_t)rc, 0);
         break;
     }
 

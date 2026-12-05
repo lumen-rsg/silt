@@ -28,6 +28,12 @@ typedef enum {
     SILT_DESCRIPTION_ZERO,
     SILT_DESCRIPTION_SOCKET,
     SILT_DESCRIPTION_SOCKETPAIR,
+    SILT_DESCRIPTION_SHM,
+    SILT_DESCRIPTION_UNIX_UNBOUND,
+    SILT_DESCRIPTION_UNIX_LISTEN,
+    SILT_DESCRIPTION_EVENTFD,
+    SILT_DESCRIPTION_TIMERFD,
+    SILT_DESCRIPTION_EPOLL,
 } SiltDescriptionKind;
 
 typedef struct {
@@ -39,6 +45,7 @@ typedef struct {
     int status_flags;
     uint8_t dir_writable;
     uint64_t offset;
+    uint64_t aux_value;
     char path[NEVA_FS_PATH_MAX + 1U];
 } SiltOpenDescription;
 
@@ -105,3 +112,31 @@ int silt_fd_pipe_io(SiltOpenDescription* description, void* buffer, size_t size,
 int silt_fd_open_terminal(const char* path, int flags, uint64_t identity, int master);
 int silt_fd_pty_path_identity(const char* path, uint64_t* identity);
 void silt_fd_fill_terminal_stat(const NevaTtyMetadataV1* metadata, struct stat* status);
+
+// Shared memory FD helpers (shm.c)
+int silt_shm_ftruncate(SiltOpenDescription* desc, off_t length);
+ssize_t silt_shm_io(SiltOpenDescription* desc, void* buffer, size_t size,
+                    int writing);
+
+// Named AF_UNIX + SCM_RIGHTS helpers (socket_unix.c)
+int silt_unix_socket(int type);
+int silt_unix_bind(int sockfd, const void* addr, uint32_t addrlen);
+int silt_unix_listen(int sockfd, int backlog);
+int silt_unix_accept(int sockfd, void* addr, uint32_t* addrlen, int flags);
+int silt_unix_connect(int sockfd, const void* addr, uint32_t addrlen);
+void silt_unix_close_listener(SiltOpenDescription* desc);
+ssize_t silt_unix_sendmsg(int sockfd, const void* msg_ptr, int flags);
+ssize_t silt_unix_recvmsg(int sockfd, void* msg_ptr, int flags);
+
+// Event/timer/epoll helpers (libc/event/)
+ssize_t silt_eventfd_read(SiltOpenDescription* desc, void* buf, size_t size);
+ssize_t silt_eventfd_write(SiltOpenDescription* desc, const void* buf,
+                           size_t size);
+int silt_eventfd_poll_ready(SiltOpenDescription* desc, short events,
+                            short* revents_out, int* waitable_out);
+void silt_timerfd_release(uint32_t handle);
+ssize_t silt_timerfd_read(SiltOpenDescription* desc, void* buf, size_t size);
+int silt_timerfd_poll_ready(SiltOpenDescription* desc, short events,
+                            short* revents_out, int* waitable_out);
+uint64_t silt_timerfd_next_deadline_ns(int fd);
+void silt_epoll_release(uint32_t handle);

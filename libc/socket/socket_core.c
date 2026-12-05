@@ -1,4 +1,5 @@
 #include "socket_internal.h"
+#include "../fd/fd_internal.h"
 
 static uint32_t g_tcpip_ep = NEVA_INVALID_HANDLE;
 
@@ -128,6 +129,13 @@ uint32_t silt_socket_dup_wait_event(void) {
 }
 
 int socket(int domain, int type, int protocol) {
+    if (domain == AF_UNIX || domain == AF_LOCAL) {
+        if (protocol != 0) {
+            errno = EPROTONOSUPPORT;
+            return -1;
+        }
+        return silt_unix_socket(type);
+    }
     if (domain != AF_INET) {
         errno = EAFNOSUPPORT;
         return -1;
@@ -164,6 +172,9 @@ int socket(int domain, int type, int protocol) {
 }
 
 int bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
+    if (addr && addrlen >= sizeof(sa_family_t) && addr->sa_family == AF_UNIX) {
+        return silt_unix_bind(sockfd, addr, addrlen);
+    }
     int sock_id = -1;
     if (silt_descriptor_get_socket(sockfd, &sock_id, NULL) < 0) return -1;
     if (!addr) { errno = EFAULT; return -1; }
@@ -182,6 +193,12 @@ int bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
 }
 
 int listen(int sockfd, int backlog) {
+    SiltOpenDescription* desc = silt_fd_get(sockfd);
+    if (!desc) return -1;
+    if (desc->kind == SILT_DESCRIPTION_UNIX_LISTEN
+        || desc->kind == SILT_DESCRIPTION_UNIX_UNBOUND) {
+        return silt_unix_listen(sockfd, backlog);
+    }
     (void)backlog;
     int sock_id = -1;
     if (silt_descriptor_get_socket(sockfd, &sock_id, NULL) < 0) return -1;
@@ -192,7 +209,24 @@ int listen(int sockfd, int backlog) {
     return 0;
 }
 
+int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
+    SiltOpenDescription* desc = silt_fd_get(sockfd);
+    if (!desc) return -1;
+    if (desc->kind == SILT_DESCRIPTION_UNIX_LISTEN
+        || desc->kind == SILT_DESCRIPTION_UNIX_UNBOUND) {
+        return silt_unix_accept(sockfd, addr, addrlen, flags);
+    }
+    if (flags != 0) { errno = EINVAL; return -1; }
+    return accept(sockfd, addr, addrlen);
+}
+
 int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+    SiltOpenDescription* desc = silt_fd_get(sockfd);
+    if (!desc) return -1;
+    if (desc->kind == SILT_DESCRIPTION_UNIX_LISTEN
+        || desc->kind == SILT_DESCRIPTION_UNIX_UNBOUND) {
+        return silt_unix_accept(sockfd, addr, addrlen, 0);
+    }
     int sock_id = -1;
     int status_flags = 0;
     if (silt_descriptor_get_socket(sockfd, &sock_id, &status_flags) < 0) return -1;
@@ -235,6 +269,9 @@ int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
 }
 
 int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
+    if (addr && addrlen >= sizeof(sa_family_t) && addr->sa_family == AF_UNIX) {
+        return silt_unix_connect(sockfd, addr, addrlen);
+    }
     int sock_id = -1;
     int status_flags = 0;
     if (silt_descriptor_get_socket(sockfd, &sock_id, &status_flags) < 0) return -1;

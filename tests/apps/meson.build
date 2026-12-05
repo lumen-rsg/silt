@@ -61,6 +61,7 @@ silt_check_app_names = [
   'check-m3b',
   'check-m4a',
   'check-m4b',
+  'check-m7a',
   'check-pager-smp',
   'check-pipes',
   'check-signals',

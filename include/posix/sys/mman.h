@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <sys/types.h>
 
 #define PROT_NONE  0x0
 #define PROT_READ  0x1
@@ -13,9 +14,12 @@
 #define MAP_ANON      MAP_ANONYMOUS
 #define MAP_FAILED    ((void*)-1)
 
-// dash includes this header for portability but does not use mappings in the
-// current SMALL configuration. The declarations define Silt's future libc
-// surface without claiming that the adapter is implemented yet.
+#define MFD_CLOEXEC       0x0001U
+#define MFD_ALLOW_SEALING 0x0002U
+
 void* mmap(void* address, size_t length, int protection, int flags,
            int descriptor, long offset);
 int munmap(void* address, size_t length);
+int memfd_create(const char* name, unsigned int flags);
+int shm_open(const char* name, int oflag, mode_t mode);
+int shm_unlink(const char* name);

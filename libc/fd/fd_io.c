@@ -279,6 +279,15 @@ ssize_t read(int descriptor, void* buffer, size_t size) {
     if (description->kind == SILT_DESCRIPTION_SOCKETPAIR) {
         return silt_fd_stream_io(description->handle, description->status_flags, buffer, size, 0);
     }
+    if (description->kind == SILT_DESCRIPTION_SHM) {
+        return silt_shm_io(description, buffer, size, 0);
+    }
+    if (description->kind == SILT_DESCRIPTION_EVENTFD) {
+        return silt_eventfd_read(description, buffer, size);
+    }
+    if (description->kind == SILT_DESCRIPTION_TIMERFD) {
+        return silt_timerfd_read(description, buffer, size);
+    }
     if (description->kind != SILT_DESCRIPTION_FILE) {
         errno = EISDIR;
         return -1;
@@ -324,6 +333,12 @@ ssize_t write(int descriptor, const void* buffer, size_t size) {
         return silt_fd_stream_io(description->aux_handle, description->status_flags,
                                  (void*)buffer, size, 1);
     }
+    if (description->kind == SILT_DESCRIPTION_SHM) {
+        return silt_shm_io(description, (void*)buffer, size, 1);
+    }
+    if (description->kind == SILT_DESCRIPTION_EVENTFD) {
+        return silt_eventfd_write(description, buffer, size);
+    }
     if (description->kind != SILT_DESCRIPTION_FILE) {
         errno = EISDIR;
         return -1;
@@ -334,16 +349,21 @@ ssize_t write(int descriptor, const void* buffer, size_t size) {
 off_t lseek(int descriptor, off_t offset, int origin) {
     SiltOpenDescription* description = silt_fd_get(descriptor);
     if (!description) return (off_t)-1;
-    if (description->kind != SILT_DESCRIPTION_FILE) {
+    if (description->kind != SILT_DESCRIPTION_FILE
+        && description->kind != SILT_DESCRIPTION_SHM) {
         errno = ESPIPE;
         return (off_t)-1;
     }
     uint64_t base = 0;
     if (origin == SEEK_CUR) base = description->offset;
     else if (origin == SEEK_END) {
-        NevaRemoteFileInfoV1 info;
-        if (silt_fd_query_file(description->handle, &info) < 0) return (off_t)-1;
-        base = info.byte_size;
+        if (description->kind == SILT_DESCRIPTION_SHM) {
+            base = description->aux_value;
+        } else {
+            NevaRemoteFileInfoV1 info;
+            if (silt_fd_query_file(description->handle, &info) < 0) return (off_t)-1;
+            base = info.byte_size;
+        }
     } else if (origin != SEEK_SET) {
         errno = EINVAL;
         return (off_t)-1;
@@ -396,7 +416,10 @@ int ftruncate(int descriptor, off_t length) {
     if (length < 0) { errno = EINVAL; return -1; }
     SiltOpenDescription* description = silt_fd_get(descriptor);
     if (!description) return -1;
-    if (description->kind != SILT_DESCRIPTION_FILE) { errno = EINVAL; return -1; }
     if ((description->status_flags & O_ACCMODE) == O_RDONLY) { errno = EBADF; return -1; }
+    if (description->kind == SILT_DESCRIPTION_SHM) {
+        return silt_shm_ftruncate(description, length);
+    }
+    if (description->kind != SILT_DESCRIPTION_FILE) { errno = EINVAL; return -1; }
     return silt_fd_resize_file(description->handle, (uint64_t)length);
 }

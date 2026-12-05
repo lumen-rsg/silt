@@ -1,4 +1,5 @@
 #include "socket_internal.h"
+#include "../fd/fd_internal.h"
 
 ssize_t sendto(int sockfd, const void* buf, size_t len, int flags,
                const struct sockaddr* dest_addr, socklen_t addrlen) {
@@ -151,6 +152,9 @@ ssize_t recv(int sockfd, void* buf, size_t len, int flags) {
 }
 
 ssize_t sendmsg(int sockfd, const struct msghdr* msg, int flags) {
+    if (silt_descriptor_is_socketpair(sockfd)) {
+        return silt_unix_sendmsg(sockfd, msg, flags);
+    }
     if (!msg) { errno = EFAULT; return -1; }
     ssize_t total = 0;
     for (int i = 0; i < msg->msg_iovlen; i++) {
@@ -167,6 +171,9 @@ ssize_t sendmsg(int sockfd, const struct msghdr* msg, int flags) {
 }
 
 ssize_t recvmsg(int sockfd, struct msghdr* msg, int flags) {
+    if (silt_descriptor_is_socketpair(sockfd)) {
+        return silt_unix_recvmsg(sockfd, msg, flags);
+    }
     if (!msg) { errno = EFAULT; return -1; }
     msg->msg_flags = 0;
     ssize_t total = 0;

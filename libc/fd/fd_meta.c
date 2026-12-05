@@ -72,9 +72,17 @@ int fstat(int descriptor, struct stat* status) {
         return 0;
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET
-        || description->kind == SILT_DESCRIPTION_SOCKETPAIR) {
+        || description->kind == SILT_DESCRIPTION_SOCKETPAIR
+        || description->kind == SILT_DESCRIPTION_UNIX_UNBOUND
+        || description->kind == SILT_DESCRIPTION_UNIX_LISTEN) {
         status->st_mode = S_IFSOCK | 0600;
         status->st_nlink = 1;
+        return 0;
+    }
+    if (description->kind == SILT_DESCRIPTION_SHM) {
+        status->st_mode = S_IFREG | 0600;
+        status->st_nlink = 1;
+        status->st_size = (off_t)description->aux_value;
         return 0;
     }
     NevaRemoteFileInfoV1 info;

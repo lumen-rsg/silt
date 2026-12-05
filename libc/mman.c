@@ -1,3 +1,4 @@
+#include "fd/fd_internal.h"
 #include "libneva.h"
 
 #include <errno.h>
@@ -7,18 +8,8 @@
 
 void* mmap(void* address, size_t length, int protection, int flags,
            int descriptor, long offset) {
-    (void)descriptor;
-    (void)offset;
-    if (length == 0) {
+    if (length == 0 || length > SIZE_MAX - (USER_PAGE_SIZE - 1U)) {
         errno = EINVAL;
-        return MAP_FAILED;
-    }
-    if ((flags & MAP_ANONYMOUS) == 0 || (flags & MAP_PRIVATE) == 0) {
-        errno = ENOSYS;
-        return MAP_FAILED;
-    }
-    if (length > SIZE_MAX - (USER_PAGE_SIZE - 1U)) {
-        errno = ENOMEM;
         return MAP_FAILED;
     }
     size_t aligned = (length + USER_PAGE_SIZE - 1U)
@@ -28,12 +19,46 @@ void* mmap(void* address, size_t length, int protection, int flags,
     if (protection & PROT_WRITE) prot |= VM_PROT_WRITE;
     if (protection & PROT_EXEC) prot |= VM_PROT_EXEC;
 
+    if ((flags & MAP_ANONYMOUS) != 0) {
+        if ((flags & MAP_PRIVATE) == 0) {
+            errno = ENOSYS;
+            return MAP_FAILED;
+        }
+        int64_t mapped = sys_mmap_raw(
+            address, aligned, prot,
+            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+            NEVA_INVALID_HANDLE, 0);
+        if (mapped < (int64_t)USER_MMAP_BASE) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        return (void*)(uintptr_t)mapped;
+    }
+
+    if (offset < 0 || ((uint64_t)offset & (USER_PAGE_SIZE - 1U)) != 0) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    uint32_t sharing = (flags & MAP_SHARED) ? VM_MAP_SHARED
+        : ((flags & MAP_PRIVATE) ? VM_MAP_PRIVATE : 0);
+    if (sharing == 0) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    SiltOpenDescription* desc = silt_fd_get(descriptor);
+    if (!desc) return MAP_FAILED;
+    if (desc->kind != SILT_DESCRIPTION_SHM || !desc->handle) {
+        errno = EACCES;
+        return MAP_FAILED;
+    }
+
     int64_t mapped = sys_mmap_raw(
-        address, aligned, prot,
-        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
-        NEVA_INVALID_HANDLE, 0);
+        address, aligned, prot, sharing | VM_MAP_INHERIT,
+        desc->handle, (uint64_t)offset);
     if (mapped < (int64_t)USER_MMAP_BASE) {
-        errno = ENOMEM;
+        errno = mapped == NEVA_STATUS_ACCESS_DENIED ? EACCES
+            : mapped == NEVA_STATUS_NOT_SUPPORTED ? ENOTSUP
+            : mapped == NEVA_STATUS_INVALID_ARGUMENT ? EINVAL : ENOMEM;
         return MAP_FAILED;
     }
     return (void*)(uintptr_t)mapped;

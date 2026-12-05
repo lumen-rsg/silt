@@ -97,7 +97,10 @@ void silt_fd_sync_cloexec(int index) {
          && description->kind != SILT_DESCRIPTION_PIPE_WRITE
          && description->kind != SILT_DESCRIPTION_PTY_SLAVE
          && description->kind != SILT_DESCRIPTION_PTY_MASTER
-         && description->kind != SILT_DESCRIPTION_SOCKETPAIR)
+         && description->kind != SILT_DESCRIPTION_SOCKETPAIR
+         && description->kind != SILT_DESCRIPTION_SHM
+         && description->kind != SILT_DESCRIPTION_UNIX_LISTEN
+         && description->kind != SILT_DESCRIPTION_EVENTFD)
         || (!description->handle && !description->aux_handle)) return;
     int all_cloexec = 1;
     for (int descriptor = 0; descriptor < SILT_DESCRIPTOR_MAX; descriptor++) {
@@ -109,7 +112,9 @@ void silt_fd_sync_cloexec(int index) {
     }
     uint32_t flags = all_cloexec ? HANDLE_FLAG_CLOEXEC : 0;
     if (description->handle) (void)sys_handle_set_flags(description->handle, flags);
-    if (description->kind == SILT_DESCRIPTION_SOCKETPAIR && description->aux_handle) {
+    if ((description->kind == SILT_DESCRIPTION_SOCKETPAIR
+         || description->kind == SILT_DESCRIPTION_EVENTFD)
+        && description->aux_handle) {
         (void)sys_handle_set_flags(description->aux_handle, flags);
     }
 }
@@ -122,6 +127,12 @@ void silt_fd_release_description(int index) {
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET && description->handle) {
         silt_socket_close_id((int)(description->handle - 1U));
+    } else if (description->kind == SILT_DESCRIPTION_UNIX_LISTEN) {
+        silt_unix_close_listener(description);
+    } else if (description->kind == SILT_DESCRIPTION_TIMERFD) {
+        silt_timerfd_release(description->handle);
+    } else if (description->kind == SILT_DESCRIPTION_EPOLL) {
+        silt_epoll_release(description->handle);
     } else {
         if ((description->kind == SILT_DESCRIPTION_FILE
              || description->kind == SILT_DESCRIPTION_DIRECTORY
@@ -129,11 +140,14 @@ void silt_fd_release_description(int index) {
              || description->kind == SILT_DESCRIPTION_PIPE_WRITE
              || description->kind == SILT_DESCRIPTION_PTY_SLAVE
              || description->kind == SILT_DESCRIPTION_PTY_MASTER
-             || description->kind == SILT_DESCRIPTION_SOCKETPAIR)
+             || description->kind == SILT_DESCRIPTION_SOCKETPAIR
+             || description->kind == SILT_DESCRIPTION_SHM
+             || description->kind == SILT_DESCRIPTION_EVENTFD)
             && description->handle) {
             (void)sys_handle_close(description->handle);
         }
-        if (description->kind == SILT_DESCRIPTION_SOCKETPAIR
+        if ((description->kind == SILT_DESCRIPTION_SOCKETPAIR
+             || description->kind == SILT_DESCRIPTION_EVENTFD)
             && description->aux_handle) {
             (void)sys_handle_close(description->aux_handle);
         }
@@ -345,7 +359,7 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info) {
         const SiltExecDescriptionV2* source = &info->descriptions[index];
         if (source->identifier >= SILT_DESCRIPTION_MAX
             || source->kind == SILT_DESCRIPTION_FREE
-            || source->kind > SILT_DESCRIPTION_SOCKETPAIR
+            || source->kind > SILT_DESCRIPTION_EPOLL
             || g_silt_descriptions[source->identifier].kind
                 != SILT_DESCRIPTION_FREE) {
             return -1;

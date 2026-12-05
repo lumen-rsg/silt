@@ -292,3 +292,8 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
 
 // ipc.c
 void tcpip_handle_request(IpcMessage* msg);
+
+// rendezvous.c
+int64_t tcpip_rendezvous_register(uint64_t lo, uint64_t hi, uint32_t handle);
+int64_t tcpip_rendezvous_lookup(uint64_t lo, uint64_t hi, uint32_t* dup_out);
+int64_t tcpip_rendezvous_unregister(uint64_t lo, uint64_t hi);

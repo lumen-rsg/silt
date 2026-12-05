@@ -80,6 +80,7 @@ ld_silt_so = custom_target(
     '-Wl,-z,separate-code',
     '-Wl,--hash-style=both',
     '@INPUT@',
+    neva_libneva_arch_syscall_pic,
     '-o', '@OUTPUT@',
   ],
   build_by_default: true,

@@ -45,6 +45,7 @@ endif
 neva_crt0 = neva_build_root / 'apps/crt0.o'
 neva_libneva = neva_build_root / 'apps/libneva.a'
 neva_libneva_pic = neva_build_root / 'apps/libneva_pic.a'
+neva_libneva_arch_syscall_pic = neva_build_root / 'apps/libneva_arch_user_syscall_pic.o'
 neva_user_linker = neva_source_root / 'apps/user.ld'
 neva_formatter = neva_source_root / 'tools/mknevfs.py'
 neva_devd = neva_build_root / 'adapters/drivers/devd.elf'
@@ -54,6 +55,7 @@ foreach required : [
   neva_crt0,
   neva_libneva,
   neva_libneva_pic,
+  neva_libneva_arch_syscall_pic,
   neva_user_linker,
   neva_formatter,
   neva_devd,

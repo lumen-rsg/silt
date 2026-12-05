@@ -1,3 +1,4 @@
+#include "fd/fd_internal.h"
 #include "libneva.h"
 #include "silt_internal.h"
 
@@ -114,14 +115,31 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
             return -1;
         }
 
+        uint64_t effective_deadline = deadline;
+        for (size_t i = 0; i < waitable_count; i++) {
+            int idx = waitable_indices[i];
+            if ((fds[idx].events & POLLIN) == 0) continue;
+            uint64_t tdl = silt_timerfd_next_deadline_ns(fds[idx].fd);
+            if (tdl != 0 && (effective_deadline == NEVA_DEADLINE_INFINITE || tdl < effective_deadline)) {
+                effective_deadline = tdl;
+            }
+        }
+
         if (event_count == 0) {
-            (void)sys_sleep(1);
+            uint64_t rem_ms = 5;
+            if (effective_deadline != NEVA_DEADLINE_INFINITE) {
+                uint64_t rem_ns = (effective_deadline > now) ? (effective_deadline - now) : 0;
+                rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
+                if (rem_ms > 5) rem_ms = 5;
+                if (rem_ms == 0) rem_ms = 1;
+            }
+            (void)sys_sleep(rem_ms);
             continue;
         }
 
         NevaStatus status = NEVA_STATUS_WOULD_BLOCK;
         if (event_count == 1) {
-            status = sys_event_wait_epoch(events[0], deadline, epoch);
+            status = sys_event_wait_epoch(events[0], effective_deadline, epoch);
         } else {
             for (size_t i = 1; i < event_count; i++) {
                 NevaStatus peek = sys_event_wait(
@@ -133,8 +151,8 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
             }
             if (status == NEVA_STATUS_WOULD_BLOCK) {
                 uint64_t slice = now + SILT_POLL_SLICE_NS;
-                if (deadline != NEVA_DEADLINE_INFINITE && deadline < slice) {
-                    slice = deadline;
+                if (effective_deadline != NEVA_DEADLINE_INFINITE && effective_deadline < slice) {
+                    slice = effective_deadline;
                 }
                 status = sys_event_wait_epoch(events[0], slice, epoch);
             }

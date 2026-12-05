@@ -18,6 +18,7 @@ tcpipd_sources = [
   'udp_dhcp',
   'tcp',
   'ipc',
+  'rendezvous',
   'main',
 ]
 tcpipd_objects = [net_packet_object]
