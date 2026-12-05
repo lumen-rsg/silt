@@ -22,6 +22,8 @@ EXCLUDED_REL = {
     'src/thread/aarch64/clone.s',
     'src/thread/aarch64/syscall_cp.s',
     'src/thread/aarch64/__unmapself.s',
+    'src/thread/clone.c',
+    'src/thread/__unmapself.c',
     'src/signal/restore.c',
     'src/passwd/getpwent_a.c',
 }

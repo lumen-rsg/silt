@@ -4,6 +4,8 @@
 #include "pthread_impl.h"
 
 #include <elf.h>
+#include <sched.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -12,9 +14,15 @@ _Static_assert(sizeof(struct pthread) <= 1024U,
                "struct pthread exceeds LDSO_TLS_HEADROOM (1024 bytes)");
 
 extern int _dl_tls_info(uintptr_t* tp_out, size_t* headroom_out);
+extern int _dl_tls_layout(size_t* above_tp_out, size_t* align_out,
+                          size_t* count_out);
+extern int _dl_tls_get_module(size_t index, void** image_out,
+                              size_t* filesz_out, size_t* memsz_out,
+                              size_t* align_out, size_t* offset_out);
 extern void __init_libc(char** envp, char* pn);
 
-static uintptr_t g_static_dtv[2] = { 1, 0 };
+static uintptr_t g_static_dtv[33] = { 1, 0 };
+static struct tls_module g_silt_tls_mods[32];
 
 // Override musl's weak __init_tls so we preserve ld-silt.so.1's tpidr_el0 and
 // initialize musl's struct pthread inside the 1024-byte headroom below TP.
@@ -35,7 +43,7 @@ void __init_tls(size_t* aux) {
     memset(td, 0, sizeof(*td));
     td->self = td;
     td->prev = td->next = td;
-    td->tid = (int)sys_getpid();
+    td->tid = (int)sys_set_tid_address((uintptr_t)&__thread_list_lock);
     td->detach_state = DT_JOINABLE;
     td->locale = &libc.global_locale;
     td->robust_list.head = &td->robust_list.head;
@@ -44,13 +52,103 @@ void __init_tls(size_t* aux) {
         memcpy(&canary, (const void*)aux[AT_RANDOM], sizeof(canary));
         td->canary = canary;
     }
-    g_static_dtv[0] = 1;
-    g_static_dtv[1] = tp + GAP_ABOVE_TP;
+
+    size_t above_tp = GAP_ABOVE_TP;
+    size_t tls_align = 16U;
+    size_t mod_cnt = 0U;
+    if (_dl_tls_layout(&above_tp, &tls_align, &mod_cnt) == 0 && mod_cnt > 0U) {
+        if (mod_cnt > 32U) mod_cnt = 32U;
+        struct tls_module* head = NULL;
+        struct tls_module* tail = NULL;
+        for (size_t i = 0; i < mod_cnt; i++) {
+            void* image = NULL;
+            size_t filesz = 0, memsz = 0, align = 16, offset = 0;
+            if (_dl_tls_get_module(i, &image, &filesz, &memsz, &align, &offset) != 0) {
+                break;
+            }
+            struct tls_module* m = &g_silt_tls_mods[i];
+            memset(m, 0, sizeof(*m));
+            m->image = image;
+            m->len = filesz;
+            m->size = memsz;
+            m->align = align;
+            m->offset = offset;
+            if (!head) head = m;
+            else tail->next = m;
+            tail = m;
+        }
+        libc.tls_head = head;
+        libc.tls_cnt = mod_cnt;
+    } else {
+        libc.tls_head = NULL;
+        libc.tls_cnt = 0;
+    }
+
+    g_static_dtv[0] = libc.tls_cnt ? libc.tls_cnt : 1;
+    if (libc.tls_cnt > 0U) {
+        for (size_t i = 0; i < libc.tls_cnt && i < 32U; i++) {
+            g_static_dtv[i + 1U] = tp + g_silt_tls_mods[i].offset;
+        }
+    } else {
+        g_static_dtv[1] = tp + GAP_ABOVE_TP;
+    }
     td->dtv = g_static_dtv;
 
+    if (tls_align < 16U) tls_align = 16U;
+    size_t raw_need = sizeof(struct pthread) + above_tp + tls_align
+        + (libc.tls_cnt + 1U) * sizeof(uintptr_t);
     libc.can_do_threads = 1;
-    libc.tls_align = 16;
-    libc.tls_size = sizeof(struct pthread) + GAP_ABOVE_TP;
+    libc.tls_align = tls_align;
+    libc.tls_size = (raw_need + 15U) & ~(size_t)15U;
+}
+
+typedef struct {
+    int (*func)(void*);
+    void* arg;
+} SiltThreadStart;
+
+static void __attribute__((noreturn)) silt_thread_start(void* p) {
+    const SiltThreadStart st = *(const SiltThreadStart*)p;
+    int rc = st.func(st.arg);
+    sys_thread_exit(rc, 0, 0);
+}
+
+hidden int __clone(int (*func)(void*), void* stack, int flags, void* arg, ...) {
+    if (!func || !stack) return -EINVAL;
+    va_list ap;
+    va_start(ap, arg);
+    int* ptid = va_arg(ap, int*);
+    void* tls = va_arg(ap, void*);
+    int* ctid = va_arg(ap, int*);
+    va_end(ap);
+
+    uintptr_t sp = ((uintptr_t)stack & ~(uintptr_t)15U) - sizeof(SiltThreadStart);
+    SiltThreadStart* start = (SiltThreadStart*)sp;
+    start->func = func;
+    start->arg = arg;
+
+    NevaThreadCreateV1 req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(req),
+        .flags = 0,
+        .entry = (uintptr_t)silt_thread_start,
+        .stack = sp,
+        .arg = sp,
+        .tls_base = (flags & CLONE_SETTLS) ? (uintptr_t)tls : 0,
+        .parent_tid_va = (flags & CLONE_PARENT_SETTID) ? (uintptr_t)ptid : 0,
+        .clear_tid_va = (flags & CLONE_CHILD_CLEARTID) ? (uintptr_t)ctid : 0,
+    };
+    int64_t tid = sys_thread_create(&req);
+    if (tid > 0) return (int)tid;
+    if (tid == NEVA_STATUS_LIMIT_REACHED) return -EAGAIN;
+    if (tid == NEVA_STATUS_NO_MEMORY) return -ENOMEM;
+    if (tid == NEVA_STATUS_FAULT) return -EFAULT;
+    return -EINVAL;
+}
+
+hidden void __attribute__((noreturn)) __unmapself(void* base, size_t size) {
+    sys_thread_exit(0, (uintptr_t)base, size);
 }
 
 // Non-svc replacements for the 4 excluded musl AArch64 assembly files.
@@ -107,4 +205,93 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
     char* prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char*)"";
     __init_libc((char**)envp_and_auxv, prog);
     if (envp_out) *envp_out = (char**)envp_and_auxv;
+}
+
+typedef struct {
+    size_t size;
+    size_t align;
+    union {
+        size_t offset;
+        void* ptr;
+    } loc;
+    void* templ;
+} SiltEmutlsObject;
+
+typedef struct {
+    size_t size;
+    void** data;
+} SiltEmutlsArray;
+
+static pthread_mutex_t g_emutls_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_emutls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_emutls_key;
+static size_t g_emutls_next_offset = 0;
+
+static void emutls_destroy(void* ptr) {
+    SiltEmutlsArray* arr = (SiltEmutlsArray*)ptr;
+    if (!arr) return;
+    for (size_t i = 0; i < arr->size; i++) {
+        free(arr->data[i]);
+    }
+    free(arr->data);
+    free(arr);
+}
+
+static void emutls_init_key(void) {
+    (void)pthread_key_create(&g_emutls_key, emutls_destroy);
+}
+
+__attribute__((visibility("default")))
+void* __emutls_get_address(SiltEmutlsObject* obj) {
+    (void)pthread_once(&g_emutls_once, emutls_init_key);
+
+    size_t offset = __atomic_load_n(&obj->loc.offset, __ATOMIC_ACQUIRE);
+    if (offset == 0) {
+        pthread_mutex_lock(&g_emutls_lock);
+        offset = obj->loc.offset;
+        if (offset == 0) {
+            offset = ++g_emutls_next_offset;
+            __atomic_store_n(&obj->loc.offset, offset, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_emutls_lock);
+    }
+
+    SiltEmutlsArray* arr = (SiltEmutlsArray*)pthread_getspecific(g_emutls_key);
+    if (!arr) {
+        arr = (SiltEmutlsArray*)calloc(1, sizeof(*arr));
+        if (!arr) a_crash();
+        if (pthread_setspecific(g_emutls_key, arr) != 0) a_crash();
+    }
+
+    if (offset > arr->size) {
+        size_t new_size = arr->size ? arr->size * 2U : 16U;
+        while (new_size < offset) new_size *= 2U;
+        void** new_data = (void**)realloc(arr->data, new_size * sizeof(void*));
+        if (!new_data) a_crash();
+        memset(new_data + arr->size, 0,
+               (new_size - arr->size) * sizeof(void*));
+        arr->data = new_data;
+        arr->size = new_size;
+    }
+
+    void* ret = arr->data[offset - 1U];
+    if (!ret) {
+        size_t align = obj->align < sizeof(void*) ? sizeof(void*) : obj->align;
+        size_t sz = obj->size ? obj->size : 1U;
+        if (posix_memalign(&ret, align, sz) != 0 || !ret) a_crash();
+        if (obj->templ) memcpy(ret, obj->templ, obj->size);
+        else memset(ret, 0, obj->size);
+        arr->data[offset - 1U] = ret;
+    }
+    return ret;
+}
+
+__attribute__((visibility("default")))
+void __emutls_register_common(SiltEmutlsObject* obj, size_t size,
+                              size_t align, void* templ) {
+    if (obj->size < size) {
+        obj->size = size;
+        obj->templ = templ;
+    }
+    if (obj->align < align) obj->align = align;
 }

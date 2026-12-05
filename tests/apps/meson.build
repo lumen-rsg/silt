@@ -67,6 +67,7 @@ silt_check_app_names = [
   'check-pipes',
   'check-signals',
   'check-terminal',
+  'check-threads',
 ]
 
 foreach app_name : silt_check_app_names

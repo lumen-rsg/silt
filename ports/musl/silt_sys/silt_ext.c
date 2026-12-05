@@ -147,3 +147,46 @@ __attribute__((visibility("default")))
 void silt_sys_signal_unwind(uintptr_t target_sp) {
     (void)neva_arch_syscall1(SYS_SIGNAL_UNWIND, target_sp);
 }
+
+SiltSysLock g_silt_fd_lock;
+
+void silt_sys_lock(SiltSysLock* lock) {
+    uint32_t expected = 0U;
+    if (__atomic_compare_exchange_n(&lock->state, &expected, 1U, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return;
+    }
+    for (;;) {
+        uint32_t cur = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);
+        if (cur == 0U) {
+            uint32_t zero = 0U;
+            if (__atomic_compare_exchange_n(&lock->state, &zero, 2U, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                return;
+            }
+            continue;
+        }
+        if (cur == 1U) {
+            uint32_t one = 1U;
+            if (!__atomic_compare_exchange_n(&lock->state, &one, 2U, 0,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                continue;
+            }
+        }
+        (void)sys_futex((uintptr_t)&lock->state,
+                        NEVA_FUTEX_WAIT | NEVA_FUTEX_PRIVATE,
+                        2U, NEVA_DEADLINE_INFINITE, 0, 0);
+    }
+}
+
+void silt_sys_unlock(SiltSysLock* lock) {
+    if (__atomic_exchange_n(&lock->state, 0U, __ATOMIC_RELEASE) == 2U) {
+        (void)sys_futex((uintptr_t)&lock->state,
+                        NEVA_FUTEX_WAKE | NEVA_FUTEX_PRIVATE,
+                        1U, 0, 0, 0);
+    }
+}
+
+void silt_sys_lock_reset(SiltSysLock* lock) {
+    __atomic_store_n(&lock->state, 0U, __ATOMIC_RELAXED);
+}

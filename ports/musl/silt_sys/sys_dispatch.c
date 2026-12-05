@@ -206,8 +206,9 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
 
         // Process & signals
         case SYS_getpid:
-        case SYS_gettid:
             return (long)sys_getpid();
+        case SYS_gettid:
+            return (long)sys_gettid();
         case SYS_getppid:
             return silt_sys_getppid();
         case SYS_getuid:
@@ -254,6 +255,7 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_wait4((pid_t)a1, (int*)(uintptr_t)a2, (int)a3,
                                   (void*)(uintptr_t)a4);
         case SYS_exit:
+            sys_thread_exit((int)a1, 0, 0);
         case SYS_exit_group:
             silt_sys_fd_exit();
             sys_exit((int)a1);
@@ -271,12 +273,13 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_rt_sigsuspend:
             return silt_sys_rt_sigsuspend((const sigset_t*)(uintptr_t)a1, (size_t)a2);
         case SYS_set_tid_address:
-            return (long)sys_getpid();
+            return (long)sys_set_tid_address((uintptr_t)a1);
         case SYS_set_robust_list:
             return 0;
         case SYS_futex:
             return silt_sys_futex((volatile int*)(uintptr_t)a1, (int)a2, (int)a3,
-                                  (const struct timespec*)(uintptr_t)a4);
+                                  (uintptr_t)a4, (volatile int*)(uintptr_t)a5,
+                                  (int)a6);
         case SYS_sched_yield:
             sys_yield();
             return 0;

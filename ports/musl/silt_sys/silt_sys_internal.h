@@ -310,8 +310,18 @@ long silt_sys_setgroups(size_t size, const gid_t list[]);
 long silt_sys_setresuid(uid_t ruid, uid_t euid, uid_t suid);
 long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid);
 long silt_sys_futex(volatile int* uaddr, int op, int val,
-                    const struct timespec* ts);
+                    uintptr_t arg4, volatile int* uaddr2, int val3);
 void silt_sys_children_clear_in_child(void);
+
+typedef struct {
+    volatile uint32_t state;
+} SiltSysLock;
+
+void silt_sys_lock(SiltSysLock* lock);
+void silt_sys_unlock(SiltSysLock* lock);
+void silt_sys_lock_reset(SiltSysLock* lock);
+void silt_sys_event_reset_locks_in_child(void);
+extern SiltSysLock g_silt_fd_lock;
 
 // Time, RNG, & misc syscalls (sys_time_misc.c)
 uint64_t silt_sys_now_ns(void);

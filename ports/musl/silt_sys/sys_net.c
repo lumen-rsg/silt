@@ -141,32 +141,43 @@ long silt_sys_socket_write_id(int sock_id, int status_flags, const void* buf,
     return (long)sent;
 }
 
+static SiltSysLock g_net_bind_lock;
+
 static void record_bind_cookie(uint32_t handle, uint64_t lo, uint64_t hi) {
     uint32_t pid = (uint32_t)sys_getpid();
+    silt_sys_lock(&g_net_bind_lock);
     for (uint32_t i = 0; i < SILT_UNIX_BIND_MAX; i++) {
         if (!g_unix_binds[i].active) {
             g_unix_binds[i] = (SiltUnixBindEntry){
                 .active = 1, .owner_pid = pid, .handle = handle, .lo = lo, .hi = hi,
             };
-            return;
+            break;
         }
     }
+    silt_sys_unlock(&g_net_bind_lock);
 }
 
 void silt_sys_unix_close_listener(SiltSysDesc* d) {
     if (!d || !d->handle) return;
     uint32_t pid = (uint32_t)sys_getpid();
     uint32_t ep = tcpip_endpoint();
+    uint64_t lo = 0, hi = 0;
+    int unregister = 0;
+    silt_sys_lock(&g_net_bind_lock);
     for (uint32_t i = 0; i < SILT_UNIX_BIND_MAX; i++) {
         if (g_unix_binds[i].active && g_unix_binds[i].handle == d->handle) {
             if (g_unix_binds[i].owner_pid == pid && ep != NEVA_INVALID_HANDLE) {
-                (void)sys_ipc_call(
-                    ep, TCPIP_RENDEZVOUS_UNREGISTER,
-                    g_unix_binds[i].lo, g_unix_binds[i].hi, 0);
+                lo = g_unix_binds[i].lo;
+                hi = g_unix_binds[i].hi;
+                unregister = 1;
             }
             g_unix_binds[i] = (SiltUnixBindEntry){ 0 };
             break;
         }
+    }
+    silt_sys_unlock(&g_net_bind_lock);
+    if (unregister) {
+        (void)sys_ipc_call(ep, TCPIP_RENDEZVOUS_UNREGISTER, lo, hi, 0);
     }
     (void)sys_handle_close(d->handle);
 }

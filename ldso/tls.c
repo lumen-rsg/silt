@@ -93,12 +93,14 @@ __attribute__((visibility("default")))
 void* __tls_get_addr(const size_t* v) {
     LdsoState* state = ldso_get_dlfcn_state();
     if (!state || !v || !state->tls_tp) return NULL;
+    uintptr_t tp = ldso_arch_get_tp();
+    if (!tp) tp = state->tls_tp;
     uint64_t modid = (uint64_t)v[0];
     size_t offset = v[1];
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
         if (obj->used && obj->has_tls && obj->tls_modid == modid) {
-            return (void*)(state->tls_tp + obj->tls_offset + offset);
+            return (void*)(tp + obj->tls_offset + offset);
         }
     }
     return NULL;
@@ -111,4 +113,46 @@ int _dl_tls_info(uintptr_t* tp_out, size_t* headroom_out) {
     if (tp_out) *tp_out = state->tls_tp;
     if (headroom_out) *headroom_out = LDSO_TLS_HEADROOM;
     return 0;
+}
+
+__attribute__((visibility("default")))
+int _dl_tls_layout(size_t* above_tp_out, size_t* align_out, size_t* count_out) {
+    LdsoState* state = ldso_get_dlfcn_state();
+    if (!state || !state->tls_tp) return -1;
+    size_t max_align = 16U;
+    size_t count = 0U;
+    for (size_t i = 0; i < state->object_count; i++) {
+        const LdsoObject* obj = &state->objects[i];
+        if (obj->used && obj->has_tls) {
+            if (obj->tls_align > max_align) max_align = obj->tls_align;
+            count++;
+        }
+    }
+    if (above_tp_out) *above_tp_out = state->tls_used_above_tp;
+    if (align_out) *align_out = max_align;
+    if (count_out) *count_out = count;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int _dl_tls_get_module(size_t index, void** image_out, size_t* filesz_out,
+                       size_t* memsz_out, size_t* align_out,
+                       size_t* offset_out) {
+    LdsoState* state = ldso_get_dlfcn_state();
+    if (!state || !state->tls_tp) return -1;
+    size_t seen = 0U;
+    for (size_t i = 0; i < state->object_count; i++) {
+        const LdsoObject* obj = &state->objects[i];
+        if (!obj->used || !obj->has_tls) continue;
+        if (seen == index) {
+            if (image_out) *image_out = (void*)(uintptr_t)obj->tls_init_image;
+            if (filesz_out) *filesz_out = obj->tls_filesz;
+            if (memsz_out) *memsz_out = obj->tls_memsz;
+            if (align_out) *align_out = obj->tls_align < 16U ? 16U : obj->tls_align;
+            if (offset_out) *offset_out = obj->tls_offset;
+            return 0;
+        }
+        seen++;
+    }
+    return -1;
 }

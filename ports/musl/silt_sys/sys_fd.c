@@ -32,8 +32,8 @@ int silt_sys_status_errno(NevaStatus status) {
     }
 }
 
-int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
-                        int status_flags, const char* path) {
+static int desc_alloc_locked(SiltSysKind kind, uint32_t handle, uint32_t rights,
+                             int status_flags, const char* path) {
     for (int i = 0; i < SILT_SYS_DESC_MAX; i++) {
         if (g_silt_sys_descs[i].kind != SILT_SYS_FREE) continue;
         g_silt_sys_descs[i] = (SiltSysDesc){
@@ -54,62 +54,7 @@ int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
     return -ENFILE;
 }
 
-int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags) {
-    silt_sys_fd_init();
-    if (min_fd < 0) min_fd = 0;
-    for (int fd = min_fd; fd < SILT_SYS_FD_MAX; fd++) {
-        if (g_silt_sys_fds[fd].desc_idx != 0) continue;
-        g_silt_sys_fds[fd] = (SiltSysFd){
-            .desc_idx = (uint8_t)(desc_idx + 1),
-            .fd_flags = (uint8_t)fd_flags,
-        };
-        return fd;
-    }
-    return -EMFILE;
-}
-
-int silt_sys_fd_capacity(int required) {
-    silt_sys_fd_init();
-    for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
-        if (!g_silt_sys_fds[fd].desc_idx && --required == 0) return 0;
-    }
-    return -EMFILE;
-}
-
-void silt_sys_fd_init(void) {
-    if (g_silt_sys_fd_ready) return;
-    g_silt_sys_fd_ready = 1;
-    uint32_t tty = neva_tty_handle();
-    if (!tty) {
-        int in = silt_sys_desc_alloc(SILT_SYS_NULL, 0, 0, O_RDONLY, NULL);
-        int out = silt_sys_desc_alloc(SILT_SYS_NULL, 0, 0, O_WRONLY, NULL);
-        int err = silt_sys_desc_alloc(SILT_SYS_NULL, 0, 0, O_WRONLY, NULL);
-        if (in >= 0) (void)silt_sys_fd_alloc_from(in, STDIN_FILENO, 0);
-        if (out >= 0) (void)silt_sys_fd_alloc_from(out, STDOUT_FILENO, 0);
-        if (err >= 0) (void)silt_sys_fd_alloc_from(err, STDERR_FILENO, 0);
-        return;
-    }
-    int in = silt_sys_desc_alloc(
-        SILT_SYS_TTY, tty, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, O_RDONLY, NULL);
-    int out = silt_sys_desc_alloc(
-        SILT_SYS_TTY, tty, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, O_WRONLY, NULL);
-    int err = silt_sys_desc_alloc(
-        SILT_SYS_TTY, tty, HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC, O_WRONLY, NULL);
-    if (in >= 0) (void)silt_sys_fd_alloc_from(in, STDIN_FILENO, 0);
-    if (out >= 0) (void)silt_sys_fd_alloc_from(out, STDOUT_FILENO, 0);
-    if (err >= 0) (void)silt_sys_fd_alloc_from(err, STDERR_FILENO, 0);
-}
-
-SiltSysDesc* silt_sys_fd_get(int fd, int* err_out) {
-    silt_sys_fd_init();
-    if (fd < 0 || fd >= SILT_SYS_FD_MAX || g_silt_sys_fds[fd].desc_idx == 0) {
-        if (err_out) *err_out = -EBADF;
-        return NULL;
-    }
-    return &g_silt_sys_descs[g_silt_sys_fds[fd].desc_idx - 1U];
-}
-
-void silt_sys_fd_sync_cloexec(int desc_idx) {
+static void fd_sync_cloexec_locked(int desc_idx) {
     SiltSysDesc* d = &g_silt_sys_descs[desc_idx];
     if ((d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY
          && d->kind != SILT_SYS_PIPE_READ && d->kind != SILT_SYS_PIPE_WRITE
@@ -128,25 +73,80 @@ void silt_sys_fd_sync_cloexec(int desc_idx) {
         }
     }
     uint32_t flags = all_cloexec ? HANDLE_FLAG_CLOEXEC : 0;
-    if (d->handle && d->kind != SILT_SYS_DIRECTORY) {
-        (void)sys_handle_set_flags(d->handle, flags);
-    } else if (d->kind == SILT_SYS_DIRECTORY && d->handle) {
-        (void)sys_handle_set_flags(d->handle, flags);
-    }
+    if (d->handle) (void)sys_handle_set_flags(d->handle, flags);
     if ((d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_EVENTFD)
         && d->aux_handle) {
         (void)sys_handle_set_flags(d->aux_handle, flags);
     }
 }
 
-void silt_sys_desc_release(int desc_idx) {
+static void fd_init_locked(void) {
+    if (g_silt_sys_fd_ready) return;
+    g_silt_sys_fd_ready = 1;
+    uint32_t tty = neva_tty_handle();
+    SiltSysKind kind = tty ? SILT_SYS_TTY : SILT_SYS_NULL;
+    uint32_t rights = tty ? (HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC) : 0;
+    int in = desc_alloc_locked(kind, tty, rights, O_RDONLY, NULL);
+    int out = desc_alloc_locked(kind, tty, rights, O_WRONLY, NULL);
+    int err = desc_alloc_locked(kind, tty, rights, O_WRONLY, NULL);
+    if (in >= 0) {
+        g_silt_sys_fds[STDIN_FILENO] = (SiltSysFd){ .desc_idx = (uint8_t)(in + 1) };
+    }
+    if (out >= 0) {
+        g_silt_sys_fds[STDOUT_FILENO] = (SiltSysFd){ .desc_idx = (uint8_t)(out + 1) };
+    }
+    if (err >= 0) {
+        g_silt_sys_fds[STDERR_FILENO] = (SiltSysFd){ .desc_idx = (uint8_t)(err + 1) };
+    }
+}
+
+static int fd_alloc_from_locked(int desc_idx, int min_fd, int fd_flags) {
+    fd_init_locked();
+    if (min_fd < 0) min_fd = 0;
+    for (int fd = min_fd; fd < SILT_SYS_FD_MAX; fd++) {
+        if (g_silt_sys_fds[fd].desc_idx != 0) continue;
+        g_silt_sys_fds[fd] = (SiltSysFd){
+            .desc_idx = (uint8_t)(desc_idx + 1),
+            .fd_flags = (uint8_t)fd_flags,
+        };
+        return fd;
+    }
+    return -EMFILE;
+}
+
+static int fd_capacity_locked(int required) {
+    fd_init_locked();
+    for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+        if (!g_silt_sys_fds[fd].desc_idx && --required == 0) return 0;
+    }
+    return -EMFILE;
+}
+
+static SiltSysDesc* fd_get_locked(int fd, int* err_out) {
+    fd_init_locked();
+    if (fd < 0 || fd >= SILT_SYS_FD_MAX || g_silt_sys_fds[fd].desc_idx == 0) {
+        if (err_out) *err_out = -EBADF;
+        return NULL;
+    }
+    return &g_silt_sys_descs[g_silt_sys_fds[fd].desc_idx - 1U];
+}
+
+static SiltSysDesc desc_release_locked(int desc_idx) {
+    SiltSysDesc closed = { 0 };
     SiltSysDesc* d = &g_silt_sys_descs[desc_idx];
-    if (d->kind == SILT_SYS_FREE) return;
+    if (d->kind == SILT_SYS_FREE) return closed;
     if (d->references > 1U) {
         d->references--;
-        silt_sys_fd_sync_cloexec(desc_idx);
-        return;
+        fd_sync_cloexec_locked(desc_idx);
+        return closed;
     }
+    closed = *d;
+    *d = (SiltSysDesc){ 0 };
+    return closed;
+}
+
+static void desc_close_detached(SiltSysDesc* d) {
+    if (!d || d->kind == SILT_SYS_FREE) return;
     if (d->kind == SILT_SYS_SOCKET) {
         silt_sys_socket_close_id((int)d->handle);
     } else if (d->kind == SILT_SYS_UNIX_LISTEN) {
@@ -170,90 +170,192 @@ void silt_sys_desc_release(int desc_idx) {
             (void)sys_handle_close(d->aux_handle);
         }
     }
-    *d = (SiltSysDesc){ 0 };
+}
+
+int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
+                        int status_flags, const char* path) {
+    silt_sys_lock(&g_silt_fd_lock);
+    int r = desc_alloc_locked(kind, handle, rights, status_flags, path);
+    silt_sys_unlock(&g_silt_fd_lock);
+    return r;
+}
+
+int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags) {
+    silt_sys_lock(&g_silt_fd_lock);
+    int r = fd_alloc_from_locked(desc_idx, min_fd, fd_flags);
+    silt_sys_unlock(&g_silt_fd_lock);
+    return r;
+}
+
+int silt_sys_fd_capacity(int required) {
+    silt_sys_lock(&g_silt_fd_lock);
+    int r = fd_capacity_locked(required);
+    silt_sys_unlock(&g_silt_fd_lock);
+    return r;
+}
+
+void silt_sys_fd_init(void) {
+    silt_sys_lock(&g_silt_fd_lock);
+    fd_init_locked();
+    silt_sys_unlock(&g_silt_fd_lock);
+}
+
+SiltSysDesc* silt_sys_fd_get(int fd, int* err_out) {
+    silt_sys_lock(&g_silt_fd_lock);
+    SiltSysDesc* d = fd_get_locked(fd, err_out);
+    silt_sys_unlock(&g_silt_fd_lock);
+    return d;
+}
+
+void silt_sys_fd_sync_cloexec(int desc_idx) {
+    silt_sys_lock(&g_silt_fd_lock);
+    fd_sync_cloexec_locked(desc_idx);
+    silt_sys_unlock(&g_silt_fd_lock);
+}
+
+void silt_sys_desc_release(int desc_idx) {
+    silt_sys_lock(&g_silt_fd_lock);
+    SiltSysDesc closed = desc_release_locked(desc_idx);
+    silt_sys_unlock(&g_silt_fd_lock);
+    desc_close_detached(&closed);
 }
 
 void silt_sys_fd_after_fork_parent(void) {
+    uint32_t sock_ids[SILT_SYS_DESC_MAX];
+    int count = 0;
+    silt_sys_lock(&g_silt_fd_lock);
     for (int i = 0; i < SILT_SYS_DESC_MAX; i++) {
         if (g_silt_sys_descs[i].kind == SILT_SYS_SOCKET) {
-            silt_sys_socket_addref((int)g_silt_sys_descs[i].handle);
+            sock_ids[count++] = g_silt_sys_descs[i].handle;
         }
+    }
+    silt_sys_unlock(&g_silt_fd_lock);
+    for (int i = 0; i < count; i++) {
+        silt_sys_socket_addref((int)sock_ids[i]);
     }
 }
 
 void silt_sys_fd_exit(void) {
-    if (!g_silt_sys_fd_ready) return;
-    for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
-        if (g_silt_sys_fds[fd].desc_idx) {
-            int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
-            g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
-            silt_sys_desc_release(idx);
+    SiltSysDesc closed[SILT_SYS_FD_MAX];
+    int count = 0;
+    silt_sys_lock(&g_silt_fd_lock);
+    if (g_silt_sys_fd_ready) {
+        for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+            if (g_silt_sys_fds[fd].desc_idx) {
+                int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
+                g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
+                SiltSysDesc c = desc_release_locked(idx);
+                if (c.kind != SILT_SYS_FREE) closed[count++] = c;
+            }
         }
+    }
+    silt_sys_unlock(&g_silt_fd_lock);
+    for (int i = 0; i < count; i++) {
+        desc_close_detached(&closed[i]);
     }
 }
 
 long silt_sys_close(int fd) {
-    if (!silt_sys_fd_get(fd, NULL)) return -EBADF;
+    silt_sys_lock(&g_silt_fd_lock);
+    if (!fd_get_locked(fd, NULL)) {
+        silt_sys_unlock(&g_silt_fd_lock);
+        return -EBADF;
+    }
     int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
     g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
-    silt_sys_desc_release(idx);
+    SiltSysDesc closed = desc_release_locked(idx);
+    silt_sys_unlock(&g_silt_fd_lock);
+    desc_close_detached(&closed);
     return 0;
 }
 
 long silt_sys_dup(int oldfd) {
-    if (!silt_sys_fd_get(oldfd, NULL)) return -EBADF;
+    silt_sys_lock(&g_silt_fd_lock);
+    if (!fd_get_locked(oldfd, NULL)) {
+        silt_sys_unlock(&g_silt_fd_lock);
+        return -EBADF;
+    }
     int desc = (int)g_silt_sys_fds[oldfd].desc_idx - 1;
-    int fd = silt_sys_fd_alloc_from(desc, 0, 0);
-    if (fd < 0) return fd;
-    g_silt_sys_descs[desc].references++;
-    silt_sys_fd_sync_cloexec(desc);
+    int fd = fd_alloc_from_locked(desc, 0, 0);
+    if (fd >= 0) {
+        g_silt_sys_descs[desc].references++;
+        fd_sync_cloexec_locked(desc);
+    }
+    silt_sys_unlock(&g_silt_fd_lock);
     return fd;
 }
 
 long silt_sys_dup3(int oldfd, int newfd, int flags) {
     if ((flags & ~O_CLOEXEC) != 0) return -EINVAL;
     if (oldfd == newfd) return -EINVAL;
-    if (!silt_sys_fd_get(oldfd, NULL)) return -EBADF;
     if (newfd < 0 || newfd >= SILT_SYS_FD_MAX) return -EBADF;
-    if (g_silt_sys_fds[newfd].desc_idx) (void)silt_sys_close(newfd);
+    silt_sys_lock(&g_silt_fd_lock);
+    if (!fd_get_locked(oldfd, NULL)) {
+        silt_sys_unlock(&g_silt_fd_lock);
+        return -EBADF;
+    }
+    SiltSysDesc closed = { 0 };
+    if (g_silt_sys_fds[newfd].desc_idx) {
+        int old_new_idx = (int)g_silt_sys_fds[newfd].desc_idx - 1;
+        g_silt_sys_fds[newfd] = (SiltSysFd){ 0 };
+        closed = desc_release_locked(old_new_idx);
+    }
     int desc = (int)g_silt_sys_fds[oldfd].desc_idx - 1;
     g_silt_sys_fds[newfd] = (SiltSysFd){
         .desc_idx = (uint8_t)(desc + 1),
         .fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0,
     };
     g_silt_sys_descs[desc].references++;
-    silt_sys_fd_sync_cloexec(desc);
+    fd_sync_cloexec_locked(desc);
+    silt_sys_unlock(&g_silt_fd_lock);
+    desc_close_detached(&closed);
     return newfd;
 }
 
 long silt_sys_fcntl(int fd, int cmd, long arg) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
-    if (!d) return -EBADF;
+    silt_sys_lock(&g_silt_fd_lock);
+    SiltSysDesc* d = fd_get_locked(fd, NULL);
+    if (!d) {
+        silt_sys_unlock(&g_silt_fd_lock);
+        return -EBADF;
+    }
     int desc = (int)g_silt_sys_fds[fd].desc_idx - 1;
 
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC: {
             int min_fd = (int)arg;
-            if (min_fd < 0 || min_fd >= SILT_SYS_FD_MAX) return -EINVAL;
-            int out = silt_sys_fd_alloc_from(
+            if (min_fd < 0 || min_fd >= SILT_SYS_FD_MAX) {
+                silt_sys_unlock(&g_silt_fd_lock);
+                return -EINVAL;
+            }
+            int out = fd_alloc_from_locked(
                 desc, min_fd, cmd == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0);
-            if (out < 0) return out;
-            g_silt_sys_descs[desc].references++;
-            silt_sys_fd_sync_cloexec(desc);
+            if (out >= 0) {
+                g_silt_sys_descs[desc].references++;
+                fd_sync_cloexec_locked(desc);
+            }
+            silt_sys_unlock(&g_silt_fd_lock);
             return out;
         }
-        case F_GETFD:
-            return (long)g_silt_sys_fds[fd].fd_flags;
+        case F_GETFD: {
+            long r = (long)g_silt_sys_fds[fd].fd_flags;
+            silt_sys_unlock(&g_silt_fd_lock);
+            return r;
+        }
         case F_SETFD:
             g_silt_sys_fds[fd].fd_flags = (arg & FD_CLOEXEC) ? FD_CLOEXEC : 0;
-            silt_sys_fd_sync_cloexec(desc);
+            fd_sync_cloexec_locked(desc);
+            silt_sys_unlock(&g_silt_fd_lock);
             return 0;
         case F_GETFL: {
             int sf = d->status_flags;
-            if (d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_PTY_SLAVE) {
+            SiltSysKind kind = d->kind;
+            uint32_t handle = d->handle;
+            silt_sys_unlock(&g_silt_fd_lock);
+            if (kind == SILT_SYS_PTY_MASTER || kind == SILT_SYS_PTY_SLAVE) {
                 int64_t rflags = (int64_t)sys_rpc(
-                    d->handle, REMOTE_OBJECT_RPC_GET_OPEN_FLAGS, 0, 0);
+                    handle, REMOTE_OBJECT_RPC_GET_OPEN_FLAGS, 0, 0);
                 if (rflags < 0) return -EIO;
                 sf = (sf & ~O_NONBLOCK)
                     | ((rflags & NEVA_REMOTE_OPEN_NONBLOCK) ? O_NONBLOCK : 0);
@@ -261,18 +363,29 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
             return (long)sf;
         }
         case F_SETFL: {
-            if (d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_PTY_SLAVE) {
+            SiltSysKind kind = d->kind;
+            uint32_t handle = d->handle;
+            silt_sys_unlock(&g_silt_fd_lock);
+            if (kind == SILT_SYS_PTY_MASTER || kind == SILT_SYS_PTY_SLAVE) {
                 int64_t st = (int64_t)sys_rpc(
-                    d->handle, REMOTE_OBJECT_RPC_SET_OPEN_FLAGS,
+                    handle, REMOTE_OBJECT_RPC_SET_OPEN_FLAGS,
                     (arg & O_NONBLOCK) ? NEVA_REMOTE_OPEN_NONBLOCK : 0, 0);
                 if (st < 0) return -EIO;
+            }
+            silt_sys_lock(&g_silt_fd_lock);
+            d = fd_get_locked(fd, NULL);
+            if (!d) {
+                silt_sys_unlock(&g_silt_fd_lock);
+                return -EBADF;
             }
             int mutable_mask = O_APPEND | O_NONBLOCK;
             d->status_flags = (d->status_flags & ~mutable_mask)
                 | ((int)arg & mutable_mask);
+            silt_sys_unlock(&g_silt_fd_lock);
             return 0;
         }
         default:
+            silt_sys_unlock(&g_silt_fd_lock);
             return -EINVAL;
     }
 }
@@ -290,35 +403,31 @@ long silt_sys_pipe2(int pipefd[2], int flags) {
     }
     int status_flags = (flags & O_NONBLOCK) ? O_NONBLOCK : 0;
     int fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
-    int r_desc = silt_sys_desc_alloc(
+
+    silt_sys_lock(&g_silt_fd_lock);
+    int r_desc = desc_alloc_locked(
         SILT_SYS_PIPE_READ, reader,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER,
         O_RDONLY | status_flags, NULL);
-    if (r_desc < 0) {
-        (void)sys_handle_close(reader);
-        (void)sys_handle_close(writer);
-        return r_desc;
-    }
-    int w_desc = silt_sys_desc_alloc(
+    int w_desc = r_desc >= 0 ? desc_alloc_locked(
         SILT_SYS_PIPE_WRITE, writer,
         HANDLE_RIGHT_RPC | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER,
-        O_WRONLY | status_flags, NULL);
-    if (w_desc < 0) {
-        silt_sys_desc_release(r_desc);
+        O_WRONLY | status_flags, NULL) : -ENFILE;
+    int rfd = (r_desc >= 0 && w_desc >= 0) ? fd_alloc_from_locked(r_desc, 0, fd_flags) : -EMFILE;
+    int wfd = (rfd >= 0) ? fd_alloc_from_locked(w_desc, 0, fd_flags) : -EMFILE;
+    if (r_desc < 0 || w_desc < 0 || rfd < 0 || wfd < 0) {
+        if (rfd >= 0) g_silt_sys_fds[rfd] = (SiltSysFd){ 0 };
+        if (wfd >= 0) g_silt_sys_fds[wfd] = (SiltSysFd){ 0 };
+        if (r_desc >= 0) g_silt_sys_descs[r_desc] = (SiltSysDesc){ 0 };
+        if (w_desc >= 0) g_silt_sys_descs[w_desc] = (SiltSysDesc){ 0 };
+        silt_sys_unlock(&g_silt_fd_lock);
+        (void)sys_handle_close(reader);
         (void)sys_handle_close(writer);
-        return w_desc;
+        return (r_desc < 0) ? r_desc : (w_desc < 0 ? w_desc : -EMFILE);
     }
-    int rfd = silt_sys_fd_alloc_from(r_desc, 0, fd_flags);
-    int wfd = silt_sys_fd_alloc_from(w_desc, 0, fd_flags);
-    if (rfd < 0 || wfd < 0) {
-        if (rfd >= 0) (void)silt_sys_close(rfd);
-        else silt_sys_desc_release(r_desc);
-        if (wfd >= 0) (void)silt_sys_close(wfd);
-        else silt_sys_desc_release(w_desc);
-        return -EMFILE;
-    }
-    silt_sys_fd_sync_cloexec(r_desc);
-    silt_sys_fd_sync_cloexec(w_desc);
+    fd_sync_cloexec_locked(r_desc);
+    fd_sync_cloexec_locked(w_desc);
+    silt_sys_unlock(&g_silt_fd_lock);
     pipefd[0] = rfd;
     pipefd[1] = wfd;
     return 0;

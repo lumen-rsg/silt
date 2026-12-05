@@ -139,7 +139,7 @@ endforeach
 
 silt_musl_setjmp_obj = custom_target(
   'silt-musl-setjmp',
-  input: 'silt_sys/setjmp_silt.S',
+  input: 'arch/arm64/setjmp_silt.S',
   output: 'setjmp_silt.o',
   command: [
     clang_musl,
@@ -154,7 +154,7 @@ silt_musl_setjmp_obj = custom_target(
 
 silt_musl_crt0_obj = custom_target(
   'silt-musl-crt0',
-  input: 'silt_sys/crt0.S',
+  input: 'arch/arm64/crt0.S',
   output: 'musl_crt0.o',
   command: [
     clang_musl,

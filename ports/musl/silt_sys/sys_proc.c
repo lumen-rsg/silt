@@ -73,7 +73,12 @@ static void child_remove(int idx) {
     g_children[idx] = (SiltSysChild){ 0 };
 }
 
+static SiltSysLock g_proc_lock;
+
 void silt_sys_children_clear_in_child(void) {
+    silt_sys_lock_reset(&g_proc_lock);
+    silt_sys_lock_reset(&g_silt_fd_lock);
+    silt_sys_event_reset_locks_in_child();
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
         if (g_children[i].in_use) {
             if (g_children[i].handle) (void)sys_handle_close(g_children[i].handle);
@@ -216,8 +221,12 @@ long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
         return -EAGAIN;
     }
     int suspended = g_pipeline_active || g_job_enabled;
-    if (res.child_pid > INT32_MAX
-        || child_insert((pid_t)res.child_pid, res.child_process_handle, suspended) < 0) {
+    silt_sys_lock(&g_proc_lock);
+    int inserted = (res.child_pid <= INT32_MAX)
+        ? child_insert((pid_t)res.child_pid, res.child_process_handle, suspended)
+        : -1;
+    silt_sys_unlock(&g_proc_lock);
+    if (inserted < 0) {
         (void)sys_rpc(res.child_process_handle, PROCESS_RPC_TERMINATE, 127, 0);
         (void)sys_wait_capability(res.child_process_handle, WAIT_REPORT_EXITED,
                                   NEVA_DEADLINE_INFINITE);
@@ -228,11 +237,13 @@ long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
     if (!suspended
         && (NevaStatus)(int64_t)sys_rpc(
             res.child_process_handle, PROCESS_RPC_RESUME, 0, 0) != NEVA_STATUS_OK) {
-        int idx = child_find((pid_t)res.child_pid);
         (void)sys_rpc(res.child_process_handle, PROCESS_RPC_TERMINATE, 127, 0);
         (void)sys_wait_capability(res.child_process_handle, WAIT_REPORT_EXITED,
                                   NEVA_DEADLINE_INFINITE);
+        silt_sys_lock(&g_proc_lock);
+        int idx = child_find((pid_t)res.child_pid);
         if (idx >= 0) child_remove(idx);
+        silt_sys_unlock(&g_proc_lock);
         return -EAGAIN;
     }
     return (long)res.child_pid;
@@ -575,10 +586,12 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
     if (options & WNOHANG) flags |= WAIT_NOHANG;
 
     if (pid > 0) {
+        silt_sys_lock(&g_proc_lock);
         int idx = child_find(pid);
-        if (idx >= 0) {
-            NevaWaitResult res = sys_wait_capability(
-                g_children[idx].handle, flags, deadline);
+        uint32_t handle = idx >= 0 ? g_children[idx].handle : 0;
+        silt_sys_unlock(&g_proc_lock);
+        if (handle) {
+            NevaWaitResult res = sys_wait_capability(handle, flags, deadline);
             if (res.status == NEVA_STATUS_WOULD_BLOCK
                 || res.status == NEVA_STATUS_TIMED_OUT) {
                 return 0;
@@ -586,27 +599,44 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
             if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
             if (res.status != NEVA_STATUS_OK) return -ECHILD;
             if (wstatus) *wstatus = encode_wait_status(&res);
-            if (res.kind == WAIT_KIND_EXITED) child_remove(idx);
+            if (res.kind == WAIT_KIND_EXITED) {
+                silt_sys_lock(&g_proc_lock);
+                idx = child_find(pid);
+                if (idx >= 0) child_remove(idx);
+                silt_sys_unlock(&g_proc_lock);
+            }
             return (long)pid;
         }
         return -ECHILD;
     }
 
-    int any_child = 0;
+    uint32_t handles[SILT_CHILD_MAX];
+    int n = 0;
+    silt_sys_lock(&g_proc_lock);
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
-        if (!g_children[i].in_use) continue;
-        any_child = 1;
+        if (g_children[i].in_use && g_children[i].handle) {
+            handles[n++] = g_children[i].handle;
+        }
+    }
+    silt_sys_unlock(&g_proc_lock);
+    if (n == 0) return -ECHILD;
+
+    for (int i = 0; i < n; i++) {
         NevaWaitResult res = sys_wait_capability(
-            g_children[i].handle, flags | WAIT_NOHANG, 0);
+            handles[i], flags | WAIT_NOHANG, 0);
         if (res.status == NEVA_STATUS_OK) {
             pid_t cpid = (pid_t)res.child_pid;
             if (wstatus) *wstatus = encode_wait_status(&res);
-            if (res.kind == WAIT_KIND_EXITED) child_remove((int)i);
+            if (res.kind == WAIT_KIND_EXITED) {
+                silt_sys_lock(&g_proc_lock);
+                int idx = child_find(cpid);
+                if (idx >= 0) child_remove(idx);
+                silt_sys_unlock(&g_proc_lock);
+            }
             return (long)cpid;
         }
         if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
     }
-    if (!any_child) return -ECHILD;
     if (options & WNOHANG) return 0;
 
     NevaWaitResult res = sys_wait_raw(0, flags & ~WAIT_NOHANG, NEVA_DEADLINE_INFINITE);
@@ -614,8 +644,10 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
     if (res.status != NEVA_STATUS_OK) return -ECHILD;
     if (wstatus) *wstatus = encode_wait_status(&res);
     if (res.kind == WAIT_KIND_EXITED) {
+        silt_sys_lock(&g_proc_lock);
         int idx = child_find((pid_t)res.child_pid);
         if (idx >= 0) child_remove(idx);
+        silt_sys_unlock(&g_proc_lock);
     }
     return (long)res.child_pid;
 }
@@ -695,8 +727,11 @@ static uint32_t proc_handle_for(pid_t pid) {
         return neva_startup_find("process", &rec) == NEVA_STATUS_OK
             ? rec.handle : NEVA_INVALID_HANDLE;
     }
+    silt_sys_lock(&g_proc_lock);
     int idx = child_find(pid);
-    return idx >= 0 ? g_children[idx].handle : NEVA_INVALID_HANDLE;
+    uint32_t h = idx >= 0 ? g_children[idx].handle : NEVA_INVALID_HANDLE;
+    silt_sys_unlock(&g_proc_lock);
+    return h;
 }
 
 long silt_sys_getppid(void) {
@@ -767,10 +802,10 @@ long silt_sys_kill(pid_t pid, int sig) {
         if (st == NEVA_STATUS_OK) return 0;
         return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -ESRCH;
     }
-    int idx = child_find(pid);
-    if (idx >= 0 && g_children[idx].handle) {
+    uint32_t child_handle = proc_handle_for(pid);
+    if (child_handle) {
         NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
-            g_children[idx].handle, PROCESS_RPC_SIGNAL, (uint64_t)neva_sig, 0);
+            child_handle, PROCESS_RPC_SIGNAL, (uint64_t)neva_sig, 0);
         if (st == NEVA_STATUS_OK) return 0;
         return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL
             : st == NEVA_STATUS_ACCESS_DENIED ? -EPERM : -ESRCH;
@@ -968,14 +1003,45 @@ long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
 }
 
 long silt_sys_futex(volatile int* uaddr, int op, int val,
-                    const struct timespec* ts) {
-    (void)ts;
+                    uintptr_t arg4, volatile int* uaddr2, int val3) {
+    (void)val3;
+    if (!uaddr) return -EFAULT;
     int cmd = op & 0x7F;
+    uint32_t priv = (op & 128) ? NEVA_FUTEX_PRIVATE : 0U;
     if (cmd == 0 /* FUTEX_WAIT */) {
-        if (!uaddr) return -EFAULT;
-        if (*uaddr != val) return -EAGAIN;
-        return 0;
+        uint64_t deadline_ns = NEVA_DEADLINE_INFINITE;
+        const struct timespec* ts = (const struct timespec*)arg4;
+        if (ts) {
+            if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) {
+                return -EINVAL;
+            }
+            deadline_ns = silt_sys_now_ns()
+                + (uint64_t)ts->tv_sec * 1000000000ULL
+                + (uint64_t)ts->tv_nsec;
+        }
+        int64_t rc = sys_futex(
+            (uintptr_t)uaddr, NEVA_FUTEX_WAIT | priv, (uint32_t)val,
+            deadline_ns, 0, 0);
+        if (rc == NEVA_STATUS_OK) return 0;
+        if (rc == NEVA_STATUS_WOULD_BLOCK) return -EAGAIN;
+        if (rc == NEVA_STATUS_TIMED_OUT) return -ETIMEDOUT;
+        if (rc == NEVA_STATUS_INTERRUPTED) return -EINTR;
+        if (rc == NEVA_STATUS_FAULT) return -EFAULT;
+        return -EINVAL;
     }
-    if (cmd == 1 /* FUTEX_WAKE */) return 0;
+    if (cmd == 1 /* FUTEX_WAKE */) {
+        int64_t rc = sys_futex(
+            (uintptr_t)uaddr, NEVA_FUTEX_WAKE | priv, (uint32_t)val, 0, 0, 0);
+        if (rc >= 0) return (long)rc;
+        return rc == NEVA_STATUS_FAULT ? -EFAULT : -EINVAL;
+    }
+    if (cmd == 3 /* FUTEX_REQUEUE */) {
+        if (!uaddr2) return -EFAULT;
+        int64_t rc = sys_futex(
+            (uintptr_t)uaddr, NEVA_FUTEX_REQUEUE | priv, (uint32_t)val,
+            (uint64_t)arg4, (uintptr_t)uaddr2, 0);
+        if (rc >= 0) return (long)rc;
+        return rc == NEVA_STATUS_FAULT ? -EFAULT : -EINVAL;
+    }
     return -ENOSYS;
 }
