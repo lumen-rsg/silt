@@ -1,0 +1,407 @@
+#include "vfsd_internal.h"
+
+int vfsd_provider_probe(VfsMount* mount) {
+    NevaRemoteObjectInfoV2 remote;
+    NevaMountProviderInfoV1 info;
+    NevaMountHealthV1 health;
+    if ((NevaStatus)(int64_t)sys_rpc(
+            mount->provider, REMOTE_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
+        || remote.interface_id != NEVA_MOUNT_PROVIDER_INTERFACE_ID
+        || sys_service_call(
+               mount->provider, MOUNT_PROVIDER_RPC_QUERY,
+               (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+               NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK
+        || info.magic != NEVA_MOUNT_PROVIDER_MAGIC
+        || sys_service_call(
+               mount->provider, MOUNT_PROVIDER_RPC_HEALTH,
+               (uint64_t)(uintptr_t)&health, 0, 0, sizeof(health),
+               NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK
+        || health.state != NEVA_MOUNT_HEALTH_READY) {
+        return -1;
+    }
+    mount->provider_id = remote.object_id;
+    mount->root_object_id = info.root_object_id;
+    return 0;
+}
+
+int vfsd_split_path(const NevaFsResolveV1* request, uint32_t payload_length,
+                      VfsComponent components[VFSD_COMPONENT_MAX],
+                      uint32_t* component_count) {
+    if (request->magic != NEVA_RESOLVE_MAGIC
+        || request->version != NEVA_FILESYSTEM_ABI_VERSION
+        || request->size != sizeof(*request)
+        || request->path_offset != sizeof(*request)
+        || request->path_length == 0
+        || request->path_length > NEVA_FS_PATH_MAX
+        || payload_length != sizeof(*request) + request->path_length
+        || request->start_handle != 0 || request->open_flags != 0
+        || request->expected_namespace_generation != 1
+        || (request->resolve_flags & ~NEVA_RESOLVE_FLAGS_MASK) != 0
+        || (request->open_flags & ~NEVA_OPEN_FLAGS_MASK) != 0) {
+        return -1;
+    }
+    const uint8_t* path = (const uint8_t*)request + request->path_offset;
+    if (path[0] == '/' && (request->resolve_flags & NEVA_RESOLVE_FLAG_BENEATH)) {
+        return -1;
+    }
+    uint32_t count = 0;
+    uint16_t cursor = 0;
+    while (cursor < request->path_length) {
+        while (cursor < request->path_length && path[cursor] == '/') cursor++;
+        if (cursor == request->path_length) break;
+        uint16_t start = cursor;
+        while (cursor < request->path_length && path[cursor] != '/') {
+            if (path[cursor] < 0x20U || path[cursor] > 0x7EU
+                || path[cursor] == '\\') return -1;
+            cursor++;
+        }
+        uint16_t length = cursor - start;
+        if (length == 1 && path[start] == '.') continue;
+        if (length == 2 && path[start] == '.' && path[start + 1] == '.') {
+            return -1;
+        }
+        if (length > NEVA_FS_COMPONENT_MAX || count == VFSD_COMPONENT_MAX) {
+            return -1;
+        }
+        components[count++] = (VfsComponent){
+            .bytes = path + start,
+            .length = length,
+        };
+    }
+    *component_count = count;
+    return count == 0 ? -1 : 0;
+}
+
+static int split_manifest_path(InitStringRef reference,
+                               VfsComponent components[VFSD_COMPONENT_MAX],
+                               uint32_t* component_count) {
+    const char* path = init_manifest_string(&g_manifest, reference);
+    if (!path || path[0] != '/') return -1;
+    uint32_t count = 0;
+    uint16_t cursor = 1;
+    while (cursor < reference.length) {
+        uint16_t start = cursor;
+        while (cursor < reference.length && path[cursor] != '/') cursor++;
+        if (cursor == start || count == VFSD_COMPONENT_MAX) return -1;
+        components[count++] = (VfsComponent){
+            .bytes = (const uint8_t*)path + start,
+            .length = cursor - start,
+        };
+        cursor++;
+    }
+    *component_count = count;
+    return 0;
+}
+
+static int component_equal(const VfsComponent* left,
+                           const VfsComponent* right) {
+    return left->length == right->length
+        && bytes_equal(left->bytes, (const char*)right->bytes, left->length);
+}
+
+static const InitFsRule* matching_rule(
+        uint16_t unit, const VfsComponent path[VFSD_COMPONENT_MAX],
+        uint32_t count, uint32_t* target_count) {
+    const InitFsRule* best = NULL;
+    *target_count = 0;
+    for (uint16_t index = 0; index < g_manifest.fs_rule_count; index++) {
+        const InitFsRule* rule = &g_manifest.fs_rules[index];
+        if (rule->unit != unit) continue;
+        VfsComponent target[VFSD_COMPONENT_MAX];
+        uint32_t candidate_count = 0;
+        if (split_manifest_path(rule->target, target, &candidate_count) < 0
+            || candidate_count == 0 || candidate_count > count
+            || candidate_count <= *target_count) {
+            continue;
+        }
+        int matches = 1;
+        for (uint32_t part = 0; part < candidate_count; part++) {
+            if (!component_equal(&path[part], &target[part])) matches = 0;
+        }
+        if (matches) {
+            best = rule;
+            *target_count = candidate_count;
+        }
+    }
+    return best;
+}
+
+
+static VfsMount* find_mount(const VfsComponent* component) {
+    for (uint32_t i = 0; i < VFSD_MOUNT_MAX; i++) {
+        if (component->length == g_mounts[i].name_length
+            && bytes_equal(component->bytes, g_mounts[i].name,
+                           component->length)) return &g_mounts[i];
+    }
+    return NULL;
+}
+
+static NevaStatus provider_lookup(uint32_t directory,
+                                  const VfsComponent* component,
+                                  uint32_t requested_rights,
+                                  uint32_t* result_handle) {
+    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_COMPONENT_MAX] = { 0 };
+    NevaFsResolveV1* lookup = (NevaFsResolveV1*)payload;
+    *lookup = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*lookup),
+        .path_offset = sizeof(*lookup),
+        .path_length = component->length,
+        .requested_rights = requested_rights,
+    };
+    memcpy(payload + sizeof(*lookup), component->bytes, component->length);
+    NevaServiceResult result = sys_service_call(
+        directory, DIRECTORY_RPC_LOOKUP, (uint64_t)(uintptr_t)payload,
+        0, 0, sizeof(*lookup) + component->length, NEVA_DEADLINE_INFINITE);
+    if (result.status != NEVA_STATUS_OK) return result.status;
+    if (!result.handle) return NEVA_STATUS_BAD_STATE;
+    *result_handle = result.handle;
+    return NEVA_STATUS_OK;
+}
+
+int vfsd_probe_account_root(void) {
+    static const uint8_t name[] = "etc";
+    VfsComponent component = { .bytes = name, .length = sizeof(name) - 1U };
+    NevaServiceResult opened = sys_service_call(
+        g_mounts[2].provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    uint32_t account = 0;
+    NevaStatus status = opened.status == NEVA_STATUS_OK && opened.handle
+        ? provider_lookup(
+              opened.handle, &component,
+              HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                  | HANDLE_RIGHT_METADATA_READ,
+              &account)
+        : NEVA_STATUS_BAD_STATE;
+    if (opened.handle) (void)sys_handle_close(opened.handle);
+    NevaRemoteObjectInfoV2 remote;
+    int valid = status == NEVA_STATUS_OK && account
+        && (NevaStatus)(int64_t)sys_rpc(
+               account, REMOTE_OBJECT_RPC_QUERY,
+               (uint64_t)(uintptr_t)&remote, sizeof(remote)) == NEVA_STATUS_OK
+        && remote.object_type == NEVA_OBJECT_TYPE_DIRECTORY
+        && remote.interface_id == NEVA_DIRECTORY_INTERFACE_ID;
+    if (valid) g_account_root_object_id = remote.object_id;
+    if (account) (void)sys_handle_close(account);
+    return valid ? 0 : -1;
+}
+
+static NevaStatus resolve_synthetic(const VfsMount* mount,
+                                    const VfsComponent* component,
+                                    uint32_t requested_rights,
+                                    uint32_t* reply_handle) {
+    uint64_t object_id = 0;
+    uint32_t methods = 0;
+    if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_READ_AT - 1U);
+    }
+    if (mount->synthetic == 1 && component->length == 4
+        && bytes_equal(component->bytes, "null", 4)) {
+        object_id = VFSD_SYNTH_DEV_NULL;
+        if ((requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
+            methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
+                | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+        }
+    } else if (mount->synthetic == 2 && component->length == 4
+               && bytes_equal(component->bytes, "self", 4)) {
+        object_id = VFSD_SYNTH_PROC_SELF;
+    } else {
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    if (methods == 0) return NEVA_STATUS_ACCESS_DENIED;
+    *reply_handle = vfsd_mint_object(
+        NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+        object_id, methods);
+    return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+}
+
+static NevaStatus resolve_provider_path(
+        VfsMount* mount, const VfsComponent components[VFSD_COMPONENT_MAX],
+        uint32_t first, uint32_t count, uint32_t requested_rights,
+        uint32_t resolve_flags, uint32_t* reply_handle) {
+    NevaServiceResult opened = sys_service_call(
+        mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (opened.status != NEVA_STATUS_OK) return opened.status;
+    if (!opened.handle) return NEVA_STATUS_BAD_STATE;
+    uint32_t current = opened.handle;
+    for (uint32_t i = first; i < count; i++) {
+        uint32_t next = 0;
+        uint32_t rights = i + 1U < count
+            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                | HANDLE_RIGHT_METADATA_READ
+            : requested_rights;
+        NevaStatus status = provider_lookup(
+            current, &components[i], rights, &next);
+        (void)sys_handle_close(current);
+        if (status != NEVA_STATUS_OK) return status;
+        current = next;
+        if (i + 1U < count) {
+            NevaRemoteObjectInfoV2 remote;
+            if ((NevaStatus)(int64_t)sys_rpc(
+                    current, REMOTE_OBJECT_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
+                    != NEVA_STATUS_OK
+                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+                (void)sys_handle_close(current);
+                return NEVA_STATUS_NOT_FOUND;
+            }
+        }
+    }
+    if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
+        NevaRemoteObjectInfoV2 remote;
+        if ((NevaStatus)(int64_t)sys_rpc(
+                current, REMOTE_OBJECT_RPC_QUERY,
+                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
+            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+            (void)sys_handle_close(current);
+            return NEVA_STATUS_NOT_FOUND;
+        }
+    }
+    *reply_handle = current;
+    return NEVA_STATUS_OK;
+}
+
+NevaStatus vfsd_resolve_path(const NevaFsResolveV1* request,
+                               uint32_t payload_length,
+                               uint32_t* reply_handle) {
+    VfsComponent components[VFSD_COMPONENT_MAX];
+    uint32_t count = 0;
+    if (vfsd_split_path(request, payload_length, components, &count) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    VfsMount* mount = find_mount(&components[0]);
+    if (!mount) return NEVA_STATUS_NOT_FOUND;
+    if (mount->synthetic) {
+        return count == 2
+            ? resolve_synthetic(mount, &components[1],
+                                request->requested_rights, reply_handle)
+            : NEVA_STATUS_NOT_FOUND;
+    }
+    return resolve_provider_path(
+        mount, components, 1, count, request->requested_rights,
+        request->resolve_flags, reply_handle);
+}
+
+NevaStatus vfsd_resolve_system_ro(const NevaFsResolveV1* request,
+                                    uint32_t payload_length,
+                                    uint32_t* reply_handle) {
+    VfsComponent components[VFSD_COMPONENT_MAX];
+    uint32_t count = 0;
+    if (vfsd_split_path(request, payload_length, components, &count) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if ((request->requested_rights & ~VFSD_SYSTEM_RO_REQUEST_RIGHTS) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    return resolve_provider_path(
+        &g_mounts[2], components, 0, count, request->requested_rights,
+        request->resolve_flags, reply_handle);
+}
+
+NevaStatus vfsd_resolve_account_ro(const NevaFsResolveV1* request,
+                                     uint32_t payload_length,
+                                     uint32_t* reply_handle) {
+    VfsComponent components[VFSD_COMPONENT_MAX];
+    uint32_t count = 0;
+    if (vfsd_split_path(request, payload_length, components, &count) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (components[0].length != 3
+        || !bytes_equal(components[0].bytes, "etc", 3)) {
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    if ((request->requested_rights & ~VFSD_ACCOUNT_RO_REQUEST_RIGHTS) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    return resolve_provider_path(
+        &g_mounts[2], components, 0, count, request->requested_rights,
+        request->resolve_flags, reply_handle);
+}
+
+static NevaStatus resolve_private_tmp(
+        uint16_t unit, const VfsComponent components[VFSD_COMPONENT_MAX],
+        uint32_t count, const NevaFsResolveV1* request,
+        uint32_t* reply_handle) {
+    if ((request->requested_rights
+         & ~(VFSD_WRITABLE_RIGHTS | VFSD_REQUEST_META_RIGHTS)) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (count == 1) {
+        *reply_handle = vfsd_mint_object(
+            NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
+            VFSD_TMP_DIRECTORY_BASE + unit + 1U,
+            (1U << (DIRECTORY_RPC_QUERY - 1U))
+                | (1U << (DIRECTORY_RPC_LOOKUP - 1U))
+                | (1U << (DIRECTORY_RPC_CREATE - 1U))
+                | (1U << (DIRECTORY_RPC_REMOVE - 1U)));
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    if (count != 2) return NEVA_STATUS_NOT_FOUND;
+    for (uint32_t slot = 0; slot < VFSD_TMP_SLOTS; slot++) {
+        VfsPrivateTmp* temporary = &g_private_tmp[unit][slot];
+        if (!temporary->present || components[1].length != temporary->name_length
+            || !bytes_equal(components[1].bytes, temporary->name, components[1].length)) {
+            continue;
+        }
+        uint32_t methods = vfsd_private_tmp_file_methods(request->requested_rights);
+        if (!methods) return NEVA_STATUS_ACCESS_DENIED;
+        *reply_handle = vfsd_mint_object(
+            NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+            VFSD_TMP_FILE_BASE + (uint64_t)unit * VFSD_TMP_SLOTS + slot + 1U,
+            methods);
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    return NEVA_STATUS_NOT_FOUND;
+}
+
+NevaStatus vfsd_resolve_unit_namespace(
+        uint16_t unit, const NevaFsResolveV1* request,
+        uint32_t payload_length, uint32_t* reply_handle) {
+    if (unit >= g_manifest.unit_count
+        || g_manifest.units[unit].kind != INIT_UNIT_SERVICE) {
+        return NEVA_STATUS_STALE;
+    }
+    VfsComponent components[VFSD_COMPONENT_MAX];
+    uint32_t count = 0;
+    if (vfsd_split_path(request, payload_length, components, &count) < 0) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (g_manifest.units[unit].private_tmp && components[0].length == 3
+        && bytes_equal(components[0].bytes, "tmp", 3)) {
+        return resolve_private_tmp(
+            unit, components, count, request, reply_handle);
+    }
+    uint32_t target_count = 0;
+    const InitFsRule* rule = matching_rule(
+        unit, components, count, &target_count);
+    if (!rule) {
+        return g_manifest.units[unit].root_mode == INIT_ROOT_SYSTEM_RO
+            ? vfsd_resolve_system_ro(request, payload_length, reply_handle)
+            : NEVA_STATUS_NOT_FOUND;
+    }
+    if ((request->requested_rights
+         & ~(rule->rights | VFSD_REQUEST_META_RIGHTS)) != 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    VfsComponent provider_components[VFSD_COMPONENT_MAX];
+    uint32_t source_count = 0;
+    if (split_manifest_path(rule->source, provider_components,
+                            &source_count) < 0
+        || source_count + count - target_count > VFSD_COMPONENT_MAX) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    for (uint32_t part = target_count; part < count; part++) {
+        provider_components[source_count++] = components[part];
+    }
+    if (source_count == 0) return NEVA_STATUS_NOT_FOUND;
+    return resolve_provider_path(
+        &g_mounts[2], provider_components, 0, source_count,
+        request->requested_rights, request->resolve_flags, reply_handle);
+}
+

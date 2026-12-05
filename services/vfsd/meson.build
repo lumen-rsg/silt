@@ -10,21 +10,36 @@ vfsd_manifest_object = custom_target(
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],
 )
-vfsd_object = custom_target(
-  'silt-service-vfsd-object',
-  input: 'vfsd.c',
-  output: 'silt_service_vfsd.o',
-  depfile: 'silt_service_vfsd.o.d',
-  command: [
-    cross_cc,
-  ] + neva_service_c_args + [
-    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
-  ],
-)
+
+vfsd_sources = [
+  'resolve',
+  'namespace',
+  'private_tmp',
+  'synthetic',
+  'main',
+]
+vfsd_objects = [vfsd_manifest_object]
+foreach src : vfsd_sources
+  vfsd_objects += [
+    custom_target(
+      'silt-service-vfsd-' + src + '-object',
+      input: src + '.c',
+      output: 'silt_service_vfsd_' + src + '.o',
+      depfile: 'silt_service_vfsd_' + src + '.o.d',
+      command: [
+        cross_cc,
+      ] + neva_service_c_args + [
+        '-I' + source_root / 'services/vfsd',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+      ],
+    ),
+  ]
+endforeach
+
 vfsd_app = custom_target(
   'silt-service-vfsd-app',
-  input: [vfsd_object, vfsd_manifest_object],
+  input: vfsd_objects,
   output: 'vfsd.elf',
   command: [
     cross_ld,

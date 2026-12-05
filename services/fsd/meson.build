@@ -11,22 +11,41 @@ fsd_tree_object = custom_target(
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],
 )
-fsd_object = custom_target(
-  'silt-service-fsd-object',
-  input: 'fsd.c',
-  output: 'silt_service_fsd.o',
-  depfile: 'silt_service_fsd.o.d',
-  command: [
-    cross_cc,
-  ] + neva_service_c_args + [
-    '-I' + source_root / 'services/fsd',
-    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
-  ],
-)
+
+fsd_sources = [
+  'block_io',
+  'fat32',
+  'ext4',
+  'nevfs',
+  'journal',
+  'nodes',
+  'directory',
+  'file',
+  'pager',
+  'main',
+]
+fsd_objects = [fsd_tree_object]
+foreach src : fsd_sources
+  fsd_objects += [
+    custom_target(
+      'silt-service-fsd-' + src + '-object',
+      input: src + '.c',
+      output: 'silt_service_fsd_' + src + '.o',
+      depfile: 'silt_service_fsd_' + src + '.o.d',
+      command: [
+        cross_cc,
+      ] + neva_service_c_args + [
+        '-I' + source_root / 'services/fsd',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+      ],
+    ),
+  ]
+endforeach
+
 fsd_app = custom_target(
   'silt-service-fsd-app',
-  input: [fsd_object, fsd_tree_object],
+  input: fsd_objects,
   output: 'fsd.elf',
   command: [
     cross_ld,

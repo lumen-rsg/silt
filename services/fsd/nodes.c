@@ -1,0 +1,253 @@
+#include "fsd_internal.h"
+
+void fsd_set_node(FsdState* state, uint32_t index, const char* name,
+                     uint8_t parent, uint8_t kind, uint64_t sector,
+                     uint64_t size, uint32_t mode) {
+    state->nodes[index] = (FsdNode){
+        .name = name,
+        .name_length = (uint8_t)strlen(name),
+        .parent = parent,
+        .kind = kind,
+        .active = 1,
+        .start_sector = sector,
+        .size = size,
+        .mode = mode,
+        .generation = 1,
+    };
+}
+
+
+uint64_t fsd_node_object_id(const FsdState* state, uint32_t node, uint64_t offset) {
+    uint64_t generation = node >= FSD_TREE_NODE_BASE ? state->nodes[node].generation : 0;
+    return state->provider_id + offset + node + (generation << 16);
+}
+
+
+uint32_t fsd_method_mask(uint32_t first, uint32_t last) {
+    uint32_t mask = 0;
+    for (uint32_t method = first; method <= last; method++) {
+        mask |= 1U << (method - 1U);
+    }
+    return mask;
+}
+
+uint32_t fsd_mint_object(uint32_t port, uint32_t type,
+                            uint64_t interface_id, uint64_t object_id,
+                            uint32_t methods) {
+    NevaRemoteMintV2 mint = {
+        .magic = NEVA_REMOTE_MINT_MAGIC,
+        .version = NEVA_SERVICE_ABI_VERSION,
+        .size = sizeof(mint),
+        .rights = methods,
+        .object_type = type,
+        .interface_id = interface_id,
+        .object_id = object_id,
+    };
+    int64_t handle = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_MINT_REMOTE_V2,
+        (uint64_t)(uintptr_t)&mint, sizeof(mint));
+    return handle > 0 && handle <= UINT32_MAX ? (uint32_t)handle : 0;
+}
+
+NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
+                              const NevaServiceInvocation* call,
+                              uint32_t* reply_handle) {
+    state->provider_id = call->object_id;
+    if (call->method == MOUNT_PROVIDER_RPC_QUERY
+        && call->payload_length == sizeof(NevaMountProviderInfoV1)) {
+        NevaMountProviderInfoV1* info =
+            (NevaMountProviderInfoV1*)(uintptr_t)call->arg0;
+        *info = (NevaMountProviderInfoV1){
+            .magic = NEVA_MOUNT_PROVIDER_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*info),
+            .volume_id = state->volume_id,
+            .root_object_id = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET,
+            .volume_generation = state->volume_generation,
+            .root_generation = 1,
+            .flags = state->kind == FSD_NEVFS
+                ? NEVA_MOUNT_FLAG_EXECUTABLE : NEVA_MOUNT_FLAG_READ_ONLY,
+            .health_generation = state->health_generation,
+        };
+        info->volume_identity[0] = (uint8_t)state->kind;
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == MOUNT_PROVIDER_RPC_OPEN_ROOT
+        && call->payload_length == 0) {
+        *reply_handle = fsd_mint_object(
+            port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
+            state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET,
+            state->kind == FSD_NEVFS
+                ? fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_LINK)
+                : fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE));
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    if (call->method == MOUNT_PROVIDER_RPC_HEALTH
+        && call->payload_length == sizeof(NevaMountHealthV1)) {
+        NevaMountHealthV1* health =
+            (NevaMountHealthV1*)(uintptr_t)call->arg0;
+        *health = (NevaMountHealthV1){
+            .magic = NEVA_MOUNT_HEALTH_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*health),
+            .state = NEVA_MOUNT_HEALTH_READY,
+            .generation = state->health_generation,
+        };
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == MOUNT_PROVIDER_RPC_FLUSH
+        && call->payload_length == 0) {
+        NevaBlockFlushV1 flush = {
+            .magic = NEVA_BLOCK_FLUSH_MAGIC,
+            .version = NEVA_BLOCK_ABI_VERSION,
+            .size = sizeof(flush),
+            .expected_volume_generation = state->volume_generation,
+        };
+        return sys_service_call(
+            state->volume, BLOCK_VOLUME_RPC_FLUSH,
+            (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
+               NEVA_DEADLINE_INFINITE).status;
+    }
+    if (call->method == MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT
+        && call->payload_length == 0) {
+        if (state->kind != FSD_NEVFS) return NEVA_STATUS_ACCESS_DENIED;
+        return fsd_journal_stage(state) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+    }
+    return NEVA_STATUS_NOT_SUPPORTED;
+}
+
+int fsd_node_is_executable(const FsdState* state, uint32_t node) {
+    return state && state->kind == FSD_NEVFS && node < FSD_NODE_MAX
+        && node != FSD_OVERLAY_NODE && node < FSD_TREE_NODE_BASE && state->nodes[node].active
+        && state->nodes[node].kind == NEVA_FS_KIND_FILE
+        && (state->nodes[node].mode & 0111U) != 0;
+}
+
+uint32_t fsd_file_method_mask(const FsdState* state, uint32_t node,
+                                 uint32_t requested_rights) {
+    uint32_t methods = 0;
+    if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_READ_AT - 1U);
+    }
+    if (state->kind == FSD_NEVFS && (node == FSD_OVERLAY_NODE || node >= FSD_TREE_NODE_BASE)
+        && (requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
+        methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
+            | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
+            | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+    }
+    if (state->kind == FSD_NEVFS && node >= FSD_TREE_NODE_BASE
+        && (requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_SET_METADATA - 1U);
+    }
+    if (fsd_node_is_executable(state, node)
+        && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
+    }
+    if (state->kind == FSD_NEVFS && node == FSD_OVERLAY_NODE
+        && (requested_rights & (HANDLE_RIGHT_READ_DATA
+                                | HANDLE_RIGHT_WRITE_DATA))
+               == (HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA)) {
+        methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
+    }
+    return methods;
+}
+
+uint32_t fsd_directory_method_mask(const FsdState* state,
+                                      uint32_t requested_rights) {
+    uint32_t methods = 0;
+    if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_QUERY - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_LOOKUP) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_LOOKUP - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_ENUMERATE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_ENUMERATE - 1U);
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_CREATE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_CREATE - 1U);
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_REMOVE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_REMOVE - 1U);
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_RENAME_LINK) != 0) {
+        methods |= (1U << (DIRECTORY_RPC_RENAME - 1U))
+            | (1U << (DIRECTORY_RPC_LINK - 1U));
+    }
+    if (state->kind == FSD_NEVFS
+        && (requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+        methods |= 1U << (DIRECTORY_RPC_SET_METADATA - 1U);
+    }
+    return methods;
+}
+
+// Directory entries retain their names; regular-file capabilities and pager
+// bindings use the first node for the same NevFS inode. Hard links must not
+// consume separate executable bindings or report different file identities.
+uint32_t fsd_node_identity(const FsdState* state, uint32_t node) {
+    uint32_t inode = state->nodes[node].disk_inode;
+    if (state->kind != FSD_NEVFS || !inode
+        || state->nodes[node].kind != NEVA_FS_KIND_FILE) return node;
+    for (uint32_t index = 1; index < node; index++) {
+        if (state->nodes[index].active && state->nodes[index].kind == NEVA_FS_KIND_FILE
+            && state->nodes[index].disk_inode == inode) return index;
+    }
+    return node;
+}
+
+uint32_t fsd_mint_node(FsdState* state, uint32_t port, uint32_t node,
+                          uint32_t requested_rights) {
+    if (node >= FSD_NODE_MAX || !state->nodes[node].active) return 0;
+    node = fsd_node_identity(state, node);
+    if (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY) {
+        return fsd_mint_object(
+            port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
+            fsd_node_object_id(state, node, FSD_DIRECTORY_OBJECT_OFFSET),
+            fsd_directory_method_mask(state, requested_rights));
+    }
+    return fsd_mint_object(
+        port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+        fsd_node_object_id(state, node, FSD_FILE_OBJECT_OFFSET),
+        fsd_file_method_mask(state, node, requested_rights));
+}
+
+int fsd_directory_node(const FsdState* state, uint64_t object_id) {
+    uint64_t base = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET;
+    if (object_id < base) return -1;
+    uint32_t node = (uint32_t)((object_id - base) & 0xFFFFU);
+    if (node >= FSD_NODE_MAX || object_id != fsd_node_object_id(state, node, FSD_DIRECTORY_OBJECT_OFFSET)) return -1;
+    return state->nodes[node].active
+            && state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY
+        ? (int)node : -1;
+}
+
+int fsd_file_node(const FsdState* state, uint64_t object_id) {
+    uint64_t base = state->provider_id + FSD_FILE_OBJECT_OFFSET;
+    if (object_id < base) return -1;
+    uint32_t node = (uint32_t)((object_id - base) & 0xFFFFU);
+    if (node >= FSD_NODE_MAX || object_id != fsd_node_object_id(state, node, FSD_FILE_OBJECT_OFFSET)) return -1;
+    return state->nodes[node].active
+            && state->nodes[node].kind == NEVA_FS_KIND_FILE
+        ? (int)node : -1;
+}
+
+int fsd_find_child(FsdState* state, uint32_t parent,
+                      const uint8_t* name, uint16_t length) {
+    for (uint32_t node = 1; node < FSD_NODE_MAX; node++) {
+        if (state->nodes[node].active && state->nodes[node].parent == parent
+            && state->nodes[node].name_length == length
+            && fsd_bytes_equal(name, state->nodes[node].name, length)) {
+            return (int)node;
+        }
+    }
+    return state->kind == FSD_NEVFS
+            && fsd_overlay_lookup(state, parent, name, length)
+        ? (int)FSD_OVERLAY_NODE : -1;
+}
+
