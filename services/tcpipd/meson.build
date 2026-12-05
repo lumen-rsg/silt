@@ -10,22 +10,38 @@ net_packet_object = custom_target(
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],
 )
-tcpipd_object = custom_target(
-  'silt-service-tcpipd-object',
-  input: 'tcpipd.c',
-  output: 'silt_service_tcpipd.o',
-  depfile: 'silt_service_tcpipd.o.d',
-  command: [
-    cross_cc,
-  ] + neva_service_c_args + [
-    '-I' + source_root / 'services/tcpipd',
-    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
-  ],
-)
+
+tcpipd_sources = [
+  'net_ring',
+  'link_arp',
+  'ipv4',
+  'udp_dhcp',
+  'tcp',
+  'ipc',
+  'main',
+]
+tcpipd_objects = [net_packet_object]
+foreach src : tcpipd_sources
+  tcpipd_objects += [
+    custom_target(
+      'silt-service-tcpipd-' + src + '-object',
+      input: src + '.c',
+      output: 'silt_service_tcpipd_' + src + '.o',
+      depfile: 'silt_service_tcpipd_' + src + '.o.d',
+      command: [
+        cross_cc,
+      ] + neva_service_c_args + [
+        '-I' + source_root / 'services/tcpipd',
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+      ],
+    ),
+  ]
+endforeach
+
 tcpipd_app = custom_target(
   'silt-service-tcpipd-app',
-  input: [tcpipd_object, net_packet_object],
+  input: tcpipd_objects,
   output: 'tcpipd.elf',
   command: [
     cross_ld,

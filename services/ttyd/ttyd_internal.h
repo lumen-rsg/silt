@@ -1,0 +1,124 @@
+#pragma once
+
+#include "libneva.h"
+#include "signal.h"
+#include "console_limits.h"
+
+#define TTY_UART_OBJECT_ID 1ULL
+#define TTY_CLIENT_CONTROLLER_ID 2ULL
+#define TTY_EDIT_CAPACITY 255U
+#define INITD_CONTROL_READY 1U
+
+typedef struct {
+    uint8_t bytes[NEVA_TTY_INPUT_CAPACITY];
+    uint16_t head;
+    uint16_t count;
+} InputQueue;
+
+typedef struct {
+    uint8_t bytes[NEVA_TTY_OUTPUT_CAPACITY];
+    uint16_t head;
+    uint16_t count;
+} OutputQueue;
+
+typedef struct {
+    uint8_t active;
+    uint8_t uart;
+    uint8_t hung_up;
+    uint8_t eof_pending;
+    uint32_t flags;
+    uint32_t rows;
+    uint32_t columns;
+    uint32_t foreground_group;
+    uint32_t foreground_generation;
+    uint64_t session_id;
+    uint64_t terminal_id;
+    uint64_t last_heartbeat_ms;
+    NevaTtyAttributesV1 attributes;
+    InputQueue input;
+    OutputQueue output;
+    uint8_t edit[TTY_EDIT_CAPACITY];
+    uint16_t edit_length;
+    uint32_t input_queue_rejects;
+    uint32_t output_queue_rejects;
+} TtyState;
+
+// Read-only QEMU snapshots inspect these scalars without shipping EL0 DWARF.
+// Keep the diagnostic layout in tools/qemu_snapshot.py synchronized.
+_Static_assert(sizeof(TtyState) == 1136 && offsetof(TtyState, flags) == 4
+    && offsetof(TtyState, foreground_group) == 16 && offsetof(TtyState, foreground_generation) == 20
+    && offsetof(TtyState, session_id) == 24 && offsetof(TtyState, edit_length) == 1120
+    && offsetof(TtyState, input.head) == 344 && offsetof(TtyState, input.count) == 346
+    && offsetof(TtyState, output.count) == 862, "update QEMU terminal snapshot layout");
+
+typedef struct {
+    uint64_t job_control_id;
+    uint32_t session_leader;
+    uint32_t owner_uid;
+    uint8_t posix;
+    uint8_t granted;
+    uint8_t unlocked;
+    uint8_t slave_opened;
+    uint8_t minimum;
+    uint8_t timeout_deciseconds;
+    uint8_t quit;
+    uint8_t input_flags;
+    uint8_t extended;
+    uint8_t input_kind[NEVA_TTY_INPUT_CAPACITY];
+} TtyOwnership;
+
+extern uint32_t g_port;
+extern uint32_t g_binding;
+extern uint32_t g_console;
+extern uint32_t g_system;
+extern uint32_t g_state_event;
+extern TtyState g_uart;
+extern TtyState g_pairs[NEVA_TTY_MAX_PAIRS];
+extern TtyOwnership g_uart_owner;
+extern TtyOwnership g_pair_owners[NEVA_TTY_MAX_PAIRS];
+extern uint64_t g_next_terminal_id;
+
+static inline TtyOwnership* tty_owner(TtyState* tty) {
+    return tty == &g_uart ? &g_uart_owner : &g_pair_owners[tty - g_pairs];
+}
+
+static inline uint64_t uptime_ms(void) {
+    return sys_rpc(g_system, SYSTEM_RPC_UPTIME, 0, 0);
+}
+
+static inline void state_changed(void) {
+    (void)sys_event_signal(g_state_event, 1);
+}
+
+// line_discipline.c
+int ttyd_input_pop(TtyState* tty, uint8_t* byte);
+int ttyd_output_pop(TtyState* tty, uint8_t* byte);
+NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
+                             uint32_t count);
+void ttyd_signal_foreground(TtyState* tty, uint32_t signal_number);
+NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte);
+NevaStatus ttyd_input(TtyState* tty, const uint8_t* bytes, uint32_t count);
+void ttyd_detach_session(TtyState* tty, int signal_leader);
+void ttyd_hangup(TtyState* tty);
+void ttyd_init(TtyState* tty, uint64_t terminal_id, int uart);
+
+// controller.c
+TtyState* ttyd_for_invocation(const NevaServiceInvocation* call, int master);
+uint32_t ttyd_mint_slave(uint64_t object_id, int client, uint32_t access);
+uint32_t ttyd_mint_master(uint64_t object_id);
+NevaStatus ttyd_reply_handle(const NevaServiceInvocation* call,
+                             uint32_t handle);
+void ttyd_reply_state_event(const NevaServiceInvocation* call);
+void ttyd_reply_metadata(const NevaServiceInvocation* call, TtyState* tty,
+                         int master);
+NevaStatus ttyd_caller_group(const NevaServiceInvocation* call,
+                             NevaProcessGroupInfoV1* info);
+NevaStatus ttyd_caller_identity(const NevaServiceInvocation* call,
+                                NevaProcessInfoV1* info);
+void ttyd_serve_controller(const NevaServiceInvocation* call);
+
+// master.c
+void ttyd_serve_master(const NevaServiceInvocation* call);
+
+// slave.c
+void ttyd_serve_slave(const NevaServiceInvocation* call);
