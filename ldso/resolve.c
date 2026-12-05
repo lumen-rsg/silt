@@ -17,19 +17,55 @@ LdsoObject* ldso_find_loaded(LdsoState* state, const char* name) {
     return NULL;
 }
 
+static int is_in_requester_closure(LdsoState* state, const LdsoObject* requester,
+                                   const LdsoObject* target) {
+    if (!state || !requester || !target) return 0;
+    if (requester == target) return 1;
+    size_t req_idx = (size_t)(requester - state->objects);
+    if (req_idx >= state->object_count) return 0;
+
+    uint8_t visited[LDSO_MAX_OBJECTS];
+    size_t queue[LDSO_MAX_OBJECTS];
+    ld_memset(visited, 0, sizeof(visited));
+    size_t head = 0;
+    size_t tail = 0;
+    visited[req_idx] = 1;
+    queue[tail++] = req_idx;
+
+    while (head < tail) {
+        const LdsoObject* cur = &state->objects[queue[head++]];
+        for (size_t i = 0; i < cur->needed_count; i++) {
+            LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
+            if (!dep) continue;
+            if (dep == target) return 1;
+            size_t dep_idx = (size_t)(dep - state->objects);
+            if (dep_idx < state->object_count && !visited[dep_idx]) {
+                visited[dep_idx] = 1;
+                queue[tail++] = dep_idx;
+            }
+        }
+    }
+    return 0;
+}
+
 int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                         const char* name, int skip_copy_main,
-                        uint64_t* addr_out, const LdsoElf64Sym** sym_out) {
+                        uint64_t* addr_out, const LdsoElf64Sym** sym_out,
+                        const LdsoObject** def_obj_out) {
     if (!state || !name || !addr_out) return -1;
     int found_weak = 0;
     uint64_t weak_addr = 0;
     const LdsoElf64Sym* weak_sym = NULL;
+    const LdsoObject* weak_obj = NULL;
 
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
         if (!obj->used) continue;
         if (skip_copy_main && obj->is_main) continue;
-        if (!obj->global && obj != requester) continue;
+        if (!obj->global && obj != requester
+            && !is_in_requester_closure(state, requester, obj)) {
+            continue;
+        }
 
         uint64_t addr = 0;
         const LdsoElf64Sym* sym = NULL;
@@ -39,10 +75,12 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                     found_weak = 1;
                     weak_addr = addr;
                     weak_sym = sym;
+                    weak_obj = obj;
                 }
             } else {
                 *addr_out = addr;
                 if (sym_out) *sym_out = sym;
+                if (def_obj_out) *def_obj_out = obj;
                 return 0;
             }
         }
@@ -50,6 +88,7 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
     if (found_weak) {
         *addr_out = weak_addr;
         if (sym_out) *sym_out = weak_sym;
+        if (def_obj_out) *def_obj_out = weak_obj;
         return 0;
     }
     return -1;
@@ -193,6 +232,13 @@ int ldso_load_library(LdsoState* state, const char* name,
 
 int ldso_relocate_and_protect_from(LdsoState* state, size_t first_index) {
     if (!state) return -1;
+    for (size_t i = first_index; i < state->object_count; i++) {
+        LdsoObject* obj = &state->objects[i];
+        if (!obj->used || !obj->has_tls || obj->tls_modid != 0) continue;
+        if (ldso_tls_assign_object(state, obj) < 0) {
+            return -1;
+        }
+    }
     // Relocate dependencies before main (Slot 0) so R_AARCH64_COPY in main
     // reads already-relocated data from shared libraries (e.g. environ).
     for (size_t i = state->object_count; i-- > first_index;) {

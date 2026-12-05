@@ -106,6 +106,12 @@ int ldso_parse_phdrs(LdsoObject* obj, uintptr_t base,
         } else if (phdrs[i].p_type == PT_GNU_RELRO && phdrs[i].p_memsz > 0) {
             obj->relro_start = base + (uintptr_t)phdrs[i].p_vaddr;
             obj->relro_size = (size_t)phdrs[i].p_memsz;
+        } else if (phdrs[i].p_type == PT_TLS && phdrs[i].p_memsz > 0) {
+            obj->has_tls = 1;
+            obj->tls_init_image = base + (uintptr_t)phdrs[i].p_vaddr;
+            obj->tls_filesz = (size_t)phdrs[i].p_filesz;
+            obj->tls_memsz = (size_t)phdrs[i].p_memsz;
+            obj->tls_align = phdrs[i].p_align ? (size_t)phdrs[i].p_align : 1U;
         }
     }
     if (dyn) return ldso_parse_dynamic(obj, base, dyn);

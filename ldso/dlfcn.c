@@ -8,6 +8,10 @@ void ldso_register_dlfcn_state(LdsoState* state) {
     g_dlfcn_state = state;
 }
 
+LdsoState* ldso_get_dlfcn_state(void) {
+    return g_dlfcn_state;
+}
+
 void ldso_run_init_arrays(LdsoState* state, size_t first_index) {
     if (!state) return;
     for (size_t i = state->object_count; i > first_index; i--) {
@@ -42,6 +46,14 @@ void* dlopen(const char* filename, int flags) {
     if (!state) return NULL;
     if (!filename) return &state->objects[0];
 
+    if ((flags & RTLD_NOLOAD) != 0) {
+        LdsoObject* existing = ldso_find_loaded(state, filename);
+        if (!existing) return NULL;
+        existing->ref_count++;
+        if ((flags & RTLD_GLOBAL) != 0) existing->global = 1;
+        return existing;
+    }
+
     int global = (flags & RTLD_GLOBAL) != 0;
     size_t prev_count = state->object_count;
     LdsoObject* loaded = NULL;
@@ -73,7 +85,7 @@ void* dlsym(void* handle, const char* symbol) {
     uint64_t addr = 0;
     if (handle == RTLD_DEFAULT || handle == RTLD_NEXT) {
         if (ldso_resolve_symbol(state, &state->objects[0], symbol, 0,
-                                &addr, NULL) == 0) {
+                                &addr, NULL, NULL) == 0) {
             return (void*)(uintptr_t)addr;
         }
         ld_set_error(state, "symbol not found: ", symbol);
@@ -88,10 +100,27 @@ void* dlsym(void* handle, const char* symbol) {
     if (ldso_lookup_in_object(obj, symbol, &addr, NULL) == 0) {
         return (void*)(uintptr_t)addr;
     }
-    for (size_t i = 0; i < obj->needed_count; i++) {
-        LdsoObject* dep = ldso_find_loaded(state, obj->needed[i]);
-        if (dep && ldso_lookup_in_object(dep, symbol, &addr, NULL) == 0) {
-            return (void*)(uintptr_t)addr;
+    uint8_t visited[LDSO_MAX_OBJECTS];
+    size_t queue[LDSO_MAX_OBJECTS];
+    ld_memset(visited, 0, sizeof(visited));
+    size_t head = 0;
+    size_t tail = 0;
+    size_t root_idx = (size_t)(obj - state->objects);
+    visited[root_idx] = 1;
+    queue[tail++] = root_idx;
+    while (head < tail) {
+        const LdsoObject* cur = &state->objects[queue[head++]];
+        for (size_t i = 0; i < cur->needed_count; i++) {
+            LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
+            if (!dep) continue;
+            if (ldso_lookup_in_object(dep, symbol, &addr, NULL) == 0) {
+                return (void*)(uintptr_t)addr;
+            }
+            size_t dep_idx = (size_t)(dep - state->objects);
+            if (dep_idx < state->object_count && !visited[dep_idx]) {
+                visited[dep_idx] = 1;
+                queue[tail++] = dep_idx;
+            }
         }
     }
     ld_set_error(state, "symbol not found: ", symbol);
@@ -123,6 +152,91 @@ char* dlerror(void) {
     if (!state || !state->dlerror_pending) return NULL;
     state->dlerror_pending = 0;
     return state->dlerror_buf;
+}
+
+static uint32_t object_symbol_count(const LdsoObject* obj) {
+    if (!obj) return 0;
+    if (obj->sysv_hash) return obj->sysv_hash[1];
+    if (obj->gnu_hash) {
+        const uint32_t* h = obj->gnu_hash;
+        uint32_t nbuckets = h[0];
+        uint32_t symoffset = h[1];
+        uint32_t bloom_size = h[2];
+        if (nbuckets == 0 || bloom_size == 0) return 0;
+        const uint64_t* bloom = (const uint64_t*)(const void*)(h + 4);
+        const uint32_t* buckets =
+            (const uint32_t*)(const void*)(bloom + bloom_size);
+        const uint32_t* chains = buckets + nbuckets;
+        uint32_t max_idx = 0;
+        for (uint32_t b = 0; b < nbuckets; b++) {
+            if (buckets[b] > max_idx) max_idx = buckets[b];
+        }
+        if (max_idx < symoffset) return symoffset;
+        uint32_t idx = max_idx;
+        while ((chains[idx - symoffset] & 1U) == 0) {
+            idx++;
+        }
+        return idx + 1U;
+    }
+    return 0;
+}
+
+static int object_contains_addr(const LdsoObject* obj, uintptr_t target) {
+    if (!obj || !obj->used) return 0;
+    for (size_t s = 0; s < obj->segment_count; s++) {
+        uintptr_t start = obj->segments[s].start;
+        size_t len = obj->segments[s].len;
+        if (target >= start && target - start < len) return 1;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int dladdr(const void* addr, Dl_info* info) {
+    LdsoState* state = g_dlfcn_state;
+    if (!state || !addr || !info) return 0;
+    uintptr_t target = (uintptr_t)addr;
+
+    const LdsoObject* match_obj = NULL;
+    for (size_t i = 0; i < state->object_count; i++) {
+        if (object_contains_addr(&state->objects[i], target)) {
+            match_obj = &state->objects[i];
+            break;
+        }
+    }
+    if (!match_obj) return 0;
+
+    info->dli_fname = match_obj->path;
+    info->dli_fbase = (void*)match_obj->load_bias;
+    info->dli_sname = NULL;
+    info->dli_saddr = NULL;
+
+    if (!match_obj->symtab || !match_obj->strtab) return 1;
+    uint32_t nsyms = object_symbol_count(match_obj);
+    uintptr_t best_addr = 0;
+    const char* best_name = NULL;
+
+    for (uint32_t i = 1; i < nsyms; i++) {
+        const LdsoElf64Sym* sym = &match_obj->symtab[i];
+        if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+        uint8_t bind = ELF64_ST_BIND(sym->st_info);
+        if (bind != STB_GLOBAL && bind != STB_WEAK) continue;
+        if (ELF64_ST_TYPE(sym->st_info) == STT_TLS) continue;
+
+        uintptr_t sym_addr = match_obj->load_bias + (uintptr_t)sym->st_value;
+        if (sym_addr > target) continue;
+        if (sym->st_size > 0 && target - sym_addr >= sym->st_size) continue;
+        if (!best_name || sym_addr > best_addr) {
+            best_addr = sym_addr;
+            best_name = match_obj->strtab + sym->st_name;
+        }
+    }
+
+    if (best_name) {
+        info->dli_sname = best_name;
+        info->dli_saddr = (void*)best_addr;
+    }
+    return 1;
 }
 
 __attribute__((visibility("default")))

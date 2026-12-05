@@ -25,6 +25,7 @@ ldso_c_sources = files(
   'hash.c',
   'dynamic.c',
   'map.c',
+  'tls.c',
   'resolve.c',
   'dlfcn.c',
   'main.c',

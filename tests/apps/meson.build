@@ -247,6 +247,15 @@ test(
   ],
 )
 
+clang_tls = find_program('clang', native: true)
+gcc_builtin_inc = run_command(cross_cc, '-print-file-name=include', check: true).stdout().strip()
+gcc_newlib_inc = run_command(
+  python, '-c',
+  'from pathlib import Path; import sys; print((Path(sys.argv[1]).resolve().parent.parent / "aarch64-none-elf/include").resolve())',
+  cross_cc.full_path(),
+  check: true,
+).stdout().strip()
+
 dyn_c_args = [
   '-march=armv8-a',
   '-ffreestanding',
@@ -263,18 +272,47 @@ dyn_c_args = [
   '-I' + neva_source_root / 'ports',
 ]
 
+dyn_tls_pic_c_args = [
+  '--target=aarch64-linux-musl',
+  '-ffreestanding',
+  '-nostdinc',
+  '-fPIC',
+  '-Os',
+  '-Wall',
+  '-Wextra',
+  '-Wpedantic',
+  '-Werror',
+  '-std=c2x',
+  '-I' + source_root / 'include/posix',
+  '-I' + neva_source_root / 'apps',
+  '-I' + neva_source_root / 'ports',
+  '-isystem', gcc_newlib_inc,
+  '-isystem', gcc_builtin_inc,
+]
+
+libdyn_base_obj = custom_target(
+  'silt-libdyn-base-obj',
+  input: 'dynlib/libdyn_base.c',
+  output: 'libdyn_base.o',
+  depfile: 'libdyn_base.o.d',
+  command: [
+    clang_tls,
+  ] + dyn_tls_pic_c_args + [
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
 libdyn_base_so = custom_target(
   'silt-libdyn-base-so',
-  input: 'dynlib/libdyn_base.c',
+  input: libdyn_base_obj,
   output: 'libdyn_base.so',
-  depfile: 'libdyn_base.so.d',
   command: [
     cross_cc,
-  ] + dyn_c_args + [
+    '-nostdlib',
     '-shared',
     '-Wl,-soname,libdyn_base.so',
     '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
-    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '@INPUT@', '-o', '@OUTPUT@',
   ],
 )
@@ -299,18 +337,29 @@ libdyn_mid_so = custom_target(
 silt_lib_targets += {'libdyn_mid.so': libdyn_mid_so}
 silt_lib_names += ['libdyn_mid.so']
 
+libdyn_plugin_obj = custom_target(
+  'silt-libdyn-plugin-obj',
+  input: 'dynlib/libdyn_plugin.c',
+  output: 'libdyn_plugin.o',
+  depfile: 'libdyn_plugin.o.d',
+  command: [
+    clang_tls,
+  ] + dyn_tls_pic_c_args + [
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
 libdyn_plugin_so = custom_target(
   'silt-libdyn-plugin-so',
-  input: ['dynlib/libdyn_plugin.c', libdyn_base_so],
+  input: [libdyn_plugin_obj, libdyn_base_so],
   output: 'libdyn_plugin.so',
-  depfile: 'libdyn_plugin.so.d',
   command: [
     cross_cc,
-  ] + dyn_c_args + [
+    '-nostdlib',
     '-shared',
     '-Wl,-soname,libdyn_plugin.so',
     '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
-    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '@INPUT0@', '@INPUT1@', '-o', '@OUTPUT@',
   ],
 )
@@ -323,9 +372,27 @@ check_dynlink_obj = custom_target(
   output: 'silt_check_dynlink.o',
   depfile: 'silt_check_dynlink.o.d',
   command: [
-    cross_cc,
-  ] + silt_app_c_args + [
+    clang_tls,
+    '--target=aarch64-linux-musl',
+    '-ffreestanding',
+    '-nostdinc',
     '-fPIE',
+    '-Os',
+    '-Wall',
+    '-Wextra',
+    '-Wpedantic',
+    '-Werror',
+    '-std=c2x',
+    '-D_READ_WRITE_RETURN_TYPE=long',
+    '-fstack-protector-strong',
+    '-ffile-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + source_root + '=.',
+    '-I' + source_root / 'include/silt',
+    '-I' + source_root / 'include/posix',
+    '-I' + neva_source_root / 'apps',
+    '-I' + neva_source_root / 'ports',
+    '-isystem', gcc_newlib_inc,
+    '-isystem', gcc_builtin_inc,
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],

@@ -101,20 +101,45 @@ static LdsoElf64Sym g_mock_target_sym = {
     .st_size = sizeof(uint64_t),
 };
 
+static LdsoObject g_mock_tls_obj = {
+    .used = 1,
+    .has_tls = 1,
+    .tls_modid = 2,
+    .tls_offset = 64,
+};
+
+static LdsoElf64Sym g_mock_tls_sym = {
+    .st_info = (STB_GLOBAL << 4) | STT_TLS,
+    .st_shndx = 1,
+    .st_value = 0x18,
+    .st_size = 4,
+};
+
+void __ldso_tlsdesc_static(void) {}
+
 static int mock_resolve(LdsoState* state, const LdsoObject* requester,
                         const char* name, int skip_copy_main,
-                        uint64_t* addr_out, const LdsoElf64Sym** sym_out) {
+                        uint64_t* addr_out, const LdsoElf64Sym** sym_out,
+                        const LdsoObject** def_obj_out) {
     (void)state;
     (void)requester;
     (void)skip_copy_main;
     if (strcmp(name, "ext_fn") == 0) {
         *addr_out = 0x44556677ULL;
         if (sym_out) *sym_out = &g_mock_target_sym;
+        if (def_obj_out) *def_obj_out = NULL;
         return 0;
     }
     if (strcmp(name, "ext_var") == 0) {
         *addr_out = (uint64_t)(uintptr_t)&g_mock_target_value;
         if (sym_out) *sym_out = &g_mock_target_sym;
+        if (def_obj_out) *def_obj_out = NULL;
+        return 0;
+    }
+    if (strcmp(name, "ext_tls") == 0) {
+        *addr_out = 0xDEADBEEF00000018ULL;
+        if (sym_out) *sym_out = &g_mock_tls_sym;
+        if (def_obj_out) *def_obj_out = &g_mock_tls_obj;
         return 0;
     }
     return -1;
@@ -202,9 +227,66 @@ static int test_relocations_and_dynamic(void) {
     return 0;
 }
 
+static int test_tls_phdr_and_relocs(void) {
+    static const char strtab[] = "\0ext_tls";
+    static const LdsoElf64Sym syms[] = {
+        { 0 },
+        { .st_name = 1, .st_info = (STB_GLOBAL << 4) | STT_TLS, .st_shndx = SHN_UNDEF },
+    };
+    uint64_t slots[5] = { 0 };
+    LdsoElf64Rela rela[4] = {
+        { .r_offset = (uint64_t)(uintptr_t)&slots[0], .r_info = ((uint64_t)1 << 32) | R_AARCH64_TLS_TPREL, .r_addend = 4 },
+        { .r_offset = (uint64_t)(uintptr_t)&slots[1], .r_info = ((uint64_t)1 << 32) | R_AARCH64_TLS_DTPMOD, .r_addend = 0 },
+        { .r_offset = (uint64_t)(uintptr_t)&slots[2], .r_info = ((uint64_t)1 << 32) | R_AARCH64_TLS_DTPREL, .r_addend = 8 },
+        { .r_offset = (uint64_t)(uintptr_t)&slots[3], .r_info = ((uint64_t)1 << 32) | R_AARCH64_TLSDESC, .r_addend = 4 },
+    };
+    LdsoElf64Dyn dyn[] = {
+        { .d_tag = DT_STRTAB, .d_un.d_ptr = (uint64_t)(uintptr_t)strtab },
+        { .d_tag = DT_STRSZ, .d_un.d_val = sizeof(strtab) },
+        { .d_tag = DT_SYMTAB, .d_un.d_ptr = (uint64_t)(uintptr_t)syms },
+        { .d_tag = DT_RELA, .d_un.d_ptr = (uint64_t)(uintptr_t)rela },
+        { .d_tag = DT_RELASZ, .d_un.d_val = sizeof(rela) },
+        { .d_tag = DT_NULL, .d_un.d_val = 0 },
+    };
+    uint8_t tls_template[16] = { 1, 2, 3, 4 };
+    LdsoElf64Phdr phdrs[2] = {
+        { .p_type = PT_DYNAMIC, .p_vaddr = (uint64_t)(uintptr_t)dyn },
+        {
+            .p_type = PT_TLS,
+            .p_vaddr = (uint64_t)(uintptr_t)tls_template,
+            .p_filesz = 16,
+            .p_memsz = 32,
+            .p_align = 16,
+        },
+    };
+
+    LdsoState state;
+    memset(&state, 0, sizeof(state));
+    LdsoObject* obj = &state.objects[0];
+    obj->used = 1;
+    if (ldso_parse_phdrs(obj, 0, phdrs, 2) < 0) return fail("tls parse_phdrs");
+    if (!obj->has_tls || obj->tls_init_image != (uintptr_t)tls_template
+        || obj->tls_filesz != 16 || obj->tls_memsz != 32 || obj->tls_align != 16) {
+        return fail("PT_TLS metadata mismatch");
+    }
+    if (ldso_relocate_object(&state, obj, mock_resolve) < 0) {
+        return fail("tls relocate_object failed");
+    }
+    // Verify STT_TLS uses st_value (0x18), NOT load_bias + st_value (0xDEADBEEF00000018).
+    if (slots[0] != 64ULL + 0x18ULL + 4ULL
+        || slots[1] != 2ULL
+        || slots[2] != 0x18ULL + 8ULL
+        || slots[3] != (uint64_t)(uintptr_t)&__ldso_tlsdesc_static
+        || slots[4] != 64ULL + 0x18ULL + 4ULL) {
+        return fail("TLS relocation values mismatch");
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_hashes_and_lookup() != 0) return 1;
     if (test_relocations_and_dynamic() != 0) return 1;
+    if (test_tls_phdr_and_relocs() != 0) return 1;
     puts("ldso_core_test: PASS");
     return 0;
 }

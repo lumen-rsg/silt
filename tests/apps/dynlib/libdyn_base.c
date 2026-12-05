@@ -1,6 +1,25 @@
 static int g_init_log[8];
 static int g_init_count;
 
+__thread int dyn_tls_init = 1234;
+__thread int dyn_tls_bss;
+
+int dyn_tls_get_init(void) {
+    return dyn_tls_init;
+}
+
+void dyn_tls_set_init(int v) {
+    dyn_tls_init = v;
+}
+
+int dyn_tls_get_bss(void) {
+    return dyn_tls_bss;
+}
+
+void dyn_tls_set_bss(int v) {
+    dyn_tls_bss = v;
+}
+
 int dyn_base_value(void) {
     return 41;
 }

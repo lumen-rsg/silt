@@ -20,3 +20,21 @@ _dl_start_entry:
     ldr     x2, [sp, #16]
     add     sp, sp, #32
     br      x9
+
+.global __ldso_tlsdesc_static
+.hidden __ldso_tlsdesc_static
+__ldso_tlsdesc_static:
+    ldr     x0, [x0, #8]
+    ret
+
+.global ldso_arch_set_tp
+.hidden ldso_arch_set_tp
+ldso_arch_set_tp:
+    msr     tpidr_el0, x0
+    ret
+
+.global ldso_arch_get_tp
+.hidden ldso_arch_get_tp
+ldso_arch_get_tp:
+    mrs     x0, tpidr_el0
+    ret

@@ -49,18 +49,31 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
         const char* sym_name = obj->strtab + ref_sym->st_name;
         uint64_t sym_addr = 0;
         const LdsoElf64Sym* def_sym = NULL;
+        const LdsoObject* def_obj = NULL;
         int skip_main = (type == R_AARCH64_COPY);
+        int is_tls_reloc = (type == R_AARCH64_TLS_TPREL
+                            || type == R_AARCH64_TLS_DTPMOD
+                            || type == R_AARCH64_TLS_DTPREL
+                            || type == R_AARCH64_TLSDESC);
 
         if (sym_idx != 0U) {
             if (resolve(state, obj, sym_name, skip_main,
-                        &sym_addr, &def_sym) < 0) {
-                if (ELF64_ST_BIND(ref_sym->st_info) == STB_WEAK) {
+                        &sym_addr, &def_sym, &def_obj) < 0) {
+                if (!is_tls_reloc && ELF64_ST_BIND(ref_sym->st_info) == STB_WEAK) {
                     sym_addr = 0;
                 } else {
                     ld_set_error(state, "undefined symbol: ", sym_name);
                     return -1;
                 }
             }
+        } else if (is_tls_reloc) {
+            def_obj = obj;
+        }
+
+        uint64_t tls_sym_val = def_sym ? def_sym->st_value : 0;
+        if (is_tls_reloc && (!def_obj || !def_obj->has_tls)) {
+            ld_set_error(state, "missing TLS block for ", obj->soname);
+            return -1;
         }
 
         switch (type) {
@@ -79,6 +92,21 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
                     }
                     ld_memcpy(target, (const void*)(uintptr_t)sym_addr, copy_sz);
                 }
+                break;
+            case R_AARCH64_TLS_DTPMOD:
+                *target = def_obj->tls_modid;
+                break;
+            case R_AARCH64_TLS_DTPREL:
+                *target = (uint64_t)((int64_t)tls_sym_val + r->r_addend);
+                break;
+            case R_AARCH64_TLS_TPREL:
+                *target = (uint64_t)((int64_t)def_obj->tls_offset
+                                     + (int64_t)tls_sym_val + r->r_addend);
+                break;
+            case R_AARCH64_TLSDESC:
+                target[0] = (uint64_t)(uintptr_t)&__ldso_tlsdesc_static;
+                target[1] = (uint64_t)((int64_t)def_obj->tls_offset
+                                        + (int64_t)tls_sym_val + r->r_addend);
                 break;
             default:
                 ld_set_error(state, "unsupported relocation in ", obj->soname);

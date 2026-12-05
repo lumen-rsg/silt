@@ -5,17 +5,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char** environ;
 
 extern int dyn_base_value(void);
+extern int dyn_tls_get_init(void);
+extern void dyn_tls_set_init(int v);
+extern int dyn_tls_get_bss(void);
+extern void dyn_tls_set_bss(int v);
 extern void dyn_init_log_append(int id);
 extern int dyn_init_log_get(int index);
 extern int dyn_init_log_len(void);
 extern int (*const dyn_relro_fn)(void);
 extern int dyn_mid_compute(void);
 extern int dyn_call_override(void);
+
+__thread int main_tls_init = 555;
+__thread int main_tls_bss;
 
 int dyn_override_me(void) {
     return 99;
@@ -92,21 +100,97 @@ int main(int argc, char* argv[]) {
         return fail("fork + execve dynamic child");
     }
 
-    // 6. dlopen / dlsym / dlclose / dlerror
+    // 6. TLS in main PIE and shared libraries + fork() SMP tpidr_el0 isolation
+    if (main_tls_init != 555 || main_tls_bss != 0
+        || dyn_tls_get_init() != 1234 || dyn_tls_get_bss() != 0) {
+        return fail("initial TLS values");
+    }
+    main_tls_init = 1001;
+    main_tls_bss = 1002;
+    dyn_tls_set_init(2002);
+    dyn_tls_set_bss(2003);
+    if (main_tls_init != 1001 || main_tls_bss != 1002
+        || dyn_tls_get_init() != 2002 || dyn_tls_get_bss() != 2003) {
+        return fail("TLS mutation");
+    }
+
+    pid_t tls_pid = fork();
+    if (tls_pid < 0) return fail("fork for TLS");
+    if (tls_pid == 0) {
+        if (main_tls_init != 1001 || dyn_tls_get_init() != 2002) _exit(10);
+        main_tls_init = 9001;
+        dyn_tls_set_init(9002);
+        for (int iter = 0; iter < 5; iter++) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+            if (main_tls_init != 9001 || dyn_tls_get_init() != 9002) _exit(11);
+        }
+        _exit(0);
+    }
+    for (int iter = 0; iter < 5; iter++) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+        nanosleep(&ts, NULL);
+        if (main_tls_init != 1001 || dyn_tls_get_init() != 2002) {
+            return fail("parent TLS clobbered across SMP context switch");
+        }
+    }
+    int tls_status = 0;
+    if (waitpid(tls_pid, &tls_status, 0) != tls_pid
+        || !WIFEXITED(tls_status) || WEXITSTATUS(tls_status) != 0) {
+        return fail("fork child TLS isolation");
+    }
+
+    // 7. dlopen (RTLD_LOCAL + RTLD_NOLOAD + TLS surplus) / dlsym / dladdr / dlclose
     if (dlopen("/lib/nonexistent.so", RTLD_NOW) != NULL || dlerror() == NULL) {
         return fail("dlopen missing library");
     }
-    void* plugin = dlopen("/lib/libdyn_plugin.so", RTLD_NOW);
+    if (dlopen("/lib/nonexistent.so", RTLD_NOW | RTLD_NOLOAD) != NULL) {
+        return fail("RTLD_NOLOAD missing library");
+    }
+    void* plugin = dlopen("/lib/libdyn_plugin.so", RTLD_NOW | RTLD_LOCAL);
     if (!plugin) return fail("dlopen libdyn_plugin.so");
+    void* plugin_noload = dlopen("/lib/libdyn_plugin.so", RTLD_NOW | RTLD_NOLOAD);
+    if (plugin_noload != plugin) return fail("RTLD_NOLOAD existing library");
+
     typedef int (*MulFn)(int, int);
+    typedef int (*BumpFn)(int);
+    typedef int (*LocalFn)(void);
     void* sym = dlsym(plugin, "plugin_mul");
     MulFn mul = NULL;
     memcpy(&mul, &sym, sizeof(mul));
     if (!mul || mul(6, 7) != 42) {
         return fail("dlsym plugin_mul");
     }
+    void* bump_sym = dlsym(plugin, "plugin_tls_bump");
+    BumpFn bump = NULL;
+    memcpy(&bump, &bump_sym, sizeof(bump));
+    if (!bump || bump(3) != 80 || bump(5) != 85) {
+        return fail("dlopen TLS surplus bump");
+    }
+    if (dlsym(RTLD_DEFAULT, "plugin_local_only") != NULL) {
+        return fail("RTLD_LOCAL symbol leaked into RTLD_DEFAULT");
+    }
+    void* local_sym = dlsym(plugin, "plugin_local_only");
+    LocalFn local_fn = NULL;
+    memcpy(&local_fn, &local_sym, sizeof(local_fn));
+    if (!local_fn || local_fn() != 31337) {
+        return fail("dlsym RTLD_LOCAL plugin_local_only");
+    }
+
+    Dl_info di;
+    memset(&di, 0, sizeof(di));
+    if (dladdr((void*)(uintptr_t)dyn_base_value, &di) == 0
+        || !di.dli_fname || !strstr(di.dli_fname, "libdyn_base.so")
+        || !di.dli_sname || strcmp(di.dli_sname, "dyn_base_value") != 0
+        || di.dli_saddr != (void*)(uintptr_t)dyn_base_value) {
+        return fail("dladdr dyn_base_value");
+    }
+
     if (dyn_init_log_len() != 4 || dyn_init_log_get(3) != 4) {
         return fail("dlopen constructor");
+    }
+    if (dlclose(plugin_noload) != 0) {
+        return fail("dlclose RTLD_NOLOAD ref");
     }
     if (dlclose(plugin) != 0 || dyn_init_log_len() != 5
         || dyn_init_log_get(4) != 5) {

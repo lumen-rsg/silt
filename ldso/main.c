@@ -86,6 +86,10 @@ uintptr_t _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
         }
     }
 
+    if (ldso_tls_init(&g_ldso) < 0) {
+        ld_die(g_ldso.console, "failed to initialize TLS");
+    }
+
     if (ldso_relocate_and_protect_from(&g_ldso, 0) < 0) {
         ld_die(g_ldso.console, g_ldso.dlerror_buf);
     }
