@@ -23,6 +23,9 @@ d5_image_args = [
 foreach app_name : rootfs_app_names
   d5_image_args += ['--app', app_name, rootfs_app_targets[app_name]]
 endforeach
+foreach lib_name : silt_lib_names
+  d5_image_args += ['--lib', lib_name, silt_lib_targets[lib_name]]
+endforeach
 test(
   'd5-release-image',
   python,

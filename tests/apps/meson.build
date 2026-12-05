@@ -150,3 +150,114 @@ test(
   python,
   args: [files('../../tools/audit_dash_link.py'), '--nm', cross_nm.full_path(), silt_app_targets['check-m4b']],
 )
+
+dyn_c_args = [
+  '-march=armv8-a',
+  '-ffreestanding',
+  '-nostdlib',
+  '-fPIC',
+  '-Os',
+  '-Wall',
+  '-Wextra',
+  '-Wpedantic',
+  '-Werror',
+  '-std=c2x',
+  '-I' + source_root / 'include/posix',
+  '-I' + neva_source_root / 'apps',
+  '-I' + neva_source_root / 'ports',
+]
+
+libdyn_base_so = custom_target(
+  'silt-libdyn-base-so',
+  input: 'dynlib/libdyn_base.c',
+  output: 'libdyn_base.so',
+  depfile: 'libdyn_base.so.d',
+  command: [
+    cross_cc,
+  ] + dyn_c_args + [
+    '-shared',
+    '-Wl,-soname,libdyn_base.so',
+    '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+silt_lib_targets += {'libdyn_base.so': libdyn_base_so}
+silt_lib_names += ['libdyn_base.so']
+
+libdyn_mid_so = custom_target(
+  'silt-libdyn-mid-so',
+  input: ['dynlib/libdyn_mid.c', libdyn_base_so],
+  output: 'libdyn_mid.so',
+  depfile: 'libdyn_mid.so.d',
+  command: [
+    cross_cc,
+  ] + dyn_c_args + [
+    '-shared',
+    '-Wl,-soname,libdyn_mid.so',
+    '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '@INPUT0@', '@INPUT1@', '-o', '@OUTPUT@',
+  ],
+)
+silt_lib_targets += {'libdyn_mid.so': libdyn_mid_so}
+silt_lib_names += ['libdyn_mid.so']
+
+libdyn_plugin_so = custom_target(
+  'silt-libdyn-plugin-so',
+  input: ['dynlib/libdyn_plugin.c', libdyn_base_so],
+  output: 'libdyn_plugin.so',
+  depfile: 'libdyn_plugin.so.d',
+  command: [
+    cross_cc,
+  ] + dyn_c_args + [
+    '-shared',
+    '-Wl,-soname,libdyn_plugin.so',
+    '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '@INPUT0@', '@INPUT1@', '-o', '@OUTPUT@',
+  ],
+)
+silt_lib_targets += {'libdyn_plugin.so': libdyn_plugin_so}
+silt_lib_names += ['libdyn_plugin.so']
+
+check_dynlink_obj = custom_target(
+  'silt-check-dynlink-object',
+  input: 'check-dynlink.c',
+  output: 'silt_check_dynlink.o',
+  depfile: 'silt_check_dynlink.o.d',
+  command: [
+    cross_cc,
+  ] + silt_app_c_args + [
+    '-fPIE',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
+check_dynlink_app = custom_target(
+  'silt-check-dynlink-app',
+  input: [check_dynlink_obj, libdyn_mid_so, libdyn_base_so, ld_silt_so],
+  output: 'check-dynlink.elf',
+  command: [
+    cross_cc,
+    '-nostdlib',
+    '-pie',
+    '-Wl,-e,_start',
+    '-Wl,--dynamic-linker=/lib/ld-silt.so.1',
+    '-Wl,--export-dynamic',
+    '-Wl,-z,relro,-z,now,-z,max-page-size=4096,-z,separate-code',
+    '@INPUT0@',
+    '-Wl,--start-group',
+    silt_libc_pic,
+    neva_libneva_pic,
+    '-Wl,--end-group',
+    '@INPUT1@',
+    '@INPUT2@',
+    '@INPUT3@',
+    libgcc_path,
+    '-o', '@OUTPUT@',
+  ],
+)
+silt_app_targets += {'check-dynlink': check_dynlink_app}
+silt_app_names += ['check-dynlink']

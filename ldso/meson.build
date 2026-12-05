@@ -1,0 +1,109 @@
+ldso_c_args = [
+  '-march=armv8-a',
+  '-ffreestanding',
+  '-nostdlib',
+  '-fPIC',
+  '-fno-stack-protector',
+  '-Os',
+  '-Wall',
+  '-Wextra',
+  '-Wpedantic',
+  '-Werror',
+  '-std=c2x',
+  '-ffile-prefix-map=' + source_root + '=.',
+  '-fdebug-prefix-map=' + source_root + '=.',
+  '-I' + meson.current_source_dir(),
+  '-I' + source_root / 'include/posix',
+  '-I' + source_root / 'libc',
+  '-I' + neva_source_root / 'apps',
+  '-I' + neva_source_root / 'ports',
+]
+
+ldso_c_sources = files(
+  'arch/' + silt_arch + '/reloc.c',
+  'util.c',
+  'hash.c',
+  'dynamic.c',
+  'map.c',
+  'resolve.c',
+  'dlfcn.c',
+  'main.c',
+)
+
+ldso_asm_obj = custom_target(
+  'ldso-start-obj',
+  input: 'arch/' + silt_arch + '/start.S',
+  output: 'ldso_start.o',
+  depfile: 'ldso_start.o.d',
+  command: [
+    cross_cc,
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-fPIC',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
+ldso_objs = [ldso_asm_obj]
+idx = 0
+foreach src : ldso_c_sources
+  obj_name = 'ldso_' + idx.to_string() + '.o'
+  ldso_objs += custom_target(
+    'ldso-obj-' + idx.to_string(),
+    input: src,
+    output: obj_name,
+    depfile: obj_name + '.d',
+    command: [cross_cc] + ldso_c_args + [
+      '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+      '-c', '@INPUT@', '-o', '@OUTPUT@',
+    ],
+  )
+  idx += 1
+endforeach
+
+ld_silt_so = custom_target(
+  'ld-silt-so',
+  input: ldso_objs,
+  output: 'ld-silt.so.1',
+  command: [
+    cross_cc,
+    '-shared',
+    '-nostdlib',
+    '-Wl,-Bsymbolic',
+    '-Wl,-e,_dl_start_entry',
+    '-Wl,-soname,ld-silt.so.1',
+    '-Wl,-z,relro',
+    '-Wl,-z,now',
+    '-Wl,-z,max-page-size=4096',
+    '-Wl,-z,separate-code',
+    '-Wl,--hash-style=both',
+    '@INPUT@',
+    '-o', '@OUTPUT@',
+  ],
+  build_by_default: true,
+)
+
+ldso_core_test = executable(
+  'ldso_core_test',
+  files(
+    'tests/ldso_core_test.c',
+    'arch/arm64/reloc.c',
+    'util.c',
+    'hash.c',
+    'dynamic.c',
+  ),
+  native: true,
+  c_args: [
+    '-std=c2x',
+    '-Wall',
+    '-Wextra',
+    '-Wpedantic',
+    '-Werror',
+    '-DLDSO_HOST_TEST=1',
+    '-I' + meson.current_source_dir(),
+  ],
+  install: false,
+)
+test('ldso-core', ldso_core_test)

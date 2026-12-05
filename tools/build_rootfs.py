@@ -18,6 +18,7 @@ def main() -> int:
     parser.add_argument("--staging", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--app", action="append", nargs=2, default=[])
+    parser.add_argument("--lib", action="append", nargs=2, default=[])
     args = parser.parse_args()
 
     if not args.formatter.is_file():
@@ -46,6 +47,22 @@ def main() -> int:
     missing = [str(path) for path in supplied.values() if not path.is_file()]
     if missing:
         raise FileNotFoundError("missing rootfs applications: " + ", ".join(missing))
+
+    expected_libs = manifest.get("libraries", [])
+    if not isinstance(expected_libs, list):
+        raise ValueError("rootfs libraries must be a JSON list")
+    if any(not isinstance(name, str) or not name or "/" in name
+           for name in expected_libs):
+        raise ValueError("rootfs libraries must be unique shared object names")
+    if (expected_libs != sorted(expected_libs)
+            or len(set(expected_libs)) != len(expected_libs)):
+        raise ValueError("rootfs libraries must be sorted and unique")
+    supplied_libs = {name: Path(path) for name, path in args.lib}
+    if len(args.lib) != len(expected_libs) or sorted(supplied_libs) != expected_libs:
+        raise ValueError("rootfs library inputs do not match manifest")
+    missing_libs = [str(path) for path in supplied_libs.values() if not path.is_file()]
+    if missing_libs:
+        raise FileNotFoundError("missing rootfs libraries: " + ", ".join(missing_libs))
 
     required_paths = manifest.get("required_paths")
     if not isinstance(required_paths, list):
@@ -82,6 +99,8 @@ def main() -> int:
         command.append('--writable-tree')
     for name in expected_apps:
         command.extend(["--extra-app", name, str(supplied[name])])
+    for name in expected_libs:
+        command.extend(["--extra-lib", name, str(supplied_libs[name])])
     aliases = manifest.get('aliases', {})
     if not isinstance(aliases, dict):
         raise ValueError('rootfs aliases must be an object')

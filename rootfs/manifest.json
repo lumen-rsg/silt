@@ -3,6 +3,7 @@
   "size_mib": 12,
   "applications": [
     "check-cleanup",
+    "check-dynlink",
     "check-faults",
     "check-m3a",
     "check-m3b",
@@ -30,6 +31,12 @@
     "uname",
     "vi",
     "whoami"
+  ],
+  "libraries": [
+    "ld-silt.so.1",
+    "libdyn_base.so",
+    "libdyn_mid.so",
+    "libdyn_plugin.so"
   ],
   "required_paths": [
     "boot/c1/binary",

@@ -65,6 +65,108 @@ pid_t vfork(void) {
     return fork();
 }
 
+#define SILT_ELF_CLASS64 2U
+#define SILT_ELF_DATA2LSB 1U
+#define SILT_ELF_PT_INTERP 3U
+#define SILT_ELF_MAX_PHDRS 64U
+
+typedef struct {
+    uint8_t e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} SiltElf64Ehdr;
+
+typedef struct {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+} SiltElf64Phdr;
+
+static int silt_elf_find_interp(uint32_t vmo, char* out, size_t cap) {
+    if (!vmo || !out || cap < 2U) return -1;
+    int64_t page0_raw = sys_mmap_raw(
+        NULL, USER_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
+    if (page0_raw < (int64_t)USER_MMAP_BASE) return -1;
+    const uint8_t* page0 = (const uint8_t*)(uintptr_t)page0_raw;
+
+    SiltElf64Ehdr hdr;
+    memcpy(&hdr, page0, sizeof(hdr));
+    if (hdr.e_ident[0] != 0x7FU || hdr.e_ident[1] != 'E'
+        || hdr.e_ident[2] != 'L' || hdr.e_ident[3] != 'F'
+        || hdr.e_ident[4] != SILT_ELF_CLASS64
+        || hdr.e_ident[5] != SILT_ELF_DATA2LSB
+        || hdr.e_phentsize != sizeof(SiltElf64Phdr)
+        || hdr.e_phnum == 0 || hdr.e_phnum > SILT_ELF_MAX_PHDRS
+        || hdr.e_phoff > USER_PAGE_SIZE
+        || (uint64_t)hdr.e_phnum * sizeof(SiltElf64Phdr)
+               > USER_PAGE_SIZE - hdr.e_phoff) {
+        (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+        return -1;
+    }
+
+    int found = 0;
+    uint64_t interp_off = 0;
+    uint64_t interp_sz = 0;
+    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+        SiltElf64Phdr ph;
+        memcpy(&ph, page0 + hdr.e_phoff + (size_t)i * sizeof(ph), sizeof(ph));
+        if (ph.p_type == SILT_ELF_PT_INTERP) {
+            if (found || ph.p_filesz < 2U || ph.p_filesz >= cap) {
+                (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+                return -1;
+            }
+            found = 1;
+            interp_off = ph.p_offset;
+            interp_sz = ph.p_filesz;
+        }
+    }
+    if (!found) {
+        (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+        return 0;
+    }
+    if (interp_off <= USER_PAGE_SIZE
+        && interp_sz <= USER_PAGE_SIZE - interp_off) {
+        memcpy(out, page0 + interp_off, (size_t)interp_sz);
+        (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+    } else {
+        (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+        uint64_t page_base = interp_off & ~(uint64_t)(USER_PAGE_SIZE - 1U);
+        size_t page_off = (size_t)(interp_off - page_base);
+        size_t map_len = ((page_off + (size_t)interp_sz + USER_PAGE_SIZE - 1U)
+                          & ~(size_t)(USER_PAGE_SIZE - 1U));
+        int64_t interp_raw = sys_mmap_raw(
+            NULL, map_len, VM_PROT_READ,
+            VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, page_base);
+        if (interp_raw < (int64_t)USER_MMAP_BASE) return -1;
+        memcpy(out, (const uint8_t*)(uintptr_t)interp_raw + page_off,
+               (size_t)interp_sz);
+        (void)sys_munmap((void*)(uintptr_t)interp_raw, map_len);
+    }
+    out[interp_sz] = '\0';
+    if (out[0] != '/' || out[interp_sz - 1U] != '\0'
+        || strlen(out) != (size_t)(interp_sz - 1U)) {
+        return -1;
+    }
+    return 1;
+}
+
 static int build_argument_vector(char* const arguments[], char* bytes,
                                  size_t* byte_count, uint16_t* argument_count) {
     if (!arguments || !bytes || !byte_count || !argument_count) return -1;
@@ -180,8 +282,44 @@ int execve(const char* path, char* const arguments[], char* const environment[])
         errno = E2BIG;
         return -1;
     }
-    int result = sys_exec_image(
-        executable, bytes, byte_count, argument_count, &info, sizeof(info));
+    char interp_path[NEVA_FS_PATH_MAX + 1U];
+    int has_interp = silt_elf_find_interp(
+        executable, interp_path, sizeof(interp_path));
+    if (has_interp < 0) {
+        silt_cleanup_end(&executable_guard);
+        errno = ENOEXEC;
+        return -1;
+    }
+    int result;
+    if (has_interp == 1) {
+        SiltCleanup interp_guard;
+        char interp_header[SILT_SHEBANG_BYTES] = { 0 };
+        uint32_t interp_mask = silt_cleanup_begin(&interp_guard);
+        uint32_t interp_vmo = silt_cleanup_adopt(
+            &interp_guard, silt_resolve_executable(interp_path, interp_header));
+        int saved_interp_errno = errno;
+        silt_cleanup_ready(interp_mask);
+        if (!interp_vmo) {
+            silt_cleanup_end(&interp_guard);
+            silt_cleanup_end(&executable_guard);
+            errno = saved_interp_errno ? saved_interp_errno : ENOEXEC;
+            return -1;
+        }
+        if (sys_handle_set_flags(executable, 0) != NEVA_STATUS_OK) {
+            silt_cleanup_end(&interp_guard);
+            silt_cleanup_end(&executable_guard);
+            errno = ENOEXEC;
+            return -1;
+        }
+        info.dyn_exec_vmo = executable;
+        info.dyn_flags = SILT_EXEC_DYN_FLAG_PRESENT;
+        result = sys_exec_image(
+            interp_vmo, bytes, byte_count, argument_count, &info, sizeof(info));
+        silt_cleanup_end(&interp_guard);
+    } else {
+        result = sys_exec_image(
+            executable, bytes, byte_count, argument_count, &info, sizeof(info));
+    }
     silt_cleanup_end(&executable_guard);
     errno = result == NEVA_STATUS_ACCESS_DENIED ? EACCES
         : result == NEVA_STATUS_NOT_FOUND ? ENOENT : ENOEXEC;

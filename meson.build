@@ -44,6 +44,7 @@ endif
 
 neva_crt0 = neva_build_root / 'apps/crt0.o'
 neva_libneva = neva_build_root / 'apps/libneva.a'
+neva_libneva_pic = neva_build_root / 'apps/libneva_pic.a'
 neva_user_linker = neva_source_root / 'apps/user.ld'
 neva_formatter = neva_source_root / 'tools/mknevfs.py'
 neva_devd = neva_build_root / 'adapters/drivers/devd.elf'
@@ -52,6 +53,7 @@ neva_drv_ram_blk = neva_build_root / 'adapters/drivers/drv-ram-blk.elf'
 foreach required : [
   neva_crt0,
   neva_libneva,
+  neva_libneva_pic,
   neva_user_linker,
   neva_formatter,
   neva_devd,
@@ -119,8 +121,13 @@ silt_app_link_args = [
 silt_app_targets = {}
 silt_app_names = []
 silt_unique_app_targets = {}
+silt_lib_targets = {}
+silt_lib_names = []
 
 subdir('libc')
+subdir('ldso')
+silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
+silt_lib_names += ['ld-silt.so.1']
 subdir('libs/libsilt')
 subdir('ports/zlib')
 subdir('ports/libressl')
@@ -172,6 +179,10 @@ foreach app_name : rootfs_app_names
   if app_name != 'nsh'
     rootfs_dependencies += rootfs_app_targets[app_name]
   endif
+endforeach
+foreach lib_name : silt_lib_names
+  rootfs_command += ['--lib', lib_name, silt_lib_targets[lib_name]]
+  rootfs_dependencies += silt_lib_targets[lib_name]
 endforeach
 
 silt_rootfs = custom_target(

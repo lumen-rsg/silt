@@ -18,7 +18,7 @@
 #define FSD_OVERLAY_NODE 6U
 #define FSD_OVERLAY_PAGE_COUNT 2U
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
-#define FSD_PAGER_BINDING_MAX 16U
+#define FSD_PAGER_BINDING_MAX 64U
 #define FSD_PAGE_CACHE_LIMIT 2U
 #define FSD_EXECUTABLE_CACHE_LIMIT 64U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
@@ -111,6 +111,7 @@ typedef struct {
     uint32_t ring_handle;
     uint32_t data_handle;
     uint32_t pager;
+    uint32_t exec_pager;
     NevaBlockRingHeaderV1* ring;
     uint8_t* data;
     uint64_t volume_id;

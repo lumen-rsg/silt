@@ -64,3 +64,9 @@ silt_libc = static_library(
   c_args: silt_libc_c_args,
   install: false,
 )
+silt_libc_pic = static_library(
+  'silt-libc-pic',
+  silt_libc_sources,
+  c_args: silt_libc_c_args + ['-fPIC'],
+  install: false,
+)

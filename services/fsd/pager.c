@@ -380,25 +380,21 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             .expected_pager_generation = 1,
         };
         uint32_t pager = state->pager;
-        if (fsd_node_is_executable(state, node)
-            && rounded_size > FSD_QUEUE_DEPTH * USER_PAGE_SIZE) {
-            uint64_t required_pages = rounded_size / USER_PAGE_SIZE;
-            uint64_t cache_limit = required_pages > FSD_EXECUTABLE_CACHE_LIMIT
-                ? required_pages : FSD_EXECUTABLE_CACHE_LIMIT;
-            if (cache_limit > NEVA_PAGER_MAX_CACHE_PAGES) {
-                cache_limit = NEVA_PAGER_MAX_CACHE_PAGES;
+        if (fsd_node_is_executable(state, node)) {
+            if (!state->exec_pager) {
+                int64_t created_exec = sys_pager_create(
+                    port, NEVA_PAGER_MAX_CACHE_PAGES, 0);
+                if (created_exec <= 0 || created_exec > UINT32_MAX) {
+                    return created_exec < 0
+                        ? (NevaStatus)created_exec : NEVA_STATUS_NO_MEMORY;
+                }
+                state->exec_pager = (uint32_t)created_exec;
             }
-            int64_t dedicated = sys_pager_create(port, cache_limit, 0);
-            if (dedicated <= 0 || dedicated > UINT32_MAX) {
-                return dedicated < 0
-                    ? (NevaStatus)dedicated : NEVA_STATUS_NO_MEMORY;
-            }
-            pager = (uint32_t)dedicated;
+            pager = state->exec_pager;
         }
         int64_t created = sys_vmo_create_pager(
             pager, &request, sizeof(request));
         if (created <= 0 || created > UINT32_MAX) {
-            if (pager != state->pager) (void)sys_handle_close(pager);
             return (NevaStatus)created;
         }
         FsdPagerBinding* binding = NULL;
@@ -407,7 +403,6 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             rounded_size, &binding);
         if (binding_status != NEVA_STATUS_OK) {
             (void)sys_handle_close((uint32_t)created);
-            if (pager != state->pager) (void)sys_handle_close(pager);
             return binding_status;
         }
         uint32_t duplicate = sys_handle_dup(
@@ -415,7 +410,6 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         if (!duplicate) {
             *binding = (FsdPagerBinding){ 0 };
             (void)sys_handle_close((uint32_t)created);
-            if (pager != state->pager) (void)sys_handle_close(pager);
             return NEVA_STATUS_NO_MEMORY;
         }
         *reply_handle = duplicate;

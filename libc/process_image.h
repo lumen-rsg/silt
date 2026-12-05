@@ -5,6 +5,7 @@
 
 #define SILT_EXEC_INFO_MAGIC 0x31495853U // "SXI1"
 #define SILT_EXEC_INFO_VERSION 3U
+#define SILT_EXEC_DYN_FLAG_PRESENT (1U << 0)
 #define SILT_EXEC_ENVIRONMENT_MAX 64U
 #define SILT_EXEC_DESCRIPTOR_MAX 32U
 #define SILT_EXEC_DESCRIPTION_MAX 32U
@@ -47,6 +48,8 @@ typedef struct {
     uint16_t reserved_pipe_count;
     uint16_t string_bytes;
     uint16_t creation_mask;
+    uint32_t dyn_exec_vmo;
+    uint32_t dyn_flags;
     SiltExecStringV2 working_directory;
     SiltExecStringV2 environment[SILT_EXEC_ENVIRONMENT_MAX];
     SiltExecDescriptorV2 descriptors[SILT_EXEC_DESCRIPTOR_MAX];

@@ -1,0 +1,232 @@
+#include "ldso_internal.h"
+
+#include "filesystem_service.h"
+#include "libneva.h"
+
+static uintptr_t page_down(uintptr_t v) {
+    return v & ~(uintptr_t)(LDSO_PAGE_SIZE - 1U);
+}
+
+static uintptr_t page_up(uintptr_t v) {
+    return (v + LDSO_PAGE_SIZE - 1U) & ~(uintptr_t)(LDSO_PAGE_SIZE - 1U);
+}
+
+int ldso_open_vmo(LdsoState* state, const char* path, uint32_t* vmo_out) {
+    if (!state || !state->fs_root || !path || !vmo_out) return -1;
+    *vmo_out = NEVA_INVALID_HANDLE;
+
+    size_t length = ld_strlen(path);
+    if (length == 0 || length > NEVA_FS_PATH_MAX) return -1;
+    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX];
+    ld_memset(payload, 0, sizeof(NevaFsResolveV1));
+    NevaFsResolveV1* req = (NevaFsResolveV1*)payload;
+    *req = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*req),
+        .path_offset = sizeof(*req),
+        .path_length = (uint16_t)length,
+        .resolve_flags = 0,
+        .requested_rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
+            | HANDLE_RIGHT_METADATA_READ,
+        .expected_namespace_generation = 1,
+    };
+    ld_memcpy(payload + sizeof(*req), path, length);
+
+    NevaServiceResult file = sys_service_call(
+        state->fs_root, NAMESPACE_RPC_RESOLVE,
+        (uint64_t)(uintptr_t)payload, 0, 0,
+        sizeof(*req) + (uint32_t)length, NEVA_DEADLINE_INFINITE);
+    if (file.status != NEVA_STATUS_OK || !file.handle) return -1;
+
+    NevaServiceResult pager = sys_service_call(
+        file.handle, REMOTE_FILE_RPC_OPEN_PAGER,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(file.handle);
+    if (pager.status != NEVA_STATUS_OK || !pager.handle) return -1;
+
+    NevaServiceResult vmo = sys_service_call(
+        pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(pager.handle);
+    if (vmo.status != NEVA_STATUS_OK || !vmo.handle) return -1;
+
+    *vmo_out = vmo.handle;
+    return 0;
+}
+
+void ldso_unmap_object(LdsoObject* obj) {
+    if (!obj) return;
+    for (size_t i = 0; i < obj->segment_count; i++) {
+        if (obj->segments[i].start && obj->segments[i].len) {
+            (void)sys_munmap((void*)obj->segments[i].start, obj->segments[i].len);
+        }
+    }
+    obj->segment_count = 0;
+}
+
+int ldso_protect_relro(const LdsoObject* obj) {
+    if (!obj || obj->relro_size == 0) return 0;
+    uintptr_t start = page_down(obj->relro_start);
+    uintptr_t end = page_down(obj->relro_start + obj->relro_size);
+    if (end <= start) return 0;
+    return sys_mprotect((void*)start, end - start, VM_PROT_READ)
+        == NEVA_STATUS_OK ? 0 : -1;
+}
+
+static int validate_and_span(const LdsoElf64Ehdr* hdr,
+                             const LdsoElf64Phdr* phdrs,
+                             uint64_t vmo_size,
+                             uintptr_t* min_va_out,
+                             uintptr_t* max_va_out) {
+    uintptr_t min_va = UINTPTR_MAX;
+    uintptr_t max_va = 0;
+    int load_count = 0;
+    for (uint16_t i = 0; i < hdr->e_phnum; i++) {
+        const LdsoElf64Phdr* ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        if (ph->p_filesz > ph->p_memsz
+            || ph->p_offset > vmo_size
+            || ph->p_filesz > vmo_size - ph->p_offset
+            || (ph->p_flags & PF_R) == 0
+            || (ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)
+            || ((ph->p_offset ^ ph->p_vaddr) & (LDSO_PAGE_SIZE - 1U)) != 0) {
+            return -1;
+        }
+        uintptr_t p_start = page_down((uintptr_t)ph->p_vaddr);
+        uintptr_t p_end = page_up((uintptr_t)(ph->p_vaddr + ph->p_memsz));
+        if (p_start < min_va) min_va = p_start;
+        if (p_end > max_va) max_va = p_end;
+        load_count++;
+    }
+    if (load_count == 0 || min_va >= max_va) return -1;
+    *min_va_out = min_va;
+    *max_va_out = max_va;
+    return 0;
+}
+
+static int map_writable_segment(uint32_t vmo, uintptr_t seg_page_start,
+                                size_t seg_page_len, uintptr_t seg_vaddr,
+                                uint64_t p_offset, uint64_t p_filesz) {
+    int64_t mapped = sys_mmap_raw(
+        (void*)seg_page_start, seg_page_len, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_FIXED_NOREPLACE
+            | VM_MAP_INHERIT,
+        NEVA_INVALID_HANDLE, 0);
+    if (mapped != (int64_t)seg_page_start) return -1;
+    if (p_filesz == 0) return 0;
+
+    uint64_t file_page_start = p_offset & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+    size_t file_page_off = (size_t)(p_offset - file_page_start);
+    size_t copy_map_len = (size_t)page_up(file_page_off + (size_t)p_filesz);
+    int64_t ro_src = sys_mmap_raw(
+        NULL, copy_map_len, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, file_page_start);
+    if (ro_src < (int64_t)USER_MMAP_BASE) return -1;
+    ld_memcpy((void*)seg_vaddr,
+              (const uint8_t*)(uintptr_t)ro_src + file_page_off,
+              (size_t)p_filesz);
+    (void)sys_munmap((void*)(uintptr_t)ro_src, copy_map_len);
+    return 0;
+}
+
+int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
+                 LdsoObject* out) {
+    if (!state || !vmo || !out) return -1;
+    ld_memset(out, 0, sizeof(*out));
+
+    NevaVmObjectInfoV1 info = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            vmo, VM_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK
+        || info.magic != NEVA_VM_OBJECT_INFO_MAGIC
+        || info.size_bytes < LDSO_PAGE_SIZE) {
+        return -1;
+    }
+
+    int64_t page0_raw = sys_mmap_raw(
+        NULL, LDSO_PAGE_SIZE, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
+    if (page0_raw < (int64_t)USER_MMAP_BASE) return -1;
+
+    LdsoElf64Ehdr hdr;
+    LdsoElf64Phdr phdrs[64];
+    ld_memcpy(&hdr, (const void*)(uintptr_t)page0_raw, sizeof(hdr));
+    int hdr_ok = hdr.e_ident[0] == ELFMAG0 && hdr.e_ident[1] == ELFMAG1
+        && hdr.e_ident[2] == ELFMAG2 && hdr.e_ident[3] == ELFMAG3
+        && hdr.e_ident[4] == ELFCLASS64 && hdr.e_ident[5] == ELFDATA2LSB
+        && hdr.e_type == ET_DYN && hdr.e_machine == EM_AARCH64
+        && hdr.e_phentsize == sizeof(LdsoElf64Phdr)
+        && hdr.e_phnum > 0 && hdr.e_phnum <= 64U
+        && hdr.e_phoff <= LDSO_PAGE_SIZE
+        && (uint64_t)hdr.e_phnum * sizeof(LdsoElf64Phdr)
+               <= LDSO_PAGE_SIZE - hdr.e_phoff;
+    if (hdr_ok) {
+        ld_memcpy(phdrs,
+                  (const uint8_t*)(uintptr_t)page0_raw + hdr.e_phoff,
+                  (size_t)hdr.e_phnum * sizeof(LdsoElf64Phdr));
+    }
+    (void)sys_munmap((void*)(uintptr_t)page0_raw, LDSO_PAGE_SIZE);
+    if (!hdr_ok) return -1;
+
+    uintptr_t min_va = 0;
+    uintptr_t max_va = 0;
+    if (validate_and_span(&hdr, phdrs, info.size_bytes,
+                          &min_va, &max_va) < 0) {
+        return -1;
+    }
+    size_t span = max_va - min_va;
+    int64_t window = sys_mmap_raw(
+        NULL, span, VM_PROT_NONE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+        NEVA_INVALID_HANDLE, 0);
+    if (window < (int64_t)USER_MMAP_BASE) return -1;
+    (void)sys_munmap((void*)(uintptr_t)window, span);
+
+    uintptr_t load_bias = (uintptr_t)window - min_va;
+    out->load_bias = load_bias;
+    out->entry = load_bias + (uintptr_t)hdr.e_entry;
+
+    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+        const LdsoElf64Phdr* ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        if (out->segment_count >= LDSO_MAX_SEGMENTS) goto fail;
+
+        uintptr_t seg_page_start = load_bias + page_down((uintptr_t)ph->p_vaddr);
+        uintptr_t seg_page_end = load_bias
+            + page_up((uintptr_t)(ph->p_vaddr + ph->p_memsz));
+        size_t seg_page_len = seg_page_end - seg_page_start;
+        uint64_t file_page_off = ph->p_offset
+            & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+
+        if ((ph->p_flags & PF_W) != 0) {
+            if (map_writable_segment(vmo, seg_page_start, seg_page_len,
+                                     load_bias + (uintptr_t)ph->p_vaddr,
+                                     ph->p_offset, ph->p_filesz) < 0) {
+                goto fail;
+            }
+        } else {
+            VmProt prot = (ph->p_flags & PF_X) != 0
+                ? (VM_PROT_READ | VM_PROT_EXEC) : VM_PROT_READ;
+            int64_t mapped = sys_mmap_raw(
+                (void*)seg_page_start, seg_page_len, prot,
+                VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                vmo, file_page_off);
+            if (mapped != (int64_t)seg_page_start) goto fail;
+        }
+        out->segments[out->segment_count++] = (LdsoSegment){
+            .start = seg_page_start,
+            .len = seg_page_len,
+        };
+    }
+
+    ld_strlcpy(out->path, path, sizeof(out->path));
+    ld_strlcpy(out->soname, ld_basename(path), sizeof(out->soname));
+    if (ldso_parse_phdrs(out, load_bias, phdrs, hdr.e_phnum) < 0) goto fail;
+    out->used = 1;
+    return 0;
+
+fail:
+    ldso_unmap_object(out);
+    return -1;
+}

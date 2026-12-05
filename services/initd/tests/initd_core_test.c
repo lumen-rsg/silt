@@ -105,7 +105,7 @@ static int test_manifest_and_transaction(size_t size) {
                      "compiled manifest parses");
     failed += expect(g_manifest.unit_count == 18 && g_manifest.edge_count == 71
                          && g_manifest.capability_count == 34
-                         && g_manifest.fs_rule_count == 13,
+                         && g_manifest.fs_rule_count == 14,
                      "manifest record counts");
 
     int auth_endpoint = init_manifest_find_unit(&g_manifest, "auth.endpoint");
