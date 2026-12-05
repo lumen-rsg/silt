@@ -13,8 +13,12 @@
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define SAME_INODE(a, b) ((a).st_ino == (b).st_ino && (a).st_dev == (b).st_dev)
+#ifndef S_TYPEISSHM
 #define S_TYPEISSHM(s) 0
+#endif
+#ifndef S_TYPEISTMO
 #define S_TYPEISTMO(s) 0
+#endif
 #undef O_BINARY
 #define O_BINARY 0
 #ifndef SILT_NO_STUB_CTYPE
@@ -50,6 +54,7 @@ static inline void fdadvise(int fd, off_t offset, off_t size, int advice) {
 static inline void xset_binary_mode(int fd, int mode) { (void)fd; (void)mode; }
 #endif
 int getpagesize(void);
+int fpurge(FILE* stream);
 void* rawmemchr(const void* buffer, int byte);
 void emit_stdin_note(void);
 void emit_size_note(void);
@@ -69,6 +74,7 @@ intmax_t xnumtoimax(const char* text, int base, intmax_t min, intmax_t max,
 #define SSIZE_MAX PTRDIFF_MAX
 #endif
 static inline bool is_ENOTSUP(int number) { return number == ENOTSUP || number == EOPNOTSUPP; }
+#define copy_file_range silt_copy_file_range
 static inline ssize_t copy_file_range(int in, off_t* ip, int out, off_t* op, size_t size, unsigned flags) {
     (void)in; (void)ip; (void)out; (void)op; (void)size; (void)flags;
     errno = ENOSYS;

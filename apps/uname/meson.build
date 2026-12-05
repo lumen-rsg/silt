@@ -1,14 +1,14 @@
 app_object = custom_target(
   'silt-uname-object',
-  input: 'uname.c',
+  input: ['uname.c', musl_gen_headers],
   output: 'silt_uname.o',
   depfile: 'silt_uname.o.d',
   command: [
     cross_cc,
-  ] + silt_app_c_args + [
+  ] + silt_musl_app_c_args + [
     '-fPIE',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 app_target = custom_target(
@@ -18,9 +18,9 @@ app_target = custom_target(
   command: [
     cross_cc,
   ] + silt_dyn_pie_link_args + [
-    '@INPUT@', silt_crt_pic, silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
+    '@INPUT@', silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_musl_so, ld_silt_so],
 )
 silt_app_targets += {'uname': app_target}
 silt_app_names += ['uname']

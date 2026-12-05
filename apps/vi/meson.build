@@ -4,15 +4,15 @@ foreach source_name : ['buffer', 'render', 'file_io', 'modes', 'main']
   vi_objects += [
     custom_target(
       'silt-vi-' + source_name + '-object',
-      input: source_name + '.c',
+      input: [source_name + '.c', musl_gen_headers],
       output: output_name,
       depfile: output_name + '.d',
       command: [
         cross_cc,
-      ] + silt_app_c_args + [
+      ] + silt_musl_app_c_args + [
         '-fPIE',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-        '-c', '@INPUT@', '-o', '@OUTPUT@',
+        '-c', '@INPUT0@', '-o', '@OUTPUT@',
       ],
     ),
   ]
@@ -25,9 +25,9 @@ app_target = custom_target(
   command: [
     cross_cc,
   ] + silt_dyn_pie_link_args + [
-    '@INPUT@', silt_crt_pic, silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
+    '@INPUT@', silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_musl_so, ld_silt_so],
 )
 silt_app_targets += {'vi': app_target}
 silt_app_names += ['vi']

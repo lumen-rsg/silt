@@ -1,25 +1,11 @@
 #pragma once
 
+#include_next <uchar.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <wchar.h>
-
-typedef uint32_t char32_t;
-
-static inline size_t mbrtoc32(char32_t* pwc, const char* s, size_t n, mbstate_t* ps) {
-    (void)ps;
-    if (!s) return 0;
-    if (n == 0) return (size_t)-2;
-    unsigned char byte = (unsigned char)s[0];
-    if (byte > 0x7fU) {
-        errno = EILSEQ;
-        return (size_t)-1;
-    }
-    if (pwc) *pwc = (char32_t)byte;
-    return byte == 0 ? 0 : 1;
-}
 
 static inline int c32issep(char32_t c) { return c == ' ' || c == '\t'; }
 static inline int c32isblank(char32_t c) { return c == ' ' || c == '\t'; }

@@ -67,3 +67,24 @@ int silt_auth_verify_password(const char* username, const char* password,
     else (void)sys_handle_close(token);
     return 0;
 }
+
+__attribute__((visibility("default")))
+void int_to_str_buf(uint64_t val, char* buf, int bufsize) {
+    if (!buf || bufsize < 2) return;
+    if (val == 0) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return;
+    }
+    char tmp[20];
+    int pos = 0;
+    while (val > 0 && pos < 20) {
+        tmp[pos++] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    }
+    int out = 0;
+    while (pos > 0 && out + 1 < bufsize) {
+        buf[out++] = tmp[--pos];
+    }
+    buf[out] = '\0';
+}

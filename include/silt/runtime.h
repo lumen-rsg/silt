@@ -2,6 +2,7 @@
 
 #include "libneva.h"
 
+#include <string.h>
 #include <unistd.h>
 
 static inline void silt_app_putc(char value) {

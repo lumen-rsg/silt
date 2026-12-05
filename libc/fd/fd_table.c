@@ -365,12 +365,19 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info) {
             return -1;
         }
         SiltOpenDescription* target = &g_silt_descriptions[source->identifier];
+        int sf = source->status_flags;
+        if ((info->dyn_flags & SILT_EXEC_DYN_FLAG_LINUX_FD_FLAGS) != 0) {
+            int translated = sf & O_ACCMODE;
+            if ((sf & 02000) != 0) translated |= O_APPEND;
+            if ((sf & 04000) != 0) translated |= O_NONBLOCK;
+            sf = translated;
+        }
         *target = (SiltOpenDescription){
             .kind = (SiltDescriptionKind)source->kind,
             .handle = source->handle,
             .aux_handle = source->aux_handle,
             .rights = source->rights,
-            .status_flags = source->status_flags,
+            .status_flags = sf,
             .offset = source->offset,
         };
         if (source->path_length) {

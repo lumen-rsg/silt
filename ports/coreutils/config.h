@@ -88,6 +88,13 @@
 #ifndef SSIZE_MAX
 #define SSIZE_MAX INT64_MAX
 #endif
+#ifndef ULLONG_WIDTH
+#define ULLONG_WIDTH (sizeof(unsigned long long) * 8)
+#endif
+#ifndef __always_inline
+#define __always_inline inline __attribute__((__always_inline__))
+#endif
+void* rawmemchr(const void* buffer, int byte);
 
 #define _GL_ATTRIBUTE_SENTINEL(args) __attribute__((sentinel args))
 

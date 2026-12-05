@@ -1,14 +1,14 @@
 app_object = custom_target(
   'silt-ps-object',
-  input: 'ps.c',
+  input: ['ps.c', musl_gen_headers],
   output: 'silt_ps.o',
   depfile: 'silt_ps.o.d',
   command: [
     cross_cc,
-  ] + silt_app_c_args + [
+  ] + silt_musl_app_c_args + [
     '-fPIE',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 app_target = custom_target(
@@ -18,9 +18,9 @@ app_target = custom_target(
   command: [
     cross_cc,
   ] + silt_dyn_pie_link_args + [
-    '@INPUT@', silt_crt_pic, silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
+    '@INPUT@', silt_musl_crt_objs, silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: [silt_crt_pic, silt_libc_so],
+  depends: [silt_musl_crt_objs, silt_musl_so, ld_silt_so],
 )
 silt_app_targets += {'ps': app_target}
 silt_app_names += ['ps']

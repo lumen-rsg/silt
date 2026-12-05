@@ -340,7 +340,13 @@ long silt_sys_lseek(int fd, off_t offset, int whence) {
 
 long silt_sys_stream_io(uint32_t handle, int status_flags, void* buf,
                         size_t count, int writing) {
-    if (!handle) return writing ? -EPIPE : 0;
+    if (!handle) {
+        if (writing) {
+            if (writing == 1) (void)silt_sys_kill((pid_t)sys_getpid(), SIGPIPE);
+            return -EPIPE;
+        }
+        return 0;
+    }
     if (!buf && count > 0) return -EFAULT;
     if (count == 0) return 0;
 
@@ -373,12 +379,18 @@ long silt_sys_stream_io(uint32_t handle, int status_flags, void* buf,
             (void)sys_handle_close((uint32_t)ev);
         }
         if (res < 0) {
-            if (res == NEVA_STATUS_PEER_CLOSED && !writing) return (long)done;
+            if (res == NEVA_STATUS_PEER_CLOSED) {
+                if (!writing) return (long)done;
+                if (done == 0 && writing == 1) {
+                    (void)silt_sys_kill((pid_t)sys_getpid(), SIGPIPE);
+                }
+                return done > 0 ? (long)done : -EPIPE;
+            }
             return done > 0 ? (long)done : -silt_sys_status_errno((NevaStatus)res);
         }
+        if (!writing) return (long)res;
         if (res == 0) break;
         done += (size_t)res;
-        if ((size_t)res < chunk) break;
     }
     return (long)done;
 }
@@ -628,7 +640,6 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
         d->aux_handle = shm;
         d->aux_value = (uint64_t)req.entry_count;
         d->offset = (uint64_t)(uintptr_t)mapping;
-        d->dir_writable = 0; // current entry index
     }
 
     uint16_t total_entries = (uint16_t)d->aux_value;
@@ -698,6 +709,7 @@ int silt_sys_fd_export(SiltExecInfoV3* info) {
 
     uint8_t desc_map[SILT_SYS_DESC_MAX];
     memset(desc_map, 0, sizeof(desc_map));
+    info->dyn_flags |= SILT_EXEC_DYN_FLAG_LINUX_FD_FLAGS;
     for (int fd = 0; fd < SILT_SYS_FD_MAX && fd < (int)SILT_EXEC_DESCRIPTOR_MAX; fd++) {
         if (!g_silt_sys_fds[fd].desc_idx) continue;
         if ((g_silt_sys_fds[fd].fd_flags & FD_CLOEXEC) != 0) continue;
@@ -715,7 +727,7 @@ int silt_sys_fd_export(SiltExecInfoV3* info) {
                 .aux_handle = (d->kind == SILT_SYS_SOCKETPAIR
                                || d->kind == SILT_SYS_EVENTFD) ? d->aux_handle : 0,
                 .rights = d->rights,
-                .status_flags = (int32_t)d->status_flags,
+                .status_flags = (int32_t)(d->status_flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
                 .offset = d->offset,
             };
             if (d->path[0]) {
@@ -795,12 +807,20 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
                     continue;
                 }
                 SiltSysDesc* dst = &g_silt_sys_descs[src->identifier];
+                int sf;
+                if ((info->dyn_flags & SILT_EXEC_DYN_FLAG_LINUX_FD_FLAGS) != 0) {
+                    sf = (int)src->status_flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
+                } else {
+                    sf = (int)(src->status_flags & O_ACCMODE);
+                    if ((src->status_flags & 0x0008) != 0) sf |= O_APPEND;
+                    if ((src->status_flags & 0x4000) != 0) sf |= O_NONBLOCK;
+                }
                 *dst = (SiltSysDesc){
                     .kind = (SiltSysKind)src->kind,
                     .handle = src->handle,
                     .aux_handle = src->aux_handle,
                     .rights = src->rights,
-                    .status_flags = (int)src->status_flags,
+                    .status_flags = sf,
                     .offset = src->offset,
                 };
                 if (src->path_length > 0 && src->path_length <= NEVA_FS_PATH_MAX

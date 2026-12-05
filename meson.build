@@ -160,6 +160,25 @@ subdir('ldso')
 silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
 silt_lib_names += ['ld-silt.so.1']
 subdir('ports/musl')
+silt_musl_app_c_args = [
+  '-march=armv8-a',
+  '-ffreestanding',
+  '-nostdlib',
+  '-Os',
+  '-Wall',
+  '-Wextra',
+  '-Wpedantic',
+  '-Werror',
+  '-std=c2x',
+  '-D_GNU_SOURCE',
+  '-fstack-protector-strong',
+  '-ffile-prefix-map=' + source_root + '=.',
+  '-fdebug-prefix-map=' + source_root + '=.',
+] + musl_gcc_inc_flags + [
+  '-I' + source_root / 'include/silt',
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
+]
 subdir('libs/libsilt')
 subdir('ports/zlib')
 subdir('ports/libffi')

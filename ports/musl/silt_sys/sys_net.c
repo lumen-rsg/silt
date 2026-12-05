@@ -767,7 +767,7 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
         if (msg->msg_iov[i].iov_len == 0) continue;
         long n = silt_sys_stream_io(
             d->aux_handle, st_flags, msg->msg_iov[i].iov_base,
-            msg->msg_iov[i].iov_len, 1);
+            msg->msg_iov[i].iov_len, (flags & MSG_NOSIGNAL) ? 2 : 1);
         if (n < 0) return total > 0 ? total : n;
         total += n;
         if ((size_t)n < msg->msg_iov[i].iov_len) break;

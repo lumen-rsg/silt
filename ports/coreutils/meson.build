@@ -2,8 +2,29 @@ coreutils_root = source_root / 'vendor/coreutils-9.11'
 if not fs.is_file(coreutils_root / '.silt-prepared')
   error('run python3 tools/prepare_coreutils.py before configuring')
 endif
-coreutils_includes = include_directories('.', '../../include/posix', '../../vendor/coreutils-9.11/lib')
-coreutils_args = silt_libc_c_args + ['-fPIE', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-type-limits', '-Wno-unused-variable', '-Wno-maybe-uninitialized']
+coreutils_includes = include_directories('.', '../../vendor/coreutils-9.11/lib')
+coreutils_args = [
+  '-march=armv8-a',
+  '-ffreestanding',
+  '-nostdlib',
+  '-Os',
+  '-Wall',
+  '-Wextra',
+  '-Werror',
+  '-std=c2x',
+  '-D_GNU_SOURCE',
+  '-fstack-protector-strong',
+  '-ffile-prefix-map=' + source_root + '=.',
+  '-fdebug-prefix-map=' + source_root + '=.',
+] + musl_gcc_inc_flags + [
+  '-fPIE',
+  '-Wno-unused-parameter',
+  '-Wno-sign-compare',
+  '-Wno-type-limits',
+  '-Wno-unused-variable',
+  '-Wno-maybe-uninitialized',
+]
+coreutils_musl_dep = declare_dependency(sources: [musl_gen_headers])
 coreutils_commands = []
 foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'printf', 'seq', 'sort', 'mkdir', 'rmdir', 'touch', 'sync']
   coreutils_commands += static_library(
@@ -220,16 +241,17 @@ coreutils_app = custom_target(
   'silt-coreutils-app',
   output: 'coreutils.elf',
   command: [cross_cc] + silt_dyn_pie_link_args + [
-    '-Wl,--start-group', silt_crt_pic, coreutils_commands, coreutils_support, '-Wl,--end-group',
-    silt_libc_so, libgcc_path, '-o', '@OUTPUT@',
+    '-Wl,--start-group', silt_musl_crt_objs, coreutils_commands, coreutils_support, '-Wl,--end-group',
+    silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
   ],
-  depends: coreutils_commands + [silt_crt_pic, coreutils_support, silt_libc_so],
+  depends: coreutils_commands + [silt_musl_crt_objs, coreutils_support, silt_musl_so, ld_silt_so],
 )
 test('coreutils-linked-symbol-closure', python,
   args: [
     files('../../tools/audit_dash_link.py'),
     '--nm', cross_nm.full_path(),
-    '--lib', silt_libc_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
     coreutils_app,
   ])
 silt_app_targets += {'coreutils': coreutils_app}

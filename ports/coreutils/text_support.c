@@ -92,9 +92,9 @@ double c_strtod(const char* string, char** end) {
     return strtod(string, end);
 }
 
-void silt_fseterr(FILE* stream);
+void __fseterr(FILE* stream);
 void fseterr(FILE* stream) {
-    silt_fseterr(stream);
+    __fseterr(stream);
 }
 
 int close_stream(FILE* stream) {

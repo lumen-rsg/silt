@@ -41,7 +41,7 @@ musl_gcc_builtin_inc = run_command(
 musl_gcc_inc_flags = [
   '-nostdinc',
 ] + musl_public_inc_flags + [
-  '-isystem', musl_gcc_builtin_inc,
+  '-idirafter', musl_gcc_builtin_inc,
 ]
 
 musl_app_c_args = [
