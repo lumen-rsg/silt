@@ -1,8 +1,8 @@
 [Unit]
 Name=default.target
 Type=target
-Requires=blockd.service,block-client.service,fat32fs.service,ext4fs.service,nevfsfs.service,vfsd.service,vfs-client.service,provision.service,named.service,auth.service,compositor.service,tcpip.service,ttyd.service,terminal.service,shell.service
-After=blockd.service,block-client.service,fat32fs.service,ext4fs.service,nevfsfs.service,vfsd.service,vfs-client.service,provision.service,named.service,auth.service,compositor.service,tcpip.service,ttyd.service,terminal.service,shell.service
+Requires=blockd.service,block-client.service,fat32fs.service,ext4fs.service,nevfsfs.service,vfsd.service,vfs-client.service,provision.service,named.service,auth.service,tcpip.service,ttyd.service,shell.service
+After=blockd.service,block-client.service,fat32fs.service,ext4fs.service,nevfsfs.service,vfsd.service,vfs-client.service,provision.service,named.service,auth.service,tcpip.service,ttyd.service,shell.service
 CriticalAction=rescue
 
 [Filesystem]

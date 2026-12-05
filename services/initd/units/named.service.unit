@@ -1,8 +1,8 @@
 [Unit]
 Name=named.service
 Type=service
-Requires=auth.endpoint,compositor.endpoint,tcpip.endpoint
-After=auth.endpoint,compositor.endpoint,tcpip.endpoint
+Requires=auth.endpoint,tcpip.endpoint
+After=auth.endpoint,tcpip.endpoint
 CriticalAction=rescue
 
 [Service]

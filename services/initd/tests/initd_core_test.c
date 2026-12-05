@@ -103,14 +103,11 @@ static int test_manifest_and_transaction(size_t size) {
     failed += expect(init_manifest_parse(g_bytes, size, &g_manifest)
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
-    failed += expect(g_manifest.unit_count == 23 && g_manifest.edge_count == 97
-                         && g_manifest.capability_count == 48
+    failed += expect(g_manifest.unit_count == 20 && g_manifest.edge_count == 81
+                         && g_manifest.capability_count == 40
                          && g_manifest.fs_rule_count == 13,
                      "manifest record counts");
 
-    int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
-    int compositor_endpoint = init_manifest_find_unit(
-        &g_manifest, "compositor.endpoint");
     int auth_endpoint = init_manifest_find_unit(&g_manifest, "auth.endpoint");
     int auth = init_manifest_find_unit(&g_manifest, "auth.service");
     int blockd = init_manifest_find_unit(&g_manifest, "blockd.service");
@@ -134,11 +131,8 @@ static int test_manifest_and_transaction(size_t size) {
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
     int tty_endpoint = init_manifest_find_unit(&g_manifest, "tty.endpoint");
     int ttyd = init_manifest_find_unit(&g_manifest, "ttyd.service");
-    int terminal = init_manifest_find_unit(
-        &g_manifest, "terminal.service");
     int target = init_manifest_find_unit(&g_manifest, "default.target");
-    failed += expect(compositor >= 0 && compositor_endpoint >= 0
-                         && auth_endpoint >= 0 && auth >= 0 && blockd >= 0
+    failed += expect(auth_endpoint >= 0 && auth >= 0 && blockd >= 0
                          && block_client >= 0 && fat32fs >= 0 && ext4fs >= 0
                          && nevfsfs >= 0 && vfsd >= 0 && vfs_client >= 0
                          && vm_failure >= 0
@@ -146,12 +140,11 @@ static int test_manifest_and_transaction(size_t size) {
                          && shell >= 0 && named >= 0 && netd >= 0
                          && tcpip_endpoint >= 0
                          && tcpip >= 0 && tty_endpoint >= 0 && ttyd >= 0
-                         && terminal >= 0
                          && target >= 0,
                      "unit lookup");
     failed += expect(init_manifest_string_equals(
-                         &g_manifest, g_manifest.units[compositor].executable,
-                         "compositord"),
+                         &g_manifest, g_manifest.units[tcpip].executable,
+                         "tcpipd"),
                      "unit executable string");
 
     InitTransaction transaction;
@@ -159,11 +152,9 @@ static int test_manifest_and_transaction(size_t size) {
                          &g_manifest, "default.target", &transaction)
                          == INIT_STATUS_OK,
                      "default transaction plans");
-    failed += expect(transaction.job_count == 22,
+    failed += expect(transaction.job_count == 19,
                      "transaction order is deterministic");
     failed += expect(transaction_level(&transaction, auth_endpoint) == 0
-                         && transaction_level(&transaction,
-                                              compositor_endpoint) == 0
                          && transaction_level(&transaction, tcpip_endpoint) == 0
                          && transaction_level(&transaction, tty_endpoint) == 0
                          && transaction_level(&transaction, root_mount) == 0
@@ -178,10 +169,8 @@ static int test_manifest_and_transaction(size_t size) {
                          && transaction_level(&transaction, named) == 1
                          && transaction_level(&transaction, netd) == 1
                          && transaction_level(&transaction, auth) == 5
-                         && transaction_level(&transaction, compositor) == 2
                          && transaction_level(&transaction, tcpip) == 2
                          && transaction_level(&transaction, ttyd) == 1
-                         && transaction_level(&transaction, terminal) == 3
                          && transaction_level(&transaction, shell) == 6
                          && transaction_level(&transaction, target) == 8,
                      "transaction readiness levels");
@@ -205,7 +194,7 @@ static int test_manifest_and_transaction(size_t size) {
 
     g_cycle = g_manifest;
     g_cycle.edges[g_cycle.edge_count++] = (InitEdge) {
-        .source = (uint16_t)compositor,
+        .source = (uint16_t)named,
         .target = (uint16_t)shell,
         .type = INIT_EDGE_REQUIRES,
     };
@@ -217,7 +206,7 @@ static int test_manifest_and_transaction(size_t size) {
     g_conflict = g_manifest;
     g_conflict.edges[g_conflict.edge_count++] = (InitEdge) {
         .source = (uint16_t)target,
-        .target = (uint16_t)compositor,
+        .target = (uint16_t)tcpip,
         .type = INIT_EDGE_CONFLICTS,
     };
     failed += expect(init_transaction_plan(
@@ -229,26 +218,26 @@ static int test_manifest_and_transaction(size_t size) {
 
 static int test_supervisor(void) {
     int failed = 0;
-    int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
-    int auth = init_manifest_find_unit(&g_manifest, "auth.service");
-    int blockd = init_manifest_find_unit(&g_manifest, "blockd.service");
+    static InitManifest supervised;
+    supervised = g_manifest;
+    int auth = init_manifest_find_unit(&supervised, "auth.service");
+    int blockd = init_manifest_find_unit(&supervised, "blockd.service");
     int block_client = init_manifest_find_unit(
-        &g_manifest, "block-client.service");
-    int fat32fs = init_manifest_find_unit(&g_manifest, "fat32fs.service");
-    int ext4fs = init_manifest_find_unit(&g_manifest, "ext4fs.service");
-    int nevfsfs = init_manifest_find_unit(&g_manifest, "nevfsfs.service");
-    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+        &supervised, "block-client.service");
+    int fat32fs = init_manifest_find_unit(&supervised, "fat32fs.service");
+    int ext4fs = init_manifest_find_unit(&supervised, "ext4fs.service");
+    int nevfsfs = init_manifest_find_unit(&supervised, "nevfsfs.service");
+    int vfsd = init_manifest_find_unit(&supervised, "vfsd.service");
     int vfs_client = init_manifest_find_unit(
-        &g_manifest, "vfs-client.service");
-    int provision = init_manifest_find_unit(&g_manifest, "provision.service");
-    int named = init_manifest_find_unit(&g_manifest, "named.service");
-    int netd = init_manifest_find_unit(&g_manifest, "netd.service");
-    int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
-    int shell = init_manifest_find_unit(&g_manifest, "shell.service");
-    int ttyd = init_manifest_find_unit(&g_manifest, "ttyd.service");
-    int terminal = init_manifest_find_unit(
-        &g_manifest, "terminal.service");
-    int target = init_manifest_find_unit(&g_manifest, "default.target");
+        &supervised, "vfs-client.service");
+    int provision = init_manifest_find_unit(&supervised, "provision.service");
+    int named = init_manifest_find_unit(&supervised, "named.service");
+    int netd = init_manifest_find_unit(&supervised, "netd.service");
+    int tcpip = init_manifest_find_unit(&supervised, "tcpip.service");
+    int shell = init_manifest_find_unit(&supervised, "shell.service");
+    int ttyd = init_manifest_find_unit(&supervised, "ttyd.service");
+    int target = init_manifest_find_unit(&supervised, "default.target");
+    supervised.units[tcpip].watchdog_ms = 2000;
     FakeBackend fake = { 0 };
     static const InitBackendVTable vtable = {
         .start = fake_start,
@@ -258,7 +247,7 @@ static int test_supervisor(void) {
     InitBackend backend = { .vtable = &vtable, .context = &fake };
     InitSupervisor supervisor;
 
-    failed += expect(init_supervisor_init(&supervisor, &g_manifest, backend)
+    failed += expect(init_supervisor_init(&supervisor, &supervised, backend)
                          == INIT_STATUS_OK,
                      "supervisor initializes");
     failed += expect(init_supervisor_start(
@@ -266,13 +255,13 @@ static int test_supervisor(void) {
                          == INIT_STATUS_OK,
                      "default transaction starts");
     failed += expect(supervisor.units[named].state == INIT_STATE_STARTING
-                         && supervisor.units[compositor].state == INIT_STATE_QUEUED
+                         && supervisor.units[tcpip].state == INIT_STATE_QUEUED
                          && supervisor.units[provision].state == INIT_STATE_QUEUED
                          && supervisor.units[blockd].state == INIT_STATE_STARTING
                          && supervisor.units[auth].state == INIT_STATE_QUEUED
                          && supervisor.units[shell].state == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED
-                         && fake.start_calls[compositor] == 0
+                         && fake.start_calls[tcpip] == 0
                          && fake.start_calls[shell] == 0
                          && fake.start_calls[provision] == 0,
                      "hard dependency waits for explicit readiness");
@@ -281,8 +270,6 @@ static int test_supervisor(void) {
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)named,
                          named_generation, 4) == INIT_STATUS_OK
-                         && supervisor.units[compositor].state
-                                == INIT_STATE_STARTING
                          && supervisor.units[tcpip].state == INIT_STATE_QUEUED,
                      "named readiness advances activation services");
 
@@ -307,22 +294,17 @@ static int test_supervisor(void) {
                          && fake.start_calls[block_client] == 0,
                      "block client also waits for authenticated services");
 
-    uint32_t first_generation = supervisor.units[compositor].generation;
+    uint32_t first_generation = supervisor.units[tcpip].generation;
     failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)compositor,
+                         &supervisor, (uint16_t)tcpip,
                          first_generation, 10) == INIT_STATUS_OK,
                      "notify service reaches ready");
-    failed += expect(supervisor.units[compositor].state == INIT_STATE_READY
+    failed += expect(supervisor.units[tcpip].state == INIT_STATE_READY
                          && supervisor.units[shell].state == INIT_STATE_QUEUED
                          && supervisor.units[target].state == INIT_STATE_QUEUED
                          && fake.start_calls[shell] == 0
                          && supervisor.transaction_active,
                      "session manager waits for auth and filesystem readiness");
-    uint32_t tcpip_generation = supervisor.units[tcpip].generation;
-    failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)tcpip,
-                         tcpip_generation, 11) == INIT_STATUS_OK,
-                     "tcpip readiness is recorded");
     uint32_t blockd_generation = supervisor.units[blockd].generation;
     failed += expect(init_supervisor_notify_ready(
                          &supervisor, (uint16_t)blockd,
@@ -380,58 +362,57 @@ static int test_supervisor(void) {
                          && supervisor.units[vfs_client].state
                                 == INIT_STATE_READY
                          && supervisor.units[shell].state == INIT_STATE_READY
-                         && supervisor.units[terminal].state == INIT_STATE_READY
                          && fake.start_calls[shell] == 1
                          && supervisor.units[target].state == INIT_STATE_READY
                          && !supervisor.transaction_active,
                      "auth readiness completes dependent consumers");
 
     failed += expect(init_supervisor_notify_watchdog(
-                         &supervisor, (uint16_t)compositor,
+                         &supervisor, (uint16_t)tcpip,
                          first_generation, 100) == INIT_STATUS_OK,
                      "watchdog heartbeat accepted");
     failed += expect(init_supervisor_step(&supervisor, 2099)
                          == INIT_STATUS_OK
-                         && supervisor.units[compositor].state
+                         && supervisor.units[tcpip].state
                              == INIT_STATE_READY,
                      "watchdog does not fire early");
     failed += expect(init_supervisor_step(&supervisor, 2100)
                          == INIT_STATUS_OK
-                         && supervisor.units[compositor].state
+                         && supervisor.units[tcpip].state
                              == INIT_STATE_STOPPING
-                         && fake.stop_calls[compositor] == 1
+                         && fake.stop_calls[tcpip] == 1
                          && fake.last_force == 1,
                      "watchdog requests forced stop");
     failed += expect(init_supervisor_notify_exit(
-                         &supervisor, (uint16_t)compositor,
+                         &supervisor, (uint16_t)tcpip,
                          first_generation, INIT_RESULT_SIGNAL, 2101)
                          == INIT_STATUS_OK
-                         && supervisor.units[compositor].state
+                         && supervisor.units[tcpip].state
                              == INIT_STATE_BACKOFF
-                         && supervisor.units[compositor].result
+                         && supervisor.units[tcpip].result
                              == INIT_RESULT_WATCHDOG,
                      "watchdog result survives exit and backs off");
 
-    uint64_t restart_at = supervisor.units[compositor].restart_at_ms;
+    uint64_t restart_at = supervisor.units[tcpip].restart_at_ms;
     failed += expect(init_supervisor_step(&supervisor, restart_at - 1)
                          == INIT_STATUS_OK
-                         && supervisor.units[compositor].state
+                         && supervisor.units[tcpip].state
                              == INIT_STATE_BACKOFF,
                      "restart delay is absolute");
     failed += expect(init_supervisor_step(&supervisor, restart_at)
                          == INIT_STATUS_OK
-                         && supervisor.units[compositor].state
+                         && supervisor.units[tcpip].state
                              == INIT_STATE_STARTING
-                         && supervisor.units[compositor].generation
+                         && supervisor.units[tcpip].generation
                              == first_generation + 1,
                      "service restarts with a new generation");
     failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)compositor,
+                         &supervisor, (uint16_t)tcpip,
                          first_generation, restart_at + 1)
                          == INIT_STATUS_STALE,
                      "stale readiness is rejected");
     failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)compositor,
+                         &supervisor, (uint16_t)tcpip,
                          first_generation + 1, restart_at + 1)
                          == INIT_STATUS_OK,
                      "new generation readiness accepted");
@@ -445,7 +426,7 @@ static int test_supervisor(void) {
     uint64_t shutdown_now = restart_at + 3;
     while (supervisor.shutdown_active) {
         int stopping = -1;
-        for (uint16_t unit = 0; unit < g_manifest.unit_count; unit++) {
+        for (uint16_t unit = 0; unit < supervised.unit_count; unit++) {
             if (supervisor.units[unit].state == INIT_STATE_STOPPING) {
                 stopping = unit;
                 break;
@@ -463,7 +444,7 @@ static int test_supervisor(void) {
                          "expected shutdown signal is accepted as success");
     }
     failed += expect(!supervisor.shutdown_active
-                         && fake.stop_order_count == shutdown_stop_base + 16U
+                         && fake.stop_order_count == shutdown_stop_base + 14U
                          && fake.stop_calls[shell] > 0
                          && fake.stop_calls[auth] > 0
                          && fake.stop_calls[provision] > 0
@@ -474,12 +455,10 @@ static int test_supervisor(void) {
                          && fake.stop_calls[nevfsfs] > 0
                          && fake.stop_calls[vfsd] > 0
                          && fake.stop_calls[vfs_client] > 0
-                         && fake.stop_calls[compositor] > 0
                          && fake.stop_calls[named] > 0
                          && fake.stop_calls[netd] > 0
                          && fake.stop_calls[tcpip] > 0
-                         && fake.stop_calls[ttyd] > 0
-                         && fake.stop_calls[terminal] > 0,
+                         && fake.stop_calls[ttyd] > 0,
                      "services stop in reverse readiness order");
     return failed;
 }
@@ -488,11 +467,10 @@ static int test_rate_limit_and_rescue(void) {
     int failed = 0;
     static InitManifest limited;
     limited = g_manifest;
-    int compositor = init_manifest_find_unit(&limited, "compositor.service");
-    int named = init_manifest_find_unit(&limited, "named.service");
-    limited.units[compositor].start_limit_burst = 1;
-    limited.units[compositor].restart_delay_ms = 1;
-    limited.units[compositor].restart_backoff_max_ms = 1;
+    int ttyd = init_manifest_find_unit(&limited, "ttyd.service");
+    limited.units[ttyd].start_limit_burst = 1;
+    limited.units[ttyd].restart_delay_ms = 1;
+    limited.units[ttyd].restart_backoff_max_ms = 1;
     FakeBackend fake = { 0 };
     static const InitBackendVTable vtable = {
         .start = fake_start,
@@ -508,23 +486,18 @@ static int test_rate_limit_and_rescue(void) {
                                 &supervisor, "default.target", 0)
                                 == INIT_STATUS_OK,
                      "rate-limit scenario starts");
-    failed += expect(init_supervisor_notify_ready(
-                         &supervisor, (uint16_t)named,
-                         supervisor.units[named].generation, 1)
-                         == INIT_STATUS_OK,
-                     "rate-limit dependencies advance");
-    uint32_t generation = supervisor.units[compositor].generation;
+    uint32_t generation = supervisor.units[ttyd].generation;
     failed += expect(init_supervisor_notify_exit(
-                         &supervisor, (uint16_t)compositor, generation,
+                         &supervisor, (uint16_t)ttyd, generation,
                          INIT_RESULT_EXIT_CODE, 2) == INIT_STATUS_OK
-                         && supervisor.units[compositor].state == INIT_STATE_BACKOFF,
+                         && supervisor.units[ttyd].state == INIT_STATE_BACKOFF,
                      "critical crash enters bounded backoff");
     InitStatus rate_status = init_supervisor_step(&supervisor, 3);
     failed += expect(rate_status == INIT_STATUS_OK
-                         && supervisor.units[compositor].state == INIT_STATE_FAILED
-                         && supervisor.units[compositor].result
+                         && supervisor.units[ttyd].state == INIT_STATE_FAILED
+                         && supervisor.units[ttyd].result
                                 == INIT_RESULT_RATE_LIMIT
-                         && fake.terminal_unit == (uint16_t)compositor
+                         && fake.terminal_unit == (uint16_t)ttyd
                          && fake.terminal_action == INIT_CRITICAL_RESCUE
                          && fake.terminal_result == INIT_RESULT_RATE_LIMIT,
                      "crash loop enters deterministic rescue action");
@@ -533,7 +506,6 @@ static int test_rate_limit_and_rescue(void) {
 
 static int test_shutdown_deadline(void) {
     int failed = 0;
-    int compositor = init_manifest_find_unit(&g_manifest, "compositor.service");
     int named = init_manifest_find_unit(&g_manifest, "named.service");
     int netd = init_manifest_find_unit(&g_manifest, "netd.service");
     int tcpip = init_manifest_find_unit(&g_manifest, "tcpip.service");
@@ -559,10 +531,6 @@ static int test_shutdown_deadline(void) {
                          && init_supervisor_notify_ready(
                                 &supervisor, (uint16_t)netd,
                                 supervisor.units[netd].generation, 2)
-                                == INIT_STATUS_OK
-                         && init_supervisor_notify_ready(
-                                &supervisor, (uint16_t)compositor,
-                                supervisor.units[compositor].generation, 3)
                                 == INIT_STATUS_OK
                          && init_supervisor_notify_ready(
                                 &supervisor, (uint16_t)tcpip,

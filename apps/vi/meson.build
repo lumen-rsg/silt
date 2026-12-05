@@ -1,18 +1,25 @@
-app_object = custom_target(
-  'silt-vi-object',
-  input: 'vi.c',
-  output: 'silt_vi.o',
-  depfile: 'silt_vi.o.d',
-  command: [
-    cross_cc,
-  ] + silt_app_c_args + [
-    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
-  ],
-)
+vi_objects = []
+foreach source_name : ['buffer', 'render', 'file_io', 'modes', 'main']
+  output_name = 'silt_vi_' + source_name + '.o'
+  vi_objects += [
+    custom_target(
+      'silt-vi-' + source_name + '-object',
+      input: source_name + '.c',
+      output: output_name,
+      depfile: output_name + '.d',
+      command: [
+        cross_cc,
+      ] + silt_app_c_args + [
+        '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+        '-c', '@INPUT@', '-o', '@OUTPUT@',
+      ],
+    ),
+  ]
+endforeach
+
 app_target = custom_target(
   'silt-vi-app',
-  input: app_object,
+  input: vi_objects,
   output: 'vi.elf',
   command: [
     cross_ld,

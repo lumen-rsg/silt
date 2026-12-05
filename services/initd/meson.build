@@ -26,7 +26,15 @@ foreach source_name : ['manifest', 'transaction', 'supervisor']
 endforeach
 
 initd_app_objects = []
-foreach source_name : ['capability_backend', 'main']
+foreach source_name : [
+  'backend_objects',
+  'backend_bindings',
+  'backend_lifecycle',
+  'verify_restart',
+  'verify_namespaces',
+  'verify_devices',
+  'main',
+]
   output_name = 'silt_initd_' + source_name + '.o'
   initd_app_objects += [
     custom_target(
@@ -88,8 +96,6 @@ silt_initd_test_units = files(
   'units/auth.service.unit',
   'units/blockd.service.unit',
   'units/block-client.service.unit',
-  'units/compositor.endpoint.unit',
-  'units/compositor.service.unit',
   'units/default.target.unit',
   'units/ext4fs.service.unit',
   'units/fat32fs.service.unit',
@@ -101,7 +107,6 @@ silt_initd_test_units = files(
   'units/shell.service.unit',
   'units/tcpip.endpoint.unit',
   'units/tcpip.service.unit',
-  'units/terminal.service.unit',
   'units/tty.endpoint.unit',
   'units/ttyd.service.unit',
   'units/vfs-client.service.unit',

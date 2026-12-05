@@ -140,7 +140,6 @@ void main(void) {
 
     add_entry("console", HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("auth", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
-    add_entry("compositor", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("tcpip", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
 
     neva_println("B3_NAMED_READY: PASS");
