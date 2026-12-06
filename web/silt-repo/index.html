@@ -26,7 +26,7 @@
     </header>
 
     <main id="main">
-      <section class="hero" aria-labelledby="hero-title" style="border-top:0">
+      <section class="hero" aria-labelledby="hero-title">
         <div>
           <p class="eyebrow"><span class="tiny-dot" aria-hidden="true"></span> aarch64 · Signed .spkg v1 Repository</p>
           <h1 id="hero-title">Silt OS<span class="period">.</span></h1>
@@ -84,7 +84,7 @@
 
         <div class="toolbar">
           <div class="search-box">
-            <label class="skip" for="pkg-search">Search packages</label>
+            <label class="sr-only" for="pkg-search">Search packages</label>
             <input id="pkg-search" type="search" placeholder="Filter by name, summary, capability, or /bin path…" autocomplete="off">
           </div>
           <span id="pkg-match-count" class="hint"></span>
@@ -99,7 +99,7 @@
                 <th>Summary</th>
                 <th>License</th>
                 <th>Size</th>
-                <th style="text-align:right">Actions</th>
+                <th class="align-right">Actions</th>
               </tr>
             </thead>
             <tbody id="pkg-tbody">
