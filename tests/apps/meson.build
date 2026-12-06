@@ -64,6 +64,7 @@ silt_check_app_names = [
   'check-m7a',
   'check-m7b',
   'check-pager-smp',
+  'check-pixman',
   'check-pipes',
   'check-signals',
   'check-terminal',
@@ -116,6 +117,15 @@ foreach app_name : silt_check_app_names
       silt_libffi_so, silt_xkbcommon_so,
       wayland_client_protocol_h, wayland_server_protocol_h,
     ]
+  elif app_name == 'check-pixman'
+    app_extra_c_args = [
+      '-I' + source_root / 'ports/pixman/include',
+      '-I' + source_root / 'vendor/pixman-0.44.2/pixman',
+    ]
+    app_link_inputs = [
+      '@INPUT@', silt_musl_crt_objs, silt_pixman_so, silt_musl_so, ld_silt_so, libgcc_path,
+    ]
+    app_extra_deps += [silt_pixman_so]
   elif app_name == 'check-signals'
     app_link_inputs = [
       '@INPUT@', session_object, exec_check_object,
@@ -169,6 +179,38 @@ session_reference = executable(
   install: false,
 )
 test('session-linux-pty-reference', session_reference, timeout: 30)
+
+test(
+  'weston-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_libexec_weston_so,
+    '--lib', silt_libweston_so,
+    '--lib', silt_wayland_server_so,
+    '--lib', silt_wayland_client_so,
+    '--lib', silt_pixman_so,
+    '--lib', silt_xkbcommon_so,
+    '--lib', silt_libffi_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    weston_app,
+  ],
+)
+
+test(
+  'pixman-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_pixman_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    silt_app_targets['check-pixman'],
+  ],
+)
 
 test(
   'zlib-linked-symbol-closure',

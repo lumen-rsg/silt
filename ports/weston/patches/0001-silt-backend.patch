@@ -1,0 +1,131 @@
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -2462,6 +2462,7 @@
+ 	WESTON_BACKEND_VNC,
+ 	WESTON_BACKEND_WAYLAND,
+ 	WESTON_BACKEND_X11,
++	WESTON_BACKEND_SILT,
+ };
+ 
+ enum weston_renderer_type {
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -10177,6 +10177,7 @@
+ 	[WESTON_BACKEND_VNC] =		"vnc-backend.so",
+ 	[WESTON_BACKEND_WAYLAND] =	"wayland-backend.so",
+ 	[WESTON_BACKEND_X11] =		"x11-backend.so",
++	[WESTON_BACKEND_SILT] =		"silt-backend.so",
+ };
+ 
+ /** Load a backend into a weston_compositor
+--- a/frontend/config-helpers.c
++++ b/frontend/config-helpers.c
+@@ -45,6 +45,7 @@
+ 	{ "vnc", "vnc-backend.so", WESTON_BACKEND_VNC },
+ 	{ "wayland", "wayland-backend.so", WESTON_BACKEND_WAYLAND },
+ 	{ "x11", "x11-backend.so", WESTON_BACKEND_X11 },
++	{ "silt", "silt-backend.so", WESTON_BACKEND_SILT },
+ };
+ 
+ bool
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -59,6 +59,7 @@
+ #include "weston.h"
+ #include "weston-private.h"
+ 
++#include <libweston/backend-silt.h>
+ #include <libweston/backend-drm.h>
+ #include <libweston/backend-headless.h>
+ #include <libweston/backend-pipewire.h>
+@@ -210,6 +211,8 @@
+ 	weston_logfile = stderr;
+ }
+ 
++void weston_silt_console_puts(const char *s);
++
+ static int
+ vlog(const char *fmt, va_list ap)
+ {
+@@ -217,6 +220,13 @@
+ 	char timestr[128];
+ 	int len = 0;
+ 	char *str;
++	char conbuf[256];
++	va_list ap_copy;
++
++	va_copy(ap_copy, ap);
++	vsnprintf(conbuf, sizeof(conbuf), fmt, ap_copy);
++	va_end(ap_copy);
++	weston_silt_console_puts(conbuf);
+ 
+ 	if (weston_log_scope_is_enabled(log_scope)) {
+ 		int len_va;
+@@ -240,6 +250,14 @@
+ static int
+ vlog_continue(const char *fmt, va_list argp)
+ {
++	char conbuf[256];
++	va_list ap_copy;
++
++	va_copy(ap_copy, argp);
++	vsnprintf(conbuf, sizeof(conbuf), fmt, ap_copy);
++	va_end(ap_copy);
++	weston_silt_console_puts(conbuf);
++
+ 	return weston_log_scope_vprintf(log_scope, fmt, argp);
+ }
+ 
+@@ -649,6 +667,11 @@
+ {
+ 	char *dir = getenv("XDG_RUNTIME_DIR");
+ 	struct stat s;
++
++	if (!dir && stat("/var/lib/wayland", &s) == 0 && S_ISDIR(s.st_mode)) {
++		setenv("XDG_RUNTIME_DIR", "/var/lib/wayland", 0);
++		dir = getenv("XDG_RUNTIME_DIR");
++	}
+ 
+ 	if (!dir) {
+ 		weston_log(xdg_error_message);
+@@ -3557,6 +3580,31 @@
+ }
+ 
+ static int
++silt_output_configure(struct weston_output *output)
++{
++	weston_output_set_scale(output, 1);
++	weston_output_set_transform(output, WL_OUTPUT_TRANSFORM_NORMAL);
++	return 0;
++}
++
++static int
++load_silt_backend(struct weston_compositor *c,
++		  int *argc, char **argv, struct weston_config *wc,
++		  enum weston_renderer_type renderer)
++{
++	struct weston_silt_backend_config config = {{ 0, }};
++
++	(void)argc;
++	(void)argv;
++	(void)wc;
++	(void)renderer;
++	config.base.struct_version = WESTON_SILT_BACKEND_CONFIG_VERSION;
++	config.base.struct_size = sizeof(config);
++	return wet_compositor_load_backend(c, WESTON_BACKEND_SILT, &config.base,
++					   simple_heads_changed, silt_output_configure) ? 0 : -1;
++}
++
++static int
+ pipewire_backend_output_configure(struct weston_output *output)
+ {
+ 	struct wet_output_config defaults = {
+@@ -4207,6 +4255,8 @@
+ 	case WESTON_BACKEND_X11:
+ 		return load_x11_backend(compositor, argc, argv, config,
+ 					renderer);
++	case WESTON_BACKEND_SILT:
++		return load_silt_backend(compositor, argc, argv, config, renderer);
+ 	default:
+ 		unreachable("unknown backend type in load_backend()");
+ 	}

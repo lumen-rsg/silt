@@ -15,3 +15,5 @@ __pycache__/
 /vendor/wayland-*/
 /vendor/libxkbcommon-*/
 /vendor/musl-*/
+/vendor/pixman-*/
+/vendor/weston-*/

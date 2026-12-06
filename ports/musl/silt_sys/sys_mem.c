@@ -165,7 +165,7 @@ long silt_sys_shm_io(SiltSysDesc* d, void* buf, size_t len, int writing,
 
 long silt_sys_memfd_create(const char* name, unsigned int flags) {
     (void)name;
-    if ((flags & ~MFD_CLOEXEC) != 0) return -EINVAL;
+    if ((flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING)) != 0) return -EINVAL;
     if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
     int64_t vmo_res = sys_vmo_create_anonymous(
         USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, 0);
@@ -187,7 +187,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     size_t aligned = page_align(len);
     VmProt vprot = VM_PROT_NONE;
     if (prot & PROT_READ) vprot |= VM_PROT_READ;
-    if (prot & PROT_WRITE) vprot |= VM_PROT_WRITE;
+    if (prot & PROT_WRITE) vprot |= (VM_PROT_READ | VM_PROT_WRITE);
     if (prot & PROT_EXEC) vprot |= VM_PROT_EXEC;
 
     uint32_t fixed_flag = (flags & MAP_FIXED_NOREPLACE) ? VM_MAP_FIXED_NOREPLACE : 0;
@@ -225,7 +225,8 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         return (long)mapped;
     }
 
-    if (d->kind == SILT_SYS_FILE && d->handle && sharing == VM_MAP_PRIVATE) {
+    if (d->kind == SILT_SYS_FILE && d->handle
+        && (sharing == VM_MAP_PRIVATE || (vprot & VM_PROT_WRITE) == 0)) {
         if ((vprot & VM_PROT_WRITE) == 0) {
             NevaServiceResult pager = sys_service_call(
                 d->handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
@@ -276,7 +277,7 @@ long silt_sys_mprotect(void* addr, size_t len, int prot) {
     if (!addr || len == 0 || len > SIZE_MAX - (USER_PAGE_SIZE - 1U)) return -EINVAL;
     VmProt vprot = 0;
     if (prot & PROT_READ) vprot |= VM_PROT_READ;
-    if (prot & PROT_WRITE) vprot |= VM_PROT_WRITE;
+    if (prot & PROT_WRITE) vprot |= (VM_PROT_READ | VM_PROT_WRITE);
     if (prot & PROT_EXEC) vprot |= VM_PROT_EXEC;
     size_t aligned = page_align(len);
     return sys_mprotect(addr, aligned, vprot) == NEVA_STATUS_OK ? 0 : -EACCES;

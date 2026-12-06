@@ -24,4 +24,6 @@ Require=console=bootstrap.console|write+rpc+transfer,system=bootstrap.system|rea
 Root=empty
 PrivateTmp=yes
 ReadOnly=/bin,/lib
+ReadOnlyNoExec=/usr/share
+Directory=/usr,/var,/var/lib
 StateDirectory=/var/lib/wayland

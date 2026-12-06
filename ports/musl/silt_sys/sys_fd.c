@@ -551,9 +551,7 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
 
     uint32_t shm = sys_shm_create(SILT_SYS_IO_BYTES);
     void* mapping = shm ? sys_shm_map(shm) : (void*)-1;
-    uint32_t transfer = mapping != (void*)-1 ? sys_handle_dup(
-        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
-    if (!transfer) {
+    if (!shm || mapping == (void*)-1) {
         if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
         else if (shm) (void)sys_handle_close(shm);
         return -ENOMEM;
@@ -565,6 +563,12 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         size_t chunk = count - done;
         if (chunk > SILT_SYS_IO_BYTES) chunk = SILT_SYS_IO_BYTES;
         if (writing) memcpy(mapping, (const uint8_t*)buf + done, chunk);
+        uint32_t transfer = sys_handle_dup(
+            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        if (!transfer) {
+            if (done == 0) err = -ENOMEM;
+            break;
+        }
         NevaFileIoV1 req = {
             .magic = NEVA_FILE_IO_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
@@ -580,6 +584,7 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         NevaServiceResult res = sys_service_call(
             d->handle, method, (uint64_t)(uintptr_t)&req, 0, transfer,
             sizeof(req), NEVA_DEADLINE_INFINITE);
+        (void)sys_handle_close(transfer);
         if (res.status != NEVA_STATUS_OK) {
             if (done == 0) err = -silt_sys_status_errno(res.status);
             break;
@@ -589,7 +594,6 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         done += moved;
         if (moved < chunk) break;
     }
-    (void)sys_handle_close(transfer);
     (void)sys_shm_unmap(shm);
     if (err < 0) return err;
     if (!offset_override) d->offset = offset + done;

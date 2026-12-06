@@ -340,13 +340,15 @@ void nsh_launch_waylandd(void) {
     uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
         ? root_record.handle : NEVA_INVALID_HANDLE;
     if (!root) sys_exit(127);
-    uint32_t waylandd_vmo = nsh_open_exec_vmo(root, "/bin/waylandd");
-    if (!waylandd_vmo) {
-        neva_println("waylandd.service: FAIL open /bin/waylandd");
+    uint32_t weston_vmo = nsh_open_exec_vmo(root, "/bin/weston");
+    if (!weston_vmo) {
+        neva_println("waylandd.service: FAIL open /bin/weston");
         sys_exit(127);
     }
-    static const char waylandd_args[] = "/bin/waylandd";
+    static const char weston_args[] =
+        "/bin/weston\0--no-config\0-B\0silt\0--shell=kiosk-shell.so\0-S\0wayland-0";
     (void)nsh_exec_vmo_vector(
-        root, waylandd_vmo, waylandd_args, sizeof(waylandd_args), 1);
+        root, weston_vmo, weston_args, sizeof(weston_args), 7);
+    neva_println("waylandd.service: FAIL exec /bin/weston");
     sys_exit(127);
 }

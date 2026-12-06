@@ -182,6 +182,8 @@ subdir('ports/libffi')
 subdir('ports/wayland')
 subdir('ports/wayland-protocols')
 subdir('ports/libxkbcommon')
+subdir('ports/pixman')
+subdir('ports/weston')
 subdir('ports/libressl')
 subdir('ports/dash')
 subdir('ports/coreutils')
@@ -201,8 +203,10 @@ rootfs_sources = files(
   'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
   'rootfs/usr/share/licenses/musl/COPYRIGHT',
   'rootfs/usr/share/licenses/openssh/LICENCE',
+  'rootfs/usr/share/licenses/pixman/COPYING',
   'rootfs/usr/share/licenses/wayland/COPYING',
   'rootfs/usr/share/licenses/wayland-protocols/COPYING',
+  'rootfs/usr/share/licenses/weston/COPYING',
   'rootfs/usr/share/licenses/zlib/LICENSE',
   'rootfs/boot/dash-d2.sh',
   'rootfs/boot/d5-conformance.sh',
@@ -221,6 +225,7 @@ rootfs_sources = files(
   'rootfs/etc/motd',
   'rootfs/etc/os-release',
   'rootfs/etc/services',
+  'rootfs/usr/share/X11/xkb/rules/evdev',
 )
 rootfs_command = [
   python,
