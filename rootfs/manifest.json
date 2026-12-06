@@ -94,6 +94,7 @@
     "etc/pkg/keys.pub",
     "etc/pkg/repos.conf",
     "etc/profile",
+    "etc/resolv.conf",
     "etc/services",
     "etc/shadow",
     "etc/ssh/sshd_config",

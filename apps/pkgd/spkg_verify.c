@@ -162,8 +162,8 @@ static int verify_ed25519_with_keys_file(const char* keys_path,
         fclose(fp);
         return -1;
     }
-    memcpy(combined, msg1, msg1_len);
-    memcpy(combined + msg1_len, msg2, msg2_len);
+    if (msg1_len > 0) memcpy(combined, msg1, msg1_len);
+    if (msg2_len > 0) memcpy(combined + msg1_len, msg2, msg2_len);
 
     char line[256];
     int verified = 0;
@@ -197,6 +197,13 @@ static int verify_ed25519_with_keys_file(const char* keys_path,
     free(combined);
     fclose(fp);
     return verified ? 0 : -1;
+}
+
+int spkg_verify_ed25519_detached(const char* keys_path,
+                                 const uint8_t* data,
+                                 size_t data_len,
+                                 const uint8_t sig[64]) {
+    return verify_ed25519_with_keys_file(keys_path, data, data_len, NULL, 0, sig);
 }
 
 /* Minimal, strict JSON reader for mkpkg.py manifest */

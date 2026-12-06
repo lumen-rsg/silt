@@ -24,6 +24,12 @@ enum {
     PKGD_CMD_VERIFY = 8U,
     PKGD_CMD_HISTORY = 9U,
     PKGD_CMD_HISTORY_UNDO = 10U,
+    PKGD_CMD_UPDATE = 11U,
+    PKGD_CMD_INSTALL_REMOTE = 12U,
+    PKGD_CMD_UPGRADE_REMOTE = 13U,
+    PKGD_CMD_REPO_LIST = 14U,
+    PKGD_CMD_REPO_ADD = 15U,
+    PKGD_CMD_REPO_REMOVE = 16U,
 };
 
 typedef struct __attribute__((packed)) {

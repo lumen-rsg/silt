@@ -260,6 +260,157 @@ static void handle_client(sqlite3* db, int cfd) {
         send_resp(cfd, 0, msg);
         break;
     }
+    case PKGD_CMD_UPDATE:
+        if (pkgd_repo_update_all(db, &text, err, sizeof(err)) == 0) {
+            send_resp(cfd, 0, text);
+            free(text);
+        } else {
+            char msg[600];
+            snprintf(msg, sizeof(msg), "update failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+        }
+        break;
+    case PKGD_CMD_REPO_LIST:
+        if (pkgd_repo_format_list(db, &text) == 0) send_resp(cfd, 0, text);
+        else send_resp(cfd, -1, "repo list failed\n");
+        free(text);
+        break;
+    case PKGD_CMD_REPO_ADD: {
+        char* copy = strdup(arg);
+        char* sp = copy ? strchr(copy, ' ') : NULL;
+        if (!copy || !sp) {
+            free(copy);
+            send_resp(cfd, -1, "usage: repo add <name> <url>\n");
+            break;
+        }
+        *sp++ = '\0';
+        while (*sp == ' ') sp++;
+        if (copy[0] == '\0' || sp[0] == '\0' || pkgd_db_repo_add(db, copy, sp) != 0) {
+            free(copy);
+            send_resp(cfd, -1, "repo add failed\n");
+            break;
+        }
+        char msg[512];
+        snprintf(msg, sizeof(msg), "Repository '%s' -> %s saved.\n", copy, sp);
+        free(copy);
+        send_resp(cfd, 0, msg);
+        break;
+    }
+    case PKGD_CMD_REPO_REMOVE: {
+        int deleted = 0;
+        if (arg[0] == '\0' || pkgd_db_repo_remove(db, arg, &deleted) != 0) {
+            send_resp(cfd, -1, "repo remove failed\n");
+            break;
+        }
+        char msg[256];
+        if (deleted > 0) snprintf(msg, sizeof(msg), "Repository '%s' removed.\n", arg);
+        else snprintf(msg, sizeof(msg), "Repository '%s' not found in database (note: /etc/pkg/repos.conf entries are read-only).\n", arg);
+        send_resp(cfd, deleted > 0 ? 0 : -1, msg);
+        break;
+    }
+    case PKGD_CMD_INSTALL_REMOTE:
+    case PKGD_CMD_UPGRADE_REMOTE: {
+        bool is_upgrade = (req.cmd == PKGD_CMD_UPGRADE_REMOTE);
+        char* names_buf = strdup(arg);
+        char** names = NULL;
+        size_t name_count = 0;
+        if (names_buf) {
+            char* line = names_buf;
+            while (*line) {
+                char* nl = strchr(line, '\n');
+                if (nl) *nl++ = '\0';
+                if (line[0] != '\0') {
+                    names = realloc(names, (name_count + 1) * sizeof(char*));
+                    names[name_count++] = line;
+                }
+                if (!nl) break;
+                line = nl;
+            }
+        }
+        if (!is_upgrade && name_count == 0) {
+            free(names);
+            free(names_buf);
+            send_resp(cfd, -1, "no package names specified\n");
+            break;
+        }
+        PkgCachedEntry* cached = NULL;
+        size_t cached_count = 0;
+        if (pkgd_db_load_repo_cache(db, &cached, &cached_count) != 0 || cached_count == 0) {
+            pkgd_cached_entries_free(cached, cached_count);
+            free(names);
+            free(names_buf);
+            send_resp(cfd, -1, "repository cache is empty; run 'pkg update' first\n");
+            break;
+        }
+        PkgdTxStep* steps = NULL;
+        size_t step_count = 0;
+        const PkgCachedEntry** sources = NULL;
+        if (pkgd_solve_remote(db, cached, cached_count, names, name_count, is_upgrade,
+                              &steps, &step_count, &sources, err, sizeof(err)) != 0) {
+            pkgd_cached_entries_free(cached, cached_count);
+            free(names);
+            free(names_buf);
+            char msg[600];
+            snprintf(msg, sizeof(msg), "solve failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+            break;
+        }
+        free(names);
+        free(names_buf);
+        if (step_count == 0) {
+            free(sources);
+            pkgd_cached_entries_free(cached, cached_count);
+            send_resp(cfd, 0, "Nothing to do.\n");
+            break;
+        }
+        int dl_ok = 1;
+        for (size_t i = 0; i < step_count; i++) {
+            if (sources[i]) {
+                steps[i].new_pkg = calloc(1, sizeof(PkgPackage));
+                if (!steps[i].new_pkg ||
+                    pkgd_download_and_verify_spkg(sources[i], steps[i].new_pkg, err, sizeof(err)) != 0) {
+                    dl_ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!dl_ok) {
+            for (size_t i = 0; i < step_count; i++) {
+                if (steps[i].new_pkg) {
+                    pkg_package_free(steps[i].new_pkg);
+                    free(steps[i].new_pkg);
+                }
+            }
+            pkgd_steps_free(steps, step_count);
+            free(sources);
+            pkgd_cached_entries_free(cached, cached_count);
+            char msg[600];
+            snprintf(msg, sizeof(msg), "download/verify failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+            break;
+        }
+        int64_t tx_id = 0;
+        int txrc = pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id, err, sizeof(err));
+        for (size_t i = 0; i < step_count; i++) {
+            if (steps[i].new_pkg) {
+                pkg_package_free(steps[i].new_pkg);
+                free(steps[i].new_pkg);
+            }
+        }
+        pkgd_steps_free(steps, step_count);
+        free(sources);
+        pkgd_cached_entries_free(cached, cached_count);
+        if (txrc != 0) {
+            char msg[600];
+            snprintf(msg, sizeof(msg), "transaction failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+            break;
+        }
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Transaction %lld committed (%zu package(s)).\n", (long long)tx_id, step_count);
+        send_resp(cfd, 0, msg);
+        break;
+    }
     default:
         send_resp(cfd, -1, "unknown command\n");
         break;

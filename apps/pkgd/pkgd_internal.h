@@ -9,8 +9,10 @@
 
 #define PKGD_DB_PATH "/var/lib/pkg/pkg.db"
 #define PKGD_KEYS_PATH "/etc/pkg/keys.pub"
+#define PKGD_REPOS_CONF_PATH "/etc/pkg/repos.conf"
 #define PKGD_STAGE_DIR "/var/lib/pkg/stage"
 #define PKGD_UNDO_DIR "/var/lib/pkg/undo"
+#define PKGD_CACHE_DIR "/var/lib/pkg/cache"
 #define PKGD_SYSROOT_PREFIX "/sysroot"
 
 typedef struct {
@@ -52,8 +54,27 @@ typedef struct {
     PkgPackage* old_pkg; /* non-NULL for UPGRADE / ERASE */
 } PkgdTxStep;
 
+typedef struct {
+    char* name;
+    char* url;
+} PkgRepoEntry;
+
+typedef struct {
+    PkgPackage pkg;
+    char* repo_name;
+    char* repo_url;
+    char* filename;
+    char pkg_sha256[65];
+    uint64_t comp_size;
+    uint64_t raw_size;
+} PkgCachedEntry;
+
 /* spkg_verify.c */
 void pkg_package_free(PkgPackage* pkg);
+int spkg_verify_ed25519_detached(const char* keys_path,
+                                 const uint8_t* data,
+                                 size_t data_len,
+                                 const uint8_t sig[64]);
 int spkg_parse_manifest_json(const char* json, size_t json_len, PkgPackage* out_pkg, char* err, size_t err_sz);
 int spkg_load_and_verify(const uint8_t* blob,
                          size_t blob_len,
@@ -95,6 +116,26 @@ int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text);
 int pkgd_db_format_search(sqlite3* db, const char* query, char** out_text);
 int pkgd_db_format_provides(sqlite3* db, const char* target, char** out_text);
 int pkgd_db_format_history(sqlite3* db, char** out_text);
+int pkgd_db_repo_add(sqlite3* db, const char* name, const char* url);
+int pkgd_db_repo_remove(sqlite3* db, const char* name, int* out_deleted);
+int pkgd_db_load_repos(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count);
+void pkgd_repos_free(PkgRepoEntry* repos, size_t count);
+int pkgd_db_replace_repo_cache(sqlite3* db,
+                               const char* repo_name,
+                               const char* repo_url,
+                               const PkgCachedEntry* entries,
+                               size_t count);
+int pkgd_db_load_repo_cache(sqlite3* db, PkgCachedEntry** out_entries, size_t* out_count);
+void pkgd_cached_entries_free(PkgCachedEntry* entries, size_t count);
+
+/* pkgd_http.c */
+int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err, size_t err_sz);
+
+/* pkgd_repo.c */
+int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count);
+int pkgd_repo_format_list(sqlite3* db, char** out_text);
+int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz);
+int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_pkg, char* err, size_t err_sz);
 
 /* pkgd_solve.c */
 int pkgd_solve_install_or_upgrade(sqlite3* db,
@@ -109,6 +150,17 @@ int pkgd_solve_remove(sqlite3* db,
                       const char* pkg_name,
                       PkgdTxStep** out_steps,
                       size_t* out_step_count,
+                      char* err,
+                      size_t err_sz);
+int pkgd_solve_remote(sqlite3* db,
+                      const PkgCachedEntry* cached,
+                      size_t cached_count,
+                      char** names,
+                      size_t name_count,
+                      bool is_upgrade,
+                      PkgdTxStep** out_steps,
+                      size_t* out_step_count,
+                      const PkgCachedEntry*** out_step_sources,
                       char* err,
                       size_t err_sz);
 void pkgd_steps_free(PkgdTxStep* steps, size_t count);

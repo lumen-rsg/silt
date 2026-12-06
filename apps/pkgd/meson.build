@@ -6,6 +6,8 @@ pkgd_app = executable(
     'pkgd_db.c',
     'pkgd_solve.c',
     'pkgd_tx.c',
+    'pkgd_http.c',
+    'pkgd_repo.c',
     silt_musl_crt_objs,
   ],
   include_directories: [

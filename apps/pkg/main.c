@@ -178,11 +178,38 @@ static int do_spkg_cmd(uint32_t cmd, int count, char** paths) {
     return rc;
 }
 
+static int is_local_spkg_arg(const char* arg) {
+    size_t len = strlen(arg);
+    if (len >= 5 && strcmp(arg + len - 5, ".spkg") == 0) return 1;
+    return access(arg, R_OK) == 0;
+}
+
+static int do_remote_names_cmd(uint32_t cmd, int count, char** names) {
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        total += strlen(names[i]) + 1;
+    }
+    char* payload = malloc(total > 0 ? total : 1);
+    if (!payload) return 1;
+    size_t off = 0;
+    for (int i = 0; i < count; i++) {
+        size_t nlen = strlen(names[i]);
+        memcpy(payload + off, names[i], nlen);
+        off += nlen;
+        payload[off++] = '\n';
+    }
+    int rc = send_pkgd_request(cmd, payload, (uint32_t)off);
+    free(payload);
+    return rc;
+}
+
 static void usage(void) {
     fprintf(stderr,
             "Usage: pkg <command> [args...]\n"
-            "  install <file.spkg> [...]\n"
-            "  upgrade <file.spkg> [...]\n"
+            "  update\n"
+            "  repo list | add <name> <url> | remove <name>\n"
+            "  install <pkg-or-file.spkg> [...]\n"
+            "  upgrade [<pkg-or-file.spkg> ...]\n"
             "  remove <name>\n"
             "  list\n"
             "  info <name>\n"
@@ -198,11 +225,43 @@ int main(int argc, char** argv) {
         return 1;
     }
     const char* cmd = argv[1];
+    if (strcmp(cmd, "update") == 0) {
+        return send_pkgd_request(PKGD_CMD_UPDATE, NULL, 0);
+    }
+    if (strcmp(cmd, "repo") == 0) {
+        if (argc == 3 && strcmp(argv[2], "list") == 0) {
+            return send_pkgd_request(PKGD_CMD_REPO_LIST, NULL, 0);
+        }
+        if (argc == 5 && strcmp(argv[2], "add") == 0) {
+            size_t len = strlen(argv[3]) + 1 + strlen(argv[4]) + 1;
+            char* buf = malloc(len);
+            if (!buf) return 1;
+            snprintf(buf, len, "%s %s", argv[3], argv[4]);
+            int rc = send_pkgd_request(PKGD_CMD_REPO_ADD, buf, (uint32_t)strlen(buf));
+            free(buf);
+            return rc;
+        }
+        if (argc == 4 && strcmp(argv[2], "remove") == 0) {
+            return send_pkgd_request(PKGD_CMD_REPO_REMOVE, argv[3], (uint32_t)strlen(argv[3]));
+        }
+        usage();
+        return 1;
+    }
     if (strcmp(cmd, "install") == 0) {
-        return do_spkg_cmd(PKGD_CMD_INSTALL_LOCAL, argc - 2, argv + 2);
+        if (argc < 3) { usage(); return 1; }
+        if (is_local_spkg_arg(argv[2])) {
+            return do_spkg_cmd(PKGD_CMD_INSTALL_LOCAL, argc - 2, argv + 2);
+        }
+        return do_remote_names_cmd(PKGD_CMD_INSTALL_REMOTE, argc - 2, argv + 2);
     }
     if (strcmp(cmd, "upgrade") == 0) {
-        return do_spkg_cmd(PKGD_CMD_UPGRADE_LOCAL, argc - 2, argv + 2);
+        if (argc == 2) {
+            return send_pkgd_request(PKGD_CMD_UPGRADE_REMOTE, NULL, 0);
+        }
+        if (is_local_spkg_arg(argv[2])) {
+            return do_spkg_cmd(PKGD_CMD_UPGRADE_LOCAL, argc - 2, argv + 2);
+        }
+        return do_remote_names_cmd(PKGD_CMD_UPGRADE_REMOTE, argc - 2, argv + 2);
     }
     if (strcmp(cmd, "remove") == 0) {
         if (argc != 3) { usage(); return 1; }

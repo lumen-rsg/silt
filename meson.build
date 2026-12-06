@@ -230,6 +230,7 @@ rootfs_sources = files(
   'rootfs/etc/pkg/keys.pub',
   'rootfs/etc/pkg/repos.conf',
   'rootfs/etc/profile',
+  'rootfs/etc/resolv.conf',
   'rootfs/etc/motd',
   'rootfs/etc/os-release',
   'rootfs/etc/services',

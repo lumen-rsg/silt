@@ -350,3 +350,158 @@ int pkgd_solve_remove(sqlite3* db,
     *out_step_count = step_count;
     return 0;
 }
+
+int pkgd_solve_remote(sqlite3* db,
+                      const PkgCachedEntry* cached,
+                      size_t cached_count,
+                      char** names,
+                      size_t name_count,
+                      bool is_upgrade,
+                      PkgdTxStep** out_steps,
+                      size_t* out_step_count,
+                      const PkgCachedEntry*** out_step_sources,
+                      char* err,
+                      size_t err_sz) {
+    *out_steps = NULL;
+    *out_step_count = 0;
+    *out_step_sources = NULL;
+
+    PkgPackage* installed = NULL;
+    size_t installed_count = 0;
+    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+        snprintf(err, err_sz, "failed to load installed packages");
+        return -1;
+    }
+
+    Pool* pool = pool_create();
+    pool_setarch(pool, "aarch64");
+    Repo* inst_repo = repo_create(pool, "@System");
+    pool_set_installed(pool, inst_repo);
+    for (size_t i = 0; i < installed_count; i++) {
+        add_pkg_to_repo(pool, inst_repo, &installed[i]);
+    }
+
+    Repo* rem_repo = repo_create(pool, "@repo");
+    Id* cached_sids = cached_count > 0 ? calloc(cached_count, sizeof(Id)) : NULL;
+    for (size_t i = 0; i < cached_count; i++) {
+        Id sid = pool->nsolvables;
+        add_pkg_to_repo(pool, rem_repo, &cached[i].pkg);
+        cached_sids[i] = sid;
+    }
+    pool_createwhatprovides(pool);
+
+    Queue job;
+    queue_init(&job);
+    if (is_upgrade && name_count == 0) {
+        queue_push2(&job, SOLVER_UPDATE | SOLVER_SOLVABLE_ALL, 0);
+    } else {
+        for (size_t i = 0; i < name_count; i++) {
+            Id nid = pool_str2id(pool, names[i], 0);
+            if (!nid) {
+                snprintf(err, err_sz, "package '%s' not found in repositories", names[i]);
+                queue_free(&job);
+                free(cached_sids);
+                pool_free(pool);
+                for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+                free(installed);
+                return -1;
+            }
+            Id flag = is_upgrade ? SOLVER_UPDATE : SOLVER_INSTALL;
+            queue_push2(&job, flag | SOLVER_SOLVABLE_NAME, nid);
+        }
+    }
+
+    Solver* solv = solver_create(pool);
+    int pcnt = solver_solve(solv, &job);
+    if (pcnt > 0) {
+        const char* pstr = solver_problem2str(solv, 1);
+        snprintf(err, err_sz, "dependency resolution failed: %s", pstr ? pstr : "conflict");
+        solver_free(solv);
+        queue_free(&job);
+        free(cached_sids);
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
+
+    Transaction* trans = solver_create_transaction(solv);
+    transaction_order(trans, 0);
+
+    PkgdTxStep* steps = NULL;
+    const PkgCachedEntry** sources = NULL;
+    size_t step_count = 0;
+    for (int i = 0; i < trans->steps.count; i++) {
+        Id p = trans->steps.elements[i];
+        Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
+        Solvable* s = pool_id2solvable(pool, p);
+        const char* pname = pool_id2str(pool, s->name);
+
+        PkgdTxStep step;
+        memset(&step, 0, sizeof(step));
+        step.pkg_name = strdup(pname);
+        const PkgCachedEntry* src = NULL;
+
+        if (type == SOLVER_TRANSACTION_INSTALL || type == SOLVER_TRANSACTION_UPGRADE ||
+            type == SOLVER_TRANSACTION_DOWNGRADE || type == SOLVER_TRANSACTION_REINSTALL) {
+            for (size_t c = 0; c < cached_count; c++) {
+                if (cached_sids[c] == p) {
+                    src = &cached[c];
+                    break;
+                }
+            }
+            if (!src) {
+                free(step.pkg_name);
+                continue;
+            }
+            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            step.action = oldp ? PKGD_STEP_UPGRADE : PKGD_STEP_INSTALL;
+            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        } else if (type == SOLVER_TRANSACTION_ERASE) {
+            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            step.action = PKGD_STEP_ERASE;
+            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        } else {
+            free(step.pkg_name);
+            continue;
+        }
+
+        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
+        const PkgCachedEntry** nsrc = realloc(sources, (step_count + 1) * sizeof(PkgCachedEntry*));
+        if (!ns || !nsrc) {
+            free(step.pkg_name);
+            if (step.old_pkg) {
+                pkg_package_free(step.old_pkg);
+                free(step.old_pkg);
+            }
+            pkgd_steps_free(steps, step_count);
+            free(sources);
+            transaction_free(trans);
+            solver_free(solv);
+            queue_free(&job);
+            free(cached_sids);
+            pool_free(pool);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
+        steps = ns;
+        sources = nsrc;
+        steps[step_count] = step;
+        sources[step_count] = src;
+        step_count++;
+    }
+
+    transaction_free(trans);
+    solver_free(solv);
+    queue_free(&job);
+    free(cached_sids);
+    pool_free(pool);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+
+    *out_steps = steps;
+    *out_step_count = step_count;
+    *out_step_sources = sources;
+    return 0;
+}
