@@ -576,6 +576,7 @@ test(
     '--lib', silt_sqlite3_so,
     '--lib', silt_solv_so,
     '--lib', silt_zlib_so,
+    '--lib', silt_ssl_so,
     '--lib', silt_crypto_so,
     '--lib', silt_musl_so,
     '--lib', ld_silt_so,

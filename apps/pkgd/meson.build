@@ -25,6 +25,7 @@ pkgd_app = executable(
     silt_sqlite3_so,
     silt_solv_so,
     silt_zlib_so,
+    silt_ssl_so,
     silt_crypto_so,
     silt_musl_so,
     ld_silt_so,

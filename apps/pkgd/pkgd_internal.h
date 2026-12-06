@@ -9,6 +9,7 @@
 
 #define PKGD_DB_PATH "/var/lib/pkg/pkg.db"
 #define PKGD_KEYS_PATH "/etc/pkg/keys.pub"
+#define PKGD_CA_BUNDLE_PATH "/etc/ssl/certs/ca-certificates.crt"
 #define PKGD_REPOS_CONF_PATH "/etc/pkg/repos.conf"
 #define PKGD_STAGE_DIR "/var/lib/pkg/stage"
 #define PKGD_UNDO_DIR "/var/lib/pkg/undo"

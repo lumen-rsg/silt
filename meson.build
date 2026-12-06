@@ -234,6 +234,7 @@ rootfs_sources = files(
   'rootfs/etc/motd',
   'rootfs/etc/os-release',
   'rootfs/etc/services',
+  'rootfs/etc/ssl/certs/ca-certificates.crt',
   'rootfs/usr/share/X11/xkb/rules/evdev',
   'rootfs/var/lib/pkg/.keep',
 )
