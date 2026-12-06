@@ -63,16 +63,20 @@ typedef struct {
     uint16_t data_length;
     uint16_t mode;
     uint32_t generation;
+    uint64_t mtime_sec;
     char name[NEVA_FS_COMPONENT_MAX];
     uint8_t data[VFSD_TMP_DATA_MAX];
 } VfsPrivateTmp;
 
 extern VfsMount g_mounts[VFSD_MOUNT_MAX];
 extern uint32_t g_activation;
+extern uint32_t g_system;
 extern uint64_t g_account_root_object_id;
 extern uint8_t g_manifest_bytes[VFSD_MANIFEST_BUFFER_SIZE];
 extern InitManifest g_manifest;
 extern VfsPrivateTmp g_private_tmp[INITD_MAX_UNITS][VFSD_TMP_SLOTS];
+
+uint64_t vfsd_now_sec(void);
 
 static inline int unit_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_UNIT_VIEW_BASE

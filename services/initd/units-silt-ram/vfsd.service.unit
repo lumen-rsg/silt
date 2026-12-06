@@ -18,7 +18,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|write+rpc,bundle=bootstrap.bundle|read+rpc,nevfs=fsd.nevfs|write+rpc+inspect+transfer
+Require=console=bootstrap.console|write+rpc,bundle=bootstrap.bundle|read+rpc,nevfs=fsd.nevfs|write+rpc+inspect+transfer,system=bootstrap.system|read+rpc
 
 [Filesystem]
 Root=empty

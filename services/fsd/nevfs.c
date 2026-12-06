@@ -18,6 +18,14 @@ static int nevfs_io_flush(void* ctx) {
     return fsd_journal_flush((FsdState*)ctx);
 }
 
+static uint64_t nevfs_io_now_sec(void* ctx) {
+    FsdState* state = ctx;
+    if (!state || !state->system) return 0;
+    uint64_t ns = sys_rpc(state->system, SYSTEM_RPC_REALTIME_NS, 0, 0);
+    if ((int64_t)ns <= 0) return 0;
+    return ns / 1000000000ULL;
+}
+
 NevaStatus fsd_nevfs_status(int rc) {
     switch (rc) {
         case NEVFS_OK: return NEVA_STATUS_OK;
@@ -56,6 +64,7 @@ int fsd_parse_nevfs(FsdState* state) {
         .read_block = nevfs_io_read_block,
         .write_block = nevfs_io_write_block,
         .flush = nevfs_io_flush,
+        .now_sec = nevfs_io_now_sec,
     };
     if (nevfs_mount(&state->nevfs, io, state->sector_count) != NEVFS_OK) {
         return -1;

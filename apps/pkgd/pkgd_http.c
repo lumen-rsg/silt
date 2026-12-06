@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HTTP_MAX_BODY (16U * 1024U * 1024U)
@@ -257,7 +258,18 @@ static int http_get_once(const char* url,
         if (SSL_connect(ssl) != 1) {
             long vr = SSL_get_verify_result(ssl);
             if (vr != X509_V_OK) {
-                snprintf(err, err_sz, "TLS certificate verify failed (%s)", X509_verify_cert_error_string(vr));
+                if (vr == X509_V_ERR_CERT_HAS_EXPIRED || vr == X509_V_ERR_CERT_NOT_YET_VALID) {
+                    time_t now = time(NULL);
+                    struct tm tm_utc;
+                    char now_buf[32] = "unknown";
+                    if (gmtime_r(&now, &tm_utc) != NULL) {
+                        strftime(now_buf, sizeof(now_buf), "%Y-%m-%d %H:%M:%S UTC", &tm_utc);
+                    }
+                    snprintf(err, err_sz, "TLS certificate verify failed (%s; system clock: %s)",
+                             X509_verify_cert_error_string(vr), now_buf);
+                } else {
+                    snprintf(err, err_sz, "TLS certificate verify failed (%s)", X509_verify_cert_error_string(vr));
+                }
             } else {
                 unsigned long e = ERR_get_error();
                 char ebuf[128];

@@ -113,6 +113,7 @@ _Static_assert(sizeof(FsdJournalHeader) == 512,
 typedef struct {
     FsdKind kind;
     uint32_t volume;
+    uint32_t system;
     uint32_t queue;
     uint32_t ring_handle;
     uint32_t data_handle;

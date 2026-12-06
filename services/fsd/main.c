@@ -43,6 +43,7 @@ void main(int argc, char* argv[]) {
         neva_println("B5_FSD: FAIL volume");
         sys_exit(1);
     }
+    state.system = fsd_startup_handle("system", NEVA_OBJECT_SYSTEM);
     if (fsd_open_block_queue(&state) < 0) {
         neva_println("B5_FSD: FAIL queue");
         sys_exit(1);

@@ -196,9 +196,16 @@ int fsd_valid_file_metadata(const NevaServiceInvocation* call,
     if (meta->magic != NEVA_FILE_METADATA_MAGIC
         || meta->version != NEVA_FILESYSTEM_ABI_VERSION
         || meta->size != sizeof(*meta)
-        || meta->fields != NEVA_METADATA_FIELD_MODE
-        || (meta->mode & ~0777U) != 0
-        || meta->reserved != 0) {
+        || meta->fields == 0
+        || (meta->fields & ~NEVA_METADATA_FIELDS_MASK) != 0) {
+        return 0;
+    }
+    if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+        if ((meta->mode & ~0777U) != 0) return 0;
+    } else if (meta->mode != 0) {
+        return 0;
+    }
+    if ((meta->fields & NEVA_METADATA_FIELD_MTIME) == 0 && meta->mtime_sec != 0) {
         return 0;
     }
     *meta_out = meta;
@@ -424,15 +431,25 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
                 | HANDLE_RIGHT_METADATA_WRITE,
             .flags = NEVA_DIRECTORY_INFO_FLAG_HAS_MODE,
             .mode = dir_inode.mode & 0777U,
+            .mtime_sec = dir_inode.mtime,
+            .ctime_sec = dir_inode.ctime,
         };
         return NEVA_STATUS_OK;
     }
     if (call->method == DIRECTORY_RPC_SET_METADATA) {
         const NevaFileMetadataV1* meta = NULL;
         if (!fsd_valid_file_metadata(call, &meta)) return NEVA_STATUS_INVALID_ARGUMENT;
-        int rc = nevfs_set_mode(&state->nevfs, dir_ino, dir_gen,
-                                (uint32_t)meta->expected_change_generation,
-                                meta->mode);
+        int rc = NEVFS_OK;
+        uint32_t expected_gen = (uint32_t)meta->expected_change_generation;
+        if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+            rc = nevfs_set_mode(&state->nevfs, dir_ino, dir_gen,
+                                expected_gen, meta->mode);
+            expected_gen = 0;
+        }
+        if (rc == NEVFS_OK && (meta->fields & NEVA_METADATA_FIELD_MTIME) != 0) {
+            rc = nevfs_set_mtime(&state->nevfs, dir_ino, dir_gen,
+                                 expected_gen, meta->mtime_sec);
+        }
         return fsd_nevfs_status(rc);
     }
     if (call->method == DIRECTORY_RPC_ENUMERATE) {

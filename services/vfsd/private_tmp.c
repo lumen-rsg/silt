@@ -148,6 +148,7 @@ NevaStatus vfsd_serve_private_tmp_directory(
         temporary->present = 1;
         temporary->name_length = (uint8_t)request->name_length;
         temporary->data_length = 0;
+        temporary->mtime_sec = vfsd_now_sec();
         temporary->mode = 0600;
         temporary->generation++;
         memcpy(temporary->name, name, request->name_length);
@@ -195,6 +196,7 @@ NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call) {
             .byte_size = temporary->data_length,
             .change_generation = temporary->generation,
             .mode = temporary->mode ? temporary->mode : 0600,
+            .mtime_sec = (uint32_t)temporary->mtime_sec,
         };
         return NEVA_STATUS_OK;
     }
@@ -205,13 +207,20 @@ NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call) {
         if (meta->magic != NEVA_FILE_METADATA_MAGIC
             || meta->version != NEVA_FILESYSTEM_ABI_VERSION
             || meta->size != sizeof(*meta)
-            || meta->reserved != 0) {
+            || meta->fields == 0
+            || (meta->fields & ~NEVA_METADATA_FIELDS_MASK) != 0
+            || ((meta->fields & NEVA_METADATA_FIELD_MTIME) == 0 && meta->mtime_sec != 0)) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
         if (meta->expected_change_generation != temporary->generation) {
             return NEVA_STATUS_STALE;
         }
-        temporary->mode = (uint16_t)(meta->mode & 0777U);
+        if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+            temporary->mode = (uint16_t)(meta->mode & 0777U);
+        }
+        if ((meta->fields & NEVA_METADATA_FIELD_MTIME) != 0) {
+            temporary->mtime_sec = meta->mtime_sec;
+        }
         temporary->generation++;
         return NEVA_STATUS_OK;
     }
@@ -229,6 +238,7 @@ NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call) {
                    resize->byte_size - temporary->data_length);
         }
         temporary->data_length = (uint16_t)resize->byte_size;
+        temporary->mtime_sec = vfsd_now_sec();
         temporary->generation++;
         return NEVA_STATUS_OK;
     }
@@ -259,6 +269,7 @@ NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call) {
         if (io->offset + io->data_length > temporary->data_length) {
             temporary->data_length = (uint16_t)(io->offset + io->data_length);
         }
+        temporary->mtime_sec = vfsd_now_sec();
         temporary->generation++;
     } else {
         memcpy(mapping + io->data_offset, temporary->data + io->offset,

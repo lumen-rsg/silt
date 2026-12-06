@@ -354,15 +354,20 @@ double strtod(const char *nptr, char **endptr) {
     return neg ? -val : val;
 }
 
-// time — return uptime in seconds
+static uint64_t tcc_realtime_ns(void) {
+    uint64_t rt = sys_rpc(3, SYSTEM_RPC_REALTIME_NS, 0, 0);
+    if ((int64_t)rt > 0) return rt;
+    return sys_rpc(3, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+}
+
+// time — return UTC epoch seconds (or uptime seconds if RTC unavailable)
 unsigned long time(unsigned long *tloc) {
-    uint64_t uptime_ms = sys_rpc(3, SYSTEM_RPC_UPTIME, 0, 0);
-    unsigned long t = (unsigned long)(uptime_ms / 1000);
+    unsigned long t = (unsigned long)(tcc_realtime_ns() / 1000000000ULL);
     if (tloc) *tloc = t;
     return t;
 }
 
-// localtime — minimal implementation for __DATE__/__TIME__
+// localtime — UTC breakdown for __DATE__/__TIME__
 struct tm {
     int tm_sec, tm_min, tm_hour;
     int tm_mday, tm_mon, tm_year;
@@ -372,18 +377,27 @@ struct tm {
 static struct tm local_tm;
 
 struct tm *localtime(const unsigned long *timep) {
-    unsigned long t = timep ? *timep : 0;
-    // Very simplified: treat as seconds since boot
-    // TCC only uses this for __DATE__ and __TIME__ macros
-    // Return something reasonable
-    local_tm.tm_sec = (int)(t % 60);
-    local_tm.tm_min = (int)((t / 60) % 60);
-    local_tm.tm_hour = (int)((t / 3600) % 24);
-    local_tm.tm_mday = 1;
-    local_tm.tm_mon = 0;
-    local_tm.tm_year = 2026 - 1900;
-    local_tm.tm_wday = 0;
-    local_tm.tm_yday = 0;
+    uint64_t t = timep ? *timep : 0;
+    uint64_t sec_of_day = t % 86400ULL;
+    int64_t z = (int64_t)(t / 86400ULL) + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    uint64_t doe = (uint64_t)(z - era * 146097);
+    uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = (int64_t)yoe + era * 400;
+    uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint64_t mp = (5 * doy + 2) / 153;
+    uint64_t d = doy - (153 * mp + 2) / 5 + 1;
+    uint64_t m = mp < 10 ? mp + 3 : mp - 9;
+    y += (m <= 2);
+
+    local_tm.tm_sec = (int)(sec_of_day % 60ULL);
+    local_tm.tm_min = (int)((sec_of_day / 60ULL) % 60ULL);
+    local_tm.tm_hour = (int)(sec_of_day / 3600ULL);
+    local_tm.tm_mday = (int)d;
+    local_tm.tm_mon = (int)(m - 1);
+    local_tm.tm_year = (int)(y - 1900);
+    local_tm.tm_wday = (int)((t / 86400ULL + 4ULL) % 7ULL);
+    local_tm.tm_yday = (int)doy;
     local_tm.tm_isdst = 0;
     return &local_tm;
 }
@@ -503,11 +517,12 @@ char *getcwd(char *buf, size_t size) {
 
 // gettimeofday
 int gettimeofday(void *tv, void *tz) {
-    uint64_t uptime_ms = sys_rpc(3, SYSTEM_RPC_UPTIME, 0, 0);
+    (void)tz;
+    uint64_t ns = tcc_realtime_ns();
     if (tv) {
         uint64_t *t = (uint64_t *)tv;
-        t[0] = uptime_ms / 1000;  // tv_sec
-        t[1] = (uptime_ms % 1000) * 1000; // tv_usec
+        t[0] = ns / 1000000000ULL;             // tv_sec
+        t[1] = (ns % 1000000000ULL) / 1000ULL; // tv_usec
     }
     return 0;
 }

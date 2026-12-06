@@ -234,6 +234,9 @@ static void fill_file_stat(const NevaRemoteFileInfoV1* info, struct stat* st) {
     st->st_blksize = 4096;
     st->st_blocks = (blkcnt_t)((info->byte_size + 511U) / 512U);
     st->st_mode = (mode_t)(S_IFREG | (info->mode & 07777U));
+    st->st_atim.tv_sec = (time_t)info->mtime_sec;
+    st->st_mtim.tv_sec = (time_t)info->mtime_sec;
+    st->st_ctim.tv_sec = (time_t)info->mtime_sec;
 }
 
 static void fill_dir_stat(const NevaDirectoryInfoV1* info, int writable,
@@ -246,6 +249,9 @@ static void fill_dir_stat(const NevaDirectoryInfoV1* info, int writable,
     st->st_mode = (mode_t)(S_IFDIR | ((info->flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE)
         ? (mode_t)(info->mode & 0777U)
         : (writable ? 0755 : 0555)));
+    st->st_atim.tv_sec = (time_t)info->mtime_sec;
+    st->st_mtim.tv_sec = (time_t)info->mtime_sec;
+    st->st_ctim.tv_sec = (time_t)(info->ctime_sec ? info->ctime_sec : info->mtime_sec);
 }
 
 long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
@@ -1032,9 +1038,82 @@ long silt_sys_umask(mode_t mask) {
 
 long silt_sys_utimensat(int dirfd, const char* path,
                         const struct timespec times[2], int flags) {
-    (void)times;
-    struct stat st;
-    return silt_sys_newfstatat(dirfd, path, &st, flags);
+    uint64_t target_sec = 0;
+    if (!times || times[1].tv_nsec == UTIME_NOW) {
+        struct timespec now = { 0 };
+        (void)silt_sys_clock_gettime(CLOCK_REALTIME, &now);
+        target_sec = now.tv_sec > 0 ? (uint64_t)now.tv_sec : 0;
+    } else if (times[1].tv_nsec == UTIME_OMIT) {
+        return 0;
+    } else {
+        if (times[1].tv_sec < 0 || times[1].tv_nsec < 0 || times[1].tv_nsec >= 1000000000L) {
+            return -EINVAL;
+        }
+        target_sec = (uint64_t)times[1].tv_sec;
+    }
+
+    char norm[NEVA_FS_PATH_MAX + 1U];
+    if (!path) {
+        SiltSysDesc* d = silt_sys_fd_get(dirfd, NULL);
+        if (!d) return -EBADF;
+        if (!d->path[0]) return -EINVAL;
+        strcpy(norm, d->path);
+    } else {
+        int rc = silt_sys_resolve_at_path(dirfd, path, norm);
+        if (rc < 0) return rc;
+    }
+
+    uint32_t rflags = (flags & AT_SYMLINK_NOFOLLOW) ? NEVA_RESOLVE_FLAG_NOFOLLOW : 0;
+    NevaServiceResult res = silt_sys_resolve_path(
+        norm, rflags, HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_METADATA_WRITE);
+    if (res.status == NEVA_STATUS_OK && res.handle) {
+        NevaRemoteFileInfoV1 info = { 0 };
+        int qrc = silt_sys_query_file(res.handle, &info);
+        if (qrc == 0) {
+            NevaFileMetadataV1 meta = {
+                .magic = NEVA_FILE_METADATA_MAGIC,
+                .version = NEVA_FILESYSTEM_ABI_VERSION,
+                .size = sizeof(meta),
+                .fields = NEVA_METADATA_FIELD_MTIME,
+                .expected_change_generation = info.change_generation,
+                .mtime_sec = target_sec,
+            };
+            NevaServiceResult mres = sys_service_call(
+                res.handle, REMOTE_FILE_RPC_SET_METADATA,
+                (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE);
+            (void)sys_handle_close(res.handle);
+            return mres.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(mres.status);
+        }
+        (void)sys_handle_close(res.handle);
+    } else if (res.handle) {
+        (void)sys_handle_close(res.handle);
+    }
+
+    NevaServiceResult dres = silt_sys_resolve_path(
+        norm, rflags | NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_METADATA_WRITE);
+    if (dres.status != NEVA_STATUS_OK || !dres.handle) {
+        if (dres.handle) (void)sys_handle_close(dres.handle);
+        return -silt_sys_status_errno(res.status != NEVA_STATUS_OK ? res.status : dres.status);
+    }
+    NevaDirectoryInfoV1 dinfo = { 0 };
+    if (query_dir(dres.handle, &dinfo) < 0) {
+        (void)sys_handle_close(dres.handle);
+        return -EIO;
+    }
+    NevaFileMetadataV1 meta = {
+        .magic = NEVA_FILE_METADATA_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(meta),
+        .fields = NEVA_METADATA_FIELD_MTIME,
+        .expected_change_generation = dinfo.directory_generation,
+        .mtime_sec = target_sec,
+    };
+    NevaServiceResult mres = sys_service_call(
+        dres.handle, DIRECTORY_RPC_SET_METADATA,
+        (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(dres.handle);
+    return mres.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(mres.status);
 }
 
 long silt_sys_flock(int fd, int op) {

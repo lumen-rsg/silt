@@ -161,7 +161,7 @@ static void test_single_and_multigroup(void) {
 
     NevfsFs* fs = calloc(1, sizeof(NevfsFs));
     assert(fs != NULL);
-    NevfsIo io = { &md, mem_read, mem_write, mem_flush };
+    NevfsIo io = { &md, mem_read, mem_write, mem_flush, NULL };
     assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
     assert(fs->num_groups == 2U);
     uint32_t baseline_fb = fs->free_blocks;
@@ -320,8 +320,55 @@ static void test_single_and_multigroup(void) {
     free(md.disk);
 }
 
+static uint64_t g_test_now_sec = 1796601600ULL;
+
+static uint64_t test_now_sec(void* ctx) {
+    (void)ctx;
+    return g_test_now_sec;
+}
+
+static void test_timestamps(void) {
+    MemDisk md;
+    format_nevfs(&md, 4, 8);
+    NevfsIo io = {
+        .ctx = &md,
+        .read_block = mem_read,
+        .write_block = mem_write,
+        .flush = mem_flush,
+        .now_sec = test_now_sec,
+    };
+    NevfsFs* fs = calloc(1, sizeof(*fs));
+    assert(fs != NULL);
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+
+    g_test_now_sec = 1796601600ULL;
+    uint32_t f_ino = 0;
+    NevfsInode f_inode;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"ts.txt", 6,
+                            NEVFS_KIND_FILE, 0644, &f_ino, &f_inode) == NEVFS_OK);
+    assert(f_inode.mtime == 1796601600ULL && f_inode.ctime == 1796601600ULL);
+
+    g_test_now_sec = 1796601700ULL;
+    assert(nevfs_write_at(fs, f_ino, f_inode.generation, 0, 0,
+                          (const uint8_t*)"abc", 3, NULL) == NEVFS_OK);
+    assert(nevfs_validate_inode(fs, f_ino, f_inode.generation, NEVFS_KIND_FILE, &f_inode) == NEVFS_OK);
+    assert(f_inode.mtime == 1796601700ULL && f_inode.ctime == 1796601700ULL);
+
+    g_test_now_sec = 1796601800ULL;
+    assert(nevfs_set_mtime(fs, f_ino, f_inode.generation, f_inode.change_gen,
+                           1800016496ULL) == NEVFS_OK);
+
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+    assert(nevfs_validate_inode(fs, f_ino, f_inode.generation, NEVFS_KIND_FILE, &f_inode) == NEVFS_OK);
+    assert(f_inode.mtime == 1800016496ULL && f_inode.ctime == 1796601800ULL);
+
+    free(fs);
+    free(md.disk);
+}
+
 int main(void) {
     test_single_and_multigroup();
-    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal PASS");
+    test_timestamps();
+    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps PASS");
     return 0;
 }

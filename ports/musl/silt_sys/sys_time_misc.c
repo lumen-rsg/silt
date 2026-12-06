@@ -30,10 +30,20 @@ long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp) {
         && clk_id != CLOCK_PROCESS_CPUTIME_ID && clk_id != CLOCK_THREAD_CPUTIME_ID) {
         return -EINVAL;
     }
-    uint64_t ns = silt_sys_now_ns();
+    uint64_t ns = 0;
     if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
-        // Anchor realtime to 2026-12-07T00:00:00Z + monotonic uptime.
-        ns += 1796601600ULL * 1000000000ULL;
+        uint32_t sys_h = system_handle();
+        if (sys_h) {
+            uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
+            if ((int64_t)rt > 0) {
+                ns = rt;
+            }
+        }
+        if (ns == 0) {
+            ns = silt_sys_now_ns() + 1796601600ULL * 1000000000ULL;
+        }
+    } else {
+        ns = silt_sys_now_ns();
     }
     tp->tv_sec = (time_t)(ns / 1000000000ULL);
     tp->tv_nsec = (long)(ns % 1000000000ULL);

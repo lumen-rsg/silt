@@ -80,6 +80,19 @@ static void parse_json_str_array_simple(const char* json, char*** out_arr, size_
     }
 }
 
+static void format_utc_ts(int64_t epoch, char* buf, size_t sz, const char* empty_label) {
+    if (epoch <= 0) {
+        snprintf(buf, sz, "%s", empty_label ? empty_label : "unknown");
+        return;
+    }
+    time_t tt = (time_t)epoch;
+    struct tm tm_utc;
+    if (gmtime_r(&tt, &tm_utc) == NULL ||
+        strftime(buf, sz, "%Y-%m-%d %H:%M:%S UTC", &tm_utc) == 0) {
+        snprintf(buf, sz, "%s", empty_label ? empty_label : "unknown");
+    }
+}
+
 static void sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
     size_t slen = strlen(s);
     if (*len + slen + 1 > *cap) {
@@ -177,6 +190,10 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
         "  repo_url TEXT NOT NULL,"
         "  meta_json TEXT NOT NULL,"
         "  PRIMARY KEY(repo_name, name, version, release)"
+        ");"
+        "CREATE TABLE IF NOT EXISTS repo_sync ("
+        "  repo_name TEXT PRIMARY KEY,"
+        "  synced_at INTEGER NOT NULL"
         ");";
     if (exec_sql(db, kSchema, err, err_sz) != 0) {
         sqlite3_close(db);
@@ -272,6 +289,7 @@ static void fill_pkg_from_row(sqlite3* db, sqlite3_stmt* st, PkgPackage* pkg) {
     const char* req = (const char*)sqlite3_column_text(st, 7);
     const char* conf = (const char*)sqlite3_column_text(st, 8);
     const char* reason = (const char*)sqlite3_column_text(st, 9);
+    int64_t installed_at = sqlite3_column_int64(st, 10);
     pkg->name = strdup(name ? name : "");
     pkg->version = strdup(ver ? ver : "");
     pkg->release = rel;
@@ -279,6 +297,7 @@ static void fill_pkg_from_row(sqlite3* db, sqlite3_stmt* st, PkgPackage* pkg) {
     pkg->summary = strdup(sum ? sum : "");
     pkg->license = strdup(lic ? lic : "");
     pkg->install_reason = strdup(reason ? reason : "explicit");
+    pkg->installed_at = installed_at;
     parse_json_str_array_simple(prov, &pkg->provides, &pkg->provides_count);
     parse_json_str_array_simple(req, &pkg->requires, &pkg->requires_count);
     parse_json_str_array_simple(conf, &pkg->conflicts, &pkg->conflicts_count);
@@ -291,7 +310,7 @@ int pkgd_db_load_installed(sqlite3* db, PkgPackage** out_pkgs, size_t* out_count
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason "
+            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason, installed_at "
             "FROM packages ORDER BY name",
             -1,
             &st,
@@ -315,7 +334,7 @@ int pkgd_db_get_package(sqlite3* db, const char* name, PkgPackage* out_pkg) {
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason "
+            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason, installed_at "
             "FROM packages WHERE name = ?1",
             -1,
             &st,
@@ -653,6 +672,12 @@ int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text) {
              pkg.license ? pkg.license : "",
              pkg.summary ? pkg.summary : "");
     sb_append(&buf, &len, &cap, line);
+    if (strcmp(status_tag, "installed") == 0) {
+        char ts_buf[48];
+        format_utc_ts(pkg.installed_at, ts_buf, sizeof(ts_buf), "unknown");
+        snprintf(line, sizeof(line), "Installed   : %s\n", ts_buf);
+        sb_append(&buf, &len, &cap, line);
+    }
     sb_append(&buf, &len, &cap, "Provides    :");
     for (size_t i = 0; i < pkg.provides_count; i++) {
         sb_append(&buf, &len, &cap, " ");
@@ -777,24 +802,27 @@ int pkgd_db_format_history(sqlite3* db, char** out_text) {
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT tx_id, op, state, summary FROM transactions ORDER BY tx_id DESC LIMIT 32",
+            "SELECT tx_id, op, state, created_at, summary FROM transactions ORDER BY tx_id DESC LIMIT 32",
             -1,
             &st,
             NULL) != SQLITE_OK) {
         return -1;
     }
-    sb_append(&buf, &len, &cap, "ID   | Op       | State      | Summary\n");
-    sb_append(&buf, &len, &cap, "-----+----------+------------+--------\n");
+    sb_append(&buf, &len, &cap, "ID   | Timestamp (UTC)         | Op       | State      | Summary\n");
+    sb_append(&buf, &len, &cap, "-----+-------------------------+----------+------------+--------\n");
     int count = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
+        char ts_buf[48];
+        format_utc_ts(sqlite3_column_int64(st, 3), ts_buf, sizeof(ts_buf), "unknown");
         char line[512];
         snprintf(line,
                  sizeof(line),
-                 "%-4lld | %-8s | %-10s | %s\n",
+                 "%-4lld | %-23s | %-8s | %-10s | %s\n",
                  (long long)sqlite3_column_int64(st, 0),
+                 ts_buf,
                  (const char*)sqlite3_column_text(st, 1),
                  (const char*)sqlite3_column_text(st, 2),
-                 (const char*)sqlite3_column_text(st, 3));
+                 (const char*)sqlite3_column_text(st, 4));
         sb_append(&buf, &len, &cap, line);
         count++;
     }
@@ -918,10 +946,43 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
             return -1;
         }
     }
+    sqlite3_stmt* sync_st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO repo_sync (repo_name, synced_at) VALUES (?1, ?2)",
+            -1,
+            &sync_st,
+            NULL) != SQLITE_OK) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
+    }
+    sqlite3_bind_text(sync_st, 1, repo_name, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(sync_st, 2, (sqlite3_int64)time(NULL));
+    int sync_rc = sqlite3_step(sync_st);
+    sqlite3_finalize(sync_st);
+    if (sync_rc != SQLITE_DONE) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
+    }
     if (exec_sql(db, "COMMIT", NULL, 0) != 0) {
         exec_sql(db, "ROLLBACK", NULL, 0);
         return -1;
     }
+    return 0;
+}
+
+int pkgd_db_get_repo_synced_at(sqlite3* db, const char* repo_name, int64_t* out_synced_at) {
+    if (!out_synced_at) return -1;
+    *out_synced_at = 0;
+    sqlite3_stmt* st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT synced_at FROM repo_sync WHERE repo_name = ?1", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, repo_name, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        *out_synced_at = sqlite3_column_int64(st, 0);
+    }
+    sqlite3_finalize(st);
     return 0;
 }
 
@@ -1071,7 +1132,7 @@ int pkgd_db_format_history_info(sqlite3* db, int64_t tx_id, char** out_text) {
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT op, state, summary FROM transactions WHERE tx_id = ?1",
+            "SELECT op, state, created_at, summary FROM transactions WHERE tx_id = ?1",
             -1,
             &st,
             NULL) != SQLITE_OK) {
@@ -1087,14 +1148,17 @@ int pkgd_db_format_history_info(sqlite3* db, int64_t tx_id, char** out_text) {
     }
     char* buf = NULL;
     size_t len = 0, cap = 0;
+    char ts_buf[48];
+    format_utc_ts(sqlite3_column_int64(st, 2), ts_buf, sizeof(ts_buf), "unknown");
     char line[512];
     snprintf(line,
              sizeof(line),
-             "Transaction : %lld\nOperation   : %s\nState       : %s\nSummary     : %s\nOperations  :\n",
+             "Transaction : %lld\nTimestamp   : %s\nOperation   : %s\nState       : %s\nSummary     : %s\nOperations  :\n",
              (long long)tx_id,
+             ts_buf,
              (const char*)sqlite3_column_text(st, 0),
              (const char*)sqlite3_column_text(st, 1),
-             (const char*)sqlite3_column_text(st, 2));
+             (const char*)sqlite3_column_text(st, 3));
     sb_append(&buf, &len, &cap, line);
     sqlite3_finalize(st);
 

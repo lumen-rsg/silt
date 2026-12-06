@@ -104,7 +104,7 @@ static int test_manifest_and_transaction(size_t size) {
                          == INIT_STATUS_OK,
                      "compiled manifest parses");
     failed += expect(g_manifest.unit_count == 18 && g_manifest.edge_count == 71
-                         && g_manifest.capability_count == 34
+                         && g_manifest.capability_count == 36
                          && g_manifest.fs_rule_count == 16,
                      "manifest record counts");
 

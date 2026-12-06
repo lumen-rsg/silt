@@ -25,10 +25,12 @@ static NevaStatus tree_file(FsdState* state, uint32_t node, const NevaServiceInv
         if (meta->expected_change_generation != tree->current.generation) {
             return NEVA_STATUS_STALE;
         }
-        tree->next = tree->current;
-        tree->next.nodes[index].mode = (uint16_t)(meta->mode & 0777U);
-        if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
-        fsd_tree_publish(state);
+        if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+            tree->next = tree->current;
+            tree->next.nodes[index].mode = (uint16_t)(meta->mode & 0777U);
+            if (fsd_tree_commit(tree)) return NEVA_STATUS_IO;
+            fsd_tree_publish(state);
+        }
         return NEVA_STATUS_OK;
     }
     int write = call->method == REMOTE_FILE_RPC_WRITE_AT;
@@ -90,6 +92,7 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
             .mode = inode.mode & 0777U,
             .uid = inode.uid,
             .gid = inode.gid,
+            .mtime_sec = (uint32_t)inode.mtime,
         };
         return NEVA_STATUS_OK;
     }
@@ -127,10 +130,18 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         if (!fsd_valid_file_metadata(call, &meta)) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        int rc = nevfs_set_mode(&state->nevfs, ino, gen,
-                                (uint32_t)meta->expected_change_generation,
-                                meta->mode);
-        if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
+        int rc = NEVFS_OK;
+        uint32_t expected_gen = (uint32_t)meta->expected_change_generation;
+        if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+            rc = nevfs_set_mode(&state->nevfs, ino, gen,
+                                expected_gen, meta->mode);
+            if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
+            expected_gen = 0;
+        }
+        if (rc == NEVFS_OK && (meta->fields & NEVA_METADATA_FIELD_MTIME) != 0) {
+            rc = nevfs_set_mtime(&state->nevfs, ino, gen,
+                                 expected_gen, meta->mtime_sec);
+        }
         return fsd_nevfs_status(rc);
     }
     int write = call->method == REMOTE_FILE_RPC_WRITE_AT;

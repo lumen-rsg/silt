@@ -18,6 +18,15 @@ int main(void) {
     neva_print("Uptime: ");
     neva_print_int(sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0));
     neva_println(" ms");
+    uint64_t rtc_status = sys_rpc(system, SYSTEM_RPC_RTC_STATUS, 0, 0);
+    uint64_t rt_ns = sys_rpc(system, SYSTEM_RPC_REALTIME_NS, 0, 0);
+    if ((rtc_status & NEVA_RTC_STATUS_READY) != 0 && (int64_t)rt_ns > 0) {
+        neva_print("RTC: pl031 (");
+        neva_print_int(rt_ns / 1000000000ULL);
+        neva_println(" s)");
+    } else {
+        neva_println("RTC: unavailable");
+    }
     neva_print("Memory: ");
     neva_print_int(memory[3] - memory[2]);
     neva_print(" / ");

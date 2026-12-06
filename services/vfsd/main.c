@@ -2,10 +2,18 @@
 
 VfsMount g_mounts[VFSD_MOUNT_MAX];
 uint32_t g_activation;
+uint32_t g_system;
 uint64_t g_account_root_object_id;
 uint8_t g_manifest_bytes[VFSD_MANIFEST_BUFFER_SIZE];
 InitManifest g_manifest;
 VfsPrivateTmp g_private_tmp[INITD_MAX_UNITS][VFSD_TMP_SLOTS];
+
+uint64_t vfsd_now_sec(void) {
+    if (!g_system) return 0;
+    uint64_t ns = sys_rpc(g_system, SYSTEM_RPC_REALTIME_NS, 0, 0);
+    if ((int64_t)ns <= 0) return 0;
+    return ns / 1000000000ULL;
+}
 
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
@@ -103,6 +111,7 @@ void main(void) {
         }
     }
     if (vfsd_probe_account_root() < 0) sys_exit(1);
+    g_system = startup_handle("system", NEVA_OBJECT_SYSTEM);
     g_activation = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
     neva_println(NEVA_SILT_MINIMAL ? "SILT_VFS: NevFS provider ready"
                               : "B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS");

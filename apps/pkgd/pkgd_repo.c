@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int load_conf_repos(PkgRepoEntry** out_repos, size_t* out_count) {
@@ -103,8 +104,19 @@ int pkgd_repo_format_list(sqlite3* db, char** out_text) {
         snprintf(buf, cap, "(no repositories configured)\n");
     } else {
         for (size_t i = 0; i < count; i++) {
+            int64_t synced_at = 0;
+            (void)pkgd_db_get_repo_synced_at(db, repos[i].name, &synced_at);
+            char sync_buf[48] = "never";
+            if (synced_at > 0) {
+                time_t tt = (time_t)synced_at;
+                struct tm tm_utc;
+                if (gmtime_r(&tt, &tm_utc) != NULL) {
+                    strftime(sync_buf, sizeof(sync_buf), "%Y-%m-%d %H:%M:%S UTC", &tm_utc);
+                }
+            }
             char line[512];
-            int n = snprintf(line, sizeof(line), "%-16s %s\n", repos[i].name, repos[i].url);
+            int n = snprintf(line, sizeof(line), "%-16s %-44s (last sync: %s)\n",
+                             repos[i].name, repos[i].url, sync_buf);
             if (n > 0) {
                 if (len + (size_t)n + 1 > cap) {
                     while (cap < len + (size_t)n + 1) cap *= 2;

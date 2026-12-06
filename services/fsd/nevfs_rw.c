@@ -290,6 +290,10 @@ int nevfs_read_inode(NevfsFs* fs, uint32_t ino, NevfsInode* out) {
     return NEVFS_OK;
 }
 
+static uint64_t nevfs_now_sec(const NevfsFs* fs) {
+    return (fs && fs->io.now_sec) ? fs->io.now_sec(fs->io.ctx) : 0;
+}
+
 static int tx_write_inode(NevfsFs* fs, uint32_t ino, const NevfsInode* in) {
     uint32_t g, blk, off;
     int rc = inode_location(fs, ino, &g, &blk, &off);
@@ -960,6 +964,11 @@ int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
         uint64_t written_end = pos + chunk;
         if (written_end > inode.size) inode.size = (uint32_t)written_end;
         if (written_end == end) {
+            uint64_t now = nevfs_now_sec(fs);
+            if (now != 0) {
+                inode.mtime = now;
+                inode.ctime = now;
+            }
             inode.change_gen++;
             if (inode.change_gen == 0) inode.change_gen = 1;
         }
@@ -1042,6 +1051,11 @@ int nevfs_resize(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
         }
     }
 
+    uint64_t now = nevfs_now_sec(fs);
+    if (now != 0) {
+        inode.mtime = now;
+        inode.ctime = now;
+    }
     inode.size = (uint32_t)new_size;
     inode.change_gen++;
     if (inode.change_gen == 0) inode.change_gen = 1;
@@ -1067,6 +1081,33 @@ int nevfs_set_mode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
 
     tx_begin(fs);
     inode.mode = (uint16_t)((inode.mode & NEVFS_S_IFMT) | (mode & 0777U));
+    uint64_t now = nevfs_now_sec(fs);
+    if (now != 0) inode.ctime = now;
+    inode.change_gen++;
+    if (inode.change_gen == 0) inode.change_gen = 1;
+    rc = tx_write_inode(fs, ino, &inode);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    return tx_commit(fs);
+}
+
+int nevfs_set_mtime(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
+                    uint32_t expected_change_gen, uint64_t mtime_sec) {
+    if (!fs || !fs->mounted || fs->failed) return NEVFS_ERR_IO;
+
+    NevfsInode inode;
+    int rc = nevfs_validate_inode(fs, ino, expected_gen, 0, &inode);
+    if (rc != NEVFS_OK) return rc;
+    if (expected_change_gen != 0 && inode.change_gen != expected_change_gen) {
+        return NEVFS_ERR_STALE;
+    }
+
+    tx_begin(fs);
+    inode.mtime = mtime_sec;
+    uint64_t now = nevfs_now_sec(fs);
+    inode.ctime = (now != 0) ? now : mtime_sec;
     inode.change_gen++;
     if (inode.change_gen == 0) inode.change_gen = 1;
     rc = tx_write_inode(fs, ino, &inode);
@@ -1349,10 +1390,14 @@ int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
     uint32_t next_gen = prev_on_disk.generation + 1U;
     if (next_gen == 0) next_gen = 1U;
 
+    uint64_t now = nevfs_now_sec(fs);
     NevfsInode child;
     memset(&child, 0, sizeof(child));
     child.mode = (uint16_t)((kind == NEVFS_KIND_DIRECTORY ? NEVFS_S_IFDIR : NEVFS_S_IFREG)
                             | (mode & 0777U));
+    child.atime = now;
+    child.mtime = now;
+    child.ctime = now;
     child.links_count = (kind == NEVFS_KIND_DIRECTORY) ? 2U : 1U;
     child.generation = next_gen;
     child.change_gen = 1U;
@@ -1406,6 +1451,10 @@ int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
     if (rc != NEVFS_OK) {
         tx_abort(fs);
         return rc;
+    }
+    if (now != 0) {
+        parent.mtime = now;
+        parent.ctime = now;
     }
     parent.change_gen++;
     if (parent.change_gen == 0) parent.change_gen = 1;
@@ -1487,6 +1536,11 @@ int nevfs_dir_remove(NevfsFs* fs, uint32_t parent_ino,
     if (child_kind == NEVFS_KIND_DIRECTORY && parent.links_count > 0) {
         parent.links_count--;
     }
+    uint64_t now = nevfs_now_sec(fs);
+    if (now != 0) {
+        parent.mtime = now;
+        parent.ctime = now;
+    }
     parent.change_gen++;
     if (parent.change_gen == 0) parent.change_gen = 1;
     rc = tx_write_inode(fs, parent_ino, &parent);
@@ -1505,6 +1559,7 @@ int nevfs_dir_remove(NevfsFs* fs, uint32_t parent_ino,
         freed = child_ino;
     } else {
         child.links_count--;
+        if (now != 0) child.ctime = now;
         child.change_gen++;
         if (child.change_gen == 0) child.change_gen = 1;
         rc = tx_write_inode(fs, child_ino, &child);
@@ -1683,14 +1738,25 @@ int nevfs_dir_rename(NevfsFs* fs, uint32_t src_dir_ino, uint32_t src_dir_gen,
     }
 
 finish_parents:
+    uint64_t now = nevfs_now_sec(fs);
     if (src_dir_ino == dst_dir_ino) {
         if (dst_exists && dst_kind == NEVFS_KIND_DIRECTORY && src_dir.links_count > 0) {
             src_dir.links_count--;
+        }
+        if (now != 0) {
+            src_dir.mtime = now;
+            src_dir.ctime = now;
         }
         src_dir.change_gen++;
         if (src_dir.change_gen == 0) src_dir.change_gen = 1;
         rc = tx_write_inode(fs, src_dir_ino, &src_dir);
     } else {
+        if (now != 0) {
+            src_dir.mtime = now;
+            src_dir.ctime = now;
+            dst_dir.mtime = now;
+            dst_dir.ctime = now;
+        }
         src_dir.change_gen++;
         if (src_dir.change_gen == 0) src_dir.change_gen = 1;
         dst_dir.change_gen++;
@@ -1747,13 +1813,19 @@ int nevfs_dir_link(NevfsFs* fs, uint32_t src_dir_ino, uint32_t src_dir_gen,
         tx_abort(fs);
         return rc;
     }
+    uint64_t now = nevfs_now_sec(fs);
     target.links_count++;
+    if (now != 0) target.ctime = now;
     target.change_gen++;
     if (target.change_gen == 0) target.change_gen = 1;
     rc = tx_write_inode(fs, target_ino, &target);
     if (rc != NEVFS_OK) {
         tx_abort(fs);
         return rc;
+    }
+    if (now != 0) {
+        dst_dir.mtime = now;
+        dst_dir.ctime = now;
     }
     dst_dir.change_gen++;
     if (dst_dir.change_gen == 0) dst_dir.change_gen = 1;

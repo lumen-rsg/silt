@@ -42,6 +42,7 @@ typedef struct {
     size_t files_count;
     char* raw_manifest_json;
     char* install_reason;
+    int64_t installed_at;
 } PkgPackage;
 
 typedef enum {
@@ -60,6 +61,7 @@ typedef struct {
 typedef struct {
     char* name;
     char* url;
+    int64_t synced_at;
 } PkgRepoEntry;
 
 typedef struct {
@@ -130,6 +132,7 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
                                const char* repo_url,
                                const PkgCachedEntry* entries,
                                size_t count);
+int pkgd_db_get_repo_synced_at(sqlite3* db, const char* repo_name, int64_t* out_synced_at);
 int pkgd_db_load_repo_cache(sqlite3* db, PkgCachedEntry** out_entries, size_t* out_count);
 void pkgd_cached_entries_free(PkgCachedEntry* entries, size_t count);
 

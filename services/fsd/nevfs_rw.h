@@ -47,6 +47,7 @@ typedef struct {
     int (*write_block)(void* ctx, uint32_t block,
                        const uint8_t in[NEVFS_BLOCK_SIZE]);
     int (*flush)(void* ctx);
+    uint64_t (*now_sec)(void* ctx);
 } NevfsIo;
 
 typedef struct {
@@ -125,6 +126,8 @@ int nevfs_resize(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                  uint32_t expected_change_gen, uint64_t new_size);
 int nevfs_set_mode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                    uint32_t expected_change_gen, uint32_t mode);
+int nevfs_set_mtime(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
+                    uint32_t expected_change_gen, uint64_t mtime_sec);
 int nevfs_dir_lookup(NevfsFs* fs, uint32_t dir_ino, uint32_t expected_dir_gen,
                      const uint8_t* name, uint16_t name_len,
                      uint32_t* child_ino_out, NevfsInode* child_inode_out);
