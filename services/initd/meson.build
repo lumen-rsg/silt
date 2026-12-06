@@ -78,6 +78,7 @@ initd_silt_ram_units = files(
   'units-silt-ram/vfsd.service.unit',
   'units-silt-ram/named.service.unit',
   'units-silt-ram/waylandd.service.unit',
+  'units-silt-ram/pkgd.service.unit',
   'units-silt-ram/sshd.service.unit',
   'units-silt-ram/shell.service.unit',
 )

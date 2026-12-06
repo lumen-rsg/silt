@@ -352,3 +352,20 @@ void nsh_launch_waylandd(void) {
     neva_println("waylandd.service: FAIL exec /bin/weston");
     sys_exit(127);
 }
+
+void nsh_launch_pkgd(void) {
+    NevaStartupHandleV1 root_record;
+    uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
+        ? root_record.handle : NEVA_INVALID_HANDLE;
+    if (!root) sys_exit(127);
+    uint32_t pkgd_vmo = nsh_open_exec_vmo(root, "/bin/pkgd");
+    if (!pkgd_vmo) {
+        neva_println("pkgd.service: FAIL open /bin/pkgd");
+        sys_exit(127);
+    }
+    static const char pkgd_args[] = "/bin/pkgd";
+    (void)nsh_exec_vmo_vector(
+        root, pkgd_vmo, pkgd_args, sizeof(pkgd_args), 1);
+    neva_println("pkgd.service: FAIL exec /bin/pkgd");
+    sys_exit(127);
+}

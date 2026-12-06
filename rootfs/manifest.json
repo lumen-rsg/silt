@@ -28,6 +28,8 @@
     "id",
     "meminfo",
     "nsh",
+    "pkg",
+    "pkgd",
     "ps",
     "ssh",
     "ssh-keygen",
@@ -89,6 +91,8 @@
     "etc/motd",
     "etc/os-release",
     "etc/passwd",
+    "etc/pkg/keys.pub",
+    "etc/pkg/repos.conf",
     "etc/profile",
     "etc/services",
     "etc/shadow",
@@ -100,7 +104,8 @@
     "usr/share/licenses/musl/COPYRIGHT",
     "usr/share/licenses/openssh/LICENCE",
     "usr/share/licenses/sqlite3/LICENSE",
-    "usr/share/licenses/zlib/LICENSE"
+    "usr/share/licenses/zlib/LICENSE",
+    "var/lib/pkg/.keep"
   ],
   "aliases": {
     "sh": "dash",

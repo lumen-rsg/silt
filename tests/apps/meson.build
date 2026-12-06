@@ -566,3 +566,31 @@ test(
     check_musl_app,
   ],
 )
+
+test(
+  'pkgd-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_sqlite3_so,
+    '--lib', silt_solv_so,
+    '--lib', silt_zlib_so,
+    '--lib', silt_crypto_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    pkgd_app,
+  ],
+)
+
+test(
+  'pkg-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    pkg_app,
+  ],
+)

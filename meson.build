@@ -227,11 +227,14 @@ rootfs_sources = files(
   'rootfs/boot/session',
   'rootfs/boot/session.sh',
   'rootfs/etc/hosts',
+  'rootfs/etc/pkg/keys.pub',
+  'rootfs/etc/pkg/repos.conf',
   'rootfs/etc/profile',
   'rootfs/etc/motd',
   'rootfs/etc/os-release',
   'rootfs/etc/services',
   'rootfs/usr/share/X11/xkb/rules/evdev',
+  'rootfs/var/lib/pkg/.keep',
 )
 rootfs_command = [
   python,

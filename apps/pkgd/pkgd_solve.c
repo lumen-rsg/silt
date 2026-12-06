@@ -1,0 +1,352 @@
+#include "pkgd_internal.h"
+
+#include <ctype.h>
+#include "evr.h"
+#include "pool.h"
+#include "poolarch.h"
+#include "queue.h"
+#include "repo.h"
+#include "solvable.h"
+#include "solver.h"
+#include "transaction.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static Id parse_dep_expr(Pool* pool, const char* expr) {
+    char name[128];
+    char op[8] = {0};
+    char evr[128] = {0};
+
+    const char* p = expr;
+    while (*p && isspace((unsigned char)*p)) p++;
+    size_t ni = 0;
+    while (*p && !isspace((unsigned char)*p) && *p != '>' && *p != '<' && *p != '=' && ni + 1 < sizeof(name)) {
+        name[ni++] = *p++;
+    }
+    name[ni] = '\0';
+    while (*p && isspace((unsigned char)*p)) p++;
+    Id name_id = pool_str2id(pool, name, 1);
+    if (*p == '\0') {
+        return name_id;
+    }
+    size_t oi = 0;
+    while (*p && (*p == '>' || *p == '<' || *p == '=') && oi + 1 < sizeof(op)) {
+        op[oi++] = *p++;
+    }
+    op[oi] = '\0';
+    while (*p && isspace((unsigned char)*p)) p++;
+    snprintf(evr, sizeof(evr), "%s", p);
+    Id evr_id = pool_str2id(pool, evr, 1);
+    int flags = 0;
+    if (strcmp(op, ">=") == 0) flags = REL_GT | REL_EQ;
+    else if (strcmp(op, "<=") == 0) flags = REL_LT | REL_EQ;
+    else if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) flags = REL_EQ;
+    else if (strcmp(op, ">") == 0) flags = REL_GT;
+    else if (strcmp(op, "<") == 0) flags = REL_LT;
+    else return name_id;
+    return pool_rel2id(pool, name_id, evr_id, flags, 1);
+}
+
+static void add_pkg_to_repo(Pool* pool, Repo* repo, const PkgPackage* pkg) {
+    Id sid = repo_add_solvable(repo);
+    Solvable* s = pool_id2solvable(pool, sid);
+    char evr_buf[128];
+    snprintf(evr_buf, sizeof(evr_buf), "%s-%lld", pkg->version, (long long)pkg->release);
+    s->name = pool_str2id(pool, pkg->name, 1);
+    s->evr = pool_str2id(pool, evr_buf, 1);
+    s->arch = pool_str2id(pool, pkg->arch ? pkg->arch : "aarch64", 1);
+
+    solvable_add_deparray(s, SOLVABLE_PROVIDES, pool_rel2id(pool, s->name, s->evr, REL_EQ, 1), 0);
+    for (size_t i = 0; i < pkg->provides_count; i++) {
+        Id dep = parse_dep_expr(pool, pkg->provides[i]);
+        solvable_add_deparray(s, SOLVABLE_PROVIDES, dep, 0);
+    }
+    for (size_t i = 0; i < pkg->requires_count; i++) {
+        Id dep = parse_dep_expr(pool, pkg->requires[i]);
+        solvable_add_deparray(s, SOLVABLE_REQUIRES, dep, 0);
+    }
+    for (size_t i = 0; i < pkg->conflicts_count; i++) {
+        Id dep = parse_dep_expr(pool, pkg->conflicts[i]);
+        solvable_add_deparray(s, SOLVABLE_CONFLICTS, dep, 0);
+    }
+}
+
+static PkgPackage* find_pkg_by_name(PkgPackage* arr, size_t count, const char* name) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(arr[i].name, name) == 0) return &arr[i];
+    }
+    return NULL;
+}
+
+static PkgPackage* clone_pkg_meta(const PkgPackage* src) {
+    PkgPackage* dst = calloc(1, sizeof(PkgPackage));
+    if (!dst) return NULL;
+    dst->name = strdup(src->name);
+    dst->version = strdup(src->version);
+    dst->release = src->release;
+    dst->arch = strdup(src->arch ? src->arch : "aarch64");
+    dst->summary = strdup(src->summary ? src->summary : "");
+    dst->license = strdup(src->license ? src->license : "");
+    if (src->provides_count > 0) {
+        dst->provides = calloc(src->provides_count, sizeof(char*));
+        for (size_t i = 0; i < src->provides_count; i++) dst->provides[i] = strdup(src->provides[i]);
+        dst->provides_count = src->provides_count;
+    }
+    if (src->requires_count > 0) {
+        dst->requires = calloc(src->requires_count, sizeof(char*));
+        for (size_t i = 0; i < src->requires_count; i++) dst->requires[i] = strdup(src->requires[i]);
+        dst->requires_count = src->requires_count;
+    }
+    if (src->conflicts_count > 0) {
+        dst->conflicts = calloc(src->conflicts_count, sizeof(char*));
+        for (size_t i = 0; i < src->conflicts_count; i++) dst->conflicts[i] = strdup(src->conflicts[i]);
+        dst->conflicts_count = src->conflicts_count;
+    }
+    if (src->files_count > 0) {
+        dst->files = calloc(src->files_count, sizeof(PkgFileEntry));
+        for (size_t i = 0; i < src->files_count; i++) {
+            dst->files[i].path = strdup(src->files[i].path);
+            dst->files[i].mode = src->files[i].mode;
+            dst->files[i].size = src->files[i].size;
+            memcpy(dst->files[i].sha256_hex, src->files[i].sha256_hex, 65);
+        }
+        dst->files_count = src->files_count;
+    }
+    return dst;
+}
+
+void pkgd_steps_free(PkgdTxStep* steps, size_t count) {
+    if (!steps) return;
+    for (size_t i = 0; i < count; i++) {
+        free(steps[i].pkg_name);
+        if (steps[i].old_pkg) {
+            pkg_package_free(steps[i].old_pkg);
+            free(steps[i].old_pkg);
+        }
+        /* new_pkg points into caller's incoming array or cloned; caller owns incoming */
+    }
+    free(steps);
+}
+
+int pkgd_solve_install_or_upgrade(sqlite3* db,
+                                  PkgPackage* incoming,
+                                  size_t incoming_count,
+                                  bool is_upgrade,
+                                  PkgdTxStep** out_steps,
+                                  size_t* out_step_count,
+                                  char* err,
+                                  size_t err_sz) {
+    *out_steps = NULL;
+    *out_step_count = 0;
+
+    PkgPackage* installed = NULL;
+    size_t installed_count = 0;
+    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+        snprintf(err, err_sz, "failed to load installed packages");
+        return -1;
+    }
+
+    Pool* pool = pool_create();
+    pool_setarch(pool, "aarch64");
+    Repo* inst_repo = repo_create(pool, "@System");
+    pool_set_installed(pool, inst_repo);
+    for (size_t i = 0; i < installed_count; i++) {
+        add_pkg_to_repo(pool, inst_repo, &installed[i]);
+    }
+
+    Repo* cmd_repo = repo_create(pool, "@commandline");
+    Id* incoming_sids = calloc(incoming_count, sizeof(Id));
+    for (size_t i = 0; i < incoming_count; i++) {
+        Id before = pool->nsolvables;
+        add_pkg_to_repo(pool, cmd_repo, &incoming[i]);
+        incoming_sids[i] = before;
+    }
+    pool_createwhatprovides(pool);
+
+    Queue job;
+    queue_init(&job);
+    for (size_t i = 0; i < incoming_count; i++) {
+        PkgPackage* already = find_pkg_by_name(installed, installed_count, incoming[i].name);
+        if (is_upgrade && !already) {
+            snprintf(err, err_sz, "package '%s' is not installed (cannot upgrade)", incoming[i].name);
+            queue_free(&job);
+            free(incoming_sids);
+            pool_free(pool);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
+        queue_push2(&job, SOLVER_INSTALL | SOLVER_SOLVABLE, incoming_sids[i]);
+    }
+
+    Solver* solv = solver_create(pool);
+    int pcnt = solver_solve(solv, &job);
+    if (pcnt > 0) {
+        const char* pstr = solver_problem2str(solv, 1);
+        snprintf(err, err_sz, "dependency resolution failed: %s", pstr ? pstr : "conflict");
+        solver_free(solv);
+        queue_free(&job);
+        free(incoming_sids);
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
+
+    Transaction* trans = solver_create_transaction(solv);
+    transaction_order(trans, 0);
+
+    PkgdTxStep* steps = NULL;
+    size_t step_count = 0;
+    for (int i = 0; i < trans->steps.count; i++) {
+        Id p = trans->steps.elements[i];
+        Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
+        Solvable* s = pool_id2solvable(pool, p);
+        const char* pname = pool_id2str(pool, s->name);
+
+        PkgdTxStep step;
+        memset(&step, 0, sizeof(step));
+        step.pkg_name = strdup(pname);
+        if (type == SOLVER_TRANSACTION_INSTALL || type == SOLVER_TRANSACTION_UPGRADE ||
+            type == SOLVER_TRANSACTION_DOWNGRADE || type == SOLVER_TRANSACTION_REINSTALL) {
+            PkgPackage* inc = find_pkg_by_name(incoming, incoming_count, pname);
+            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            step.action = oldp ? PKGD_STEP_UPGRADE : PKGD_STEP_INSTALL;
+            step.new_pkg = inc;
+            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        } else if (type == SOLVER_TRANSACTION_ERASE) {
+            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            step.action = PKGD_STEP_ERASE;
+            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        } else {
+            free(step.pkg_name);
+            continue;
+        }
+        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
+        if (!ns) {
+            pkgd_steps_free(steps, step_count);
+            free(step.pkg_name);
+            transaction_free(trans);
+            solver_free(solv);
+            queue_free(&job);
+            free(incoming_sids);
+            pool_free(pool);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
+        steps = ns;
+        steps[step_count++] = step;
+    }
+
+    transaction_free(trans);
+    solver_free(solv);
+    queue_free(&job);
+    free(incoming_sids);
+    pool_free(pool);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+
+    *out_steps = steps;
+    *out_step_count = step_count;
+    return 0;
+}
+
+int pkgd_solve_remove(sqlite3* db,
+                      const char* pkg_name,
+                      PkgdTxStep** out_steps,
+                      size_t* out_step_count,
+                      char* err,
+                      size_t err_sz) {
+    *out_steps = NULL;
+    *out_step_count = 0;
+
+    PkgPackage* installed = NULL;
+    size_t installed_count = 0;
+    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+        snprintf(err, err_sz, "failed to load installed packages");
+        return -1;
+    }
+
+    PkgPackage* target = find_pkg_by_name(installed, installed_count, pkg_name);
+    if (!target) {
+        snprintf(err, err_sz, "package '%s' is not installed", pkg_name);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
+
+    Pool* pool = pool_create();
+    pool_setarch(pool, "aarch64");
+    Repo* inst_repo = repo_create(pool, "@System");
+    pool_set_installed(pool, inst_repo);
+    Id target_sid = 0;
+    for (size_t i = 0; i < installed_count; i++) {
+        Id sid = pool->nsolvables;
+        add_pkg_to_repo(pool, inst_repo, &installed[i]);
+        if (strcmp(installed[i].name, pkg_name) == 0) target_sid = sid;
+    }
+    pool_createwhatprovides(pool);
+
+    Queue job;
+    queue_init(&job);
+    queue_push2(&job, SOLVER_ERASE | SOLVER_SOLVABLE, target_sid);
+
+    Solver* solv = solver_create(pool);
+    int pcnt = solver_solve(solv, &job);
+    if (pcnt > 0) {
+        const char* pstr = solver_problem2str(solv, 1);
+        snprintf(err, err_sz, "cannot remove '%s': %s", pkg_name, pstr ? pstr : "required by installed package");
+        solver_free(solv);
+        queue_free(&job);
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
+
+    Transaction* trans = solver_create_transaction(solv);
+    transaction_order(trans, 0);
+
+    PkgdTxStep* steps = NULL;
+    size_t step_count = 0;
+    for (int i = 0; i < trans->steps.count; i++) {
+        Id p = trans->steps.elements[i];
+        Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
+        if (type != SOLVER_TRANSACTION_ERASE) continue;
+        Solvable* s = pool_id2solvable(pool, p);
+        const char* pname = pool_id2str(pool, s->name);
+        PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+        PkgdTxStep step;
+        memset(&step, 0, sizeof(step));
+        step.action = PKGD_STEP_ERASE;
+        step.pkg_name = strdup(pname);
+        if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
+        if (!ns) {
+            pkgd_steps_free(steps, step_count);
+            free(step.pkg_name);
+            transaction_free(trans);
+            solver_free(solv);
+            queue_free(&job);
+            pool_free(pool);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
+        steps = ns;
+        steps[step_count++] = step;
+    }
+
+    transaction_free(trans);
+    solver_free(solv);
+    queue_free(&job);
+    pool_free(pool);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+
+    *out_steps = steps;
+    *out_step_count = step_count;
+    return 0;
+}
