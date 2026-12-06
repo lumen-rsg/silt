@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f9f8f4">
+  <title>Silt OS · Package Repository &amp; System Info</title>
+  <meta name="description" content="Signed aarch64 package repository and system overview for Silt OS on the Neva capability microkernel.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/assets/nunito-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="wrap">
+    <header class="header">
+      <a href="/" class="brand" aria-label="Silt OS repository home">
+        <span class="mark" aria-hidden="true"></span>lumen<span class="brand-note">silt os</span>
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#packages">Packages</a>
+        <a href="#setup">Setup</a>
+        <a href="#architecture">Architecture</a>
+        <a href="/keys.pub" class="pill-link">Signing key <span aria-hidden="true">↗</span></a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title" style="border-top:0">
+        <div>
+          <p class="eyebrow"><span class="tiny-dot" aria-hidden="true"></span> aarch64 · Signed .spkg v1 Repository</p>
+          <h1 id="hero-title">Silt OS<span class="period">.</span></h1>
+          <p class="intro">A capability-isolated POSIX userspace built on the Neva microkernel. Browse signed <span class="mono">.spkg</span> packages, inspect file manifests, and configure your <span class="mono">pkg</span> client.</p>
+          <div class="hero-actions">
+            <a class="button" href="#packages">Browse packages <span aria-hidden="true">↓</span></a>
+            <a class="text-link" href="#setup">Configure client</a>
+            <a class="text-link" href="/aarch64/index.json">Raw index.json</a>
+          </div>
+        </div>
+        <aside class="hero-aside" aria-label="Repository highlights">
+          <div class="spectrum" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+          <p class="eyebrow">Repository guarantees</p>
+          <ul>
+            <li><span>01</span> Ed25519-signed index &amp; manifests</li>
+            <li><span>02</span> SHA-256 verified zlib payloads</li>
+            <li><span>03</span> Atomic staging &amp; history undo</li>
+          </ul>
+          <p class="aside-note">Only <span class="mono">pkgd.service</span> holds write authority to <span class="mono">/bin</span>, <span class="mono">/lib</span>, and <span class="mono">/var/lib/pkg</span>.</p>
+        </aside>
+      </section>
+
+      <div class="metrics" aria-label="Repository summary">
+        <article>
+          <span>Packages</span>
+          <strong id="metric-count">—</strong>
+          <small>Available in aarch64</small>
+        </article>
+        <article>
+          <span>Total Archive Size</span>
+          <strong id="metric-size">—</strong>
+          <small>Compressed .spkg payloads</small>
+        </article>
+        <article>
+          <span>Total Files</span>
+          <strong id="metric-files">—</strong>
+          <small>Tracked across manifests</small>
+        </article>
+        <article>
+          <span>Signature Trust</span>
+          <strong id="metric-trust">Ed25519</strong>
+          <small id="metric-status">Verifying index…</small>
+        </article>
+      </div>
+
+      <section id="packages" aria-labelledby="packages-title">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">01 / Package Directory</p>
+            <h2 id="packages-title">Signed aarch64 Packages</h2>
+            <p class="hint">Click any package to inspect dependencies, file paths, SHA-256 digests, and download links.</p>
+          </div>
+          <span id="pkg-status-badge" class="badge">Loading…</span>
+        </div>
+
+        <div class="toolbar">
+          <div class="search-box">
+            <label class="skip" for="pkg-search">Search packages</label>
+            <input id="pkg-search" type="search" placeholder="Filter by name, summary, capability, or /bin path…" autocomplete="off">
+          </div>
+          <span id="pkg-match-count" class="hint"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Package</th>
+                <th>Version</th>
+                <th>Summary</th>
+                <th>License</th>
+                <th>Size</th>
+                <th style="text-align:right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="pkg-tbody">
+              <tr><td colspan="6" class="hint">Loading package index…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="setup" aria-labelledby="setup-title">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">02 / Client Configuration</p>
+            <h2 id="setup-title">Using pkg on Silt OS</h2>
+            <p class="hint">Configure the repository URL and trust the Ed25519 public key in <span class="mono">/etc/pkg/</span>.</p>
+          </div>
+        </div>
+
+        <div class="setup-grid">
+          <article class="panel">
+            <h3>Repository configuration</h3>
+            <p>Add the repository endpoint to <span class="mono">/etc/pkg/repos.conf</span> on your Silt OS system.</p>
+            <pre class="code" id="repo-conf-snippet"># Silt package repositories
+main https://silt.lumenlabs.click/aarch64</pre>
+          </article>
+
+          <article class="panel">
+            <h3>Trusted Ed25519 public key</h3>
+            <p>Stored at <span class="mono">/etc/pkg/keys.pub</span> and verified by <span class="mono">pkgd.service</span> via LibreSSL.</p>
+            <pre class="code" id="pub-key-box">Loading /keys.pub…</pre>
+          </article>
+
+          <article class="panel">
+            <h3>Install &amp; upgrade</h3>
+            <p>All mutations run atomically inside <span class="mono">pkgd</span> with SAT dependency solving.</p>
+            <pre class="code">pkg install /path/to/silt-vi-0.1.0-1.spkg
+pkg upgrade /path/to/silt-vi-0.2.0-1.spkg
+pkg remove silt-vi</pre>
+          </article>
+
+          <article class="panel">
+            <h3>Inspect, verify &amp; roll back</h3>
+            <p>Query the SQLite package database, check file hashes, or undo a previous transaction.</p>
+            <pre class="code">pkg list
+pkg info silt-vi
+pkg provides /bin/vi
+pkg verify
+pkg history
+pkg history undo &lt;tx_id&gt;</pre>
+          </article>
+        </div>
+      </section>
+
+      <section id="architecture" aria-labelledby="arch-title">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">03 / System Architecture</p>
+            <h2 id="arch-title">How Silt OS &amp; pkgd Work</h2>
+            <p class="hint">Designed around capability isolation, transactional safety, and minimal trusted computing base.</p>
+          </div>
+        </div>
+
+        <div class="arch-grid">
+          <article class="arch-card">
+            <span class="eyebrow">Microkernel</span>
+            <h3>Neva Capability Core</h3>
+            <p>User processes run unprivileged at EL0 with per-process TTBR0 address spaces, W^X enforcement, and explicit capability handles instead of ambient filesystem authority.</p>
+          </article>
+          <article class="arch-card">
+            <span class="eyebrow">Isolation</span>
+            <h3>Privilege-Separated pkgd.service</h3>
+            <p>Interactive shells mount <span class="mono">/bin</span>, <span class="mono">/lib</span>, and <span class="mono">/var/lib/pkg</span> read-only. Only <span class="mono">pkgd.service</span> receives write grants via <span class="mono">/sysroot</span> and listens on <span class="mono">/var/lib/pkg/pkgd.sock</span>.</p>
+          </article>
+          <article class="arch-card">
+            <span class="eyebrow">Solver &amp; State</span>
+            <h3>libsolv + SQLite3</h3>
+            <p>Dependencies, version constraints, conflicts, and reverse-dependency removal checks are solved with <span class="mono">libsolv</span> and persisted in SQLite3 alongside transaction history and file backups.</p>
+          </article>
+          <article class="arch-card">
+            <span class="eyebrow">Package Format</span>
+            <h3>Signed .spkg v1</h3>
+            <p>Each archive carries a 128-byte header with an Ed25519 signature over the header prefix and JSON manifest, plus a SHA-256 verified, zlib-compressed file stream.</p>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <a href="/" class="brand footer-brand" aria-label="Silt OS home">
+        <span class="mark" aria-hidden="true"></span>lumen
+      </a>
+      <p>Silt OS Package Repository · Lumen Research Group</p>
+      <div class="footer-links">
+        <a href="https://lumenlabs.click/">lumenlabs.click</a>
+        <a href="https://devices.lumenlabs.click/">devices.lumenlabs.click</a>
+        <a href="/aarch64/index.json">index.json</a>
+        <a href="/aarch64/index.json.sig">index.json.sig</a>
+        <a href="/keys.pub">keys.pub</a>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

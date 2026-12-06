@@ -76,6 +76,7 @@ def main() -> None:
     mkpkg = args.silt_source / "tools/mkpkg.py"
     key = args.silt_source / "tests/pkg/dev-signing-key.pem"
     pub = args.silt_source / "rootfs/etc/pkg/keys.pub"
+    web_dir = args.silt_source / "web/silt-repo"
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -83,6 +84,10 @@ def main() -> None:
         arch_dir = repo_root / "aarch64"
         arch_dir.mkdir(parents=True)
         shutil.copy2(pub, repo_root / "keys.pub")
+        if web_dir.is_dir():
+            shutil.copy2(web_dir / "index.html", repo_root / "index.html")
+            if (web_dir / "assets").is_dir():
+                shutil.copytree(web_dir / "assets", repo_root / "assets")
 
         for pkg in PACKAGES:
             pkg_root = td_path / f"root-{pkg['name']}"
@@ -140,6 +145,7 @@ def main() -> None:
                 "rsync",
                 "-avz",
                 "--delete",
+                "--exclude=assets/nunito-latin.woff2",
                 "--chmod=D755,F644",
                 f"{repo_root}/",
                 f"{args.host}:{args.remote_dir}/",
