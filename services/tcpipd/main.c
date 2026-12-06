@@ -138,10 +138,11 @@ static void process_timers(void) {
             && now >= s->retransmit_time) {
             if (s->retransmit_count < TCP_MAX_RETRIES) {
                 uint32_t seg = s->send_buf_len > TCP_MSS ? TCP_MSS : s->send_buf_len;
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                 s->local_port, s->remote_port,
-                                 s->send_una_seq, s->ack_num,
-                                 TCP_ACK | TCP_PSH, g_sock_send_bufs[i], (uint16_t)seg);
+                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                           s->local_port, s->remote_port,
+                                           s->send_una_seq, s->ack_num,
+                                           TCP_ACK | TCP_PSH, g_sock_send_bufs[i],
+                                           (uint16_t)seg, tcpip_socket_window(s));
                 s->retransmit_count++;
                 s->retransmit_time = now + TCP_RETRANSMIT_MS;
             } else {

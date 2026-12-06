@@ -1,0 +1,20 @@
+{
+  "name": "libjpeg-turbo",
+  "version": "3.1.4.1",
+  "release": 1,
+  "summary": "SIMD-accelerated JPEG image codec library",
+  "license": "IJG",
+  "source_url": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz",
+  "sha256": "ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DENABLE_SHARED=ON",
+    "-DENABLE_STATIC=OFF",
+    "-DWITH_TURBOJPEG=ON",
+    "-DWITH_TOOLS=OFF",
+    "-DWITH_TESTS=OFF",
+    "-DWITH_SIMD=OFF"
+  ],
+  "depends": [],
+  "requires": ["silt-musl"]
+}

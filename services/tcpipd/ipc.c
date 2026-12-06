@@ -195,11 +195,11 @@ void tcpip_handle_request(IpcMessage* msg) {
             while (off < accept) {
                 uint32_t seg = accept - off;
                 if (seg > TCP_MSS) seg = TCP_MSS;
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                 s->local_port, s->remote_port,
-                                 s->seq_num, s->ack_num, TCP_ACK | TCP_PSH,
-                                 g_sock_send_bufs[idx] + s->send_buf_len + off,
-                                 (uint16_t)seg);
+                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                           s->local_port, s->remote_port,
+                                           s->seq_num, s->ack_num, TCP_ACK | TCP_PSH,
+                                           g_sock_send_bufs[idx] + s->send_buf_len + off,
+                                           (uint16_t)seg, tcpip_socket_window(s));
                 s->seq_num += seg;
                 off += seg;
             }
@@ -238,6 +238,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             return;
         }
         if (s->recv_buf_len > 0) {
+            uint32_t old_space = SOCK_BUF_CAP - s->recv_buf_len;
             uint32_t copy_len = s->recv_buf_len <= msg->buf_len
                 ? s->recv_buf_len : msg->buf_len;
             if (copy_len > 0) memcpy(ipc_buf, g_sock_recv_bufs[idx], copy_len);
@@ -248,6 +249,16 @@ void tcpip_handle_request(IpcMessage* msg) {
                             g_sock_recv_bufs[idx] + copy_len, rem);
                 }
                 s->recv_buf_len = rem;
+                uint32_t new_space = SOCK_BUF_CAP - s->recv_buf_len;
+                if ((s->tcp_state == TCP_ESTABLISHED
+                     || s->tcp_state == TCP_FIN_WAIT_1
+                     || s->tcp_state == TCP_FIN_WAIT_2)
+                    && old_space < 4096U && new_space >= 4096U) {
+                    tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                               s->local_port, s->remote_port,
+                                               s->seq_num, s->ack_num, TCP_ACK,
+                                               NULL, 0, tcpip_socket_window(s));
+                }
             }
             sys_ipc_reply((uint64_t)copy_len, 0);
             return;
@@ -288,18 +299,20 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
         if (s->tcp_state == TCP_ESTABLISHED) {
             if (!s->shut_wr) {
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                 s->local_port, s->remote_port,
-                                 s->seq_num, s->ack_num, TCP_FIN | TCP_ACK, NULL, 0);
+                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                           s->local_port, s->remote_port,
+                                           s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
+                                           NULL, 0, tcpip_socket_window(s));
                 s->seq_num++;
                 s->shut_wr = 1;
             }
             s->tcp_state = TCP_FIN_WAIT_1;
         } else if (s->tcp_state == TCP_CLOSE_WAIT) {
             if (!s->shut_wr) {
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                 s->local_port, s->remote_port,
-                                 s->seq_num, s->ack_num, TCP_FIN | TCP_ACK, NULL, 0);
+                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                           s->local_port, s->remote_port,
+                                           s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
+                                           NULL, 0, tcpip_socket_window(s));
                 s->seq_num++;
                 s->shut_wr = 1;
             }
@@ -402,9 +415,10 @@ void tcpip_handle_request(IpcMessage* msg) {
             s->shut_wr = 1;
             if (s->type == SOCK_STREAM
                 && (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT)) {
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                 s->local_port, s->remote_port,
-                                 s->seq_num, s->ack_num, TCP_FIN | TCP_ACK, NULL, 0);
+                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                           s->local_port, s->remote_port,
+                                           s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
+                                           NULL, 0, tcpip_socket_window(s));
                 s->seq_num++;
                 s->tcp_state = (s->tcp_state == TCP_ESTABLISHED)
                     ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;

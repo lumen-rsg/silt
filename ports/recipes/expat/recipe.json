@@ -1,0 +1,19 @@
+{
+  "name": "expat",
+  "version": "2.9.0",
+  "release": 1,
+  "summary": "Expat XML parser library",
+  "license": "MIT",
+  "source_url": "https://github.com/libexpat/libexpat/releases/download/R_2_9_0/expat-2.9.0.tar.xz",
+  "sha256": "1e6371862cc31999b368c3b89b49994f0677e1bab5f1b2b85ae3741f5d803051",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DEXPAT_BUILD_DOCS=OFF",
+    "-DEXPAT_BUILD_EXAMPLES=OFF",
+    "-DEXPAT_BUILD_TESTS=OFF",
+    "-DEXPAT_BUILD_TOOLS=OFF",
+    "-DEXPAT_SHARED_LIBS=ON"
+  ],
+  "depends": [],
+  "requires": ["silt-musl"]
+}

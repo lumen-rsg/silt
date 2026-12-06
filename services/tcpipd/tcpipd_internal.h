@@ -42,7 +42,7 @@
 #define TCP_LAST_ACK     TCPIP_TCP_LAST_ACK
 
 #define MAX_SOCKETS       32
-#define SOCK_BUF_CAP      8192U
+#define SOCK_BUF_CAP      16384U
 #define MAX_UDP_PACKETS   32
 #define UDP_PAYLOAD_MAX   1500U
 #define MAX_PENDING_CONNS 8
@@ -279,6 +279,12 @@ void tcpip_dhcp_start(void);
 uint16_t tcpip_alloc_ephemeral_port(void);
 int tcpip_socket_index(const Socket* s);
 void tcpip_free_udp_queue(Socket* s);
+uint16_t tcpip_socket_window(const Socket* s);
+void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip,
+                                uint16_t src_port, uint16_t dst_port,
+                                uint32_t seq, uint32_t ack, uint8_t flags,
+                                const uint8_t* data, uint16_t data_len,
+                                uint16_t window);
 void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip,
                             uint16_t src_port, uint16_t dst_port,
                             uint32_t seq, uint32_t ack, uint8_t flags,

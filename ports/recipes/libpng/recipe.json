@@ -1,0 +1,20 @@
+{
+  "name": "libpng",
+  "version": "1.6.59",
+  "release": 1,
+  "summary": "Portable Network Graphics (PNG) reference library",
+  "license": "libpng-2.0",
+  "source_url": "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz",
+  "archive_name": "libpng-1.6.59.tar.gz",
+  "sha256": "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DPNG_SHARED=ON",
+    "-DPNG_STATIC=OFF",
+    "-DPNG_TESTS=OFF",
+    "-DPNG_TOOLS=OFF",
+    "-DPNG_ARM_NEON=off"
+  ],
+  "depends": [],
+  "requires": ["silt-musl", "silt-zlib"]
+}

@@ -83,10 +83,15 @@ static uint16_t tcp_checksum(uint32_t src_ip, uint32_t dst_ip,
     return (uint16_t)~sum;
 }
 
-void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
-                             uint16_t dst_port, uint32_t seq, uint32_t ack,
-                             uint8_t flags, const uint8_t* data,
-                             uint16_t data_len) {
+uint16_t tcpip_socket_window(const Socket* s) {
+    if (!s || s->recv_buf_len >= SOCK_BUF_CAP) return 0U;
+    return (uint16_t)(SOCK_BUF_CAP - s->recv_buf_len);
+}
+
+void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+                                uint16_t dst_port, uint32_t seq, uint32_t ack,
+                                uint8_t flags, const uint8_t* data,
+                                uint16_t data_len, uint16_t window) {
     uint8_t buf[FRAME_BUF_SIZE];
     uint32_t hdr_len = (uint32_t)sizeof(TcpHeader);
     uint32_t total = hdr_len + data_len;
@@ -99,7 +104,7 @@ void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
     tcp->ack_num = htonl(ack);
     tcp->data_offset = (uint8_t)((hdr_len / 4U) << 4);
     tcp->flags = flags;
-    tcp->window = htons((uint16_t)TCP_WINDOW);
+    tcp->window = htons(window);
     tcp->checksum = 0;
     tcp->urgent_ptr = 0;
     if (data && data_len > 0) memcpy(buf + hdr_len, data, data_len);
@@ -107,6 +112,14 @@ void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
     uint32_t eff_src = src_ip ? src_ip : (is_loopback_ip(dst_ip) ? dst_ip : g_ip);
     tcp->checksum = htons(tcp_checksum(eff_src, dst_ip, buf, total));
     (void)tcpip_ipv4_send(dst_ip, IP_PROTO_TCP, buf, total);
+}
+
+void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+                             uint16_t dst_port, uint32_t seq, uint32_t ack,
+                             uint8_t flags, const uint8_t* data,
+                             uint16_t data_len) {
+    tcpip_tcp_send_segment_win(src_ip, dst_ip, src_port, dst_port, seq, ack,
+                               flags, data, data_len, (uint16_t)TCP_WINDOW);
 }
 
 void tcpip_tcp_send_rst(uint32_t src_ip, uint32_t dst_ip,
@@ -272,25 +285,29 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 memcpy(g_sock_recv_bufs[sidx] + s->recv_buf_len, payload, copy);
                 s->recv_buf_len += copy;
                 s->ack_num += copy;
-                send_ack = 1;
                 state_changed = 1;
             }
+            send_ack = 1;
         } else if (payload_len > 0) {
             send_ack = 1;
         }
 
         if (flags & TCP_FIN) {
-            if (seq + payload_len == s->ack_num) s->ack_num++;
-            send_ack = 1;
-            state_changed = 1;
-            if (s->tcp_state == TCP_ESTABLISHED) {
-                s->tcp_state = TCP_CLOSE_WAIT;
-            } else if (s->tcp_state == TCP_FIN_WAIT_1) {
-                s->tcp_state = (flags & TCP_ACK) ? TCP_TIME_WAIT : TCP_CLOSING;
-                if (s->tcp_state == TCP_TIME_WAIT) s->retransmit_time = tcpip_uptime_ms() + 1000U;
-            } else if (s->tcp_state == TCP_FIN_WAIT_2) {
-                s->tcp_state = TCP_TIME_WAIT;
-                s->retransmit_time = tcpip_uptime_ms() + 1000U;
+            if (seq + payload_len == s->ack_num) {
+                s->ack_num++;
+                send_ack = 1;
+                state_changed = 1;
+                if (s->tcp_state == TCP_ESTABLISHED) {
+                    s->tcp_state = TCP_CLOSE_WAIT;
+                } else if (s->tcp_state == TCP_FIN_WAIT_1) {
+                    s->tcp_state = (flags & TCP_ACK) ? TCP_TIME_WAIT : TCP_CLOSING;
+                    if (s->tcp_state == TCP_TIME_WAIT) s->retransmit_time = tcpip_uptime_ms() + 1000U;
+                } else if (s->tcp_state == TCP_FIN_WAIT_2) {
+                    s->tcp_state = TCP_TIME_WAIT;
+                    s->retransmit_time = tcpip_uptime_ms() + 1000U;
+                }
+            } else {
+                send_ack = 1;
             }
         } else if (s->tcp_state == TCP_FIN_WAIT_1 && (flags & TCP_ACK)
                    && s->send_buf_len == 0) {
@@ -299,8 +316,9 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         }
 
         if (send_ack) {
-            tcpip_tcp_send_segment(s->local_ip, src_ip, dst_port, src_port,
-                             s->seq_num, s->ack_num, TCP_ACK, NULL, 0);
+            tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
+                                       s->seq_num, s->ack_num, TCP_ACK, NULL, 0,
+                                       tcpip_socket_window(s));
         }
         if (state_changed) tcpip_notify_state();
         break;
