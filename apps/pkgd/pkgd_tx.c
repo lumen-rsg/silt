@@ -654,9 +654,10 @@ int pkgd_clean_cache(char** out_text) {
         }
     }
     closedir(dir);
+    char sz_buf[32];
+    pkgd_format_size(bytes, sz_buf, sizeof(sz_buf));
     char msg[128];
-    snprintf(msg, sizeof(msg), "Cleaned %zu cached file(s) (%llu bytes freed).\n",
-             count, (unsigned long long)bytes);
+    snprintf(msg, sizeof(msg), "Cleaned %zu cached file(s) (%s freed).\n", count, sz_buf);
     *out_text = strdup(msg);
     return 0;
 }

@@ -116,12 +116,23 @@ int pkgd_db_record_backup(sqlite3* db,
                           uint64_t old_size,
                           const char* old_sha256);
 int pkgd_db_apply_pkg_changes(sqlite3* db, const PkgdTxStep* steps, size_t step_count);
-int pkgd_db_format_list(sqlite3* db, char** out_text);
-int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text);
-int pkgd_db_format_search(sqlite3* db, const char* query, char** out_text);
+int pkgd_db_format_list(sqlite3* db, int as_json, char** out_text);
+int pkgd_db_format_info(sqlite3* db, const char* name, int as_json, char** out_text);
+int pkgd_db_format_search(sqlite3* db, const char* query, int as_json, char** out_text);
 int pkgd_db_format_provides(sqlite3* db, const char* target, char** out_text);
-int pkgd_db_format_history(sqlite3* db, char** out_text);
+int pkgd_db_format_history(sqlite3* db, int as_json, char** out_text);
 int pkgd_db_format_history_info(sqlite3* db, int64_t tx_id, char** out_text);
+
+void pkgd_format_size(uint64_t bytes, char* buf, size_t sz);
+void pkgd_format_signed_size(int64_t bytes, char* buf, size_t sz);
+void pkgd_json_append_escaped(char** buf, size_t* len, size_t* cap, const char* s);
+int pkgd_format_tx_preview(const char* op_name,
+                           const PkgdTxStep* steps,
+                           size_t step_count,
+                           const PkgCachedEntry* const* sources,
+                           int dry_run,
+                           int as_json,
+                           char** out_text);
 int pkgd_db_seed_base_packages(sqlite3* db);
 int pkgd_db_repo_add(sqlite3* db, const char* name, const char* url);
 int pkgd_db_repo_remove(sqlite3* db, const char* name, int* out_deleted);
@@ -141,7 +152,7 @@ int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err
 
 /* pkgd_repo.c */
 int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count);
-int pkgd_repo_format_list(sqlite3* db, char** out_text);
+int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text);
 int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz);
 int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_pkg, char* err, size_t err_sz);
 
@@ -155,11 +166,17 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
                                   char* err,
                                   size_t err_sz);
 int pkgd_solve_remove(sqlite3* db,
-                      const char* pkg_name,
+                      const char* const* pkg_names,
+                      size_t pkg_count,
                       PkgdTxStep** out_steps,
                       size_t* out_step_count,
                       char* err,
                       size_t err_sz);
+int pkgd_solve_check_update(sqlite3* db,
+                            int as_json,
+                            char** out_text,
+                            char* err,
+                            size_t err_sz);
 int pkgd_solve_remote(sqlite3* db,
                       const PkgCachedEntry* cached,
                       size_t cached_count,

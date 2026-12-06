@@ -54,18 +54,183 @@ static int write_exact(int fd, const void* buf, size_t len) {
     return 0;
 }
 
-static void send_resp(int fd, int32_t status, const char* text) {
+static void send_resp_flags(int fd, int32_t status, uint32_t flags, const char* text) {
     const char* body = text ? text : "";
     uint32_t blen = (uint32_t)strlen(body);
     PkgdRespHeader resp = {
         .magic = PKGD_PROTO_MAGIC,
         .status = status,
-        .flags = 0,
+        .flags = flags,
         .payload_len = blen,
     };
     if (write_exact(fd, &resp, sizeof(resp)) == 0 && blen > 0) {
         (void)write_exact(fd, body, blen);
     }
+}
+
+static void send_resp(int fd, int32_t status, const char* text) {
+    send_resp_flags(fd, status, 0, text);
+}
+
+static void send_progress(int fd, uint32_t req_flags, const char* text) {
+    if ((req_flags & PKGD_REQ_FLAG_JSON) != 0) return;
+    send_resp_flags(fd, 0, PKGD_RESP_FLAG_PROGRESS, text);
+}
+
+static void main_sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
+    size_t slen = strlen(s);
+    if (*len + slen + 1 > *cap) {
+        size_t ncap = (*cap == 0) ? 512 : *cap;
+        while (ncap < *len + slen + 1) ncap *= 2;
+        char* nb = realloc(*buf, ncap);
+        if (!nb) return;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, slen + 1);
+    *len += slen;
+}
+
+static uint64_t pkg_installed_bytes(const PkgPackage* pkg) {
+    if (!pkg) return 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < pkg->files_count; i++) total += pkg->files[i].size;
+    return total;
+}
+
+int pkgd_format_tx_preview(const char* op_name,
+                           const PkgdTxStep* steps,
+                           size_t step_count,
+                           const PkgCachedEntry* const* sources,
+                           int dry_run,
+                           int as_json,
+                           char** out_text) {
+    size_t install_cnt = 0, upgrade_cnt = 0, remove_cnt = 0;
+    uint64_t download_bytes = 0;
+    int64_t net_bytes = 0;
+    for (size_t i = 0; i < step_count; i++) {
+        const PkgPackage* npkg = steps[i].new_pkg ? steps[i].new_pkg
+            : ((sources && sources[i]) ? &sources[i]->pkg : NULL);
+        uint64_t new_b = pkg_installed_bytes(npkg);
+        if (new_b == 0 && sources && sources[i]) new_b = sources[i]->raw_size;
+        uint64_t old_b = pkg_installed_bytes(steps[i].old_pkg);
+        if (steps[i].action == PKGD_STEP_INSTALL) {
+            install_cnt++;
+            net_bytes += (int64_t)new_b;
+            download_bytes += (sources && sources[i]) ? sources[i]->comp_size : new_b;
+        } else if (steps[i].action == PKGD_STEP_UPGRADE) {
+            upgrade_cnt++;
+            net_bytes += (int64_t)new_b - (int64_t)old_b;
+            download_bytes += (sources && sources[i]) ? sources[i]->comp_size : new_b;
+        } else if (steps[i].action == PKGD_STEP_ERASE) {
+            remove_cnt++;
+            net_bytes -= (int64_t)old_b;
+        }
+    }
+
+    char* buf = NULL;
+    size_t len = 0, cap = 0;
+    char line[512];
+    if (as_json) {
+        main_sb_append(&buf, &len, &cap, "{\"op\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, op_name ? op_name : "tx");
+        snprintf(line, sizeof(line),
+                 ",\"dry_run\":%s,\"install\":%zu,\"upgrade\":%zu,\"remove\":%zu,"
+                 "\"download_bytes\":%llu,\"net_bytes\":%lld,\"steps\":[",
+                 dry_run ? "true" : "false",
+                 install_cnt, upgrade_cnt, remove_cnt,
+                 (unsigned long long)download_bytes, (long long)net_bytes);
+        main_sb_append(&buf, &len, &cap, line);
+        for (size_t i = 0; i < step_count; i++) {
+            const PkgPackage* npkg = steps[i].new_pkg ? steps[i].new_pkg
+                : ((sources && sources[i]) ? &sources[i]->pkg : NULL);
+            if (i > 0) main_sb_append(&buf, &len, &cap, ",");
+            const char* act = steps[i].action == PKGD_STEP_INSTALL ? "install"
+                : (steps[i].action == PKGD_STEP_UPGRADE ? "upgrade" : "remove");
+            main_sb_append(&buf, &len, &cap, "{\"action\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, act);
+            main_sb_append(&buf, &len, &cap, ",\"name\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, steps[i].pkg_name);
+            if (steps[i].old_pkg) {
+                char evr[128];
+                snprintf(evr, sizeof(evr), "%s-%lld", steps[i].old_pkg->version, (long long)steps[i].old_pkg->release);
+                main_sb_append(&buf, &len, &cap, ",\"old_version\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, evr);
+            }
+            if (npkg) {
+                char evr[128];
+                snprintf(evr, sizeof(evr), "%s-%lld", npkg->version, (long long)npkg->release);
+                main_sb_append(&buf, &len, &cap, ",\"new_version\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, evr);
+            }
+            main_sb_append(&buf, &len, &cap, "}");
+        }
+        main_sb_append(&buf, &len, &cap, "]}\n");
+    } else {
+        if (install_cnt > 0) {
+            main_sb_append(&buf, &len, &cap, "Installing:\n");
+            for (size_t i = 0; i < step_count; i++) {
+                const PkgPackage* npkg = steps[i].new_pkg ? steps[i].new_pkg
+                    : ((sources && sources[i]) ? &sources[i]->pkg : NULL);
+                if (steps[i].action != PKGD_STEP_INSTALL || !npkg) continue;
+                uint64_t new_b = pkg_installed_bytes(npkg);
+                if (new_b == 0 && sources && sources[i]) new_b = sources[i]->raw_size;
+                char sz[32];
+                pkgd_format_size(new_b, sz, sizeof(sz));
+                snprintf(line, sizeof(line), "  %-20s %-16s %-10s %s\n",
+                         steps[i].pkg_name,
+                         npkg->version,
+                         npkg->arch ? npkg->arch : "aarch64",
+                         sz);
+                main_sb_append(&buf, &len, &cap, line);
+            }
+        }
+        if (upgrade_cnt > 0) {
+            main_sb_append(&buf, &len, &cap, "Upgrading:\n");
+            for (size_t i = 0; i < step_count; i++) {
+                const PkgPackage* npkg = steps[i].new_pkg ? steps[i].new_pkg
+                    : ((sources && sources[i]) ? &sources[i]->pkg : NULL);
+                if (steps[i].action != PKGD_STEP_UPGRADE || !npkg) continue;
+                uint64_t new_b = pkg_installed_bytes(npkg);
+                if (new_b == 0 && sources && sources[i]) new_b = sources[i]->raw_size;
+                char sz[32];
+                pkgd_format_size(new_b, sz, sizeof(sz));
+                snprintf(line, sizeof(line), "  %-20s %s-%lld -> %s-%lld (%s)\n",
+                         steps[i].pkg_name,
+                         steps[i].old_pkg ? steps[i].old_pkg->version : "?",
+                         steps[i].old_pkg ? (long long)steps[i].old_pkg->release : 0LL,
+                         npkg->version,
+                         (long long)npkg->release,
+                         sz);
+                main_sb_append(&buf, &len, &cap, line);
+            }
+        }
+        if (remove_cnt > 0) {
+            main_sb_append(&buf, &len, &cap, "Removing:\n");
+            for (size_t i = 0; i < step_count; i++) {
+                if (steps[i].action != PKGD_STEP_ERASE) continue;
+                char sz[32];
+                pkgd_format_size(pkg_installed_bytes(steps[i].old_pkg), sz, sizeof(sz));
+                snprintf(line, sizeof(line), "  %-20s %-16s %s\n",
+                         steps[i].pkg_name,
+                         steps[i].old_pkg ? steps[i].old_pkg->version : "",
+                         sz);
+                main_sb_append(&buf, &len, &cap, line);
+            }
+        }
+        char dl_buf[32], net_buf[32];
+        pkgd_format_size(download_bytes, dl_buf, sizeof(dl_buf));
+        pkgd_format_signed_size(net_bytes, net_buf, sizeof(net_buf));
+        snprintf(line, sizeof(line),
+                 "\nTransaction Summary: Install %zu, Upgrade %zu, Remove %zu | Download: %s | Net size: %s\n",
+                 install_cnt, upgrade_cnt, remove_cnt, dl_buf, net_buf);
+        main_sb_append(&buf, &len, &cap, line);
+        if (dry_run) {
+            main_sb_append(&buf, &len, &cap, "Dry run complete; no changes were made.\n");
+        }
+    }
+    *out_text = buf ? buf : strdup("");
+    return 0;
 }
 
 static uint32_t read_u32_le(const uint8_t* p) {
@@ -75,6 +240,7 @@ static uint32_t read_u32_le(const uint8_t* p) {
 static void handle_install_or_upgrade(sqlite3* db,
                                       int fd,
                                       bool is_upgrade,
+                                      uint32_t req_flags,
                                       const uint8_t* payload,
                                       uint32_t payload_len) {
     if (payload_len < 4) {
@@ -130,6 +296,20 @@ static void handle_install_or_upgrade(sqlite3* db,
         return;
     }
 
+    if ((req_flags & PKGD_REQ_FLAG_DRY_RUN) != 0) {
+        char* preview = NULL;
+        int show_dry_footer = ((req_flags & PKGD_REQ_FLAG_PREVIEW) == 0);
+        (void)pkgd_format_tx_preview(is_upgrade ? "upgrade" : "install", steps, step_count, NULL,
+                                     show_dry_footer, (req_flags & PKGD_REQ_FLAG_JSON) != 0, &preview);
+        pkgd_steps_free(steps, step_count);
+        for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
+        free(pkgs);
+        send_resp(fd, 0, preview ? preview : "");
+        free(preview);
+        return;
+    }
+
+    send_progress(fd, req_flags, "Staging & applying transaction...\n");
     int64_t tx_id = 0;
     if (pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
         pkgd_steps_free(steps, step_count);
@@ -177,22 +357,53 @@ static void handle_client(sqlite3* db, int cfd) {
 
     char* text = NULL;
     char err[512] = {0};
+    int dry_run = (req.flags & PKGD_REQ_FLAG_DRY_RUN) != 0;
+    int show_dry_footer = dry_run && ((req.flags & PKGD_REQ_FLAG_PREVIEW) == 0);
+    int as_json = (req.flags & PKGD_REQ_FLAG_JSON) != 0;
     switch (req.cmd) {
     case PKGD_CMD_INSTALL_LOCAL:
-        handle_install_or_upgrade(db, cfd, false, payload, req.payload_len);
+        handle_install_or_upgrade(db, cfd, false, req.flags, payload, req.payload_len);
         break;
     case PKGD_CMD_UPGRADE_LOCAL:
-        handle_install_or_upgrade(db, cfd, true, payload, req.payload_len);
+        handle_install_or_upgrade(db, cfd, true, req.flags, payload, req.payload_len);
         break;
     case PKGD_CMD_REMOVE: {
+        char* names_buf = strdup(arg);
+        char** names = NULL;
+        size_t name_count = 0;
+        if (names_buf) {
+            char* line = names_buf;
+            while (*line) {
+                char* nl = strchr(line, '\n');
+                if (nl) *nl++ = '\0';
+                if (line[0] != '\0') {
+                    names = realloc(names, (name_count + 1) * sizeof(char*));
+                    names[name_count++] = line;
+                }
+                if (!nl) break;
+                line = nl;
+            }
+        }
         PkgdTxStep* steps = NULL;
         size_t step_count = 0;
-        if (pkgd_solve_remove(db, arg, &steps, &step_count, err, sizeof(err)) != 0) {
+        if (pkgd_solve_remove(db, (const char* const*)names, name_count, &steps, &step_count, err, sizeof(err)) != 0) {
+            free(names);
+            free(names_buf);
             char msg[600];
             snprintf(msg, sizeof(msg), "%s\n", err);
             send_resp(cfd, -1, msg);
             break;
         }
+        free(names);
+        free(names_buf);
+        if (dry_run) {
+            (void)pkgd_format_tx_preview("remove", steps, step_count, NULL, show_dry_footer, as_json, &text);
+            pkgd_steps_free(steps, step_count);
+            send_resp(cfd, 0, text ? text : "");
+            free(text);
+            break;
+        }
+        send_progress(cfd, req.flags, "Removing package(s)...\n");
         int64_t tx_id = 0;
         if (pkgd_execute_tx(db, "remove", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
             pkgd_steps_free(steps, step_count);
@@ -203,23 +414,23 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         pkgd_steps_free(steps, step_count);
         char msg[256];
-        snprintf(msg, sizeof(msg), "Transaction %lld committed (removed %s).\n", (long long)tx_id, arg);
+        snprintf(msg, sizeof(msg), "Transaction %lld committed (removed %zu package(s)).\n", (long long)tx_id, step_count);
         send_resp(cfd, 0, msg);
         break;
     }
     case PKGD_CMD_LIST:
-        if (pkgd_db_format_list(db, &text) == 0) send_resp(cfd, 0, text);
+        if (pkgd_db_format_list(db, as_json, &text) == 0) send_resp(cfd, 0, text);
         else send_resp(cfd, -1, "list failed\n");
         free(text);
         break;
     case PKGD_CMD_INFO: {
-        int rc = pkgd_db_format_info(db, arg, &text);
+        int rc = pkgd_db_format_info(db, arg, as_json, &text);
         send_resp(cfd, rc == 0 ? 0 : -1, text ? text : "info failed\n");
         free(text);
         break;
     }
     case PKGD_CMD_SEARCH:
-        if (pkgd_db_format_search(db, arg, &text) == 0) send_resp(cfd, 0, text);
+        if (pkgd_db_format_search(db, arg, as_json, &text) == 0) send_resp(cfd, 0, text);
         else send_resp(cfd, -1, "search failed\n");
         free(text);
         break;
@@ -239,7 +450,7 @@ static void handle_client(sqlite3* db, int cfd) {
         break;
     }
     case PKGD_CMD_HISTORY:
-        if (pkgd_db_format_history(db, &text) == 0) send_resp(cfd, 0, text);
+        if (pkgd_db_format_history(db, as_json, &text) == 0) send_resp(cfd, 0, text);
         else send_resp(cfd, -1, "history failed\n");
         free(text);
         break;
@@ -247,6 +458,23 @@ static void handle_client(sqlite3* db, int cfd) {
         int64_t tx_id = strtoll(arg, NULL, 10);
         if (tx_id <= 0) {
             send_resp(cfd, -1, "invalid transaction id\n");
+            break;
+        }
+        if (dry_run) {
+            int rc = pkgd_db_format_history_info(db, tx_id, &text);
+            if (rc == 0 && text) {
+                char* out = malloc(strlen(text) + 64);
+                if (out) {
+                    sprintf(out, "%s%s", text, show_dry_footer ? "Dry run complete; no changes were made.\n" : "");
+                    send_resp(cfd, 0, out);
+                    free(out);
+                } else {
+                    send_resp(cfd, 0, text);
+                }
+            } else {
+                send_resp(cfd, -1, text ? text : "history undo preview failed\n");
+            }
+            free(text);
             break;
         }
         if (pkgd_undo_tx(db, tx_id, err, sizeof(err)) != 0) {
@@ -261,6 +489,7 @@ static void handle_client(sqlite3* db, int cfd) {
         break;
     }
     case PKGD_CMD_UPDATE:
+        send_progress(cfd, req.flags, "Syncing repositories...\n");
         if (pkgd_repo_update_all(db, &text, err, sizeof(err)) == 0) {
             send_resp(cfd, 0, text);
             free(text);
@@ -271,7 +500,7 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         break;
     case PKGD_CMD_REPO_LIST:
-        if (pkgd_repo_format_list(db, &text) == 0) send_resp(cfd, 0, text);
+        if (pkgd_repo_format_list(db, as_json, &text) == 0) send_resp(cfd, 0, text);
         else send_resp(cfd, -1, "repo list failed\n");
         free(text);
         break;
@@ -360,12 +589,37 @@ static void handle_client(sqlite3* db, int cfd) {
             free(names_buf);
             free(sources);
             pkgd_cached_entries_free(cached, cached_count);
-            send_resp(cfd, 0, "Nothing to do.\n");
+            send_resp_flags(cfd, 0, PKGD_RESP_FLAG_NOOP,
+                            as_json ? "{\"op\":\"remote\",\"steps\":[]}\n" : "Nothing to do.\n");
             break;
         }
+        if (dry_run) {
+            (void)pkgd_format_tx_preview(is_upgrade ? "upgrade" : "install",
+                                         steps, step_count, sources, show_dry_footer, as_json, &text);
+            free(names);
+            free(names_buf);
+            pkgd_steps_free(steps, step_count);
+            free(sources);
+            pkgd_cached_entries_free(cached, cached_count);
+            send_resp(cfd, 0, text ? text : "");
+            free(text);
+            break;
+        }
+        size_t dl_total = 0;
+        for (size_t i = 0; i < step_count; i++) {
+            if (sources[i]) dl_total++;
+        }
+        size_t dl_idx = 0;
         int dl_ok = 1;
         for (size_t i = 0; i < step_count; i++) {
             if (sources[i]) {
+                dl_idx++;
+                char sz[32], pmsg[256];
+                pkgd_format_size(sources[i]->comp_size, sz, sizeof(sz));
+                snprintf(pmsg, sizeof(pmsg), "[%zu/%zu] Downloading %s-%s-%lld (%s)...\n",
+                         dl_idx, dl_total, sources[i]->pkg.name, sources[i]->pkg.version,
+                         (long long)sources[i]->pkg.release, sz);
+                send_progress(cfd, req.flags, pmsg);
                 steps[i].new_pkg = calloc(1, sizeof(PkgPackage));
                 if (!steps[i].new_pkg ||
                     pkgd_download_and_verify_spkg(sources[i], steps[i].new_pkg, err, sizeof(err)) != 0) {
@@ -435,9 +689,18 @@ static void handle_client(sqlite3* db, int cfd) {
             break;
         }
         if (step_count == 0) {
-            send_resp(cfd, 0, "Nothing to autoremove.\n");
+            send_resp_flags(cfd, 0, PKGD_RESP_FLAG_NOOP,
+                            as_json ? "{\"op\":\"autoremove\",\"steps\":[]}\n" : "Nothing to autoremove.\n");
             break;
         }
+        if (dry_run) {
+            (void)pkgd_format_tx_preview("autoremove", steps, step_count, NULL, show_dry_footer, as_json, &text);
+            pkgd_steps_free(steps, step_count);
+            send_resp(cfd, 0, text ? text : "");
+            free(text);
+            break;
+        }
+        send_progress(cfd, req.flags, "Removing unused dependencies...\n");
         int64_t tx_id = 0;
         if (pkgd_execute_tx(db, "autoremove", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
             pkgd_steps_free(steps, step_count);
@@ -453,6 +716,16 @@ static void handle_client(sqlite3* db, int cfd) {
         send_resp(cfd, 0, msg);
         break;
     }
+    case PKGD_CMD_CHECK_UPDATE:
+        if (pkgd_solve_check_update(db, as_json, &text, err, sizeof(err)) == 0) {
+            send_resp(cfd, 0, text ? text : "");
+        } else {
+            char msg[600];
+            snprintf(msg, sizeof(msg), "check-update failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+        }
+        free(text);
+        break;
     case PKGD_CMD_HISTORY_INFO: {
         int64_t tx_id = strtoll(arg, NULL, 10);
         if (tx_id <= 0) {

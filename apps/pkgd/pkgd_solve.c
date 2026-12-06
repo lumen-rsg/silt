@@ -254,13 +254,18 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
 }
 
 int pkgd_solve_remove(sqlite3* db,
-                      const char* pkg_name,
+                      const char* const* pkg_names,
+                      size_t pkg_count,
                       PkgdTxStep** out_steps,
                       size_t* out_step_count,
                       char* err,
                       size_t err_sz) {
     *out_steps = NULL;
     *out_step_count = 0;
+    if (!pkg_names || pkg_count == 0) {
+        snprintf(err, err_sz, "no package names specified");
+        return -1;
+    }
 
     PkgPackage* installed = NULL;
     size_t installed_count = 0;
@@ -269,41 +274,55 @@ int pkgd_solve_remove(sqlite3* db,
         return -1;
     }
 
-    PkgPackage* target = find_pkg_by_name(installed, installed_count, pkg_name);
-    if (!target) {
-        snprintf(err, err_sz, "package '%s' is not installed", pkg_name);
-        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-        free(installed);
-        return -1;
-    }
-    if (target->install_reason && strcmp(target->install_reason, "base") == 0) {
-        snprintf(err, err_sz, "cannot remove protected base package '%s'", pkg_name);
-        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-        free(installed);
-        return -1;
+    for (size_t i = 0; i < pkg_count; i++) {
+        PkgPackage* target = find_pkg_by_name(installed, installed_count, pkg_names[i]);
+        if (!target) {
+            snprintf(err, err_sz, "package '%s' is not installed", pkg_names[i]);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
+        if (target->install_reason && strcmp(target->install_reason, "base") == 0) {
+            snprintf(err, err_sz, "cannot remove protected base package '%s'", pkg_names[i]);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
     }
 
     Pool* pool = pool_create();
     pool_setarch(pool, "aarch64");
     Repo* inst_repo = repo_create(pool, "@System");
     pool_set_installed(pool, inst_repo);
-    Id target_sid = 0;
+    Id* target_sids = calloc(pkg_count, sizeof(Id));
+    if (!target_sids) {
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        snprintf(err, err_sz, "out of memory");
+        return -1;
+    }
     for (size_t i = 0; i < installed_count; i++) {
         Id sid = pool->nsolvables;
         add_pkg_to_repo(pool, inst_repo, &installed[i]);
-        if (strcmp(installed[i].name, pkg_name) == 0) target_sid = sid;
+        for (size_t k = 0; k < pkg_count; k++) {
+            if (strcmp(installed[i].name, pkg_names[k]) == 0) target_sids[k] = sid;
+        }
     }
     pool_createwhatprovides(pool);
 
     Queue job;
     queue_init(&job);
-    queue_push2(&job, SOLVER_ERASE | SOLVER_SOLVABLE, target_sid);
+    for (size_t k = 0; k < pkg_count; k++) {
+        queue_push2(&job, SOLVER_ERASE | SOLVER_SOLVABLE, target_sids[k]);
+    }
+    free(target_sids);
 
     Solver* solv = solver_create(pool);
     int pcnt = solver_solve(solv, &job);
     if (pcnt > 0) {
         const char* pstr = solver_problem2str(solv, 1);
-        snprintf(err, err_sz, "cannot remove '%s': %s", pkg_name, pstr ? pstr : "required by installed package");
+        snprintf(err, err_sz, "cannot remove: %s", pstr ? pstr : "required by installed package");
         solver_free(solv);
         queue_free(&job);
         pool_free(pool);
@@ -324,6 +343,17 @@ int pkgd_solve_remove(sqlite3* db,
         Solvable* s = pool_id2solvable(pool, p);
         const char* pname = pool_id2str(pool, s->name);
         PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+        if (oldp && oldp->install_reason && strcmp(oldp->install_reason, "base") == 0) {
+            snprintf(err, err_sz, "cannot remove protected base package '%s'", pname);
+            pkgd_steps_free(steps, step_count);
+            transaction_free(trans);
+            solver_free(solv);
+            queue_free(&job);
+            pool_free(pool);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
         PkgdTxStep step;
         memset(&step, 0, sizeof(step));
         step.action = PKGD_STEP_ERASE;
@@ -651,5 +681,110 @@ int pkgd_solve_autoremove(sqlite3* db,
 
     *out_steps = steps;
     *out_step_count = step_count;
+    return 0;
+}
+
+static void solve_sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
+    size_t slen = strlen(s);
+    if (*len + slen + 1 > *cap) {
+        size_t ncap = (*cap == 0) ? 512 : *cap;
+        while (ncap < *len + slen + 1) ncap *= 2;
+        char* nb = realloc(*buf, ncap);
+        if (!nb) return;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, slen + 1);
+    *len += slen;
+}
+
+int pkgd_solve_check_update(sqlite3* db,
+                            int as_json,
+                            char** out_text,
+                            char* err,
+                            size_t err_sz) {
+    PkgPackage* installed = NULL;
+    size_t installed_count = 0;
+    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+        snprintf(err, err_sz, "failed to load installed packages");
+        return -1;
+    }
+    PkgCachedEntry* cached = NULL;
+    size_t cached_count = 0;
+    if (pkgd_db_load_repo_cache(db, &cached, &cached_count) != 0) {
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        snprintf(err, err_sz, "failed to load repository cache");
+        return -1;
+    }
+
+    Pool* pool = pool_create();
+    pool_setarch(pool, "aarch64");
+    char* buf = NULL;
+    size_t len = 0, cap = 0;
+    int updates = 0;
+    if (as_json) solve_sb_append(&buf, &len, &cap, "[");
+
+    for (size_t i = 0; i < installed_count; i++) {
+        char inst_evr[128];
+        snprintf(inst_evr, sizeof(inst_evr), "%s-%lld",
+                 installed[i].version ? installed[i].version : "0",
+                 (long long)installed[i].release);
+        const PkgCachedEntry* best = NULL;
+        char best_evr[128] = "";
+        for (size_t c = 0; c < cached_count; c++) {
+            if (!cached[c].pkg.name || strcmp(cached[c].pkg.name, installed[i].name) != 0) continue;
+            char cand_evr[128];
+            snprintf(cand_evr, sizeof(cand_evr), "%s-%lld",
+                     cached[c].pkg.version ? cached[c].pkg.version : "0",
+                     (long long)cached[c].pkg.release);
+            if (!best) {
+                if (pool_evrcmp_str(pool, cand_evr, inst_evr, EVRCMP_COMPARE) > 0) {
+                    best = &cached[c];
+                    snprintf(best_evr, sizeof(best_evr), "%s", cand_evr);
+                }
+            } else if (pool_evrcmp_str(pool, cand_evr, best_evr, EVRCMP_COMPARE) > 0) {
+                best = &cached[c];
+                snprintf(best_evr, sizeof(best_evr), "%s", cand_evr);
+            }
+        }
+        if (best) {
+            if (as_json) {
+                if (updates > 0) solve_sb_append(&buf, &len, &cap, ",");
+                solve_sb_append(&buf, &len, &cap, "{\"name\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, installed[i].name);
+                solve_sb_append(&buf, &len, &cap, ",\"installed\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, inst_evr);
+                solve_sb_append(&buf, &len, &cap, ",\"available\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, best_evr);
+                solve_sb_append(&buf, &len, &cap, ",\"repo\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, best->repo_name);
+                solve_sb_append(&buf, &len, &cap, "}");
+            } else {
+                if (updates == 0) {
+                    solve_sb_append(&buf, &len, &cap, "Package              | Installed       | Available       | Repository\n");
+                    solve_sb_append(&buf, &len, &cap, "---------------------+-----------------+-----------------+-----------\n");
+                }
+                char line[512];
+                snprintf(line, sizeof(line), "%-20s | %-15s | %-15s | %s\n",
+                         installed[i].name, inst_evr, best_evr,
+                         best->repo_name ? best->repo_name : "");
+                solve_sb_append(&buf, &len, &cap, line);
+            }
+            updates++;
+        }
+    }
+
+    pool_free(pool);
+    pkgd_cached_entries_free(cached, cached_count);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+
+    if (as_json) {
+        solve_sb_append(&buf, &len, &cap, "]\n");
+    } else if (updates == 0) {
+        solve_sb_append(&buf, &len, &cap, "All packages are up to date.\n");
+    }
+    *out_text = buf ? buf : strdup("");
     return 0;
 }

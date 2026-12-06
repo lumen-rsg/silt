@@ -148,7 +148,7 @@ def main() -> int:
                 out = run_cmd(q, "/bin/pkg repo list", "M10G_REPO_LIST", timeout=15)
                 assert f"last sync: {today_utc}" in out, f"repo list missing sync timestamp:\n{out}"
 
-                out = run_cmd(q, "/bin/pkg install demo-app", "M10G_INST", timeout=45)
+                out = run_cmd(q, "/bin/pkg install -y demo-app", "M10G_INST", timeout=45)
                 assert "committed (1 package(s))" in out, out
 
                 out = run_cmd(q, "/bin/pkg info demo-app", "M10G_INFO", timeout=15)

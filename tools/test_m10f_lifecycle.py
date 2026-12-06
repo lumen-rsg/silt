@@ -81,7 +81,7 @@ def main() -> None:
                 out = run_cmd(q, "/bin/pkg list", "M10F_LIST", timeout=20)
                 assert "silt-musl" in out and "[base]" in out, out
 
-                out = run_cmd(q, "/bin/pkg remove silt-musl 2>&1 || echo BASE_PROTECTED", "M10F_BASE_RM", timeout=20)
+                out = run_cmd(q, "/bin/pkg remove -y silt-musl 2>&1 || echo BASE_PROTECTED", "M10F_BASE_RM", timeout=20)
                 assert "BASE_PROTECTED" in out and "protected base package" in out, out
 
                 # 2. Remote install demo-app -> pulls libdemo as dep, demo-app as explicit
@@ -90,7 +90,7 @@ def main() -> None:
                 out = run_cmd(q, "/bin/pkg update", "M10F_UPD", timeout=30)
                 assert "Updated 'main': 2 package(s)." in out, out
 
-                out = run_cmd(q, "/bin/pkg install demo-app", "M10F_INST", timeout=45)
+                out = run_cmd(q, "/bin/pkg install -y demo-app", "M10F_INST", timeout=45)
                 assert "committed (2 package(s))" in out, out
                 tx_inst = None
                 for line in out.splitlines():
@@ -114,16 +114,16 @@ def main() -> None:
                 assert "Cleaned 2 cached file(s)" in out, out
 
                 # 6. Remove demo-app, then autoremove orphaned libdemo
-                out = run_cmd(q, "/bin/pkg remove demo-app", "M10F_RM_APP", timeout=30)
+                out = run_cmd(q, "/bin/pkg remove -y demo-app", "M10F_RM_APP", timeout=30)
                 assert "committed" in out, out
 
-                out = run_cmd(q, "/bin/pkg autoremove", "M10F_AUTO1", timeout=30)
+                out = run_cmd(q, "/bin/pkg autoremove -y", "M10F_AUTO1", timeout=30)
                 assert "autoremoved 1 package(s)" in out, out
 
                 out = run_cmd(q, "/bin/pkg info libdemo 2>&1 || echo LIBDEMO_GONE", "M10F_CHECK_GONE", timeout=20)
                 assert "LIBDEMO_GONE" in out, out
 
-                out = run_cmd(q, "/bin/pkg autoremove", "M10F_AUTO2", timeout=20)
+                out = run_cmd(q, "/bin/pkg autoremove -y", "M10F_AUTO2", timeout=20)
                 assert "Nothing to autoremove." in out, out
             except Exception:
                 boot1_log = td_path / "boot1.log"

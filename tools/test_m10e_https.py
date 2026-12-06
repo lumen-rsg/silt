@@ -195,7 +195,7 @@ def main() -> None:
                 assert "Updated 'main': 2 package(s)." in out, out
 
                 # 3. Remote dependency-resolved install over HTTPS
-                out = run_cmd(q, "/bin/pkg install demo-app", "M10E_INST", timeout=45)
+                out = run_cmd(q, "/bin/pkg install -y demo-app", "M10E_INST", timeout=45)
                 assert "committed (2 package(s))" in out, out
 
                 out = run_cmd(q, "/bin/demo-hello", "M10E_RUN", timeout=20)

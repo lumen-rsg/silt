@@ -77,7 +77,12 @@ static uint8_t* read_file_bytes(const char* path, size_t* out_len) {
     return buf;
 }
 
-static int send_pkgd_request(uint32_t cmd, const void* payload, uint32_t payload_len) {
+static int send_pkgd_request_ex(uint32_t cmd,
+                                uint32_t flags,
+                                const void* payload,
+                                uint32_t payload_len,
+                                uint32_t* out_resp_flags) {
+    if (out_resp_flags) *out_resp_flags = 0;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         fprintf(stderr, "pkg: socket failed: %s\n", strerror(errno));
@@ -96,7 +101,7 @@ static int send_pkgd_request(uint32_t cmd, const void* payload, uint32_t payload
     PkgdReqHeader req = {
         .magic = PKGD_PROTO_MAGIC,
         .cmd = cmd,
-        .flags = 0,
+        .flags = flags,
         .payload_len = payload_len,
     };
     if (write_exact(fd, &req, sizeof(req)) != 0 ||
@@ -106,33 +111,90 @@ static int send_pkgd_request(uint32_t cmd, const void* payload, uint32_t payload
         return 1;
     }
 
-    PkgdRespHeader resp;
-    if (read_exact(fd, &resp, sizeof(resp)) != 0 || resp.magic != PKGD_PROTO_MAGIC) {
-        fprintf(stderr, "pkg: invalid response from pkgd\n");
-        close(fd);
-        return 1;
-    }
-    if (resp.payload_len > 0) {
-        char* body = malloc(resp.payload_len + 1);
-        if (!body) {
+    for (;;) {
+        PkgdRespHeader resp;
+        if (read_exact(fd, &resp, sizeof(resp)) != 0 || resp.magic != PKGD_PROTO_MAGIC) {
+            fprintf(stderr, "pkg: invalid response from pkgd\n");
             close(fd);
             return 1;
         }
-        if (read_exact(fd, body, resp.payload_len) != 0) {
+        char* body = NULL;
+        if (resp.payload_len > 0) {
+            body = malloc(resp.payload_len + 1);
+            if (!body) {
+                close(fd);
+                return 1;
+            }
+            if (read_exact(fd, body, resp.payload_len) != 0) {
+                free(body);
+                close(fd);
+                return 1;
+            }
+            body[resp.payload_len] = '\0';
+        }
+        if ((resp.flags & PKGD_RESP_FLAG_PROGRESS) != 0) {
+            if (body) {
+                fputs(body, stderr);
+                fflush(stderr);
+                free(body);
+            }
+            continue;
+        }
+        if (body) {
+            FILE* out = (resp.status == 0) ? stdout : stderr;
+            fputs(body, out);
             free(body);
-            close(fd);
-            return 1;
         }
-        body[resp.payload_len] = '\0';
-        FILE* out = (resp.status == 0) ? stdout : stderr;
-        fputs(body, out);
-        free(body);
+        if (out_resp_flags) *out_resp_flags = resp.flags;
+        close(fd);
+        return resp.status == 0 ? 0 : 1;
     }
-    close(fd);
-    return resp.status == 0 ? 0 : 1;
 }
 
-static int do_spkg_cmd(uint32_t cmd, int count, char** paths) {
+static int send_pkgd_request(uint32_t cmd, uint32_t flags, const void* payload, uint32_t payload_len) {
+    return send_pkgd_request_ex(cmd, flags, payload, payload_len, NULL);
+}
+
+static int confirm_and_run(uint32_t cmd,
+                           uint32_t req_flags,
+                           int auto_yes,
+                           const void* payload,
+                           uint32_t payload_len) {
+    if ((req_flags & PKGD_REQ_FLAG_DRY_RUN) != 0) {
+        return send_pkgd_request(cmd, req_flags, payload, payload_len);
+    }
+    if (auto_yes) {
+        return send_pkgd_request(cmd, req_flags, payload, payload_len);
+    }
+
+    uint32_t rflags = 0;
+    int rc = send_pkgd_request_ex(cmd, PKGD_REQ_FLAG_DRY_RUN | PKGD_REQ_FLAG_PREVIEW,
+                                  payload, payload_len, &rflags);
+    if (rc != 0) return rc;
+    if ((rflags & PKGD_RESP_FLAG_NOOP) != 0) return 0;
+
+    printf("Proceed with transaction? [y/N] ");
+    fflush(stdout);
+    char ans[64];
+    if (!fgets(ans, sizeof(ans), stdin)) {
+        printf("Transaction aborted.\n");
+        return 1;
+    }
+    char* p = ans;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t')) {
+        p[--len] = '\0';
+    }
+    if (!(strcmp(p, "y") == 0 || strcmp(p, "Y") == 0 ||
+          strcmp(p, "yes") == 0 || strcmp(p, "YES") == 0 || strcmp(p, "Yes") == 0)) {
+        printf("Transaction aborted.\n");
+        return 1;
+    }
+    return send_pkgd_request(cmd, req_flags, payload, payload_len);
+}
+
+static int do_spkg_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count, char** paths) {
     if (count <= 0) {
         fprintf(stderr, "pkg: expected at least one .spkg path\n");
         return 1;
@@ -173,7 +235,7 @@ static int do_spkg_cmd(uint32_t cmd, int count, char** paths) {
     free(blobs);
     free(lens);
 
-    int rc = send_pkgd_request(cmd, payload, (uint32_t)total);
+    int rc = confirm_and_run(cmd, req_flags, auto_yes, payload, (uint32_t)total);
     free(payload);
     return rc;
 }
@@ -184,7 +246,7 @@ static int is_local_spkg_arg(const char* arg) {
     return access(arg, R_OK) == 0;
 }
 
-static int do_remote_names_cmd(uint32_t cmd, int count, char** names) {
+static int do_remote_names_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count, char** names) {
     size_t total = 0;
     for (int i = 0; i < count; i++) {
         total += strlen(names[i]) + 1;
@@ -198,19 +260,25 @@ static int do_remote_names_cmd(uint32_t cmd, int count, char** names) {
         off += nlen;
         payload[off++] = '\n';
     }
-    int rc = send_pkgd_request(cmd, payload, (uint32_t)off);
+    int rc = confirm_and_run(cmd, req_flags, auto_yes, payload, (uint32_t)off);
     free(payload);
     return rc;
 }
 
 static void usage(void) {
     fprintf(stderr,
-            "Usage: pkg <command> [args...]\n"
+            "Usage: pkg [options] <command> [args...]\n"
+            "Options:\n"
+            "  -y, --yes       Skip interactive transaction confirmation\n"
+            "  -n, --dry-run   Preview transaction without making changes\n"
+            "  --json          Emit machine-readable JSON output\n"
+            "Commands:\n"
             "  update\n"
+            "  check-update\n"
             "  repo list | add <name> <url> | remove <name>\n"
             "  install <pkg-or-file.spkg> [...]\n"
             "  upgrade [<pkg-or-file.spkg> ...]\n"
-            "  remove <name>\n"
+            "  remove <name> [...]\n"
             "  autoremove\n"
             "  clean\n"
             "  list\n"
@@ -222,91 +290,109 @@ static void usage(void) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
+    uint32_t req_flags = 0;
+    int auto_yes = 0;
+    char** args = calloc((size_t)(argc + 1), sizeof(char*));
+    if (!args) return 1;
+    int nargs = 0;
+    int end_opts = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!end_opts && strcmp(argv[i], "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(argv[i], "-y") == 0 || strcmp(argv[i], "--yes") == 0)) {
+            auto_yes = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--dry-run") == 0)) {
+            req_flags |= PKGD_REQ_FLAG_DRY_RUN;
+            continue;
+        }
+        if (!end_opts && strcmp(argv[i], "--json") == 0) {
+            req_flags |= PKGD_REQ_FLAG_JSON;
+            continue;
+        }
+        args[nargs++] = argv[i];
+    }
+
+    int rc = 1;
+    if (nargs < 1) {
         usage();
+        free(args);
         return 1;
     }
-    const char* cmd = argv[1];
+    const char* cmd = args[0];
     if (strcmp(cmd, "update") == 0) {
-        return send_pkgd_request(PKGD_CMD_UPDATE, NULL, 0);
-    }
-    if (strcmp(cmd, "repo") == 0) {
-        if (argc == 3 && strcmp(argv[2], "list") == 0) {
-            return send_pkgd_request(PKGD_CMD_REPO_LIST, NULL, 0);
-        }
-        if (argc == 5 && strcmp(argv[2], "add") == 0) {
-            size_t len = strlen(argv[3]) + 1 + strlen(argv[4]) + 1;
+        rc = send_pkgd_request(PKGD_CMD_UPDATE, req_flags, NULL, 0);
+    } else if (strcmp(cmd, "check-update") == 0 || strcmp(cmd, "outdated") == 0) {
+        rc = send_pkgd_request(PKGD_CMD_CHECK_UPDATE, req_flags, NULL, 0);
+    } else if (strcmp(cmd, "repo") == 0) {
+        if (nargs == 2 && strcmp(args[1], "list") == 0) {
+            rc = send_pkgd_request(PKGD_CMD_REPO_LIST, req_flags, NULL, 0);
+        } else if (nargs == 4 && strcmp(args[1], "add") == 0) {
+            size_t len = strlen(args[2]) + 1 + strlen(args[3]) + 1;
             char* buf = malloc(len);
-            if (!buf) return 1;
-            snprintf(buf, len, "%s %s", argv[3], argv[4]);
-            int rc = send_pkgd_request(PKGD_CMD_REPO_ADD, buf, (uint32_t)strlen(buf));
+            if (!buf) { free(args); return 1; }
+            snprintf(buf, len, "%s %s", args[2], args[3]);
+            rc = send_pkgd_request(PKGD_CMD_REPO_ADD, req_flags, buf, (uint32_t)strlen(buf));
             free(buf);
-            return rc;
+        } else if (nargs == 3 && strcmp(args[1], "remove") == 0) {
+            rc = send_pkgd_request(PKGD_CMD_REPO_REMOVE, req_flags, args[2], (uint32_t)strlen(args[2]));
+        } else {
+            usage();
         }
-        if (argc == 4 && strcmp(argv[2], "remove") == 0) {
-            return send_pkgd_request(PKGD_CMD_REPO_REMOVE, argv[3], (uint32_t)strlen(argv[3]));
+    } else if (strcmp(cmd, "install") == 0) {
+        if (nargs < 2) { usage(); }
+        else if (is_local_spkg_arg(args[1])) {
+            rc = do_spkg_cmd(PKGD_CMD_INSTALL_LOCAL, req_flags, auto_yes, nargs - 1, args + 1);
+        } else {
+            rc = do_remote_names_cmd(PKGD_CMD_INSTALL_REMOTE, req_flags, auto_yes, nargs - 1, args + 1);
         }
+    } else if (strcmp(cmd, "upgrade") == 0) {
+        if (nargs == 1) {
+            rc = confirm_and_run(PKGD_CMD_UPGRADE_REMOTE, req_flags, auto_yes, NULL, 0);
+        } else if (is_local_spkg_arg(args[1])) {
+            rc = do_spkg_cmd(PKGD_CMD_UPGRADE_LOCAL, req_flags, auto_yes, nargs - 1, args + 1);
+        } else {
+            rc = do_remote_names_cmd(PKGD_CMD_UPGRADE_REMOTE, req_flags, auto_yes, nargs - 1, args + 1);
+        }
+    } else if (strcmp(cmd, "remove") == 0) {
+        if (nargs < 2) { usage(); }
+        else {
+            rc = do_remote_names_cmd(PKGD_CMD_REMOVE, req_flags, auto_yes, nargs - 1, args + 1);
+        }
+    } else if (strcmp(cmd, "autoremove") == 0) {
+        rc = confirm_and_run(PKGD_CMD_AUTOREMOVE, req_flags, auto_yes, NULL, 0);
+    } else if (strcmp(cmd, "clean") == 0) {
+        rc = send_pkgd_request(PKGD_CMD_CLEAN, req_flags, NULL, 0);
+    } else if (strcmp(cmd, "list") == 0) {
+        rc = send_pkgd_request(PKGD_CMD_LIST, req_flags, NULL, 0);
+    } else if (strcmp(cmd, "info") == 0) {
+        if (nargs != 2) { usage(); }
+        else rc = send_pkgd_request(PKGD_CMD_INFO, req_flags, args[1], (uint32_t)strlen(args[1]));
+    } else if (strcmp(cmd, "search") == 0) {
+        if (nargs != 2) { usage(); }
+        else rc = send_pkgd_request(PKGD_CMD_SEARCH, req_flags, args[1], (uint32_t)strlen(args[1]));
+    } else if (strcmp(cmd, "provides") == 0) {
+        if (nargs != 2) { usage(); }
+        else rc = send_pkgd_request(PKGD_CMD_PROVIDES, req_flags, args[1], (uint32_t)strlen(args[1]));
+    } else if (strcmp(cmd, "verify") == 0) {
+        const char* target = (nargs >= 2) ? args[1] : "";
+        rc = send_pkgd_request(PKGD_CMD_VERIFY, req_flags, target, (uint32_t)strlen(target));
+    } else if (strcmp(cmd, "history") == 0) {
+        if (nargs == 1) {
+            rc = send_pkgd_request(PKGD_CMD_HISTORY, req_flags, NULL, 0);
+        } else if (nargs == 3 && strcmp(args[1], "undo") == 0) {
+            rc = confirm_and_run(PKGD_CMD_HISTORY_UNDO, req_flags, auto_yes, args[2], (uint32_t)strlen(args[2]));
+        } else if (nargs == 3 && strcmp(args[1], "info") == 0) {
+            rc = send_pkgd_request(PKGD_CMD_HISTORY_INFO, req_flags, args[2], (uint32_t)strlen(args[2]));
+        } else {
+            usage();
+        }
+    } else {
         usage();
-        return 1;
     }
-    if (strcmp(cmd, "install") == 0) {
-        if (argc < 3) { usage(); return 1; }
-        if (is_local_spkg_arg(argv[2])) {
-            return do_spkg_cmd(PKGD_CMD_INSTALL_LOCAL, argc - 2, argv + 2);
-        }
-        return do_remote_names_cmd(PKGD_CMD_INSTALL_REMOTE, argc - 2, argv + 2);
-    }
-    if (strcmp(cmd, "upgrade") == 0) {
-        if (argc == 2) {
-            return send_pkgd_request(PKGD_CMD_UPGRADE_REMOTE, NULL, 0);
-        }
-        if (is_local_spkg_arg(argv[2])) {
-            return do_spkg_cmd(PKGD_CMD_UPGRADE_LOCAL, argc - 2, argv + 2);
-        }
-        return do_remote_names_cmd(PKGD_CMD_UPGRADE_REMOTE, argc - 2, argv + 2);
-    }
-    if (strcmp(cmd, "remove") == 0) {
-        if (argc != 3) { usage(); return 1; }
-        return send_pkgd_request(PKGD_CMD_REMOVE, argv[2], (uint32_t)strlen(argv[2]));
-    }
-    if (strcmp(cmd, "autoremove") == 0) {
-        return send_pkgd_request(PKGD_CMD_AUTOREMOVE, NULL, 0);
-    }
-    if (strcmp(cmd, "clean") == 0) {
-        return send_pkgd_request(PKGD_CMD_CLEAN, NULL, 0);
-    }
-    if (strcmp(cmd, "list") == 0) {
-        return send_pkgd_request(PKGD_CMD_LIST, NULL, 0);
-    }
-    if (strcmp(cmd, "info") == 0) {
-        if (argc != 3) { usage(); return 1; }
-        return send_pkgd_request(PKGD_CMD_INFO, argv[2], (uint32_t)strlen(argv[2]));
-    }
-    if (strcmp(cmd, "search") == 0) {
-        if (argc != 3) { usage(); return 1; }
-        return send_pkgd_request(PKGD_CMD_SEARCH, argv[2], (uint32_t)strlen(argv[2]));
-    }
-    if (strcmp(cmd, "provides") == 0) {
-        if (argc != 3) { usage(); return 1; }
-        return send_pkgd_request(PKGD_CMD_PROVIDES, argv[2], (uint32_t)strlen(argv[2]));
-    }
-    if (strcmp(cmd, "verify") == 0) {
-        const char* target = (argc >= 3) ? argv[2] : "";
-        return send_pkgd_request(PKGD_CMD_VERIFY, target, (uint32_t)strlen(target));
-    }
-    if (strcmp(cmd, "history") == 0) {
-        if (argc == 2) {
-            return send_pkgd_request(PKGD_CMD_HISTORY, NULL, 0);
-        }
-        if (argc == 4 && strcmp(argv[2], "undo") == 0) {
-            return send_pkgd_request(PKGD_CMD_HISTORY_UNDO, argv[3], (uint32_t)strlen(argv[3]));
-        }
-        if (argc == 4 && strcmp(argv[2], "info") == 0) {
-            return send_pkgd_request(PKGD_CMD_HISTORY_INFO, argv[3], (uint32_t)strlen(argv[3]));
-        }
-        usage();
-        return 1;
-    }
-    usage();
-    return 1;
+    free(args);
+    return rc;
 }

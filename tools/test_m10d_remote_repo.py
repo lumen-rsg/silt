@@ -147,7 +147,7 @@ def main() -> None:
                 assert "demo-app-1.0.0-1" in out and "libdemo-1.0.0-1" in out, out
 
                 # Remote install demo-app -> solver pulls libdemo + demo-app over HTTP
-                out = run_cmd(q, "/bin/pkg install demo-app", "M10D_INST", timeout=45)
+                out = run_cmd(q, "/bin/pkg install -y demo-app", "M10D_INST", timeout=45)
                 assert "committed (2 package(s))" in out, out
 
                 out = run_cmd(q, "/bin/demo-hello", "M10D_V1", timeout=20)
@@ -159,7 +159,7 @@ def main() -> None:
                 out = run_cmd(q, "/bin/pkg update", "M10D_UPD_V2", timeout=30)
                 assert "Updated 'main': 2 package(s)." in out, out
 
-                out = run_cmd(q, "/bin/pkg upgrade", "M10D_UPG", timeout=45)
+                out = run_cmd(q, "/bin/pkg upgrade -y", "M10D_UPG", timeout=45)
                 assert "committed" in out, out
                 tx_upg = None
                 for line in out.splitlines():
@@ -171,12 +171,12 @@ def main() -> None:
                 assert "DEMO_HELLO_V2" in out, out
 
                 # Undo upgrade -> v1, then re-upgrade -> v2
-                out = run_cmd(q, f"/bin/pkg history undo {tx_upg}", "M10D_UNDO", timeout=30)
+                out = run_cmd(q, f"/bin/pkg history undo -y {tx_upg}", "M10D_UNDO", timeout=30)
                 assert "undone" in out, out
                 out = run_cmd(q, "/bin/demo-hello", "M10D_UNDO_V1", timeout=20)
                 assert "DEMO_HELLO_V1" in out, out
 
-                out = run_cmd(q, "/bin/pkg upgrade demo-app", "M10D_REUPG", timeout=45)
+                out = run_cmd(q, "/bin/pkg upgrade -y demo-app", "M10D_REUPG", timeout=45)
                 assert "committed" in out, out
 
                 run_cmd(q, "sync", "M10D_SYNC", timeout=20)

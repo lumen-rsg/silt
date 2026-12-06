@@ -93,6 +93,57 @@ static void format_utc_ts(int64_t epoch, char* buf, size_t sz, const char* empty
     }
 }
 
+void pkgd_format_size(uint64_t bytes, char* buf, size_t sz) {
+    if (bytes < 1024ULL) {
+        snprintf(buf, sz, "%llu B", (unsigned long long)bytes);
+    } else if (bytes < 1024ULL * 1024ULL) {
+        uint64_t whole = bytes / 1024ULL;
+        uint64_t tenths = ((bytes % 1024ULL) * 10ULL) / 1024ULL;
+        snprintf(buf, sz, "%llu.%llu KiB", (unsigned long long)whole, (unsigned long long)tenths);
+    } else {
+        uint64_t mib = 1024ULL * 1024ULL;
+        uint64_t whole = bytes / mib;
+        uint64_t tenths = ((bytes % mib) * 10ULL) / mib;
+        snprintf(buf, sz, "%llu.%llu MiB", (unsigned long long)whole, (unsigned long long)tenths);
+    }
+}
+
+void pkgd_format_signed_size(int64_t bytes, char* buf, size_t sz) {
+    if (bytes == 0) {
+        snprintf(buf, sz, "0 B");
+        return;
+    }
+    char mag[32];
+    uint64_t abs_b = bytes < 0 ? (uint64_t)(-bytes) : (uint64_t)bytes;
+    pkgd_format_size(abs_b, mag, sizeof(mag));
+    snprintf(buf, sz, "%c%s", bytes < 0 ? '-' : '+', mag);
+}
+
+static void sb_append(char** buf, size_t* len, size_t* cap, const char* s);
+
+void pkgd_json_append_escaped(char** buf, size_t* len, size_t* cap, const char* s) {
+    sb_append(buf, len, cap, "\"");
+    if (s) {
+        for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+            char esc[8];
+            if (*p == '"') sb_append(buf, len, cap, "\\\"");
+            else if (*p == '\\') sb_append(buf, len, cap, "\\\\");
+            else if (*p == '\n') sb_append(buf, len, cap, "\\n");
+            else if (*p == '\r') sb_append(buf, len, cap, "\\r");
+            else if (*p == '\t') sb_append(buf, len, cap, "\\t");
+            else if (*p < 0x20U) {
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
+                sb_append(buf, len, cap, esc);
+            } else {
+                esc[0] = (char)*p;
+                esc[1] = '\0';
+                sb_append(buf, len, cap, esc);
+            }
+        }
+    }
+    sb_append(buf, len, cap, "\"");
+}
+
 static void sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
     size_t slen = strlen(s);
     if (*len + slen + 1 > *cap) {
@@ -596,40 +647,73 @@ int pkgd_db_apply_pkg_changes(sqlite3* db, const PkgdTxStep* steps, size_t step_
     return 0;
 }
 
-int pkgd_db_format_list(sqlite3* db, char** out_text) {
+int pkgd_db_format_list(sqlite3* db, int as_json, char** out_text) {
     char* buf = NULL;
     size_t len = 0, cap = 0;
     sqlite3_stmt* st = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT name, version, release, arch, summary, install_reason FROM packages ORDER BY name", -1, &st, NULL) !=
-        SQLITE_OK) {
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT name, version, release, arch, summary, install_reason, installed_at FROM packages ORDER BY name",
+            -1,
+            &st,
+            NULL) != SQLITE_OK) {
         return -1;
     }
     int count = 0;
+    if (as_json) sb_append(&buf, &len, &cap, "[");
     while (sqlite3_step(st) == SQLITE_ROW) {
+        const char* name = (const char*)sqlite3_column_text(st, 0);
+        const char* ver = (const char*)sqlite3_column_text(st, 1);
+        int64_t rel = sqlite3_column_int64(st, 2);
+        const char* arch = (const char*)sqlite3_column_text(st, 3);
+        const char* sum = (const char*)sqlite3_column_text(st, 4);
         const char* rsn = (const char*)sqlite3_column_text(st, 5);
-        char tag[16] = "";
-        if (rsn && strcmp(rsn, "base") == 0) snprintf(tag, sizeof(tag), " [base]");
-        else if (rsn && strcmp(rsn, "dep") == 0) snprintf(tag, sizeof(tag), " [dep]");
-        char line[512];
-        snprintf(line,
-                 sizeof(line),
-                 "%-20s %s-%lld (%s)%s  %s\n",
-                 (const char*)sqlite3_column_text(st, 0),
-                 (const char*)sqlite3_column_text(st, 1),
-                 (long long)sqlite3_column_int64(st, 2),
-                 (const char*)sqlite3_column_text(st, 3),
-                 tag,
-                 sqlite3_column_text(st, 4) ? (const char*)sqlite3_column_text(st, 4) : "");
-        sb_append(&buf, &len, &cap, line);
+        int64_t inst_at = sqlite3_column_int64(st, 6);
+        if (as_json) {
+            if (count > 0) sb_append(&buf, &len, &cap, ",");
+            sb_append(&buf, &len, &cap, "{\"name\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, name);
+            sb_append(&buf, &len, &cap, ",\"version\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, ver);
+            char num[128];
+            snprintf(num, sizeof(num), ",\"release\":%lld,\"arch\":", (long long)rel);
+            sb_append(&buf, &len, &cap, num);
+            pkgd_json_append_escaped(&buf, &len, &cap, arch);
+            sb_append(&buf, &len, &cap, ",\"reason\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, rsn ? rsn : "explicit");
+            snprintf(num, sizeof(num), ",\"installed_at\":%lld,\"summary\":", (long long)inst_at);
+            sb_append(&buf, &len, &cap, num);
+            pkgd_json_append_escaped(&buf, &len, &cap, sum ? sum : "");
+            sb_append(&buf, &len, &cap, "}");
+        } else {
+            char tag[16] = "";
+            if (rsn && strcmp(rsn, "base") == 0) snprintf(tag, sizeof(tag), " [base]");
+            else if (rsn && strcmp(rsn, "dep") == 0) snprintf(tag, sizeof(tag), " [dep]");
+            char line[512];
+            snprintf(line,
+                     sizeof(line),
+                     "%-20s %s-%lld (%s)%s  %s\n",
+                     name ? name : "",
+                     ver ? ver : "",
+                     (long long)rel,
+                     arch ? arch : "",
+                     tag,
+                     sum ? sum : "");
+            sb_append(&buf, &len, &cap, line);
+        }
         count++;
     }
     sqlite3_finalize(st);
-    if (count == 0) sb_append(&buf, &len, &cap, "(no packages installed)\n");
+    if (as_json) {
+        sb_append(&buf, &len, &cap, "]\n");
+    } else if (count == 0) {
+        sb_append(&buf, &len, &cap, "(no packages installed)\n");
+    }
     *out_text = buf ? buf : strdup("");
     return 0;
 }
 
-int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text) {
+int pkgd_db_format_info(sqlite3* db, const char* name, int as_json, char** out_text) {
     PkgPackage pkg;
     int rc = pkgd_db_get_package(db, name, &pkg);
     const char* status_tag = "installed";
@@ -655,50 +739,93 @@ int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text) {
     }
     if (rc != 0) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "Package '%s' is not installed or cached.\n", name);
+        if (as_json) {
+            snprintf(msg, sizeof(msg), "{\"error\":\"Package not installed or cached\"}\n");
+        } else {
+            snprintf(msg, sizeof(msg), "Package '%s' is not installed or cached.\n", name);
+        }
         *out_text = strdup(msg);
         return rc < 0 ? -1 : 1;
     }
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < pkg.files_count; i++) total_bytes += pkg.files[i].size;
+
     char* buf = NULL;
     size_t len = 0, cap = 0;
     char line[512];
-    snprintf(line, sizeof(line), "Name        : %s\nStatus      : %s\nReason      : %s\nVersion     : %s\nRelease     : %lld\nArch        : %s\nLicense     : %s\nSummary     : %s\n",
-             pkg.name,
-             status_tag,
-             pkg.install_reason ? pkg.install_reason : "available",
-             pkg.version,
-             (long long)pkg.release,
-             pkg.arch ? pkg.arch : "",
-             pkg.license ? pkg.license : "",
-             pkg.summary ? pkg.summary : "");
-    sb_append(&buf, &len, &cap, line);
-    if (strcmp(status_tag, "installed") == 0) {
-        char ts_buf[48];
-        format_utc_ts(pkg.installed_at, ts_buf, sizeof(ts_buf), "unknown");
-        snprintf(line, sizeof(line), "Installed   : %s\n", ts_buf);
+    if (as_json) {
+        sb_append(&buf, &len, &cap, "{\"name\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, pkg.name);
+        sb_append(&buf, &len, &cap, ",\"status\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, status_tag);
+        sb_append(&buf, &len, &cap, ",\"reason\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, pkg.install_reason ? pkg.install_reason : "available");
+        sb_append(&buf, &len, &cap, ",\"version\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, pkg.version);
+        snprintf(line, sizeof(line), ",\"release\":%lld,\"arch\":", (long long)pkg.release);
         sb_append(&buf, &len, &cap, line);
-    }
-    sb_append(&buf, &len, &cap, "Provides    :");
-    for (size_t i = 0; i < pkg.provides_count; i++) {
-        sb_append(&buf, &len, &cap, " ");
-        sb_append(&buf, &len, &cap, pkg.provides[i]);
-    }
-    sb_append(&buf, &len, &cap, "\nRequires    :");
-    for (size_t i = 0; i < pkg.requires_count; i++) {
-        sb_append(&buf, &len, &cap, " ");
-        sb_append(&buf, &len, &cap, pkg.requires[i]);
-    }
-    sb_append(&buf, &len, &cap, "\nFiles       :\n");
-    for (size_t i = 0; i < pkg.files_count; i++) {
-        snprintf(line, sizeof(line), "  %s (%llu bytes)\n", pkg.files[i].path, (unsigned long long)pkg.files[i].size);
+        pkgd_json_append_escaped(&buf, &len, &cap, pkg.arch ? pkg.arch : "");
+        sb_append(&buf, &len, &cap, ",\"license\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, pkg.license ? pkg.license : "");
+        sb_append(&buf, &len, &cap, ",\"summary\":");
+        pkgd_json_append_escaped(&buf, &len, &cap, pkg.summary ? pkg.summary : "");
+        snprintf(line, sizeof(line), ",\"installed_at\":%lld,\"size_bytes\":%llu,\"file_count\":%zu",
+                 (long long)pkg.installed_at, (unsigned long long)total_bytes, pkg.files_count);
         sb_append(&buf, &len, &cap, line);
+        sb_append(&buf, &len, &cap, ",\"requires\":[");
+        for (size_t i = 0; i < pkg.requires_count; i++) {
+            if (i > 0) sb_append(&buf, &len, &cap, ",");
+            pkgd_json_append_escaped(&buf, &len, &cap, pkg.requires[i]);
+        }
+        sb_append(&buf, &len, &cap, "],\"files\":[");
+        for (size_t i = 0; i < pkg.files_count; i++) {
+            if (i > 0) sb_append(&buf, &len, &cap, ",");
+            pkgd_json_append_escaped(&buf, &len, &cap, pkg.files[i].path);
+        }
+        sb_append(&buf, &len, &cap, "]}\n");
+    } else {
+        char sz_buf[32];
+        pkgd_format_size(total_bytes, sz_buf, sizeof(sz_buf));
+        snprintf(line, sizeof(line), "Name        : %s\nStatus      : %s\nReason      : %s\nVersion     : %s\nRelease     : %lld\nArch        : %s\nLicense     : %s\nSize        : %s (%zu file(s))\nSummary     : %s\n",
+                 pkg.name,
+                 status_tag,
+                 pkg.install_reason ? pkg.install_reason : "available",
+                 pkg.version,
+                 (long long)pkg.release,
+                 pkg.arch ? pkg.arch : "",
+                 pkg.license ? pkg.license : "",
+                 sz_buf,
+                 pkg.files_count,
+                 pkg.summary ? pkg.summary : "");
+        sb_append(&buf, &len, &cap, line);
+        if (strcmp(status_tag, "installed") == 0) {
+            char ts_buf[48];
+            format_utc_ts(pkg.installed_at, ts_buf, sizeof(ts_buf), "unknown");
+            snprintf(line, sizeof(line), "Installed   : %s\n", ts_buf);
+            sb_append(&buf, &len, &cap, line);
+        }
+        sb_append(&buf, &len, &cap, "Provides    :");
+        for (size_t i = 0; i < pkg.provides_count; i++) {
+            sb_append(&buf, &len, &cap, " ");
+            sb_append(&buf, &len, &cap, pkg.provides[i]);
+        }
+        sb_append(&buf, &len, &cap, "\nRequires    :");
+        for (size_t i = 0; i < pkg.requires_count; i++) {
+            sb_append(&buf, &len, &cap, " ");
+            sb_append(&buf, &len, &cap, pkg.requires[i]);
+        }
+        sb_append(&buf, &len, &cap, "\nFiles       :\n");
+        for (size_t i = 0; i < pkg.files_count; i++) {
+            snprintf(line, sizeof(line), "  %s (%llu bytes)\n", pkg.files[i].path, (unsigned long long)pkg.files[i].size);
+            sb_append(&buf, &len, &cap, line);
+        }
     }
     pkg_package_free(&pkg);
     *out_text = buf ? buf : strdup("");
     return 0;
 }
 
-int pkgd_db_format_search(sqlite3* db, const char* query, char** out_text) {
+int pkgd_db_format_search(sqlite3* db, const char* query, int as_json, char** out_text) {
     char* buf = NULL;
     size_t len = 0, cap = 0;
     sqlite3_stmt* st = NULL;
@@ -715,17 +842,32 @@ int pkgd_db_format_search(sqlite3* db, const char* query, char** out_text) {
             NULL) != SQLITE_OK) {
         return -1;
     }
+    if (as_json) sb_append(&buf, &len, &cap, "[");
     sqlite3_bind_text(st, 1, pattern, -1, SQLITE_STATIC);
     while (sqlite3_step(st) == SQLITE_ROW) {
-        char line[512];
-        snprintf(line,
-                 sizeof(line),
-                 "[installed] %s-%s-%lld : %s\n",
-                 (const char*)sqlite3_column_text(st, 0),
-                 (const char*)sqlite3_column_text(st, 1),
-                 (long long)sqlite3_column_int64(st, 2),
-                 sqlite3_column_text(st, 3) ? (const char*)sqlite3_column_text(st, 3) : "");
-        sb_append(&buf, &len, &cap, line);
+        const char* pn = (const char*)sqlite3_column_text(st, 0);
+        const char* pv = (const char*)sqlite3_column_text(st, 1);
+        int64_t pr = sqlite3_column_int64(st, 2);
+        const char* ps = sqlite3_column_text(st, 3) ? (const char*)sqlite3_column_text(st, 3) : "";
+        if (as_json) {
+            if (count > 0) sb_append(&buf, &len, &cap, ",");
+            sb_append(&buf, &len, &cap, "{\"source\":\"installed\",\"name\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, pn);
+            sb_append(&buf, &len, &cap, ",\"version\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, pv);
+            char num[64];
+            snprintf(num, sizeof(num), ",\"release\":%lld,\"summary\":", (long long)pr);
+            sb_append(&buf, &len, &cap, num);
+            pkgd_json_append_escaped(&buf, &len, &cap, ps);
+            sb_append(&buf, &len, &cap, "}");
+        } else {
+            char line[512];
+            snprintf(line,
+                     sizeof(line),
+                     "[installed] %s-%s-%lld : %s\n",
+                     pn, pv, (long long)pr, ps);
+            sb_append(&buf, &len, &cap, line);
+        }
         count++;
     }
     sqlite3_finalize(st);
@@ -739,22 +881,39 @@ int pkgd_db_format_search(sqlite3* db, const char* query, char** out_text) {
             NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, pattern, -1, SQLITE_STATIC);
         while (sqlite3_step(st) == SQLITE_ROW) {
-            char line[512];
-            snprintf(line,
-                     sizeof(line),
-                     "[%s] %s-%s-%lld : %s\n",
-                     (const char*)sqlite3_column_text(st, 0),
-                     (const char*)sqlite3_column_text(st, 1),
-                     (const char*)sqlite3_column_text(st, 2),
-                     (long long)sqlite3_column_int64(st, 3),
-                     sqlite3_column_text(st, 4) ? (const char*)sqlite3_column_text(st, 4) : "");
-            sb_append(&buf, &len, &cap, line);
+            const char* rn = (const char*)sqlite3_column_text(st, 0);
+            const char* pn = (const char*)sqlite3_column_text(st, 1);
+            const char* pv = (const char*)sqlite3_column_text(st, 2);
+            int64_t pr = sqlite3_column_int64(st, 3);
+            const char* ps = sqlite3_column_text(st, 4) ? (const char*)sqlite3_column_text(st, 4) : "";
+            if (as_json) {
+                if (count > 0) sb_append(&buf, &len, &cap, ",");
+                sb_append(&buf, &len, &cap, "{\"source\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, rn);
+                sb_append(&buf, &len, &cap, ",\"name\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, pn);
+                sb_append(&buf, &len, &cap, ",\"version\":");
+                pkgd_json_append_escaped(&buf, &len, &cap, pv);
+                char num[64];
+                snprintf(num, sizeof(num), ",\"release\":%lld,\"summary\":", (long long)pr);
+                sb_append(&buf, &len, &cap, num);
+                pkgd_json_append_escaped(&buf, &len, &cap, ps);
+                sb_append(&buf, &len, &cap, "}");
+            } else {
+                char line[512];
+                snprintf(line,
+                         sizeof(line),
+                         "[%s] %s-%s-%lld : %s\n",
+                         rn, pn, pv, (long long)pr, ps);
+                sb_append(&buf, &len, &cap, line);
+            }
             count++;
         }
         sqlite3_finalize(st);
     }
 
-    if (count == 0) sb_append(&buf, &len, &cap, "No matching packages found.\n");
+    if (as_json) sb_append(&buf, &len, &cap, "]\n");
+    else if (count == 0) sb_append(&buf, &len, &cap, "No matching packages found.\n");
     *out_text = buf ? buf : strdup("");
     return 0;
 }
@@ -796,7 +955,7 @@ int pkgd_db_format_provides(sqlite3* db, const char* target, char** out_text) {
     return 0;
 }
 
-int pkgd_db_format_history(sqlite3* db, char** out_text) {
+int pkgd_db_format_history(sqlite3* db, int as_json, char** out_text) {
     char* buf = NULL;
     size_t len = 0, cap = 0;
     sqlite3_stmt* st = NULL;
@@ -808,26 +967,50 @@ int pkgd_db_format_history(sqlite3* db, char** out_text) {
             NULL) != SQLITE_OK) {
         return -1;
     }
-    sb_append(&buf, &len, &cap, "ID   | Timestamp (UTC)         | Op       | State      | Summary\n");
-    sb_append(&buf, &len, &cap, "-----+-------------------------+----------+------------+--------\n");
+    if (as_json) {
+        sb_append(&buf, &len, &cap, "[");
+    } else {
+        sb_append(&buf, &len, &cap, "ID   | Timestamp (UTC)         | Op       | State      | Summary\n");
+        sb_append(&buf, &len, &cap, "-----+-------------------------+----------+------------+--------\n");
+    }
     int count = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
-        char ts_buf[48];
-        format_utc_ts(sqlite3_column_int64(st, 3), ts_buf, sizeof(ts_buf), "unknown");
-        char line[512];
-        snprintf(line,
-                 sizeof(line),
-                 "%-4lld | %-23s | %-8s | %-10s | %s\n",
-                 (long long)sqlite3_column_int64(st, 0),
-                 ts_buf,
-                 (const char*)sqlite3_column_text(st, 1),
-                 (const char*)sqlite3_column_text(st, 2),
-                 (const char*)sqlite3_column_text(st, 4));
-        sb_append(&buf, &len, &cap, line);
+        int64_t tid = sqlite3_column_int64(st, 0);
+        const char* op = (const char*)sqlite3_column_text(st, 1);
+        const char* state = (const char*)sqlite3_column_text(st, 2);
+        int64_t created_at = sqlite3_column_int64(st, 3);
+        const char* summary = (const char*)sqlite3_column_text(st, 4);
+        if (as_json) {
+            if (count > 0) sb_append(&buf, &len, &cap, ",");
+            char head[128];
+            snprintf(head, sizeof(head), "{\"tx_id\":%lld,\"timestamp\":%lld,\"op\":",
+                     (long long)tid, (long long)created_at);
+            sb_append(&buf, &len, &cap, head);
+            pkgd_json_append_escaped(&buf, &len, &cap, op);
+            sb_append(&buf, &len, &cap, ",\"state\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, state);
+            sb_append(&buf, &len, &cap, ",\"summary\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, summary);
+            sb_append(&buf, &len, &cap, "}");
+        } else {
+            char ts_buf[48];
+            format_utc_ts(created_at, ts_buf, sizeof(ts_buf), "unknown");
+            char line[512];
+            snprintf(line,
+                     sizeof(line),
+                     "%-4lld | %-23s | %-8s | %-10s | %s\n",
+                     (long long)tid,
+                     ts_buf,
+                     op ? op : "",
+                     state ? state : "",
+                     summary ? summary : "");
+            sb_append(&buf, &len, &cap, line);
+        }
         count++;
     }
     sqlite3_finalize(st);
-    if (count == 0) sb_append(&buf, &len, &cap, "(no transactions recorded)\n");
+    if (as_json) sb_append(&buf, &len, &cap, "]\n");
+    else if (count == 0) sb_append(&buf, &len, &cap, "(no transactions recorded)\n");
     *out_text = buf ? buf : strdup("");
     return 0;
 }

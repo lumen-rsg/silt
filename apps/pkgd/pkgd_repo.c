@@ -88,7 +88,21 @@ int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_
     return 0;
 }
 
-int pkgd_repo_format_list(sqlite3* db, char** out_text) {
+static void repo_sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
+    size_t slen = strlen(s);
+    if (*len + slen + 1 > *cap) {
+        size_t ncap = (*cap == 0) ? 256 : *cap;
+        while (ncap < *len + slen + 1) ncap *= 2;
+        char* nb = realloc(*buf, ncap);
+        if (!nb) return;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, slen + 1);
+    *len += slen;
+}
+
+int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text) {
     PkgRepoEntry* repos = NULL;
     size_t count = 0;
     if (pkgd_repo_list_effective(db, &repos, &count) != 0) return -1;
@@ -100,7 +114,22 @@ int pkgd_repo_format_list(sqlite3* db, char** out_text) {
         return -1;
     }
     buf[0] = '\0';
-    if (count == 0) {
+    if (as_json) {
+        repo_sb_append(&buf, &len, &cap, "[");
+        for (size_t i = 0; i < count; i++) {
+            int64_t synced_at = 0;
+            (void)pkgd_db_get_repo_synced_at(db, repos[i].name, &synced_at);
+            if (i > 0) repo_sb_append(&buf, &len, &cap, ",");
+            repo_sb_append(&buf, &len, &cap, "{\"name\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, repos[i].name);
+            repo_sb_append(&buf, &len, &cap, ",\"url\":");
+            pkgd_json_append_escaped(&buf, &len, &cap, repos[i].url);
+            char tail[64];
+            snprintf(tail, sizeof(tail), ",\"synced_at\":%lld}", (long long)synced_at);
+            repo_sb_append(&buf, &len, &cap, tail);
+        }
+        repo_sb_append(&buf, &len, &cap, "]\n");
+    } else if (count == 0) {
         snprintf(buf, cap, "(no repositories configured)\n");
     } else {
         for (size_t i = 0; i < count; i++) {
@@ -115,16 +144,9 @@ int pkgd_repo_format_list(sqlite3* db, char** out_text) {
                 }
             }
             char line[512];
-            int n = snprintf(line, sizeof(line), "%-16s %-44s (last sync: %s)\n",
-                             repos[i].name, repos[i].url, sync_buf);
-            if (n > 0) {
-                if (len + (size_t)n + 1 > cap) {
-                    while (cap < len + (size_t)n + 1) cap *= 2;
-                    buf = realloc(buf, cap);
-                }
-                memcpy(buf + len, line, (size_t)n + 1);
-                len += (size_t)n;
-            }
+            snprintf(line, sizeof(line), "%-16s %-44s (last sync: %s)\n",
+                     repos[i].name, repos[i].url, sync_buf);
+            repo_sb_append(&buf, &len, &cap, line);
         }
     }
     pkgd_repos_free(repos, count);

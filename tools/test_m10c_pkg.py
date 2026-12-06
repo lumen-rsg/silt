@@ -231,15 +231,15 @@ def main() -> None:
             assert "SHELL_RO_OK" in out, f"Shell unexpectedly wrote to /bin: {out!r}"
 
             # Tampered .spkg rejected
-            out = run_cmd(q, "/bin/pkg install /boot/pkgtest/demo-bad-1.0.0-1.spkg 2>&1 || echo BAD_SIG_REJECTED", "M10C_BADSIG", timeout=30)
+            out = run_cmd(q, "/bin/pkg install -y /boot/pkgtest/demo-bad-1.0.0-1.spkg 2>&1 || echo BAD_SIG_REJECTED", "M10C_BADSIG", timeout=30)
             assert "BAD_SIG_REJECTED" in out and "verification failed" in out, f"Tampered pkg not rejected: {out!r}"
 
             # Missing dep rejected
-            out = run_cmd(q, "/bin/pkg install /boot/pkgtest/demo-app-1.0.0-1.spkg 2>&1 || echo DEP_REJECTED", "M10C_DEP", timeout=30)
+            out = run_cmd(q, "/bin/pkg install -y /boot/pkgtest/demo-app-1.0.0-1.spkg 2>&1 || echo DEP_REJECTED", "M10C_DEP", timeout=30)
             assert "DEP_REJECTED" in out and "solve failed" in out, f"Missing dep not rejected: {out!r}"
 
             # Install libdemo + demo-app v1
-            out = run_cmd(q, "/bin/pkg install /boot/pkgtest/libdemo-1.0.0-1.spkg /boot/pkgtest/demo-app-1.0.0-1.spkg", "M10C_INST", timeout=30)
+            out = run_cmd(q, "/bin/pkg install -y /boot/pkgtest/libdemo-1.0.0-1.spkg /boot/pkgtest/demo-app-1.0.0-1.spkg", "M10C_INST", timeout=30)
             assert "committed" in out, f"Install v1 failed: {out!r}"
 
             out = run_cmd(q, "/bin/demo-hello", "M10C_V1", timeout=20)
@@ -258,7 +258,7 @@ def main() -> None:
             assert "OK demo-app-1.0.0-1" in out and "OK libdemo-1.0.0-1" in out, f"pkg verify failed: {out!r}"
 
             # Upgrade to v2
-            out = run_cmd(q, "/bin/pkg upgrade /boot/pkgtest/demo-app-2.0.0-1.spkg", "M10C_UPG", timeout=30)
+            out = run_cmd(q, "/bin/pkg upgrade -y /boot/pkgtest/demo-app-2.0.0-1.spkg", "M10C_UPG", timeout=30)
             assert "committed" in out, f"Upgrade v2 failed: {out!r}"
             tx2 = None
             for line in out.splitlines():
@@ -270,14 +270,14 @@ def main() -> None:
             assert "DEMO_HELLO_V2" in out, f"Expected DEMO_HELLO_V2: {out!r}"
 
             # Undo upgrade -> back to v1
-            out = run_cmd(q, f"/bin/pkg history undo {tx2}", "M10C_UNDO", timeout=30)
+            out = run_cmd(q, f"/bin/pkg history undo -y {tx2}", "M10C_UNDO", timeout=30)
             assert "undone" in out, f"Undo failed: {out!r}"
 
             out = run_cmd(q, "/bin/demo-hello", "M10C_UNDO_V1", timeout=20)
             assert "DEMO_HELLO_V1" in out, f"Expected DEMO_HELLO_V1 after undo: {out!r}"
 
             # Re-upgrade to v2 so it persists across reboot
-            out = run_cmd(q, "/bin/pkg upgrade /boot/pkgtest/demo-app-2.0.0-1.spkg", "M10C_REUPG", timeout=30)
+            out = run_cmd(q, "/bin/pkg upgrade -y /boot/pkgtest/demo-app-2.0.0-1.spkg", "M10C_REUPG", timeout=30)
             assert "committed" in out, f"Re-upgrade v2 failed: {out!r}"
 
             run_cmd(q, "sync", "M10C_SYNC", timeout=20)
@@ -304,13 +304,13 @@ def main() -> None:
             out = run_cmd(q2, "/bin/pkg verify", "M10C_B2_VER", timeout=20)
             assert "OK demo-app-2.0.0-1" in out, f"Verify after reboot failed: {out!r}"
 
-            out = run_cmd(q2, "/bin/pkg remove libdemo 2>&1 || echo RDEP_REJECTED", "M10C_RDEP", timeout=20)
+            out = run_cmd(q2, "/bin/pkg remove -y libdemo 2>&1 || echo RDEP_REJECTED", "M10C_RDEP", timeout=20)
             assert "RDEP_REJECTED" in out, f"Removing libdemo should have been rejected: {out!r}"
 
-            out = run_cmd(q2, "/bin/pkg remove demo-app", "M10C_RM1", timeout=30)
+            out = run_cmd(q2, "/bin/pkg remove -y demo-app", "M10C_RM1", timeout=30)
             assert "committed" in out, f"Remove demo-app failed: {out!r}"
 
-            out = run_cmd(q2, "/bin/pkg remove libdemo", "M10C_RM2", timeout=30)
+            out = run_cmd(q2, "/bin/pkg remove -y libdemo", "M10C_RM2", timeout=30)
             assert "committed" in out, f"Remove libdemo failed: {out!r}"
 
             out = run_cmd(q2, "/bin/pkg history", "M10C_HIST", timeout=20)

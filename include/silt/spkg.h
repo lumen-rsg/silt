@@ -33,7 +33,15 @@ enum {
     PKGD_CMD_AUTOREMOVE = 17U,
     PKGD_CMD_HISTORY_INFO = 18U,
     PKGD_CMD_CLEAN = 19U,
+    PKGD_CMD_CHECK_UPDATE = 20U,
 };
+
+#define PKGD_REQ_FLAG_DRY_RUN  (1U << 0)
+#define PKGD_REQ_FLAG_JSON     (1U << 1)
+#define PKGD_REQ_FLAG_PREVIEW  (1U << 2)
+
+#define PKGD_RESP_FLAG_NOOP     (1U << 0)
+#define PKGD_RESP_FLAG_PROGRESS (1U << 1)
 
 typedef struct __attribute__((packed)) {
     uint8_t magic[SPKG_MAGIC_LEN];
