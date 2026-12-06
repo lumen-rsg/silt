@@ -30,6 +30,9 @@ enum {
     PKGD_CMD_REPO_LIST = 14U,
     PKGD_CMD_REPO_ADD = 15U,
     PKGD_CMD_REPO_REMOVE = 16U,
+    PKGD_CMD_AUTOREMOVE = 17U,
+    PKGD_CMD_HISTORY_INFO = 18U,
+    PKGD_CMD_CLEAN = 19U,
 };
 
 typedef struct __attribute__((packed)) {

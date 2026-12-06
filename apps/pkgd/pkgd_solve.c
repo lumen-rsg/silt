@@ -276,6 +276,12 @@ int pkgd_solve_remove(sqlite3* db,
         free(installed);
         return -1;
     }
+    if (target->install_reason && strcmp(target->install_reason, "base") == 0) {
+        snprintf(err, err_sz, "cannot remove protected base package '%s'", pkg_name);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
 
     Pool* pool = pool_create();
     pool_setarch(pool, "aarch64");
@@ -503,5 +509,147 @@ int pkgd_solve_remote(sqlite3* db,
     *out_steps = steps;
     *out_step_count = step_count;
     *out_step_sources = sources;
+    return 0;
+}
+
+int pkgd_solve_autoremove(sqlite3* db,
+                          PkgdTxStep** out_steps,
+                          size_t* out_step_count,
+                          char* err,
+                          size_t err_sz) {
+    *out_steps = NULL;
+    *out_step_count = 0;
+
+    PkgPackage* installed = NULL;
+    size_t installed_count = 0;
+    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+        snprintf(err, err_sz, "failed to load installed packages");
+        return -1;
+    }
+    if (installed_count == 0) {
+        free(installed);
+        return 0;
+    }
+
+    Pool* pool = pool_create();
+    pool_setarch(pool, "aarch64");
+    Repo* inst_repo = repo_create(pool, "@System");
+    pool_set_installed(pool, inst_repo);
+    Id* sids = calloc(installed_count, sizeof(Id));
+    for (size_t i = 0; i < installed_count; i++) {
+        Id sid = pool->nsolvables;
+        add_pkg_to_repo(pool, inst_repo, &installed[i]);
+        sids[i] = sid;
+    }
+    pool_createwhatprovides(pool);
+
+    /* BFS from explicit and base packages following SOLVABLE_REQUIRES */
+    uint8_t* reachable = calloc(installed_count, 1);
+    size_t* bfs_q = calloc(installed_count, sizeof(size_t));
+    size_t qh = 0, qt = 0;
+    for (size_t i = 0; i < installed_count; i++) {
+        const char* rsn = installed[i].install_reason ? installed[i].install_reason : "explicit";
+        if (strcmp(rsn, "dep") != 0) {
+            reachable[i] = 1;
+            bfs_q[qt++] = i;
+        }
+    }
+    while (qh < qt) {
+        size_t idx = bfs_q[qh++];
+        Solvable* s = pool_id2solvable(pool, sids[idx]);
+        Queue reqs;
+        queue_init(&reqs);
+        solvable_lookup_idarray(s, SOLVABLE_REQUIRES, &reqs);
+        for (int r = 0; r < reqs.count; r++) {
+            Id dep = reqs.elements[r];
+            Id p, pp;
+            FOR_PROVIDES(p, pp, dep) {
+                for (size_t k = 0; k < installed_count; k++) {
+                    if (!reachable[k] && sids[k] == p) {
+                        reachable[k] = 1;
+                        bfs_q[qt++] = k;
+                    }
+                }
+            }
+        }
+        queue_free(&reqs);
+    }
+
+    Queue job;
+    queue_init(&job);
+    int orphan_cnt = 0;
+    for (size_t i = 0; i < installed_count; i++) {
+        if (!reachable[i]) {
+            queue_push2(&job, SOLVER_ERASE | SOLVER_SOLVABLE, sids[i]);
+            orphan_cnt++;
+        }
+    }
+    free(reachable);
+    free(bfs_q);
+    free(sids);
+
+    if (orphan_cnt == 0) {
+        queue_free(&job);
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return 0;
+    }
+
+    Solver* solv = solver_create(pool);
+    int pcnt = solver_solve(solv, &job);
+    if (pcnt > 0) {
+        const char* pstr = solver_problem2str(solv, 1);
+        snprintf(err, err_sz, "autoremove solve failed: %s", pstr ? pstr : "conflict");
+        solver_free(solv);
+        queue_free(&job);
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
+
+    Transaction* trans = solver_create_transaction(solv);
+    transaction_order(trans, 0);
+
+    PkgdTxStep* steps = NULL;
+    size_t step_count = 0;
+    for (int i = 0; i < trans->steps.count; i++) {
+        Id p = trans->steps.elements[i];
+        Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
+        if (type != SOLVER_TRANSACTION_ERASE) continue;
+        Solvable* s = pool_id2solvable(pool, p);
+        const char* pname = pool_id2str(pool, s->name);
+        PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+        PkgdTxStep step;
+        memset(&step, 0, sizeof(step));
+        step.action = PKGD_STEP_ERASE;
+        step.pkg_name = strdup(pname);
+        if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
+        if (!ns) {
+            pkgd_steps_free(steps, step_count);
+            free(step.pkg_name);
+            transaction_free(trans);
+            solver_free(solv);
+            queue_free(&job);
+            pool_free(pool);
+            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+            free(installed);
+            return -1;
+        }
+        steps = ns;
+        steps[step_count++] = step;
+    }
+
+    transaction_free(trans);
+    solver_free(solv);
+    queue_free(&job);
+    pool_free(pool);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+
+    *out_steps = steps;
+    *out_step_count = step_count;
     return 0;
 }

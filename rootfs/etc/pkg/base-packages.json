@@ -1,0 +1,15 @@
+{
+  "packages": [
+    {"name":"silt-musl","version":"1.2.5","release":1,"arch":"aarch64","summary":"musl C standard library and dynamic linker for Silt OS","license":"MIT","provides":["silt-musl","libmusl_silt.so.1","ld-silt.so.1"],"requires":[],"conflicts":[],"files":[]},
+    {"name":"silt-zlib","version":"1.3.1","release":1,"arch":"aarch64","summary":"zlib compression library","license":"Zlib","provides":["silt-zlib","libz.so.1"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-libressl","version":"4.4.1","release":1,"arch":"aarch64","summary":"LibreSSL TLS and cryptography libraries","license":"ISC","provides":["silt-libressl","libcrypto.so.1","libssl.so.1"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-sqlite3","version":"3.54.1","release":1,"arch":"aarch64","summary":"SQLite embedded SQL database engine","license":"blessing","provides":["silt-sqlite3","libsqlite3.so.0"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-libsolv","version":"0.7.41","release":1,"arch":"aarch64","summary":"libsolv SAT package dependency solver","license":"BSD-3-Clause","provides":["silt-libsolv","libsolv.so.1"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-dash","version":"0.5.12","release":1,"arch":"aarch64","summary":"Debian Almquist shell (dash)","license":"BSD-3-Clause","provides":["silt-dash","sh"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-coreutils","version":"9.9","release":1,"arch":"aarch64","summary":"GNU Coreutils basic file, shell, and text utilities","license":"GPL-3.0-or-later","provides":["silt-coreutils"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-openssh","version":"10.2p1","release":1,"arch":"aarch64","summary":"OpenSSH client and server","license":"BSD-2-Clause","provides":["silt-openssh","libssh.so.1"],"requires":["silt-musl","silt-libressl","silt-zlib"],"conflicts":[],"files":[]},
+    {"name":"silt-wayland","version":"1.24.0","release":1,"arch":"aarch64","summary":"Wayland protocol libraries, Pixman, and libxkbcommon","license":"MIT","provides":["silt-wayland","libwayland-client.so.0","libwayland-server.so.0","libpixman-1.so.0","libxkbcommon.so.0"],"requires":["silt-musl"],"conflicts":[],"files":[]},
+    {"name":"silt-weston","version":"14.0.0","release":1,"arch":"aarch64","summary":"Weston Wayland compositor with Silt backend","license":"MIT","provides":["silt-weston","libweston-14.so.0"],"requires":["silt-musl","silt-wayland"],"conflicts":[],"files":[]},
+    {"name":"silt-pkg","version":"0.1.0","release":1,"arch":"aarch64","summary":"Silt transactional package manager","license":"MIT","provides":["silt-pkg","pkg"],"requires":["silt-musl","silt-sqlite3","silt-libsolv","silt-libressl","silt-zlib"],"conflicts":[],"files":[]}
+  ]
+}

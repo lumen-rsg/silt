@@ -227,6 +227,7 @@ rootfs_sources = files(
   'rootfs/boot/session',
   'rootfs/boot/session.sh',
   'rootfs/etc/hosts',
+  'rootfs/etc/pkg/base-packages.json',
   'rootfs/etc/pkg/keys.pub',
   'rootfs/etc/pkg/repos.conf',
   'rootfs/etc/profile',

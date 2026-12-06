@@ -11,6 +11,7 @@
 #define PKGD_KEYS_PATH "/etc/pkg/keys.pub"
 #define PKGD_CA_BUNDLE_PATH "/etc/ssl/certs/ca-certificates.crt"
 #define PKGD_REPOS_CONF_PATH "/etc/pkg/repos.conf"
+#define PKGD_BASE_PKGS_PATH "/etc/pkg/base-packages.json"
 #define PKGD_STAGE_DIR "/var/lib/pkg/stage"
 #define PKGD_UNDO_DIR "/var/lib/pkg/undo"
 #define PKGD_CACHE_DIR "/var/lib/pkg/cache"
@@ -40,6 +41,7 @@ typedef struct {
     PkgFileEntry* files;
     size_t files_count;
     char* raw_manifest_json;
+    char* install_reason;
 } PkgPackage;
 
 typedef enum {
@@ -117,6 +119,8 @@ int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text);
 int pkgd_db_format_search(sqlite3* db, const char* query, char** out_text);
 int pkgd_db_format_provides(sqlite3* db, const char* target, char** out_text);
 int pkgd_db_format_history(sqlite3* db, char** out_text);
+int pkgd_db_format_history_info(sqlite3* db, int64_t tx_id, char** out_text);
+int pkgd_db_seed_base_packages(sqlite3* db);
 int pkgd_db_repo_add(sqlite3* db, const char* name, const char* url);
 int pkgd_db_repo_remove(sqlite3* db, const char* name, int* out_deleted);
 int pkgd_db_load_repos(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count);
@@ -164,6 +168,11 @@ int pkgd_solve_remote(sqlite3* db,
                       const PkgCachedEntry*** out_step_sources,
                       char* err,
                       size_t err_sz);
+int pkgd_solve_autoremove(sqlite3* db,
+                          PkgdTxStep** out_steps,
+                          size_t* out_step_count,
+                          char* err,
+                          size_t err_sz);
 void pkgd_steps_free(PkgdTxStep* steps, size_t count);
 
 /* pkgd_tx.c */
@@ -179,5 +188,6 @@ int pkgd_execute_tx(sqlite3* db,
 int pkgd_undo_tx(sqlite3* db, int64_t target_tx_id, char* err, size_t err_sz);
 int pkgd_recover_incomplete(sqlite3* db, char* err, size_t err_sz);
 int pkgd_verify_installed(sqlite3* db, const char* pkg_name, char** out_text, int* out_ok);
+int pkgd_clean_cache(char** out_text);
 
 #endif /* PKGD_INTERNAL_H */

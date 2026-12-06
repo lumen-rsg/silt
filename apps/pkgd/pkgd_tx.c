@@ -1,5 +1,6 @@
 #include "pkgd_internal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -628,5 +629,34 @@ int pkgd_verify_installed(sqlite3* db, const char* pkg_name, char** out_text, in
     free(pkgs);
     if (count == 0) sb_app(&buf, &len, &cap, "(no packages installed)\n");
     *out_text = buf ? buf : strdup("");
+    return 0;
+}
+
+int pkgd_clean_cache(char** out_text) {
+    DIR* dir = opendir(PKGD_CACHE_DIR);
+    if (!dir) {
+        *out_text = strdup("Cleaned 0 cached file(s) (0 bytes freed).\n");
+        return 0;
+    }
+    size_t count = 0;
+    uint64_t bytes = 0;
+    struct dirent* de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", PKGD_CACHE_DIR, de->d_name);
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (unlink(path) == 0) {
+                count++;
+                bytes += (uint64_t)st.st_size;
+            }
+        }
+    }
+    closedir(dir);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Cleaned %zu cached file(s) (%llu bytes freed).\n",
+             count, (unsigned long long)bytes);
+    *out_text = strdup(msg);
     return 0;
 }

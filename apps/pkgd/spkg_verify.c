@@ -105,6 +105,7 @@ void pkg_package_free(PkgPackage* pkg) {
     }
     free(pkg->files);
     free(pkg->raw_manifest_json);
+    free(pkg->install_reason);
     memset(pkg, 0, sizeof(*pkg));
 }
 

@@ -355,9 +355,9 @@ static void handle_client(sqlite3* db, int cfd) {
             send_resp(cfd, -1, msg);
             break;
         }
-        free(names);
-        free(names_buf);
         if (step_count == 0) {
+            free(names);
+            free(names_buf);
             free(sources);
             pkgd_cached_entries_free(cached, cached_count);
             send_resp(cfd, 0, "Nothing to do.\n");
@@ -372,8 +372,22 @@ static void handle_client(sqlite3* db, int cfd) {
                     dl_ok = 0;
                     break;
                 }
+                if (steps[i].old_pkg && steps[i].old_pkg->install_reason) {
+                    steps[i].new_pkg->install_reason = strdup(steps[i].old_pkg->install_reason);
+                } else {
+                    int is_exp = 0;
+                    for (size_t k = 0; k < name_count; k++) {
+                        if (strcmp(names[k], steps[i].pkg_name) == 0) {
+                            is_exp = 1;
+                            break;
+                        }
+                    }
+                    steps[i].new_pkg->install_reason = strdup(is_exp ? "explicit" : "dep");
+                }
             }
         }
+        free(names);
+        free(names_buf);
         if (!dl_ok) {
             for (size_t i = 0; i < step_count; i++) {
                 if (steps[i].new_pkg) {
@@ -411,6 +425,50 @@ static void handle_client(sqlite3* db, int cfd) {
         send_resp(cfd, 0, msg);
         break;
     }
+    case PKGD_CMD_AUTOREMOVE: {
+        PkgdTxStep* steps = NULL;
+        size_t step_count = 0;
+        if (pkgd_solve_autoremove(db, &steps, &step_count, err, sizeof(err)) != 0) {
+            char msg[600];
+            snprintf(msg, sizeof(msg), "%s\n", err);
+            send_resp(cfd, -1, msg);
+            break;
+        }
+        if (step_count == 0) {
+            send_resp(cfd, 0, "Nothing to autoremove.\n");
+            break;
+        }
+        int64_t tx_id = 0;
+        if (pkgd_execute_tx(db, "autoremove", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
+            pkgd_steps_free(steps, step_count);
+            char msg[600];
+            snprintf(msg, sizeof(msg), "autoremove failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+            break;
+        }
+        pkgd_steps_free(steps, step_count);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Transaction %lld committed (autoremoved %zu package(s)).\n",
+                 (long long)tx_id, step_count);
+        send_resp(cfd, 0, msg);
+        break;
+    }
+    case PKGD_CMD_HISTORY_INFO: {
+        int64_t tx_id = strtoll(arg, NULL, 10);
+        if (tx_id <= 0) {
+            send_resp(cfd, -1, "invalid transaction id\n");
+            break;
+        }
+        int rc = pkgd_db_format_history_info(db, tx_id, &text);
+        send_resp(cfd, rc == 0 ? 0 : -1, text ? text : "history info failed\n");
+        free(text);
+        break;
+    }
+    case PKGD_CMD_CLEAN:
+        if (pkgd_clean_cache(&text) == 0) send_resp(cfd, 0, text);
+        else send_resp(cfd, -1, "clean failed\n");
+        free(text);
+        break;
     default:
         send_resp(cfd, -1, "unknown command\n");
         break;
@@ -428,6 +486,7 @@ int main(void) {
     if (pkgd_recover_incomplete(db, err, sizeof(err)) != 0) {
         fprintf(stderr, "pkgd: recovery warning: %s\n", err);
     }
+    (void)pkgd_db_seed_base_packages(db);
 
     unlink(PKGD_SOCK_PATH);
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);

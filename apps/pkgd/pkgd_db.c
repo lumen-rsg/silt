@@ -120,6 +120,7 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
         "  provides_json TEXT,"
         "  requires_json TEXT,"
         "  conflicts_json TEXT,"
+        "  install_reason TEXT NOT NULL DEFAULT 'explicit',"
         "  installed_at INTEGER NOT NULL"
         ");"
         "CREATE TABLE IF NOT EXISTS pkg_files ("
@@ -208,6 +209,17 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
     } else {
         sqlite3_finalize(chk);
     }
+    if (sqlite3_prepare_v2(db, "SELECT install_reason FROM packages LIMIT 0", -1, &chk, NULL) != SQLITE_OK) {
+        if (exec_sql(db,
+                     "ALTER TABLE packages ADD COLUMN install_reason TEXT NOT NULL DEFAULT 'explicit';",
+                     err,
+                     err_sz) != 0) {
+            sqlite3_close(db);
+            return -1;
+        }
+    } else {
+        sqlite3_finalize(chk);
+    }
     *out_db = db;
     return 0;
 }
@@ -259,12 +271,14 @@ static void fill_pkg_from_row(sqlite3* db, sqlite3_stmt* st, PkgPackage* pkg) {
     const char* prov = (const char*)sqlite3_column_text(st, 6);
     const char* req = (const char*)sqlite3_column_text(st, 7);
     const char* conf = (const char*)sqlite3_column_text(st, 8);
+    const char* reason = (const char*)sqlite3_column_text(st, 9);
     pkg->name = strdup(name ? name : "");
     pkg->version = strdup(ver ? ver : "");
     pkg->release = rel;
     pkg->arch = strdup(arch ? arch : "aarch64");
     pkg->summary = strdup(sum ? sum : "");
     pkg->license = strdup(lic ? lic : "");
+    pkg->install_reason = strdup(reason ? reason : "explicit");
     parse_json_str_array_simple(prov, &pkg->provides, &pkg->provides_count);
     parse_json_str_array_simple(req, &pkg->requires, &pkg->requires_count);
     parse_json_str_array_simple(conf, &pkg->conflicts, &pkg->conflicts_count);
@@ -277,7 +291,7 @@ int pkgd_db_load_installed(sqlite3* db, PkgPackage** out_pkgs, size_t* out_count
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json "
+            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason "
             "FROM packages ORDER BY name",
             -1,
             &st,
@@ -301,7 +315,7 @@ int pkgd_db_get_package(sqlite3* db, const char* name, PkgPackage* out_pkg) {
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json "
+            "SELECT name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason "
             "FROM packages WHERE name = ?1",
             -1,
             &st,
@@ -453,15 +467,30 @@ static int upsert_package_in_db(sqlite3* db, const PkgPackage* pkg) {
     char* req_j = str_array_to_json(pkg->requires, pkg->requires_count);
     char* conf_j = str_array_to_json(pkg->conflicts, pkg->conflicts_count);
 
+    char* existing_reason = NULL;
+    if (!pkg->install_reason) {
+        sqlite3_stmt* q = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT install_reason FROM packages WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, pkg->name, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                const char* r = (const char*)sqlite3_column_text(q, 0);
+                if (r) existing_reason = strdup(r);
+            }
+            sqlite3_finalize(q);
+        }
+    }
+    const char* reason = pkg->install_reason ? pkg->install_reason : (existing_reason ? existing_reason : "explicit");
+
     sqlite3_stmt* up = NULL;
     if (sqlite3_prepare_v2(
             db,
             "INSERT OR REPLACE INTO packages "
-            "(name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, installed_at) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "(name, version, release, arch, summary, license, provides_json, requires_json, conflicts_json, install_reason, installed_at) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             -1,
             &up,
             NULL) != SQLITE_OK) {
+        free(existing_reason);
         free(prov_j);
         free(req_j);
         free(conf_j);
@@ -476,9 +505,11 @@ static int upsert_package_in_db(sqlite3* db, const PkgPackage* pkg) {
     sqlite3_bind_text(up, 7, prov_j ? prov_j : "[]", -1, SQLITE_STATIC);
     sqlite3_bind_text(up, 8, req_j ? req_j : "[]", -1, SQLITE_STATIC);
     sqlite3_bind_text(up, 9, conf_j ? conf_j : "[]", -1, SQLITE_STATIC);
-    sqlite3_bind_int64(up, 10, (sqlite3_int64)time(NULL));
+    sqlite3_bind_text(up, 10, reason, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(up, 11, (sqlite3_int64)time(NULL));
     rc = sqlite3_step(up);
     sqlite3_finalize(up);
+    free(existing_reason);
     free(prov_j);
     free(req_j);
     free(conf_j);
@@ -550,20 +581,25 @@ int pkgd_db_format_list(sqlite3* db, char** out_text) {
     char* buf = NULL;
     size_t len = 0, cap = 0;
     sqlite3_stmt* st = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT name, version, release, arch, summary FROM packages ORDER BY name", -1, &st, NULL) !=
+    if (sqlite3_prepare_v2(db, "SELECT name, version, release, arch, summary, install_reason FROM packages ORDER BY name", -1, &st, NULL) !=
         SQLITE_OK) {
         return -1;
     }
     int count = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
+        const char* rsn = (const char*)sqlite3_column_text(st, 5);
+        char tag[16] = "";
+        if (rsn && strcmp(rsn, "base") == 0) snprintf(tag, sizeof(tag), " [base]");
+        else if (rsn && strcmp(rsn, "dep") == 0) snprintf(tag, sizeof(tag), " [dep]");
         char line[512];
         snprintf(line,
                  sizeof(line),
-                 "%-20s %s-%lld (%s)  %s\n",
+                 "%-20s %s-%lld (%s)%s  %s\n",
                  (const char*)sqlite3_column_text(st, 0),
                  (const char*)sqlite3_column_text(st, 1),
                  (long long)sqlite3_column_int64(st, 2),
                  (const char*)sqlite3_column_text(st, 3),
+                 tag,
                  sqlite3_column_text(st, 4) ? (const char*)sqlite3_column_text(st, 4) : "");
         sb_append(&buf, &len, &cap, line);
         count++;
@@ -607,9 +643,10 @@ int pkgd_db_format_info(sqlite3* db, const char* name, char** out_text) {
     char* buf = NULL;
     size_t len = 0, cap = 0;
     char line[512];
-    snprintf(line, sizeof(line), "Name        : %s\nStatus      : %s\nVersion     : %s\nRelease     : %lld\nArch        : %s\nLicense     : %s\nSummary     : %s\n",
+    snprintf(line, sizeof(line), "Name        : %s\nStatus      : %s\nReason      : %s\nVersion     : %s\nRelease     : %lld\nArch        : %s\nLicense     : %s\nSummary     : %s\n",
              pkg.name,
              status_tag,
+             pkg.install_reason ? pkg.install_reason : "available",
              pkg.version,
              (long long)pkg.release,
              pkg.arch ? pkg.arch : "",
@@ -946,4 +983,162 @@ void pkgd_cached_entries_free(PkgCachedEntry* entries, size_t count) {
         free(entries[i].filename);
     }
     free(entries);
+}
+
+int pkgd_db_seed_base_packages(sqlite3* db) {
+    sqlite3_stmt* st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM packages", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    int64_t cnt = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) cnt = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    if (cnt > 0) return 0;
+
+    FILE* fp = fopen(PKGD_BASE_PKGS_PATH, "rb");
+    if (!fp) return 0;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz <= 0 || fsz > 1024L * 1024L) {
+        fclose(fp);
+        return 0;
+    }
+    char* json = malloc((size_t)fsz + 1);
+    if (!json) {
+        fclose(fp);
+        return -1;
+    }
+    size_t r = fread(json, 1, (size_t)fsz, fp);
+    fclose(fp);
+    json[r] = '\0';
+
+    const char* end = json + r;
+    const char* p = strstr(json, "\"packages\"");
+    if (!p) {
+        free(json);
+        return 0;
+    }
+    const char* arr = strchr(p, '[');
+    if (!arr) {
+        free(json);
+        return 0;
+    }
+    arr++;
+
+    if (exec_sql(db, "BEGIN IMMEDIATE", NULL, 0) != 0) {
+        free(json);
+        return -1;
+    }
+
+    const char* cur = arr;
+    while (cur < end) {
+        while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r' || *cur == ',')) cur++;
+        if (cur >= end || *cur == ']') break;
+        if (*cur != '{') break;
+        const char* obj_start = cur;
+        int depth = 0, in_str = 0;
+        while (cur < end) {
+            char ch = *cur++;
+            if (in_str) {
+                if (ch == '\\' && cur < end) cur++;
+                else if (ch == '"') in_str = 0;
+            } else {
+                if (ch == '"') in_str = 1;
+                else if (ch == '{') depth++;
+                else if (ch == '}') {
+                    depth--;
+                    if (depth == 0) break;
+                }
+            }
+        }
+        if (depth != 0) break;
+        PkgPackage pkg;
+        char err[128];
+        if (spkg_parse_manifest_json(obj_start, (size_t)(cur - obj_start), &pkg, err, sizeof(err)) == 0) {
+            pkg.install_reason = strdup("base");
+            (void)upsert_package_in_db(db, &pkg);
+            pkg_package_free(&pkg);
+        }
+    }
+
+    (void)exec_sql(db, "COMMIT", NULL, 0);
+    free(json);
+    return 0;
+}
+
+int pkgd_db_format_history_info(sqlite3* db, int64_t tx_id, char** out_text) {
+    sqlite3_stmt* st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT op, state, summary FROM transactions WHERE tx_id = ?1",
+            -1,
+            &st,
+            NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, tx_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Transaction %lld not found.\n", (long long)tx_id);
+        *out_text = strdup(msg);
+        return 1;
+    }
+    char* buf = NULL;
+    size_t len = 0, cap = 0;
+    char line[512];
+    snprintf(line,
+             sizeof(line),
+             "Transaction : %lld\nOperation   : %s\nState       : %s\nSummary     : %s\nOperations  :\n",
+             (long long)tx_id,
+             (const char*)sqlite3_column_text(st, 0),
+             (const char*)sqlite3_column_text(st, 1),
+             (const char*)sqlite3_column_text(st, 2));
+    sb_append(&buf, &len, &cap, line);
+    sqlite3_finalize(st);
+
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT action, pkg_name, old_version, new_version FROM tx_ops WHERE tx_id = ?1 ORDER BY seq",
+            -1,
+            &st,
+            NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, tx_id);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char* act = (const char*)sqlite3_column_text(st, 0);
+            const char* pname = (const char*)sqlite3_column_text(st, 1);
+            const char* ov = (const char*)sqlite3_column_text(st, 2);
+            const char* nv = (const char*)sqlite3_column_text(st, 3);
+            snprintf(line,
+                     sizeof(line),
+                     "  %-8s %-20s %s -> %s\n",
+                     act ? act : "",
+                     pname ? pname : "",
+                     ov ? ov : "-",
+                     nv ? nv : "-");
+            sb_append(&buf, &len, &cap, line);
+        }
+        sqlite3_finalize(st);
+    }
+
+    sb_append(&buf, &len, &cap, "Files       :\n");
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT path, existed FROM tx_file_backups WHERE tx_id = ?1 ORDER BY path",
+            -1,
+            &st,
+            NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, tx_id);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char* p = (const char*)sqlite3_column_text(st, 0);
+            int existed = sqlite3_column_int(st, 1);
+            snprintf(line, sizeof(line), "  %-10s %s\n", existed ? "[replaced]" : "[created]", p ? p : "");
+            sb_append(&buf, &len, &cap, line);
+        }
+        sqlite3_finalize(st);
+    }
+
+    *out_text = buf ? buf : strdup("");
+    return 0;
 }

@@ -92,6 +92,7 @@
     "etc/motd",
     "etc/os-release",
     "etc/passwd",
+    "etc/pkg/base-packages.json",
     "etc/pkg/keys.pub",
     "etc/pkg/repos.conf",
     "etc/profile",

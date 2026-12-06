@@ -211,12 +211,14 @@ static void usage(void) {
             "  install <pkg-or-file.spkg> [...]\n"
             "  upgrade [<pkg-or-file.spkg> ...]\n"
             "  remove <name>\n"
+            "  autoremove\n"
+            "  clean\n"
             "  list\n"
             "  info <name>\n"
             "  search <query>\n"
             "  provides <path>\n"
             "  verify [<name>]\n"
-            "  history [undo <tx_id>]\n");
+            "  history [info <tx_id> | undo <tx_id>]\n");
 }
 
 int main(int argc, char** argv) {
@@ -267,6 +269,12 @@ int main(int argc, char** argv) {
         if (argc != 3) { usage(); return 1; }
         return send_pkgd_request(PKGD_CMD_REMOVE, argv[2], (uint32_t)strlen(argv[2]));
     }
+    if (strcmp(cmd, "autoremove") == 0) {
+        return send_pkgd_request(PKGD_CMD_AUTOREMOVE, NULL, 0);
+    }
+    if (strcmp(cmd, "clean") == 0) {
+        return send_pkgd_request(PKGD_CMD_CLEAN, NULL, 0);
+    }
     if (strcmp(cmd, "list") == 0) {
         return send_pkgd_request(PKGD_CMD_LIST, NULL, 0);
     }
@@ -292,6 +300,9 @@ int main(int argc, char** argv) {
         }
         if (argc == 4 && strcmp(argv[2], "undo") == 0) {
             return send_pkgd_request(PKGD_CMD_HISTORY_UNDO, argv[3], (uint32_t)strlen(argv[3]));
+        }
+        if (argc == 4 && strcmp(argv[2], "info") == 0) {
+            return send_pkgd_request(PKGD_CMD_HISTORY_INFO, argv[3], (uint32_t)strlen(argv[3]));
         }
         usage();
         return 1;
