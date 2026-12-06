@@ -46,6 +46,17 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
                 grant_count++;
             }
         }
+        NevaMountHealthV1 health = { 0 };
+        if (!empty && g_mounts[2].provider != 0) {
+            NevaServiceResult hres = sys_service_call(
+                g_mounts[2].provider, MOUNT_PROVIDER_RPC_HEALTH,
+                (uint64_t)(uintptr_t)&health, 0, 0, sizeof(health),
+                NEVA_DEADLINE_INFINITE);
+            if (hres.status != NEVA_STATUS_OK
+                || health.magic != NEVA_MOUNT_HEALTH_MAGIC) {
+                memset(&health, 0, sizeof(health));
+            }
+        }
         *info = (NevaNamespaceInfoV1){
             .magic = NEVA_NAMESPACE_INFO_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
@@ -68,6 +79,10 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
             .root_object_id = unit_view ? root_object_id : empty ? 0
                 : account_ro ? g_account_root_object_id
                              : g_mounts[2].root_object_id,
+            .total_blocks = health.total_blocks,
+            .free_blocks = health.free_blocks,
+            .total_inodes = health.total_inodes,
+            .free_inodes = health.free_inodes,
         };
         return NEVA_STATUS_OK;
     }

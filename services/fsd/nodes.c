@@ -104,6 +104,14 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
             .size = sizeof(*health),
             .state = NEVA_MOUNT_HEALTH_READY,
             .generation = state->health_generation,
+            .total_blocks = (state->kind == FSD_NEVFS && state->nevfs_native)
+                ? state->nevfs.blocks_count : 0,
+            .free_blocks = (state->kind == FSD_NEVFS && state->nevfs_native)
+                ? state->nevfs.free_blocks : 0,
+            .total_inodes = (state->kind == FSD_NEVFS && state->nevfs_native)
+                ? state->nevfs.inodes_count : 0,
+            .free_inodes = (state->kind == FSD_NEVFS && state->nevfs_native)
+                ? state->nevfs.free_inodes : 0,
         };
         return NEVA_STATUS_OK;
     }

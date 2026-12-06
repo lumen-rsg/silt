@@ -969,6 +969,22 @@ long silt_sys_fstatfs(int fd, struct statfs* buf) {
     buf->f_bavail = 2048;
     buf->f_files = 1024;
     buf->f_ffree = 512;
+    uint32_t root = silt_sys_fs_root();
+    if (root) {
+        NevaNamespaceInfoV1 ns = { 0 };
+        NevaServiceResult qres = sys_service_call(
+            root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&ns, 0, 0,
+            sizeof(ns), NEVA_DEADLINE_INFINITE);
+        if (qres.status == NEVA_STATUS_OK
+            && ns.magic == NEVA_NAMESPACE_INFO_MAGIC
+            && ns.total_blocks > 0) {
+            buf->f_blocks = ns.total_blocks;
+            buf->f_bfree = ns.free_blocks;
+            buf->f_bavail = ns.free_blocks;
+            buf->f_files = ns.total_inodes;
+            buf->f_ffree = ns.free_inodes;
+        }
+    }
     buf->f_namelen = NEVA_FS_COMPONENT_MAX;
     buf->f_frsize = 4096;
     return 0;
@@ -987,6 +1003,22 @@ long silt_sys_statfs(const char* path, struct statfs* buf) {
     buf->f_bavail = 2048;
     buf->f_files = 1024;
     buf->f_ffree = 512;
+    uint32_t root = silt_sys_fs_root();
+    if (root) {
+        NevaNamespaceInfoV1 ns = { 0 };
+        NevaServiceResult qres = sys_service_call(
+            root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&ns, 0, 0,
+            sizeof(ns), NEVA_DEADLINE_INFINITE);
+        if (qres.status == NEVA_STATUS_OK
+            && ns.magic == NEVA_NAMESPACE_INFO_MAGIC
+            && ns.total_blocks > 0) {
+            buf->f_blocks = ns.total_blocks;
+            buf->f_bfree = ns.free_blocks;
+            buf->f_bavail = ns.free_blocks;
+            buf->f_files = ns.total_inodes;
+            buf->f_ffree = ns.free_inodes;
+        }
+    }
     buf->f_namelen = NEVA_FS_COMPONENT_MAX;
     buf->f_frsize = 4096;
     return 0;

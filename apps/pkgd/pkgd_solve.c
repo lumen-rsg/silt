@@ -109,6 +109,7 @@ static PkgPackage* clone_pkg_meta(const PkgPackage* src) {
             dst->files[i].path = strdup(src->files[i].path);
             dst->files[i].mode = src->files[i].mode;
             dst->files[i].size = src->files[i].size;
+            dst->files[i].is_config = src->files[i].is_config;
             memcpy(dst->files[i].sha256_hex, src->files[i].sha256_hex, 65);
         }
         dst->files_count = src->files_count;

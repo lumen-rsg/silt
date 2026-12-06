@@ -193,6 +193,7 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
         "  mode INTEGER NOT NULL,"
         "  size INTEGER NOT NULL,"
         "  sha256 TEXT NOT NULL,"
+        "  is_config INTEGER NOT NULL DEFAULT 0,"
         "  PRIMARY KEY(pkg_name, path)"
         ");"
         "CREATE TABLE IF NOT EXISTS transactions ("
@@ -288,6 +289,17 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
     } else {
         sqlite3_finalize(chk);
     }
+    if (sqlite3_prepare_v2(db, "SELECT is_config FROM pkg_files LIMIT 0", -1, &chk, NULL) != SQLITE_OK) {
+        if (exec_sql(db,
+                     "ALTER TABLE pkg_files ADD COLUMN is_config INTEGER NOT NULL DEFAULT 0;",
+                     err,
+                     err_sz) != 0) {
+            sqlite3_close(db);
+            return -1;
+        }
+    } else {
+        sqlite3_finalize(chk);
+    }
     *out_db = db;
     return 0;
 }
@@ -299,7 +311,7 @@ void pkgd_db_close(sqlite3* db) {
 static int load_pkg_files(sqlite3* db, PkgPackage* pkg) {
     sqlite3_stmt* st = NULL;
     if (sqlite3_prepare_v2(db,
-                           "SELECT path, mode, size, sha256 FROM pkg_files WHERE pkg_name = ?1 ORDER BY path",
+                           "SELECT path, mode, size, sha256, is_config FROM pkg_files WHERE pkg_name = ?1 ORDER BY path",
                            -1,
                            &st,
                            NULL) != SQLITE_OK) {
@@ -311,6 +323,7 @@ static int load_pkg_files(sqlite3* db, PkgPackage* pkg) {
         uint32_t mode = (uint32_t)sqlite3_column_int64(st, 1);
         uint64_t size = (uint64_t)sqlite3_column_int64(st, 2);
         const char* sha = (const char*)sqlite3_column_text(st, 3);
+        uint8_t is_cfg = (uint8_t)(sqlite3_column_int(st, 4) != 0);
         PkgFileEntry* nf = realloc(pkg->files, (pkg->files_count + 1) * sizeof(PkgFileEntry));
         if (!nf) {
             sqlite3_finalize(st);
@@ -322,6 +335,7 @@ static int load_pkg_files(sqlite3* db, PkgPackage* pkg) {
         fe->path = strdup(path ? path : "");
         fe->mode = mode;
         fe->size = size;
+        fe->is_config = is_cfg;
         if (sha) snprintf(fe->sha256_hex, sizeof(fe->sha256_hex), "%s", sha);
     }
     sqlite3_finalize(st);
@@ -589,7 +603,7 @@ static int upsert_package_in_db(sqlite3* db, const PkgPackage* pkg) {
         sqlite3_stmt* ins = NULL;
         if (sqlite3_prepare_v2(
                 db,
-                "INSERT INTO pkg_files (pkg_name, path, mode, size, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO pkg_files (pkg_name, path, mode, size, sha256, is_config) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 -1,
                 &ins,
                 NULL) != SQLITE_OK) {
@@ -600,6 +614,7 @@ static int upsert_package_in_db(sqlite3* db, const PkgPackage* pkg) {
         sqlite3_bind_int64(ins, 3, (sqlite3_int64)pkg->files[i].mode);
         sqlite3_bind_int64(ins, 4, (sqlite3_int64)pkg->files[i].size);
         sqlite3_bind_text(ins, 5, pkg->files[i].sha256_hex, -1, SQLITE_STATIC);
+        sqlite3_bind_int(ins, 6, pkg->files[i].is_config ? 1 : 0);
         rc = sqlite3_step(ins);
         sqlite3_finalize(ins);
         if (rc != SQLITE_DONE) return -1;

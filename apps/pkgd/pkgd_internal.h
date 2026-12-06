@@ -16,12 +16,14 @@
 #define PKGD_UNDO_DIR "/var/lib/pkg/undo"
 #define PKGD_CACHE_DIR "/var/lib/pkg/cache"
 #define PKGD_SYSROOT_PREFIX "/sysroot"
+#define PKGD_UNDO_KEEP 5
 
 typedef struct {
     char* path;
     uint32_t mode;
     uint64_t size;
     char sha256_hex[65];
+    uint8_t is_config;
     uint8_t* data; /* populated for .spkg payload extraction */
 } PkgFileEntry;
 
@@ -198,16 +200,23 @@ void pkgd_steps_free(PkgdTxStep* steps, size_t count);
 /* pkgd_tx.c */
 int pkgd_ensure_dir(const char* path);
 int pkgd_sysroot_path(const char* pkg_path, char* out, size_t out_sz);
+int pkgd_check_disk_space(const PkgdTxStep* steps,
+                          size_t step_count,
+                          const PkgCachedEntry* const* sources,
+                          char* err,
+                          size_t err_sz);
 int pkgd_execute_tx(sqlite3* db,
                     const char* op_name,
                     const PkgdTxStep* steps,
                     size_t step_count,
                     int64_t* out_tx_id,
+                    char* notes,
+                    size_t notes_sz,
                     char* err,
                     size_t err_sz);
 int pkgd_undo_tx(sqlite3* db, int64_t target_tx_id, char* err, size_t err_sz);
 int pkgd_recover_incomplete(sqlite3* db, char* err, size_t err_sz);
 int pkgd_verify_installed(sqlite3* db, const char* pkg_name, char** out_text, int* out_ok);
-int pkgd_clean_cache(char** out_text);
+int pkgd_clean_cache(sqlite3* db, int clean_all, char** out_text);
 
 #endif /* PKGD_INTERNAL_H */

@@ -39,6 +39,7 @@ enum {
 #define PKGD_REQ_FLAG_DRY_RUN  (1U << 0)
 #define PKGD_REQ_FLAG_JSON     (1U << 1)
 #define PKGD_REQ_FLAG_PREVIEW  (1U << 2)
+#define PKGD_REQ_FLAG_ALL      (1U << 3)
 
 #define PKGD_RESP_FLAG_NOOP     (1U << 0)
 #define PKGD_RESP_FLAG_PROGRESS (1U << 1)

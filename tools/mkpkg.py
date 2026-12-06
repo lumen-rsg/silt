@@ -67,7 +67,7 @@ def _sign_ed25519(priv_path: Path, message: bytes) -> bytes:
     return sig
 
 
-def _collect_payload(root_dir: Path) -> tuple[bytes, list[dict]]:
+def _collect_payload(root_dir: Path, config_files: set[str] | None = None) -> tuple[bytes, list[dict]]:
     records: list[bytes] = []
     file_entries: list[dict] = []
     all_paths = sorted(root_dir.rglob("*"))
@@ -91,21 +91,23 @@ def _collect_payload(root_dir: Path) -> tuple[bytes, list[dict]]:
         records.append(struct.pack("<IIQ", len(path_bytes), mode, len(data)))
         records.append(path_bytes)
         records.append(data)
-        file_entries.append(
-            {
-                "path": rel,
-                "mode": f"0{mode:o}",
-                "size": len(data),
-                "sha256": sha_hex,
-            }
-        )
+        entry = {
+            "path": rel,
+            "mode": f"0{mode:o}",
+            "size": len(data),
+            "sha256": sha_hex,
+        }
+        if (config_files and rel in config_files) or rel.startswith("/etc/"):
+            entry["config"] = True
+        file_entries.append(entry)
     return b"".join(records), file_entries
 
 
 def cmd_build(args: argparse.Namespace) -> None:
     manifest_in = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     root_dir = Path(args.root)
-    raw_payload, file_entries = _collect_payload(root_dir)
+    cfg_set = set(manifest_in.get("config_files", []))
+    raw_payload, file_entries = _collect_payload(root_dir, cfg_set)
 
     manifest_obj = {
         "name": manifest_in["name"],

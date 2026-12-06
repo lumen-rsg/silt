@@ -311,7 +311,9 @@ static void handle_install_or_upgrade(sqlite3* db,
 
     send_progress(fd, req_flags, "Staging & applying transaction...\n");
     int64_t tx_id = 0;
-    if (pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
+    char notes[1024] = {0};
+    if (pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id,
+                        notes, sizeof(notes), err, sizeof(err)) != 0) {
         pkgd_steps_free(steps, step_count);
         for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
         free(pkgs);
@@ -321,8 +323,9 @@ static void handle_install_or_upgrade(sqlite3* db,
         return;
     }
 
-    char out[512];
-    snprintf(out, sizeof(out), "Transaction %lld committed (%zu package(s)).\n", (long long)tx_id, step_count);
+    char out[1536];
+    snprintf(out, sizeof(out), "%sTransaction %lld committed (%zu package(s)).\n",
+             notes, (long long)tx_id, step_count);
     pkgd_steps_free(steps, step_count);
     for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
     free(pkgs);
@@ -405,7 +408,9 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         send_progress(cfd, req.flags, "Removing package(s)...\n");
         int64_t tx_id = 0;
-        if (pkgd_execute_tx(db, "remove", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
+        char notes[1024] = {0};
+        if (pkgd_execute_tx(db, "remove", steps, step_count, &tx_id,
+                            notes, sizeof(notes), err, sizeof(err)) != 0) {
             pkgd_steps_free(steps, step_count);
             char msg[600];
             snprintf(msg, sizeof(msg), "remove failed: %s\n", err);
@@ -413,8 +418,9 @@ static void handle_client(sqlite3* db, int cfd) {
             break;
         }
         pkgd_steps_free(steps, step_count);
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Transaction %lld committed (removed %zu package(s)).\n", (long long)tx_id, step_count);
+        char msg[1280];
+        snprintf(msg, sizeof(msg), "%sTransaction %lld committed (removed %zu package(s)).\n",
+                 notes, (long long)tx_id, step_count);
         send_resp(cfd, 0, msg);
         break;
     }
@@ -605,6 +611,17 @@ static void handle_client(sqlite3* db, int cfd) {
             free(text);
             break;
         }
+        if (pkgd_check_disk_space(steps, step_count, sources, err, sizeof(err)) != 0) {
+            free(names);
+            free(names_buf);
+            pkgd_steps_free(steps, step_count);
+            free(sources);
+            pkgd_cached_entries_free(cached, cached_count);
+            char msg[600];
+            snprintf(msg, sizeof(msg), "transaction failed: %s\n", err);
+            send_resp(cfd, -1, msg);
+            break;
+        }
         size_t dl_total = 0;
         for (size_t i = 0; i < step_count; i++) {
             if (sources[i]) dl_total++;
@@ -658,7 +675,9 @@ static void handle_client(sqlite3* db, int cfd) {
             break;
         }
         int64_t tx_id = 0;
-        int txrc = pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id, err, sizeof(err));
+        char notes[1024] = {0};
+        int txrc = pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count,
+                                   &tx_id, notes, sizeof(notes), err, sizeof(err));
         for (size_t i = 0; i < step_count; i++) {
             if (steps[i].new_pkg) {
                 pkg_package_free(steps[i].new_pkg);
@@ -674,8 +693,9 @@ static void handle_client(sqlite3* db, int cfd) {
             send_resp(cfd, -1, msg);
             break;
         }
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Transaction %lld committed (%zu package(s)).\n", (long long)tx_id, step_count);
+        char msg[1280];
+        snprintf(msg, sizeof(msg), "%sTransaction %lld committed (%zu package(s)).\n",
+                 notes, (long long)tx_id, step_count);
         send_resp(cfd, 0, msg);
         break;
     }
@@ -702,7 +722,9 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         send_progress(cfd, req.flags, "Removing unused dependencies...\n");
         int64_t tx_id = 0;
-        if (pkgd_execute_tx(db, "autoremove", steps, step_count, &tx_id, err, sizeof(err)) != 0) {
+        char notes[1024] = {0};
+        if (pkgd_execute_tx(db, "autoremove", steps, step_count, &tx_id,
+                            notes, sizeof(notes), err, sizeof(err)) != 0) {
             pkgd_steps_free(steps, step_count);
             char msg[600];
             snprintf(msg, sizeof(msg), "autoremove failed: %s\n", err);
@@ -710,9 +732,9 @@ static void handle_client(sqlite3* db, int cfd) {
             break;
         }
         pkgd_steps_free(steps, step_count);
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Transaction %lld committed (autoremoved %zu package(s)).\n",
-                 (long long)tx_id, step_count);
+        char msg[1280];
+        snprintf(msg, sizeof(msg), "%sTransaction %lld committed (autoremoved %zu package(s)).\n",
+                 notes, (long long)tx_id, step_count);
         send_resp(cfd, 0, msg);
         break;
     }
@@ -738,7 +760,7 @@ static void handle_client(sqlite3* db, int cfd) {
         break;
     }
     case PKGD_CMD_CLEAN:
-        if (pkgd_clean_cache(&text) == 0) send_resp(cfd, 0, text);
+        if (pkgd_clean_cache(db, (req.flags & PKGD_REQ_FLAG_ALL) != 0, &text) == 0) send_resp(cfd, 0, text);
         else send_resp(cfd, -1, "clean failed\n");
         free(text);
         break;

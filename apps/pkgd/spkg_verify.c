@@ -434,6 +434,19 @@ static int json_parse_files_array(JsonCur* c, PkgPackage* pkg) {
                         memcpy(fe.sha256_hex, hstr, 65);
                     }
                     free(hstr);
+                } else if (strcmp(key, "config") == 0) {
+                    json_skip_ws(c);
+                    if (c->end - c->p >= 4 && memcmp(c->p, "true", 4) == 0) {
+                        fe.is_config = 1;
+                        c->p += 4;
+                    } else if (c->end - c->p >= 5 && memcmp(c->p, "false", 5) == 0) {
+                        fe.is_config = 0;
+                        c->p += 5;
+                    } else {
+                        free(key);
+                        free(fe.path);
+                        return -1;
+                    }
                 } else {
                     if (json_skip_value(c) != 0) {
                         free(key);
@@ -455,6 +468,9 @@ static int json_parse_files_array(JsonCur* c, PkgPackage* pkg) {
             }
         } else {
             c->p++;
+        }
+        if (fe.path && strncmp(fe.path, "/etc/", 5) == 0) {
+            fe.is_config = 1;
         }
         PkgFileEntry* nf = realloc(pkg->files, (pkg->files_count + 1) * sizeof(PkgFileEntry));
         if (!nf) {

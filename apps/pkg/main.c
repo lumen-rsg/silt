@@ -272,6 +272,7 @@ static void usage(void) {
             "  -y, --yes       Skip interactive transaction confirmation\n"
             "  -n, --dry-run   Preview transaction without making changes\n"
             "  --json          Emit machine-readable JSON output\n"
+            "  --all           For 'clean': also prune all saved undo backups\n"
             "Commands:\n"
             "  update\n"
             "  check-update\n"
@@ -311,6 +312,10 @@ int main(int argc, char** argv) {
         }
         if (!end_opts && strcmp(argv[i], "--json") == 0) {
             req_flags |= PKGD_REQ_FLAG_JSON;
+            continue;
+        }
+        if (!end_opts && strcmp(argv[i], "--all") == 0) {
+            req_flags |= PKGD_REQ_FLAG_ALL;
             continue;
         }
         args[nargs++] = argv[i];
