@@ -57,6 +57,7 @@ test_cold_handler_object = custom_target(
 silt_check_app_names = [
   'check-cleanup',
   'check-faults',
+  'check-libsolv',
   'check-m3a',
   'check-m3b',
   'check-m4a',
@@ -68,6 +69,7 @@ silt_check_app_names = [
   'check-pixman',
   'check-pipes',
   'check-signals',
+  'check-sqlite3',
   'check-terminal',
   'check-threads',
 ]
@@ -97,6 +99,24 @@ foreach app_name : silt_check_app_names
       '@INPUT@', silt_musl_crt_objs, silt_crypto_so, silt_musl_so, ld_silt_so, libgcc_path,
     ]
     app_extra_deps += [silt_crypto_so]
+  elif app_name == 'check-sqlite3'
+    app_extra_c_args = [
+      '-isystem', sqlite3_include_dir,
+    ]
+    app_link_inputs = [
+      '@INPUT@', silt_musl_crt_objs, silt_sqlite3_so, silt_musl_so, ld_silt_so, libgcc_path,
+    ]
+    app_extra_deps += [silt_sqlite3_so]
+  elif app_name == 'check-libsolv'
+    app_extra_c_args = [
+      '-I' + source_root / 'ports/libsolv/include',
+      '-I' + libsolv_root / 'src',
+      '-Wno-unused-parameter',
+    ]
+    app_link_inputs = [
+      '@INPUT@', silt_musl_crt_objs, silt_solv_so, silt_musl_so, ld_silt_so, libgcc_path,
+    ]
+    app_extra_deps += [silt_solv_so]
   elif app_name == 'check-m7b'
     app_extra_c_args = [
       '-I' + source_root / 'ports/libffi/include',
@@ -236,6 +256,32 @@ test(
     '--lib', silt_musl_so,
     '--lib', ld_silt_so,
     silt_app_targets['check-m4b'],
+  ],
+)
+
+test(
+  'sqlite3-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_sqlite3_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    silt_app_targets['check-sqlite3'],
+  ],
+)
+
+test(
+  'libsolv-linked-symbol-closure',
+  python,
+  args: [
+    files('../../tools/audit_dash_link.py'),
+    '--nm', cross_nm.full_path(),
+    '--lib', silt_solv_so,
+    '--lib', silt_musl_so,
+    '--lib', ld_silt_so,
+    silt_app_targets['check-libsolv'],
   ],
 )
 

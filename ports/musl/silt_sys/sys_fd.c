@@ -384,6 +384,24 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
             silt_sys_unlock(&g_silt_fd_lock);
             return 0;
         }
+        case F_GETLK: {
+            struct flock* fl = (struct flock*)(uintptr_t)arg;
+            silt_sys_unlock(&g_silt_fd_lock);
+            if (!fl) return -EFAULT;
+            fl->l_type = F_UNLCK;
+            return 0;
+        }
+        case F_SETLK:
+        case F_SETLKW: {
+            const struct flock* fl = (const struct flock*)(uintptr_t)arg;
+            silt_sys_unlock(&g_silt_fd_lock);
+            if (!fl) return -EFAULT;
+            if (fl->l_type != F_RDLCK && fl->l_type != F_WRLCK
+                && fl->l_type != F_UNLCK) {
+                return -EINVAL;
+            }
+            return 0;
+        }
         default:
             silt_sys_unlock(&g_silt_fd_lock);
             return -EINVAL;

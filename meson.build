@@ -180,6 +180,8 @@ silt_musl_app_c_args = [
 ]
 subdir('libs/libsilt')
 subdir('ports/zlib')
+subdir('ports/sqlite3')
+subdir('ports/libsolv')
 subdir('ports/libffi')
 subdir('ports/wayland')
 subdir('ports/wayland-protocols')
@@ -202,10 +204,12 @@ rootfs_sources = files(
   'rootfs/usr/share/licenses/coreutils/COPYING',
   'rootfs/usr/share/licenses/libffi/LICENSE',
   'rootfs/usr/share/licenses/libressl/COPYING',
+  'rootfs/usr/share/licenses/libsolv/LICENSE.BSD',
   'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
   'rootfs/usr/share/licenses/musl/COPYRIGHT',
   'rootfs/usr/share/licenses/openssh/LICENCE',
   'rootfs/usr/share/licenses/pixman/COPYING',
+  'rootfs/usr/share/licenses/sqlite3/LICENSE',
   'rootfs/usr/share/licenses/wayland/COPYING',
   'rootfs/usr/share/licenses/wayland-protocols/COPYING',
   'rootfs/usr/share/licenses/weston/COPYING',
