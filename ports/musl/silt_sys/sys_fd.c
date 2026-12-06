@@ -436,6 +436,17 @@ long silt_sys_pipe2(int pipefd[2], int flags) {
 long silt_sys_lseek(int fd, off_t offset, int whence) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
+    if (d->kind == SILT_SYS_DIRECTORY && offset == 0 && whence == SEEK_SET) {
+        if (d->aux_handle) {
+            (void)sys_shm_unmap(d->aux_handle);
+            d->aux_handle = 0;
+        }
+        d->aux_value = 0;
+        d->offset = 0;
+        d->dir_cookie = 0;
+        d->dir_eof = 0;
+        return 0;
+    }
     if (d->kind == SILT_SYS_NULL || d->kind == SILT_SYS_ZERO
         || d->kind == SILT_SYS_URANDOM) {
         return 0;
@@ -559,6 +570,7 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
 
     size_t done = 0;
     long err = 0;
+    int stale_retried = 0;
     while (done < count) {
         size_t chunk = count - done;
         if (chunk > SILT_SYS_IO_BYTES) chunk = SILT_SYS_IO_BYTES;
@@ -585,10 +597,16 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
             d->handle, method, (uint64_t)(uintptr_t)&req, 0, transfer,
             sizeof(req), NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(transfer);
+        if (res.status == NEVA_STATUS_STALE && writing && !stale_retried) {
+            stale_retried = 1;
+            if (silt_sys_query_file(d->handle, &info) == 0) continue;
+        }
         if (res.status != NEVA_STATUS_OK) {
             if (done == 0) err = -silt_sys_status_errno(res.status);
             break;
         }
+        stale_retried = 0;
+        if (writing) info.change_generation++;
         size_t moved = (res.value > 0 && res.value <= chunk) ? (size_t)res.value : chunk;
         if (!writing) memcpy((uint8_t*)buf + done, mapping, moved);
         done += moved;
@@ -752,14 +770,23 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
     if (d->kind != SILT_SYS_DIRECTORY) return -ENOTDIR;
     if (!dirp && count > 0) return -EFAULT;
 
-    if (!d->aux_handle) {
-        uint32_t shm = sys_shm_create(SILT_SYS_IO_BYTES);
-        uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (uint8_t*)-1;
+    uint32_t cur_idx = (uint32_t)(d->aux_value >> 32);
+    uint16_t total_entries = (uint16_t)(d->aux_value & 0xFFFFU);
+    if (!d->aux_handle || (cur_idx >= total_entries && !d->dir_eof && d->dir_cookie != 0)) {
+        int initial = !d->aux_handle;
+        uint32_t shm = d->aux_handle;
+        uint8_t* mapping = shm ? (uint8_t*)(uintptr_t)d->offset : (uint8_t*)-1;
+        if (!shm) {
+            shm = sys_shm_create(SILT_SYS_IO_BYTES);
+            mapping = shm ? (uint8_t*)sys_shm_map(shm) : (uint8_t*)-1;
+        }
         uint32_t transfer = mapping != (uint8_t*)-1 ? sys_handle_dup(
             shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
         if (!transfer) {
-            if (mapping != (uint8_t*)-1) (void)sys_shm_unmap(shm);
-            else if (shm) (void)sys_handle_close(shm);
+            if (initial) {
+                if (mapping != (uint8_t*)-1) (void)sys_shm_unmap(shm);
+                else if (shm) (void)sys_handle_close(shm);
+            }
             return -ENOMEM;
         }
         NevaDirectoryEnumerateV1 req = {
@@ -769,29 +796,27 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
             .entry_capacity = NEVA_FS_ENUM_MAX,
             .data_region_handle = transfer,
             .data_length = SILT_SYS_IO_BYTES,
-            .flags = NEVA_ENUM_FLAG_RESTART,
+            .flags = initial ? NEVA_ENUM_FLAG_RESTART : 0,
+            .cookie = initial ? 0 : d->dir_cookie,
         };
         NevaServiceResult res = sys_service_call(
             d->handle, DIRECTORY_RPC_ENUMERATE, (uint64_t)(uintptr_t)&req,
             0, transfer, sizeof(req), NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(transfer);
         if (res.status != NEVA_STATUS_OK) {
-            (void)sys_shm_unmap(shm);
+            if (initial) (void)sys_shm_unmap(shm);
             return -silt_sys_status_errno(res.status);
         }
         d->aux_handle = shm;
-        d->aux_value = (uint64_t)req.entry_count;
         d->offset = (uint64_t)(uintptr_t)mapping;
+        d->dir_cookie = req.cookie;
+        d->dir_eof = (req.cookie == 0 || req.entry_count == 0) ? 1 : 0;
+        cur_idx = 0;
+        total_entries = req.entry_count;
+        d->aux_value = (uint64_t)total_entries;
     }
 
-    uint16_t total_entries = (uint16_t)d->aux_value;
-    uint16_t idx = (uint16_t)(d->offset >> 56);
-    uint8_t* mapping = (uint8_t*)(uintptr_t)(d->offset & ((1ULL << 56) - 1ULL));
-    // Actually store index in aux_value high 32 bits, count in low 32 bits!
-    uint32_t cur_idx = (uint32_t)(d->aux_value >> 32);
-    total_entries = (uint16_t)(d->aux_value & 0xFFFFU);
-    mapping = (uint8_t*)(uintptr_t)d->offset;
-    (void)idx;
+    uint8_t* mapping = (uint8_t*)(uintptr_t)d->offset;
 
     NevaDirectoryEntryV1* entries = (NevaDirectoryEntryV1*)mapping;
     unsigned int written = 0;

@@ -5,6 +5,7 @@
 #include "block_service.h"
 #include "filesystem_service.h"
 #include "fsd_tree.h"
+#include "nevfs_rw.h"
 
 #define INITD_CONTROL_READY 1U
 #define FSD_QUEUE_DEPTH 8U
@@ -18,7 +19,11 @@
 #define FSD_OVERLAY_NODE 6U
 #define FSD_OVERLAY_PAGE_COUNT 2U
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
-#define FSD_PAGER_BINDING_MAX 64U
+#define FSD_PAGER_BINDING_MAX 256U
+#define FSD_NEVFS_TAG_MASK 0xF000000000000000ULL
+#define FSD_NEVFS_DIR_TAG 0x1000000000000000ULL
+#define FSD_NEVFS_FILE_TAG 0x2000000000000000ULL
+#define FSD_NEVFS_PAGER_TAG 0x3000000000000000ULL
 #define FSD_PAGE_CACHE_LIMIT 2U
 #define FSD_EXECUTABLE_CACHE_LIMIT 64U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
@@ -82,6 +87,7 @@ typedef struct {
     uint32_t vmo_control;
     uint32_t pager;
     uint32_t node;
+    uint32_t inode_generation;
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
     uint8_t async_batch_delay_injected;
@@ -137,6 +143,8 @@ typedef struct {
     uint64_t page_cache_sequence;
     uint64_t page_cache_policy_evictions;
     uint64_t page_cache_busy_victims;
+    NevfsFs nevfs;
+    uint8_t nevfs_native;
 } FsdState;
 
 static inline void fsd_barrier(void) {
@@ -182,6 +190,17 @@ int fsd_init_ext4_nodes(FsdState* state);
 // nevfs.c
 int fsd_parse_nevfs(FsdState* state);
 int fsd_init_nevfs_nodes(FsdState* state);
+NevaStatus fsd_nevfs_status(int rc);
+uint64_t fsd_nevfs_object_id(uint64_t tag, uint32_t ino, uint32_t gen);
+int fsd_nevfs_decode_id(uint64_t object_id, uint64_t expected_tag,
+                        uint32_t* ino_out, uint32_t* gen_out);
+
+// nodes.c
+uint32_t fsd_nevfs_file_method_mask(const NevfsInode* inode,
+                                    uint32_t requested_rights);
+uint32_t fsd_mint_nevfs_inode(FsdState* state, uint32_t port, uint32_t ino,
+                              const NevfsInode* inode,
+                              uint32_t requested_rights);
 
 // journal.c
 int fsd_journal_flush(FsdState* state);
@@ -240,6 +259,7 @@ NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
                           uint32_t* reply_handle);
 
 // pager.c
+void fsd_pager_invalidate_inode(FsdState* state, uint32_t ino);
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port);
 NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
                            const NevaServiceInvocation* call,

@@ -33,6 +33,7 @@ silt_ram_boot_bundle = custom_target(
   depend_files: [
     neva_devd,
     neva_drv_virtio_net,
+    neva_drv_virtio_blk,
     neva_drv_ram_blk,
     neva_drv_virtio_gpu,
     neva_drv_virtio_input,
@@ -43,6 +44,7 @@ silt_ram_boot_bundle = custom_target(
     '--output', '@OUTPUT@',
     '--artifact', 'devd', 'executable', 'required,recovery', neva_devd,
     '--artifact', 'drv-virtio-net', 'executable', 'required,recovery', neva_drv_virtio_net,
+    '--artifact', 'drv-virtio-blk', 'executable', 'required,recovery', neva_drv_virtio_blk,
     '--artifact', 'drv-ram-blk', 'executable', 'required,recovery', neva_drv_ram_blk,
     '--artifact', 'drv-virtio-gpu', 'executable', 'required,recovery', neva_drv_virtio_gpu,
     '--artifact', 'drv-virtio-input', 'executable', 'required,recovery', neva_drv_virtio_input,

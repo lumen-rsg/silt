@@ -62,7 +62,7 @@ static int valid_mutation(const NevaServiceInvocation* call,
         || (*request)->version != NEVA_FILESYSTEM_ABI_VERSION
         || (*request)->size != sizeof(**request)
         || (*request)->name_offset != sizeof(**request)
-        || (*request)->name_length == 0 || (*request)->name_length > 31
+        || (*request)->name_length == 0 || (*request)->name_length > NEVA_FS_COMPONENT_MAX
         || call->payload_length
                != sizeof(**request) + (*request)->name_length) return 0;
     *name = (uint8_t*)(*request) + (*request)->name_offset;
@@ -85,6 +85,7 @@ static NevaStatus tree_mutation(FsdState* state, uint32_t port, uint32_t parent,
     tree->next = tree->current;
     uint32_t index = FSD_TREE_NODES;
     if (call->method == DIRECTORY_RPC_CREATE) {
+        if (request->name_length > 31) return NEVA_STATUS_INVALID_ARGUMENT;
         if (child >= 0) return NEVA_STATUS_ALREADY_EXISTS;
         if (request->kind != NEVA_FS_KIND_FILE && request->kind != NEVA_FS_KIND_DIRECTORY)
             return NEVA_STATUS_NOT_SUPPORTED;
@@ -120,6 +121,7 @@ static NevaStatus tree_mutation(FsdState* state, uint32_t port, uint32_t parent,
     fsd_tree_publish(state);
     state->directory_generation++;
     if (call->method == DIRECTORY_RPC_CREATE) {
+        if (request->name_length > 31) return NEVA_STATUS_INVALID_ARGUMENT;
         *reply_handle = fsd_mint_node(state, port, FSD_TREE_NODE_BASE + index, request->requested_rights);
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
@@ -141,6 +143,7 @@ static NevaStatus mutate_create_remove(FsdState* state, uint32_t port,
         return tree_mutation(state, port, parent, call, request, name, reply_handle);
     }
     if (call->method == DIRECTORY_RPC_CREATE) {
+        if (request->name_length > 31) return NEVA_STATUS_INVALID_ARGUMENT;
         if (request->kind != NEVA_FS_KIND_FILE
             || state->overlay.primary_present || state->overlay.link_present
             || fsd_find_child(state, parent, name, request->name_length) >= 0) {
@@ -281,9 +284,9 @@ static NevaStatus mutate_rename_link(FsdState* state, uint32_t parent,
         || request->version != NEVA_FILESYSTEM_ABI_VERSION
         || request->size != sizeof(*request)
         || request->source_name_length == 0
-        || request->source_name_length > 31
+        || request->source_name_length > NEVA_FS_COMPONENT_MAX
         || request->target_name_length == 0
-        || request->target_name_length > 31
+        || request->target_name_length > NEVA_FS_COMPONENT_MAX
         || request->source_name_offset != sizeof(*request)
         || request->target_name_offset
                != sizeof(*request) + request->source_name_length
@@ -314,6 +317,9 @@ static NevaStatus mutate_rename_link(FsdState* state, uint32_t parent,
     if (call->method == DIRECTORY_RPC_RENAME && state->tree.enabled) {
         int src_child = fsd_find_child(state, parent, source, request->source_name_length);
         if (src_child != FSD_OVERLAY_NODE) {
+            if (request->source_name_length > 31 || request->target_name_length > 31) {
+                return NEVA_STATUS_INVALID_ARGUMENT;
+            }
             return tree_rename(state, parent, dst_parent, request, source, target);
         }
     }
@@ -348,9 +354,266 @@ static NevaStatus mutate_rename_link(FsdState* state, uint32_t parent,
     return NEVA_STATUS_OK;
 }
 
+typedef struct {
+    NevaDirectoryEnumerateV1* request;
+    uint8_t* output;
+    uint32_t count;
+    uint32_t name_cursor;
+} NevfsEnumCtx;
+
+static int nevfs_enum_collect(void* ctx_ptr, uint32_t inode_num, uint8_t kind,
+                              uint32_t mode, uint32_t size, uint32_t generation,
+                              const uint8_t* name, uint8_t name_len,
+                              uint64_t next_cookie) {
+    (void)mode;
+    NevfsEnumCtx* ctx = ctx_ptr;
+    if (ctx->count >= ctx->request->entry_capacity
+        || ctx->name_cursor + name_len > ctx->request->data_length) {
+        return 1;
+    }
+    NevaDirectoryEntryV1* entry = &((NevaDirectoryEntryV1*)ctx->output)[ctx->count++];
+    uint8_t fs_kind = (kind == NEVFS_KIND_DIRECTORY)
+        ? NEVA_FS_KIND_DIRECTORY : NEVA_FS_KIND_FILE;
+    *entry = (NevaDirectoryEntryV1){
+        .object_id = fsd_nevfs_object_id(
+            fs_kind == NEVA_FS_KIND_DIRECTORY ? FSD_NEVFS_DIR_TAG : FSD_NEVFS_FILE_TAG,
+            inode_num, generation),
+        .object_generation = generation,
+        .kind = fs_kind,
+        .name_length = name_len,
+        .name_offset = ctx->request->data_offset + ctx->name_cursor,
+        .rights = fs_kind == NEVA_FS_KIND_DIRECTORY
+            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+            : HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ,
+        .byte_size = size,
+        .cookie = next_cookie,
+    };
+    memcpy(ctx->output + ctx->name_cursor, name, name_len);
+    ctx->name_cursor += name_len;
+    return 0;
+}
+
+static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
+                                        const NevaServiceInvocation* call,
+                                        uint32_t* reply_handle) {
+    uint32_t dir_ino = 0, dir_gen = 0;
+    if (fsd_nevfs_decode_id(call->object_id, FSD_NEVFS_DIR_TAG,
+                            &dir_ino, &dir_gen) < 0) {
+        return NEVA_STATUS_STALE;
+    }
+    NevfsInode dir_inode;
+    int vrc = nevfs_validate_inode(&state->nevfs, dir_ino, dir_gen,
+                                   NEVFS_KIND_DIRECTORY, &dir_inode);
+    if (vrc != NEVFS_OK) return fsd_nevfs_status(vrc);
+
+    if (call->method == DIRECTORY_RPC_QUERY
+        && call->payload_length == sizeof(NevaDirectoryInfoV1)) {
+        NevaDirectoryInfoV1* info = (NevaDirectoryInfoV1*)(uintptr_t)call->arg0;
+        *info = (NevaDirectoryInfoV1){
+            .magic = NEVA_DIRECTORY_INFO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*info),
+            .volume_id = state->volume_id,
+            .object_id = call->object_id,
+            .object_generation = dir_inode.generation,
+            .directory_generation = dir_inode.change_gen,
+            .rights = HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
+                | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE
+                | HANDLE_RIGHT_RENAME_LINK | HANDLE_RIGHT_WRITE_DATA
+                | HANDLE_RIGHT_METADATA_WRITE,
+            .flags = NEVA_DIRECTORY_INFO_FLAG_HAS_MODE,
+            .mode = dir_inode.mode & 0777U,
+        };
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == DIRECTORY_RPC_SET_METADATA) {
+        const NevaFileMetadataV1* meta = NULL;
+        if (!fsd_valid_file_metadata(call, &meta)) return NEVA_STATUS_INVALID_ARGUMENT;
+        int rc = nevfs_set_mode(&state->nevfs, dir_ino, dir_gen,
+                                (uint32_t)meta->expected_change_generation,
+                                meta->mode);
+        return fsd_nevfs_status(rc);
+    }
+    if (call->method == DIRECTORY_RPC_ENUMERATE) {
+        if (call->payload_length != sizeof(NevaDirectoryEnumerateV1) || !call->handle) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaDirectoryEnumerateV1* request =
+            (NevaDirectoryEnumerateV1*)(uintptr_t)call->arg0;
+        if (request->magic != NEVA_DIRECTORY_ENUM_MAGIC
+            || request->version != NEVA_FILESYSTEM_ABI_VERSION
+            || request->size != sizeof(*request)
+            || request->entry_capacity == 0
+            || request->entry_capacity > NEVA_FS_ENUM_MAX
+            || request->data_offset > FSD_DATA_BYTES
+            || request->data_length > FSD_DATA_BYTES - request->data_offset
+            || (uint32_t)request->entry_capacity * sizeof(NevaDirectoryEntryV1)
+                   > request->data_length) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint8_t* mapping = (uint8_t*)sys_shm_map(call->handle);
+        if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
+        NevfsEnumCtx ectx = {
+            .request = request,
+            .output = mapping + request->data_offset,
+            .count = 0,
+            .name_cursor = request->entry_capacity * sizeof(NevaDirectoryEntryV1),
+        };
+        uint64_t start_cookie = (request->flags & NEVA_ENUM_FLAG_RESTART)
+            ? 0 : request->cookie;
+        uint64_t next_cookie = 0;
+        int rc = nevfs_dir_enumerate(&state->nevfs, dir_ino, dir_gen,
+                                     start_cookie, nevfs_enum_collect, &ectx,
+                                     &next_cookie);
+        request->entry_count = (uint16_t)ectx.count;
+        request->cookie = next_cookie;
+        if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
+        return fsd_nevfs_status(rc);
+    }
+    if (call->method == DIRECTORY_RPC_CREATE || call->method == DIRECTORY_RPC_REMOVE) {
+        NevaFsMutationV1* request;
+        uint8_t* name;
+        if (!valid_mutation(call, &request, &name)) return NEVA_STATUS_INVALID_ARGUMENT;
+        if (request->expected_directory_generation != 0
+            && request->expected_directory_generation != dir_inode.change_gen) {
+            return NEVA_STATUS_STALE;
+        }
+        if (call->method == DIRECTORY_RPC_CREATE) {
+            if (request->kind != NEVA_FS_KIND_FILE
+                && request->kind != NEVA_FS_KIND_DIRECTORY) {
+                return NEVA_STATUS_NOT_SUPPORTED;
+            }
+            uint32_t new_ino = 0;
+            NevfsInode new_inode;
+            uint16_t kind = request->kind == NEVA_FS_KIND_DIRECTORY
+                ? NEVFS_KIND_DIRECTORY : NEVFS_KIND_FILE;
+            int rc = nevfs_dir_create(&state->nevfs, dir_ino, dir_gen,
+                                      name, request->name_length, kind,
+                                      request->mode & 0777U, &new_ino, &new_inode);
+            if (rc != NEVFS_OK) return fsd_nevfs_status(rc);
+            *reply_handle = fsd_mint_nevfs_inode(
+                state, port, new_ino, &new_inode, request->requested_rights);
+            return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+        }
+        uint16_t expected_kind = request->kind == NEVA_FS_KIND_DIRECTORY
+            ? NEVFS_KIND_DIRECTORY : NEVFS_KIND_FILE;
+        uint32_t freed_ino = 0;
+        int rc = nevfs_dir_remove(&state->nevfs, dir_ino, dir_gen,
+                                  name, request->name_length, expected_kind,
+                                  &freed_ino);
+        if (rc == NEVFS_OK && freed_ino != 0) {
+            fsd_pager_invalidate_inode(state, freed_ino);
+        }
+        return fsd_nevfs_status(rc);
+    }
+    if (call->method == DIRECTORY_RPC_RENAME || call->method == DIRECTORY_RPC_LINK) {
+        uint32_t dst_ino = dir_ino;
+        uint32_t dst_gen = dir_gen;
+        NevfsInode dst_inode = dir_inode;
+        if (call->handle != NEVA_INVALID_HANDLE) {
+            NevaRemoteObjectInfoV2 remote = { 0 };
+            NevaStatus q = (NevaStatus)(int64_t)sys_rpc(
+                call->handle, REMOTE_OBJECT_RPC_QUERY,
+                (uint64_t)(uintptr_t)&remote, sizeof(remote));
+            (void)sys_handle_close(call->handle);
+            uint32_t req_right = call->method == DIRECTORY_RPC_RENAME
+                ? (1U << (DIRECTORY_RPC_RENAME - 1U))
+                : (1U << (DIRECTORY_RPC_CREATE - 1U));
+            if (q != NEVA_STATUS_OK
+                || remote.magic != NEVA_REMOTE_INFO_MAGIC
+                || remote.version != NEVA_SERVICE_ABI_VERSION
+                || remote.size != sizeof(remote)
+                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY
+                || remote.interface_id != NEVA_DIRECTORY_INTERFACE_ID
+                || (remote.rights & req_right) == 0) {
+                return NEVA_STATUS_BAD_HANDLE;
+            }
+            if (fsd_nevfs_decode_id(remote.object_id, FSD_NEVFS_DIR_TAG,
+                                    &dst_ino, &dst_gen) < 0) {
+                return NEVA_STATUS_STALE;
+            }
+            int drc = nevfs_validate_inode(&state->nevfs, dst_ino, dst_gen,
+                                           NEVFS_KIND_DIRECTORY, &dst_inode);
+            if (drc != NEVFS_OK) return fsd_nevfs_status(drc);
+        }
+        if (call->payload_length < sizeof(NevaFsRenameV1)) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        NevaFsRenameV1* request = (NevaFsRenameV1*)(uintptr_t)call->arg0;
+        if (request->magic != NEVA_RENAME_MAGIC
+            || request->version != NEVA_FILESYSTEM_ABI_VERSION
+            || request->size != sizeof(*request)
+            || request->source_name_length == 0
+            || request->source_name_length > NEVA_FS_COMPONENT_MAX
+            || request->target_name_length == 0
+            || request->target_name_length > NEVA_FS_COMPONENT_MAX
+            || request->source_name_offset != sizeof(*request)
+            || request->target_name_offset != sizeof(*request) + request->source_name_length
+            || call->payload_length != request->target_name_offset + request->target_name_length) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if ((request->source_generation != 0
+             && request->source_generation != dir_inode.change_gen)
+            || (request->target_generation != 0
+                && request->target_generation != dst_inode.change_gen)) {
+            return NEVA_STATUS_STALE;
+        }
+        uint8_t* source = (uint8_t*)request + request->source_name_offset;
+        uint8_t* target = (uint8_t*)request + request->target_name_offset;
+        if (call->method == DIRECTORY_RPC_RENAME) {
+            uint32_t freed_ino = 0;
+            int rc = nevfs_dir_rename(&state->nevfs, dir_ino, dir_gen,
+                                      source, request->source_name_length,
+                                      dst_ino, dst_gen,
+                                      target, request->target_name_length,
+                                      &freed_ino);
+            if (rc == NEVFS_OK && freed_ino != 0) {
+                fsd_pager_invalidate_inode(state, freed_ino);
+            }
+            return fsd_nevfs_status(rc);
+        }
+        int rc = nevfs_dir_link(&state->nevfs, dir_ino, dir_gen,
+                                source, request->source_name_length,
+                                dst_ino, dst_gen,
+                                target, request->target_name_length);
+        return fsd_nevfs_status(rc);
+    }
+    if (call->method != DIRECTORY_RPC_LOOKUP) return NEVA_STATUS_NOT_SUPPORTED;
+    if (call->payload_length < sizeof(NevaFsResolveV1)) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    NevaFsResolveV1* request = (NevaFsResolveV1*)(uintptr_t)call->arg0;
+    if (request->magic != NEVA_RESOLVE_MAGIC
+        || request->version != NEVA_FILESYSTEM_ABI_VERSION
+        || request->size != sizeof(*request)
+        || request->path_offset != sizeof(*request)
+        || request->path_length == 0
+        || request->path_length > NEVA_FS_COMPONENT_MAX
+        || call->payload_length != sizeof(*request) + request->path_length) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t child_ino = 0;
+    NevfsInode child_inode;
+    int rc = nevfs_dir_lookup(&state->nevfs, dir_ino, dir_gen,
+                              (uint8_t*)request + request->path_offset,
+                              request->path_length, &child_ino, &child_inode);
+    if (rc != NEVFS_OK) return fsd_nevfs_status(rc);
+    if ((child_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFREG
+        && fsd_nevfs_file_method_mask(&child_inode, request->requested_rights) == 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    *reply_handle = fsd_mint_nevfs_inode(
+        state, port, child_ino, &child_inode, request->requested_rights);
+    return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+}
+
 NevaStatus fsd_serve_directory(FsdState* state, uint32_t port,
                                   const NevaServiceInvocation* call,
                                   uint32_t* reply_handle) {
+    if (state->nevfs_native) {
+        return nevfs_serve_directory(state, port, call, reply_handle);
+    }
     int parent = fsd_directory_node(state, call->object_id);
     if (parent < 0) return NEVA_STATUS_STALE;
     if (call->method == DIRECTORY_RPC_QUERY

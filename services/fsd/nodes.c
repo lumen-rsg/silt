@@ -53,6 +53,18 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
                               const NevaServiceInvocation* call,
                               uint32_t* reply_handle) {
     state->provider_id = call->object_id;
+    uint64_t root_object_id = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET;
+    uint32_t root_gen = 1;
+    if (state->nevfs_native) {
+        NevfsInode root_inode;
+        if (nevfs_validate_inode(&state->nevfs, NEVFS_ROOT_INO, 0,
+                                 NEVFS_KIND_DIRECTORY, &root_inode) != NEVFS_OK) {
+            return NEVA_STATUS_IO;
+        }
+        root_gen = root_inode.generation;
+        root_object_id = fsd_nevfs_object_id(
+            FSD_NEVFS_DIR_TAG, NEVFS_ROOT_INO, root_gen);
+    }
     if (call->method == MOUNT_PROVIDER_RPC_QUERY
         && call->payload_length == sizeof(NevaMountProviderInfoV1)) {
         NevaMountProviderInfoV1* info =
@@ -62,9 +74,9 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
             .size = sizeof(*info),
             .volume_id = state->volume_id,
-            .root_object_id = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET,
+            .root_object_id = root_object_id,
             .volume_generation = state->volume_generation,
-            .root_generation = 1,
+            .root_generation = root_gen,
             .flags = state->kind == FSD_NEVFS
                 ? NEVA_MOUNT_FLAG_EXECUTABLE : NEVA_MOUNT_FLAG_READ_ONLY,
             .health_generation = state->health_generation,
@@ -76,7 +88,7 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
         && call->payload_length == 0) {
         *reply_handle = fsd_mint_object(
             port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
-            state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET,
+            root_object_id,
             state->kind == FSD_NEVFS
                 ? fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_LINK)
                 : fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE));
@@ -111,6 +123,10 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
     if (call->method == MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT
         && call->payload_length == 0) {
         if (state->kind != FSD_NEVFS) return NEVA_STATUS_ACCESS_DENIED;
+        if (state->nevfs_native) {
+            return nevfs_sync(&state->nevfs) == NEVFS_OK
+                ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+        }
         return fsd_journal_stage(state) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
     }
     return NEVA_STATUS_NOT_SUPPORTED;
@@ -215,6 +231,46 @@ uint32_t fsd_mint_node(FsdState* state, uint32_t port, uint32_t node,
         port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
         fsd_node_object_id(state, node, FSD_FILE_OBJECT_OFFSET),
         fsd_file_method_mask(state, node, requested_rights));
+}
+
+uint32_t fsd_nevfs_file_method_mask(const NevfsInode* inode,
+                                    uint32_t requested_rights) {
+    uint32_t methods = 0;
+    if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_READ_AT - 1U);
+    }
+    if ((requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
+        methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
+            | (1U << (REMOTE_FILE_RPC_RESIZE - 1U))
+            | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+    }
+    if ((requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_SET_METADATA - 1U);
+    }
+    if ((inode->mode & 0111U) != 0
+        && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0) {
+        methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
+    }
+    return methods;
+}
+
+uint32_t fsd_mint_nevfs_inode(FsdState* state, uint32_t port, uint32_t ino,
+                              const NevfsInode* inode,
+                              uint32_t requested_rights) {
+    (void)state;
+    if ((inode->mode & NEVFS_S_IFMT) == NEVFS_S_IFDIR) {
+        return fsd_mint_object(
+            port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
+            fsd_nevfs_object_id(FSD_NEVFS_DIR_TAG, ino, inode->generation),
+            fsd_directory_method_mask(state, requested_rights));
+    }
+    return fsd_mint_object(
+        port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
+        fsd_nevfs_object_id(FSD_NEVFS_FILE_TAG, ino, inode->generation),
+        fsd_nevfs_file_method_mask(inode, requested_rights));
 }
 
 int fsd_directory_node(const FsdState* state, uint64_t object_id) {

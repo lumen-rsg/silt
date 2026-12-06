@@ -59,9 +59,119 @@ static NevaStatus tree_file(FsdState* state, uint32_t node, const NevaServiceInv
     return NEVA_STATUS_OK;
 }
 
+static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
+                                   const NevaServiceInvocation* call,
+                                   uint32_t* reply_handle) {
+    uint32_t ino = 0, gen = 0;
+    if (fsd_nevfs_decode_id(call->object_id, FSD_NEVFS_FILE_TAG,
+                            &ino, &gen) < 0) {
+        return NEVA_STATUS_STALE;
+    }
+    NevfsInode inode;
+    int vrc = nevfs_validate_inode(&state->nevfs, ino, gen,
+                                   NEVFS_KIND_FILE, &inode);
+    if (vrc != NEVFS_OK) return fsd_nevfs_status(vrc);
+
+    if (call->method == REMOTE_FILE_RPC_QUERY
+        && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
+        NevaRemoteFileInfoV1* info = (NevaRemoteFileInfoV1*)(uintptr_t)call->arg0;
+        *info = (NevaRemoteFileInfoV1){
+            .magic = NEVA_FILE_INFO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*info),
+            .volume_id = state->volume_id,
+            .object_id = call->object_id,
+            .object_generation = inode.generation,
+            .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ
+                | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_METADATA_WRITE
+                | ((inode.mode & 0111U) != 0 ? HANDLE_RIGHT_EXECUTE_MAP : 0),
+            .byte_size = inode.size,
+            .change_generation = inode.change_gen,
+            .mode = inode.mode & 0777U,
+            .uid = inode.uid,
+            .gid = inode.gid,
+        };
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == REMOTE_FILE_RPC_SYNC && call->payload_length == 0) {
+        return fsd_nevfs_status(nevfs_sync(&state->nevfs));
+    }
+    if (call->method == REMOTE_FILE_RPC_OPEN_PAGER
+        && call->payload_length == 0 && (inode.mode & 0111U) != 0) {
+        *reply_handle = fsd_mint_object(
+            port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
+            fsd_nevfs_object_id(FSD_NEVFS_PAGER_TAG, ino, inode.generation),
+            fsd_method_mask(PAGER_FILE_RPC_QUERY,
+                            PAGER_FILE_RPC_CREATE_VM_OBJECT)
+                | (1U << (PAGER_FILE_RPC_QUERY_CACHE - 1U)));
+        return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    }
+    if (call->method == REMOTE_FILE_RPC_RESIZE
+        && call->payload_length == sizeof(NevaFileResizeV1)) {
+        const NevaFileResizeV1* resize =
+            (const NevaFileResizeV1*)(uintptr_t)call->arg0;
+        if (resize->magic != NEVA_FILE_RESIZE_MAGIC
+            || resize->version != NEVA_FILESYSTEM_ABI_VERSION
+            || resize->size != sizeof(*resize)
+            || resize->byte_size > NEVFS_MAX_FILE_SIZE) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        int rc = nevfs_resize(&state->nevfs, ino, gen,
+                              (uint32_t)resize->expected_change_generation,
+                              resize->byte_size);
+        if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
+        return fsd_nevfs_status(rc);
+    }
+    if (call->method == REMOTE_FILE_RPC_SET_METADATA) {
+        const NevaFileMetadataV1* meta = NULL;
+        if (!fsd_valid_file_metadata(call, &meta)) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        int rc = nevfs_set_mode(&state->nevfs, ino, gen,
+                                (uint32_t)meta->expected_change_generation,
+                                meta->mode);
+        if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
+        return fsd_nevfs_status(rc);
+    }
+    int write = call->method == REMOTE_FILE_RPC_WRITE_AT;
+    if ((!write && call->method != REMOTE_FILE_RPC_READ_AT)
+        || call->payload_length != sizeof(NevaFileIoV1)
+        || call->handle == NEVA_INVALID_HANDLE) {
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    NevaFileIoV1* io = (NevaFileIoV1*)(uintptr_t)call->arg0;
+    uint64_t limit = write ? NEVFS_MAX_FILE_SIZE : inode.size;
+    if (io->magic != NEVA_FILE_IO_MAGIC
+        || io->version != NEVA_FILESYSTEM_ABI_VERSION
+        || io->size != sizeof(*io) || io->flags || io->reserved
+        || io->offset > limit || io->data_length > limit - io->offset
+        || io->data_offset > FSD_DATA_BYTES
+        || io->data_length > FSD_DATA_BYTES - io->data_offset) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    void* mapping = sys_shm_map(call->handle);
+    if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
+    int rc;
+    if (write) {
+        rc = nevfs_write_at(&state->nevfs, ino, gen,
+                            (uint32_t)io->expected_change_generation,
+                            io->offset, (const uint8_t*)mapping + io->data_offset,
+                            io->data_length, NULL);
+        if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
+    } else {
+        rc = nevfs_read_at(&state->nevfs, ino, gen, io->offset,
+                           (uint8_t*)mapping + io->data_offset, io->data_length);
+    }
+    if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
+    return fsd_nevfs_status(rc);
+}
+
 NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
                              const NevaServiceInvocation* call,
                              uint32_t* reply_handle) {
+    if (state->nevfs_native) {
+        return nevfs_serve_file(state, port, call, reply_handle);
+    }
     int node_index = fsd_file_node(state, call->object_id);
     if (node_index < 0) return NEVA_STATUS_STALE;
     uint32_t node = (uint32_t)node_index;

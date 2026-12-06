@@ -63,6 +63,7 @@ silt_check_app_names = [
   'check-m4b',
   'check-m7a',
   'check-m7b',
+  'check-nevfs-rw',
   'check-pager-smp',
   'check-pixman',
   'check-pipes',

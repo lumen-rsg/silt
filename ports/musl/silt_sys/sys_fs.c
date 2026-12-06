@@ -942,7 +942,11 @@ long silt_sys_fallocate(int fd, int mode, off_t offset, off_t len) {
 long silt_sys_fsync(int fd) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY) return -EINVAL;
+    if (d->kind == SILT_SYS_DIRECTORY) {
+        NevaDirectoryInfoV1 dinfo = { 0 };
+        return query_dir(d->handle, &dinfo);
+    }
+    if (d->kind != SILT_SYS_FILE) return -EINVAL;
     NevaServiceResult res = sys_service_call(
         d->handle, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);

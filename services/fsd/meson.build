@@ -16,6 +16,7 @@ fsd_sources = [
   'block_io',
   'fat32',
   'ext4',
+  'nevfs_rw',
   'nevfs',
   'journal',
   'nodes',
@@ -63,3 +64,12 @@ silt_fsd_tree_test = executable(
   install: false,
 )
 test('fsd-tree', silt_fsd_tree_test, suite: ['silt', 'services'])
+
+silt_nevfs_rw_test = executable(
+  'silt_nevfs_rw_test',
+  files('test_nevfs_rw.c', 'nevfs_rw.c'),
+  native: true,
+  c_args: service_host_c_args,
+  install: false,
+)
+test('nevfs-rw', silt_nevfs_rw_test, suite: ['silt', 'services'])

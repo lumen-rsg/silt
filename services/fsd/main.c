@@ -54,7 +54,12 @@ void main(int argc, char* argv[]) {
             : state.kind == FSD_EXT4 ? fsd_init_ext4_nodes(&state)
                                      : fsd_init_nevfs_nodes(&state);
     }
-    if (parsed == 0 && state.kind == FSD_NEVFS) {
+    if (parsed == 0 && state.kind == FSD_NEVFS && state.nevfs_native) {
+        if (state.nevfs.journal_replayed) {
+            neva_println("NEVFS_JOURNAL_RECOVERY: replayed committed transaction");
+        }
+        neva_println("SILT_WRITABLE_TREE: ready (nevfs native rw)");
+    } else if (parsed == 0 && state.kind == FSD_NEVFS) {
         parsed = fsd_journal_load(&state);
         if (parsed == 0 && state.overlay.generation != 0) {
             state.directory_generation = state.overlay.generation + 1U;
@@ -74,7 +79,8 @@ void main(int argc, char* argv[]) {
             };
         }
     }
-    if (parsed == 0 && state.kind == FSD_NEVFS && state.tree_reserved) {
+    if (parsed == 0 && state.kind == FSD_NEVFS && !state.nevfs_native
+        && state.tree_reserved) {
         state.tree.io = (FsdTreeIo){.context = &state, .transfer = fsd_tree_transfer,
             .flush = fsd_tree_flush, .directory = fsd_tree_directory};
         parsed = fsd_tree_load(&state.tree);

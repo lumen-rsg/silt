@@ -12,6 +12,7 @@
     "check-m7a",
     "check-m7b",
     "check-musl",
+    "check-nevfs-rw",
     "check-pager-smp",
     "check-pipes",
     "check-pixman",

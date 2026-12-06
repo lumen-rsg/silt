@@ -127,9 +127,12 @@ foreach src : silt_musl_sys_sources
     'silt-musl-' + src.underscorify(),
     input: ['silt_sys/' + src, musl_gen_headers],
     output: obj_name,
+    depfile: obj_name + '.d',
+    depend_files: ['silt_sys/silt_sys_internal.h'],
     command: [
       clang_musl,
       silt_musl_sys_cflags,
+      '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
       '-c', '@INPUT0@',
       '-o', '@OUTPUT@',
     ],

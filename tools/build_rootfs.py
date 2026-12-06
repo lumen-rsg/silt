@@ -19,6 +19,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--app", action="append", nargs=2, default=[])
     parser.add_argument("--lib", action="append", nargs=2, default=[])
+    parser.add_argument("--size-mib", type=int, default=0)
     args = parser.parse_args()
 
     if not args.formatter.is_file():
@@ -28,9 +29,9 @@ def main() -> int:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     if manifest.get("format") != "nevfs-v1":
         raise ValueError("Silt R0 requires the nevfs-v1 image format")
-    size_mib = manifest.get("size_mib")
-    if not isinstance(size_mib, int) or size_mib < 4 or size_mib > 64:
-        raise ValueError("rootfs size_mib must be an integer in [4, 64]")
+    size_mib = args.size_mib if args.size_mib > 0 else manifest.get("size_mib")
+    if not isinstance(size_mib, int) or size_mib < 4 or size_mib > 256:
+        raise ValueError("rootfs size_mib must be an integer in [4, 256]")
 
     expected_apps = manifest.get("applications")
     if not isinstance(expected_apps, list):

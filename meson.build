@@ -50,6 +50,7 @@ neva_user_linker = neva_source_root / 'apps/user.ld'
 neva_formatter = neva_source_root / 'tools/mknevfs.py'
 neva_devd = neva_build_root / 'adapters/drivers/devd.elf'
 neva_drv_virtio_net = neva_build_root / 'adapters/drivers/drv-virtio-net.elf'
+neva_drv_virtio_blk = neva_build_root / 'adapters/drivers/drv-virtio-blk.elf'
 neva_drv_ram_blk = neva_build_root / 'adapters/drivers/drv-ram-blk.elf'
 neva_drv_virtio_gpu = neva_build_root / 'adapters/drivers/drv-virtio-gpu.elf'
 neva_drv_virtio_input = neva_build_root / 'adapters/drivers/drv-virtio-input.elf'
@@ -62,6 +63,7 @@ foreach required : [
   neva_formatter,
   neva_devd,
   neva_drv_virtio_net,
+  neva_drv_virtio_blk,
   neva_drv_ram_blk,
   neva_drv_virtio_gpu,
   neva_drv_virtio_input,

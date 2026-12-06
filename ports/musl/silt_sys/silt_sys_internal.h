@@ -95,6 +95,8 @@ typedef struct {
     uint32_t references;
     int status_flags;
     uint8_t dir_writable;
+    uint8_t dir_eof;
+    uint64_t dir_cookie;
     uint64_t offset;
     uint64_t aux_value;
     char path[NEVA_FS_PATH_MAX + 1U];
