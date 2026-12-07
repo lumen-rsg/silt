@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -597,7 +598,7 @@ int spkg_load_and_verify(const uint8_t* blob,
         snprintf(err, err_sz, "invalid manifest size");
         return -1;
     }
-    if (payload_raw_size > 16U * 1024U * 1024U || payload_comp_size > 16U * 1024U * 1024U) {
+    if (payload_raw_size > 64ULL * 1024ULL * 1024ULL || payload_comp_size > 64ULL * 1024ULL * 1024ULL) {
         snprintf(err, err_sz, "payload too large");
         return -1;
     }
@@ -707,6 +708,424 @@ int spkg_load_and_verify(const uint8_t* blob,
     if (rec_idx != out_pkg->files_count) {
         pkg_package_free(out_pkg);
         snprintf(err, err_sz, "payload file count mismatch");
+        return -1;
+    }
+    return 0;
+}
+
+static int read_exact_fd(int fd, uint8_t* dst, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, dst + off, len - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+typedef struct {
+    int fd;
+    uint16_t comp_type;
+    uint64_t comp_rem;
+    uint64_t raw_read;
+    z_stream zs;
+    int z_init;
+    int z_eof;
+    uint8_t in_buf[65536];
+} SpkgStreamReader;
+
+static int spkg_stream_init(SpkgStreamReader* sr, int fd, uint16_t comp_type, uint64_t comp_size) {
+    memset(sr, 0, sizeof(*sr));
+    sr->fd = fd;
+    sr->comp_type = comp_type;
+    sr->comp_rem = comp_size;
+    if (comp_type == SPKG_COMP_ZLIB) {
+        if (inflateInit(&sr->zs) != Z_OK) return -1;
+        sr->z_init = 1;
+    }
+    return 0;
+}
+
+static void spkg_stream_free(SpkgStreamReader* sr) {
+    if (sr->z_init) {
+        inflateEnd(&sr->zs);
+        sr->z_init = 0;
+    }
+}
+
+static int spkg_stream_read_exact(SpkgStreamReader* sr, uint8_t* dst, size_t len) {
+    if (len == 0) return 0;
+    if (sr->comp_type == SPKG_COMP_NONE) {
+        if (len > sr->comp_rem) return -1;
+        if (read_exact_fd(sr->fd, dst, len) != 0) return -1;
+        sr->comp_rem -= len;
+        sr->raw_read += len;
+        return 0;
+    }
+    sr->zs.next_out = dst;
+    sr->zs.avail_out = (uInt)len;
+    while (sr->zs.avail_out > 0) {
+        if (sr->zs.avail_in == 0 && sr->comp_rem > 0) {
+            size_t want = sizeof(sr->in_buf);
+            if (sr->comp_rem < want) want = (size_t)sr->comp_rem;
+            if (read_exact_fd(sr->fd, sr->in_buf, want) != 0) return -1;
+            sr->comp_rem -= want;
+            sr->zs.next_in = sr->in_buf;
+            sr->zs.avail_in = (uInt)want;
+        }
+        if (sr->zs.avail_in == 0 && sr->z_eof) return -1;
+        int zrc = inflate(&sr->zs, Z_NO_FLUSH);
+        if (zrc == Z_STREAM_END) {
+            sr->z_eof = 1;
+        } else if (zrc != Z_OK) {
+            return -1;
+        }
+        if (sr->zs.avail_out > 0 && sr->z_eof) return -1;
+    }
+    sr->raw_read += len;
+    return 0;
+}
+
+int spkg_load_and_verify_file(const char* spkg_path,
+                              const char* keys_path,
+                              const char* dl_stage_dir,
+                              size_t step_idx,
+                              PkgPackage* out_pkg,
+                              char* err,
+                              size_t err_sz) {
+    int fd = open(spkg_path, O_RDONLY);
+    if (fd < 0) {
+        snprintf(err, err_sz, "cannot open %s", spkg_path);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(SpkgHeaderV1)) {
+        close(fd);
+        snprintf(err, err_sz, "spkg truncated header");
+        return -1;
+    }
+    uint64_t blob_len = (uint64_t)st.st_size;
+
+    uint8_t hdr[sizeof(SpkgHeaderV1)];
+    if (read_exact_fd(fd, hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        snprintf(err, err_sz, "spkg read header failed");
+        return -1;
+    }
+    if (memcmp(hdr, SPKG_MAGIC, SPKG_MAGIC_LEN) != 0) {
+        close(fd);
+        snprintf(err, err_sz, "invalid spkg magic");
+        return -1;
+    }
+    uint16_t version = read_le16(hdr + 8);
+    uint16_t comp_type = read_le16(hdr + 10);
+    uint32_t manifest_size = read_le32(hdr + 12);
+    uint64_t payload_comp_size = read_le64(hdr + 16);
+    uint64_t payload_raw_size = read_le64(hdr + 24);
+    const uint8_t* payload_sha256 = hdr + 32;
+    const uint8_t* signature = hdr + 64;
+
+    if (version != SPKG_VERSION_1) {
+        close(fd);
+        snprintf(err, err_sz, "unsupported spkg version %u", version);
+        return -1;
+    }
+    if (comp_type != SPKG_COMP_NONE && comp_type != SPKG_COMP_ZLIB) {
+        close(fd);
+        snprintf(err, err_sz, "unsupported spkg compression %u", comp_type);
+        return -1;
+    }
+    if (manifest_size == 0 || manifest_size > 1024U * 1024U) {
+        close(fd);
+        snprintf(err, err_sz, "invalid manifest size");
+        return -1;
+    }
+    if (payload_raw_size > 128ULL * 1024ULL * 1024ULL || payload_comp_size > 128ULL * 1024ULL * 1024ULL) {
+        close(fd);
+        snprintf(err, err_sz, "payload too large");
+        return -1;
+    }
+    uint64_t expected_len = (uint64_t)sizeof(SpkgHeaderV1) + (uint64_t)manifest_size + payload_comp_size;
+    if (blob_len != expected_len) {
+        close(fd);
+        snprintf(err, err_sz, "spkg length mismatch");
+        return -1;
+    }
+
+    uint8_t* manifest_ptr = malloc(manifest_size);
+    if (!manifest_ptr) {
+        close(fd);
+        snprintf(err, err_sz, "out of memory");
+        return -1;
+    }
+    if (read_exact_fd(fd, manifest_ptr, manifest_size) != 0) {
+        free(manifest_ptr);
+        close(fd);
+        snprintf(err, err_sz, "spkg read manifest failed");
+        return -1;
+    }
+    if (verify_ed25519_with_keys_file(keys_path, hdr, 64, manifest_ptr, manifest_size, signature) != 0) {
+        free(manifest_ptr);
+        close(fd);
+        snprintf(err, err_sz, "Ed25519 signature verification failed");
+        return -1;
+    }
+    if (spkg_parse_manifest_json((const char*)manifest_ptr, manifest_size, out_pkg, err, err_sz) != 0) {
+        free(manifest_ptr);
+        close(fd);
+        return -1;
+    }
+    free(manifest_ptr);
+
+    /* Pass 1: stream compressed payload for SHA-256 verification */
+    off_t payload_off = (off_t)(sizeof(SpkgHeaderV1) + (uint64_t)manifest_size);
+    EVP_MD_CTX* pctx = EVP_MD_CTX_new();
+    uint8_t* io_buf = malloc(65536);
+    if (!pctx || !io_buf || EVP_DigestInit_ex(pctx, EVP_sha256(), NULL) != 1) {
+        if (pctx) EVP_MD_CTX_free(pctx);
+        free(io_buf);
+        pkg_package_free(out_pkg);
+        close(fd);
+        snprintf(err, err_sz, "out of memory");
+        return -1;
+    }
+    uint64_t rem = payload_comp_size;
+    while (rem > 0) {
+        size_t want = rem > 65536ULL ? 65536U : (size_t)rem;
+        if (read_exact_fd(fd, io_buf, want) != 0 || EVP_DigestUpdate(pctx, io_buf, want) != 1) {
+            EVP_MD_CTX_free(pctx);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "payload read/hash failed");
+            return -1;
+        }
+        rem -= want;
+    }
+    uint8_t actual_sha[32];
+    unsigned int dlen = 0;
+    if (EVP_DigestFinal_ex(pctx, actual_sha, &dlen) != 1 || dlen != 32 ||
+        memcmp(actual_sha, payload_sha256, 32) != 0) {
+        EVP_MD_CTX_free(pctx);
+        free(io_buf);
+        pkg_package_free(out_pkg);
+        close(fd);
+        snprintf(err, err_sz, "payload SHA-256 verification failed");
+        return -1;
+    }
+    EVP_MD_CTX_free(pctx);
+
+    /* Pass 2: stream decompress and stage each file to dl_stage_dir */
+    if (lseek(fd, payload_off, SEEK_SET) != payload_off) {
+        free(io_buf);
+        pkg_package_free(out_pkg);
+        close(fd);
+        snprintf(err, err_sz, "lseek failed");
+        return -1;
+    }
+    SpkgStreamReader* sr = malloc(sizeof(SpkgStreamReader));
+    if (!sr || spkg_stream_init(sr, fd, comp_type, payload_comp_size) != 0) {
+        free(sr);
+        free(io_buf);
+        pkg_package_free(out_pkg);
+        close(fd);
+        snprintf(err, err_sz, "zlib init failed");
+        return -1;
+    }
+
+    static const char hex[] = "0123456789abcdef";
+    for (size_t rec_idx = 0; rec_idx < out_pkg->files_count; rec_idx++) {
+        uint8_t rec_hdr[sizeof(SpkgFileRecHeader)];
+        if (spkg_stream_read_exact(sr, rec_hdr, sizeof(rec_hdr)) != 0) {
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "corrupt payload record stream");
+            return -1;
+        }
+        uint32_t path_len = read_le32(rec_hdr);
+        uint32_t mode = read_le32(rec_hdr + 4);
+        uint64_t data_len = read_le64(rec_hdr + 8);
+        if (path_len == 0 || path_len >= 4096) {
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "invalid payload path length");
+            return -1;
+        }
+        char path_buf[4096];
+        if (spkg_stream_read_exact(sr, (uint8_t*)path_buf, path_len) != 0) {
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "truncated payload path");
+            return -1;
+        }
+        PkgFileEntry* fe = &out_pkg->files[rec_idx];
+        if (!fe->path || strlen(fe->path) != path_len || memcmp(fe->path, path_buf, path_len) != 0 ||
+            fe->size != data_len || fe->mode != mode) {
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "payload record does not match signed manifest");
+            return -1;
+        }
+
+        EVP_MD_CTX* fctx = EVP_MD_CTX_new();
+        if (!fctx || EVP_DigestInit_ex(fctx, EVP_sha256(), NULL) != 1) {
+            if (fctx) EVP_MD_CTX_free(fctx);
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "out of memory");
+            return -1;
+        }
+
+        if (S_ISLNK(fe->mode)) {
+            if (data_len > 0) {
+                if (data_len > 4096) {
+                    EVP_MD_CTX_free(fctx);
+                    spkg_stream_free(sr);
+                    free(sr);
+                    free(io_buf);
+                    pkg_package_free(out_pkg);
+                    close(fd);
+                    snprintf(err, err_sz, "symlink target too large");
+                    return -1;
+                }
+                fe->data = malloc((size_t)data_len);
+                if (!fe->data ||
+                    spkg_stream_read_exact(sr, fe->data, (size_t)data_len) != 0 ||
+                    EVP_DigestUpdate(fctx, fe->data, (size_t)data_len) != 1) {
+                    EVP_MD_CTX_free(fctx);
+                    spkg_stream_free(sr);
+                    free(sr);
+                    free(io_buf);
+                    pkg_package_free(out_pkg);
+                    close(fd);
+                    snprintf(err, err_sz, "failed reading symlink %s", fe->path);
+                    return -1;
+                }
+            }
+        } else {
+            char st_path[512];
+            snprintf(st_path, sizeof(st_path), "%s/p%zu_f%zu", dl_stage_dir, step_idx, rec_idx);
+            int out_fd = open(st_path, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777U);
+            if (out_fd < 0) {
+                EVP_MD_CTX_free(fctx);
+                spkg_stream_free(sr);
+                free(sr);
+                free(io_buf);
+                pkg_package_free(out_pkg);
+                close(fd);
+                snprintf(err, err_sz, "failed staging %s", fe->path);
+                return -1;
+            }
+            uint64_t f_rem = data_len;
+            while (f_rem > 0) {
+                size_t chunk = f_rem > 65536ULL ? 65536U : (size_t)f_rem;
+                if (spkg_stream_read_exact(sr, io_buf, chunk) != 0 ||
+                    EVP_DigestUpdate(fctx, io_buf, chunk) != 1) {
+                    close(out_fd);
+                    unlink(st_path);
+                    EVP_MD_CTX_free(fctx);
+                    spkg_stream_free(sr);
+                    free(sr);
+                    free(io_buf);
+                    pkg_package_free(out_pkg);
+                    close(fd);
+                    snprintf(err, err_sz, "failed decompressing %s", fe->path);
+                    return -1;
+                }
+                size_t woff = 0;
+                while (woff < chunk) {
+                    ssize_t w = write(out_fd, io_buf + woff, chunk - woff);
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        close(out_fd);
+                        unlink(st_path);
+                        EVP_MD_CTX_free(fctx);
+                        spkg_stream_free(sr);
+                        free(sr);
+                        free(io_buf);
+                        pkg_package_free(out_pkg);
+                        close(fd);
+                        snprintf(err, err_sz, "failed writing %s", fe->path);
+                        return -1;
+                    }
+                    woff += (size_t)w;
+                }
+                f_rem -= chunk;
+            }
+            fsync(out_fd);
+            close(out_fd);
+            chmod(st_path, mode & 0777U);
+            fe->staged_path = strdup(st_path);
+            if (!fe->staged_path) {
+                unlink(st_path);
+                EVP_MD_CTX_free(fctx);
+                spkg_stream_free(sr);
+                free(sr);
+                free(io_buf);
+                pkg_package_free(out_pkg);
+                close(fd);
+                snprintf(err, err_sz, "out of memory");
+                return -1;
+            }
+        }
+
+        uint8_t fdig[32];
+        unsigned int fdlen = 0;
+        if (EVP_DigestFinal_ex(fctx, fdig, &fdlen) != 1 || fdlen != 32) {
+            EVP_MD_CTX_free(fctx);
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "SHA-256 finalize failed");
+            return -1;
+        }
+        EVP_MD_CTX_free(fctx);
+        char calc_hex[65];
+        for (size_t b = 0; b < 32; b++) {
+            calc_hex[b * 2] = hex[(fdig[b] >> 4) & 0xF];
+            calc_hex[b * 2 + 1] = hex[fdig[b] & 0xF];
+        }
+        calc_hex[64] = '\0';
+        if (strcmp(calc_hex, fe->sha256_hex) != 0) {
+            spkg_stream_free(sr);
+            free(sr);
+            free(io_buf);
+            pkg_package_free(out_pkg);
+            close(fd);
+            snprintf(err, err_sz, "file %s SHA-256 mismatch", fe->path);
+            return -1;
+        }
+    }
+
+    uint64_t total_raw = sr->raw_read;
+    spkg_stream_free(sr);
+    free(sr);
+    free(io_buf);
+    close(fd);
+    if (total_raw != payload_raw_size) {
+        pkg_package_free(out_pkg);
+        snprintf(err, err_sz, "payload raw size mismatch");
         return -1;
     }
     return 0;

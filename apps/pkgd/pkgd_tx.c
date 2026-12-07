@@ -696,6 +696,22 @@ int pkgd_execute_tx(sqlite3* db,
         }
     }
 
+    for (size_t i = 0; i < step_count; i++) {
+        if (!steps[i].new_pkg) continue;
+        for (size_t f = 0; f < steps[i].new_pkg->files_count; f++) {
+            const char* p = steps[i].new_pkg->files[f].path;
+            size_t plen = strlen(p);
+            static const char k_suffix[] = "/icon-theme.cache";
+            if (plen >= sizeof(k_suffix) - 1 &&
+                strcmp(p + plen - (sizeof(k_suffix) - 1), k_suffix) == 0) {
+                char sys_path[512];
+                if (pkgd_sysroot_path(p, sys_path, sizeof(sys_path)) == 0) {
+                    (void)utimensat(AT_FDCWD, sys_path, NULL, 0);
+                }
+            }
+        }
+    }
+
     if (pkgd_db_apply_pkg_changes(db, steps, step_count) != 0) {
         rollback_tx_files(db, tx_id);
         remove_dir_recursive(stage_dir, NULL, NULL);

@@ -53,7 +53,7 @@ def collect_sources(musl: Path) -> list[Path]:
         subsys = parts[1]
         if subsys == 'ldso':
             continue
-        if len(parts) >= 4 and parts[2] == 'oldmalloc':
+        if len(parts) >= 4 and parts[2] == 'mallocng':
             continue
         if rel in EXCLUDED_REL:
             continue
@@ -65,7 +65,7 @@ def collect_sources(musl: Path) -> list[Path]:
             parent_rel = '/'.join(parts[:-2])
             stem = path.stem
             arch_overrides[(parent_rel, stem)] = path
-        elif path.suffix == '.c' and (len(parts) == 3 or (len(parts) == 4 and parts[2] == 'mallocng')):
+        elif path.suffix == '.c' and (len(parts) == 3 or (len(parts) == 4 and parts[2] == 'oldmalloc')):
             parent_rel = '/'.join(parts[:-1])
             stem = path.stem
             generic_map[(parent_rel, stem)] = path

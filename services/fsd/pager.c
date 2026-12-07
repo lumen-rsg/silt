@@ -102,6 +102,7 @@ static FsdPagerBinding* pager_binding_find_reusable(
         if (status == NEVA_STATUS_OK && info.object_id == binding->object_id
             && info.generation == binding->object_generation
             && info.size_bytes == size_bytes) {
+            binding->last_used_seq = ++state->pager_use_seq;
             return binding;
         }
     }
@@ -136,6 +137,46 @@ void fsd_pager_invalidate_inode(FsdState* state, uint32_t ino) {
     }
 }
 
+static int binding_has_cached_page(const FsdState* state, uint64_t object_id) {
+    if (!state || object_id == 0) return 0;
+    for (uint32_t c = 0; c < FSD_PAGE_CACHE_LIMIT; c++) {
+        if (state->page_cache[c].valid
+            && state->page_cache[c].vmo_object_id == object_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pager_trim_control_handles(FsdState* state, uint32_t max_controls) {
+    if (!state) return;
+    uint32_t active = 0;
+    for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
+        if (state->pager_bindings[index].vmo_control != 0) active++;
+    }
+    while (active > max_controls) {
+        FsdPagerBinding* victim = NULL;
+        FsdPagerBinding* fallback = NULL;
+        for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
+            FsdPagerBinding* b = &state->pager_bindings[index];
+            if (b->vmo_control == 0) continue;
+            if (!fallback || b->last_used_seq < fallback->last_used_seq) {
+                fallback = b;
+            }
+            if (!binding_has_cached_page(state, b->object_id)) {
+                if (!victim || b->last_used_seq < victim->last_used_seq) {
+                    victim = b;
+                }
+            }
+        }
+        if (!victim) victim = fallback;
+        if (!victim) break;
+        (void)sys_handle_close(victim->vmo_control);
+        victim->vmo_control = 0;
+        active--;
+    }
+}
+
 static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
                                        uint32_t pager,
                                        uint32_t node,
@@ -162,6 +203,7 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
     if (!slot) {
         for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
             FsdPagerBinding* binding = &state->pager_bindings[index];
+            if (binding->vmo_control == 0) continue;
             NevaVmObjectInfoV1 qinfo = { 0 };
             if ((NevaStatus)(int64_t)sys_rpc(
                     binding->vmo_control, VM_OBJECT_RPC_QUERY,
@@ -174,7 +216,19 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
         }
     }
     if (!slot) {
-        slot = &state->pager_bindings[0];
+        FsdPagerBinding* fallback = &state->pager_bindings[0];
+        for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
+            FsdPagerBinding* b = &state->pager_bindings[index];
+            if (b->last_used_seq < fallback->last_used_seq) {
+                fallback = b;
+            }
+            if (!binding_has_cached_page(state, b->object_id)) {
+                if (!slot || b->last_used_seq < slot->last_used_seq) {
+                    slot = b;
+                }
+            }
+        }
+        if (!slot) slot = fallback;
         if (slot->vmo_control) (void)sys_handle_close(slot->vmo_control);
     }
     *slot = (FsdPagerBinding){
@@ -182,11 +236,13 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
         .object_generation = info.generation,
         .backing_generation = backing_generation,
         .size_bytes = size_bytes,
+        .last_used_seq = ++state->pager_use_seq,
         .vmo_control = vmo,
         .pager = pager,
         .node = node,
         .inode_generation = inode_generation,
     };
+    pager_trim_control_handles(state, FSD_PAGER_CONTROL_MAX);
     *binding_out = slot;
     return NEVA_STATUS_OK;
 }
@@ -458,6 +514,7 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             }
             pager = state->exec_pager;
         }
+        pager_trim_control_handles(state, FSD_PAGER_CONTROL_MAX - 1U);
         int64_t created = sys_vmo_create_pager(
             pager, &request, sizeof(request));
         if (created <= 0 || created > UINT32_MAX) {
@@ -501,6 +558,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
         *(const NevaPagerFaultV1*)(uintptr_t)call->arg0;
     const NevaPagerFaultV1* fault = &fault_copy;
     FsdPagerBinding* binding = pager_binding_find(state, fault->object_id);
+    if (binding) binding->last_used_seq = ++state->pager_use_seq;
     if (!binding || fault->magic != NEVA_PAGER_FAULT_MAGIC
         || fault->version != NEVA_PAGER_ABI_VERSION
         || fault->size != sizeof(*fault)

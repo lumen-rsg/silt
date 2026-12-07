@@ -1,0 +1,16 @@
+{
+  "name": "libyaml",
+  "version": "0.2.5",
+  "release": 1,
+  "summary": "YAML 1.1 parser and emitter written in C",
+  "license": "MIT",
+  "source_url": "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz",
+  "sha256": "fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+    "-DBUILD_TESTING=OFF"
+  ],
+  "depends": [],
+  "requires": ["silt-musl"]
+}

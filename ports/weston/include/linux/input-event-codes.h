@@ -75,7 +75,21 @@
 #define BTN_MIDDLE      0x112
 #define BTN_SIDE        0x113
 #define BTN_EXTRA       0x114
+#define BTN_FORWARD     0x115
+#define BTN_BACK        0x116
+#define BTN_TASK        0x117
+#define BTN_TOOL_PEN    0x140
+#define BTN_TOOL_RUBBER 0x141
+#define BTN_TOOL_BRUSH  0x142
+#define BTN_TOOL_PENCIL 0x143
+#define BTN_TOOL_AIRBRUSH 0x144
+#define BTN_TOOL_FINGER 0x145
+#define BTN_TOOL_MOUSE  0x146
+#define BTN_TOOL_LENS   0x147
+#define BTN_STYLUS3     0x149
 #define BTN_TOUCH       0x14a
+#define BTN_STYLUS      0x14b
+#define BTN_STYLUS2     0x14c
 
 #define REL_X           0x00
 #define REL_Y           0x01

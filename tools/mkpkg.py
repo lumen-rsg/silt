@@ -70,7 +70,7 @@ def _sign_ed25519(priv_path: Path, message: bytes) -> bytes:
 def _collect_payload(root_dir: Path, config_files: set[str] | None = None) -> tuple[bytes, list[dict]]:
     records: list[bytes] = []
     file_entries: list[dict] = []
-    all_paths = sorted(root_dir.rglob("*"))
+    all_paths = sorted(root_dir.rglob("*"), key=lambda p: (p.name == "icon-theme.cache", p.as_posix()))
     for p in all_paths:
         if p.is_dir() and not p.is_symlink():
             continue

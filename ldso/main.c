@@ -22,8 +22,19 @@ static void extract_ld_library_path(const SiltExecInfoV3* info,
     }
 }
 
-uintptr_t _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
-                    uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn) {
+static uintptr_t ldso_alloc_main_stack(void) {
+    size_t total = LDSO_MAIN_STACK_GUARD + LDSO_MAIN_STACK_SIZE;
+    int64_t base = sys_mmap_raw(
+        NULL, total, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        NEVA_INVALID_HANDLE, 0);
+    if (base < (int64_t)USER_MMAP_BASE) return 0;
+    (void)sys_mprotect((void*)(uintptr_t)base, LDSO_MAIN_STACK_GUARD, VM_PROT_NONE);
+    return ((uintptr_t)base + total) & ~(uintptr_t)15U;
+}
+
+LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
+                          uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn) {
     (void)argc;
     (void)argv;
     ldso_self_relocate(ldso_base, ldso_dyn);
@@ -98,5 +109,9 @@ uintptr_t _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
     if (!ldso_find_loaded(&g_ldso, "libmusl_silt.so.1")) {
         ldso_run_init_arrays(&g_ldso, 0);
     }
-    return g_ldso.objects[0].entry;
+    uintptr_t stack_top = ldso_alloc_main_stack();
+    return (LdsoStartTarget){
+        .entry = g_ldso.objects[0].entry,
+        .stack_top = stack_top,
+    };
 }

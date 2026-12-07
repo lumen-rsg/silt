@@ -1,0 +1,26 @@
+{
+  "name": "appstream",
+  "version": "1.0.5",
+  "release": 1,
+  "summary": "Tools and libraries to work with AppStream metadata",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://www.freedesktop.org/software/appstream/releases/AppStream-1.0.5.tar.xz",
+  "sha256": "ce0ed29e89abd5f0cf790ea87d792f1967c3413060beb30e63a979578d975121",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dsystemd=false",
+    "-Dapidocs=false",
+    "-Dinstall-docs=false",
+    "-Dstemming=false",
+    "-Dsvg-support=false",
+    "-Dgir=false",
+    "-Dcompose=false",
+    "-Dqt=false",
+    "-Dvapi=false",
+    "-Ddocs=false",
+    "-Dzstd-support=false",
+    "-Dapt-support=false"
+  ],
+  "depends": ["glib2", "libxml2", "libyaml", "libxmlb", "curl"],
+  "requires": ["silt-musl", "glib2", "libxml2", "libyaml", "libxmlb", "curl"]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "gsettings-desktop-schemas",
+  "version": "48.0",
+  "release": 1,
+  "summary": "Shared GSettings schemas for the desktop",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/gsettings-desktop-schemas/48/gsettings-desktop-schemas-48.0.tar.xz",
+  "sha256": "e68f155813bf18f865a8b2c8e9d473588b6ccadcafbb666ab788857c6c2d1bd3",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dintrospection=false"
+  ],
+  "depends": ["glib2"],
+  "requires": ["glib2"]
+}

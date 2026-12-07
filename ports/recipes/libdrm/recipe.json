@@ -1,0 +1,32 @@
+{
+  "name": "libdrm",
+  "version": "2.4.124",
+  "release": 1,
+  "summary": "Userspace interface to kernel DRM services (and drm_fourcc.h)",
+  "license": "MIT",
+  "source_url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.124.tar.xz",
+  "sha256": "ac36293f61ca4aafaf4b16a2a7afff312aa4f5c37c9fbd797de9e3c0863ca379",
+  "build_system": "meson",
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "configure_args": [
+    "-Dintel=disabled",
+    "-Dradeon=disabled",
+    "-Damdgpu=disabled",
+    "-Dnouveau=disabled",
+    "-Dvmwgfx=disabled",
+    "-Domap=disabled",
+    "-Dexynos=disabled",
+    "-Dfreedreno=disabled",
+    "-Dtegra=disabled",
+    "-Dvc4=disabled",
+    "-Detnaviv=disabled",
+    "-Dcairo-tests=disabled",
+    "-Dman-pages=disabled",
+    "-Dvalgrind=disabled",
+    "-Dudev=false",
+    "-Dtests=false"
+  ]
+}

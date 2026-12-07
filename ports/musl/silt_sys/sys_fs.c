@@ -484,33 +484,25 @@ long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags
     int prc = silt_sys_pty_stat_path(norm, st);
     if (prc <= 0) return prc;
     uint32_t rflags = (flags & AT_SYMLINK_NOFOLLOW) ? NEVA_RESOLVE_FLAG_NOFOLLOW : 0;
-    int dir_writable = 1;
-    NevaServiceResult dres = silt_sys_resolve_path(
-        norm, rflags | NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_CREATE);
-    if (dres.status != NEVA_STATUS_OK || !dres.handle) {
-        if (dres.handle) (void)sys_handle_close(dres.handle);
-        dir_writable = 0;
-        dres = silt_sys_resolve_path(
-            norm, rflags | NEVA_RESOLVE_FLAG_DIRECTORY, HANDLE_RIGHT_METADATA_READ);
-    }
-    if (dres.status == NEVA_STATUS_OK && dres.handle) {
-        NevaDirectoryInfoV1 dinfo = { 0 };
-        int dq = query_dir(dres.handle, &dinfo);
-        (void)sys_handle_close(dres.handle);
-        if (dq == 0) {
-            fill_dir_stat(&dinfo, dir_writable, st);
-            return 0;
-        }
-    } else if (dres.handle) {
-        (void)sys_handle_close(dres.handle);
-    }
-
     NevaServiceResult res = silt_sys_resolve_path(
         norm, rflags, HANDLE_RIGHT_METADATA_READ);
     if (res.status != NEVA_STATUS_OK || !res.handle) {
         if (res.handle) (void)sys_handle_close(res.handle);
         return -silt_sys_status_errno(res.status);
+    }
+    NevaRemoteObjectInfoV2 remote = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            res.handle, REMOTE_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&remote, sizeof(remote)) == NEVA_STATUS_OK
+        && remote.object_type == NEVA_OBJECT_TYPE_DIRECTORY) {
+        NevaDirectoryInfoV1 dinfo = { 0 };
+        int dq = query_dir(res.handle, &dinfo);
+        (void)sys_handle_close(res.handle);
+        if (dq < 0) return dq;
+        int dir_writable = (dinfo.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE) != 0
+            ? 0 : (int)detect_dir_writable(norm);
+        fill_dir_stat(&dinfo, dir_writable, st);
+        return 0;
     }
     NevaRemoteFileInfoV1 info = { 0 };
     int qrc = silt_sys_query_file(res.handle, &info);

@@ -63,6 +63,7 @@
     "libssh.so.1",
     "libssl.so.1",
     "libwayland-client.so.0",
+    "libwayland-egl.so.1",
     "libwayland-server.so.0",
     "libweston-14.so.0",
     "libxkbcommon.so.0",

@@ -1,0 +1,23 @@
+{
+  "name": "libxml2",
+  "version": "2.13.8",
+  "release": 1,
+  "summary": "XML C parser and toolkit",
+  "license": "MIT",
+  "source_url": "https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.8.tar.xz",
+  "sha256": "277294cb33119ab71b2bc81f2f445e9bc9435b893ad15bb2cd2b0e859a0ee84a",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DLIBXML2_WITH_PYTHON=OFF",
+    "-DLIBXML2_WITH_TESTS=OFF",
+    "-DLIBXML2_WITH_PROGRAMS=OFF",
+    "-DLIBXML2_WITH_LZMA=OFF",
+    "-DLIBXML2_WITH_ICU=OFF",
+    "-DLIBXML2_WITH_HTTP=OFF",
+    "-DLIBXML2_WITH_FTP=OFF",
+    "-DLIBXML2_WITH_ZLIB=ON",
+    "-DLIBXML2_WITH_ICONV=OFF"
+  ],
+  "depends": [],
+  "requires": ["silt-musl", "silt-zlib"]
+}

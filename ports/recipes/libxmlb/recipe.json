@@ -1,0 +1,21 @@
+{
+  "name": "libxmlb",
+  "version": "0.3.22",
+  "release": 1,
+  "summary": "Library to help create and query binary XML blobs",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://github.com/hughsie/libxmlb/releases/download/0.3.22/libxmlb-0.3.22.tar.xz",
+  "sha256": "f3c46e85588145a1a86731c77824ec343444265a457647189a43b71941b20fa0",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dgtkdoc=false",
+    "-Dintrospection=false",
+    "-Dtests=false",
+    "-Dcli=false",
+    "-Dlzma=disabled",
+    "-Dzstd=disabled",
+    "-Dstemmer=false"
+  ],
+  "depends": ["glib2"],
+  "requires": ["silt-musl", "glib2"]
+}

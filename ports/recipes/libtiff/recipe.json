@@ -1,0 +1,27 @@
+{
+  "name": "libtiff",
+  "version": "4.7.0",
+  "release": 1,
+  "summary": "Tag Image File Format (TIFF) library",
+  "license": "libtiff",
+  "source_url": "https://download.osgeo.org/libtiff/tiff-4.7.0.tar.xz",
+  "sha256": "273a0a73b1f0bed640afee4a5df0337357ced5b53d3d5d1c405b936501f71017",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DBUILD_SHARED_LIBS=ON",
+    "-Dtiff-tools=OFF",
+    "-Dtiff-tests=OFF",
+    "-Dtiff-contrib=OFF",
+    "-Dtiff-docs=OFF",
+    "-Dtiff-opengl=OFF",
+    "-Dzstd=OFF",
+    "-Dlzma=OFF",
+    "-Dwebp=OFF",
+    "-Djbig=OFF",
+    "-Dlerc=OFF",
+    "-Dlibdeflate=OFF",
+    "-Dcxx=OFF"
+  ],
+  "depends": ["libjpeg-turbo"],
+  "requires": ["silt-musl", "silt-zlib", "libjpeg-turbo"]
+}

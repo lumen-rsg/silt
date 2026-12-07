@@ -90,6 +90,13 @@ int spkg_load_and_verify(const uint8_t* blob,
                          PkgPackage* out_pkg,
                          char* err,
                          size_t err_sz);
+int spkg_load_and_verify_file(const char* spkg_path,
+                              const char* keys_path,
+                              const char* dl_stage_dir,
+                              size_t step_idx,
+                              PkgPackage* out_pkg,
+                              char* err,
+                              size_t err_sz);
 int sha256_hex_buf(const uint8_t* data, size_t len, char out_hex[65]);
 int sha256_hex_file(const char* path, char out_hex[65], uint64_t* out_size);
 
@@ -152,12 +159,19 @@ void pkgd_cached_entries_free(PkgCachedEntry* entries, size_t count);
 
 /* pkgd_http.c */
 int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err, size_t err_sz);
+int pkgd_http_get_to_file(const char* url, const char* dst_path, char* err, size_t err_sz);
 
 /* pkgd_repo.c */
 int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count);
 int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text);
 int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz);
 int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_pkg, char* err, size_t err_sz);
+int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
+                                         const char* dl_stage_dir,
+                                         size_t step_idx,
+                                         PkgPackage* out_pkg,
+                                         char* err,
+                                         size_t err_sz);
 
 /* pkgd_solve.c */
 int pkgd_solve_install_or_upgrade(sqlite3* db,

@@ -16,9 +16,13 @@ _dl_start_entry:
     bl      _dl_start
 
     mov     x9, x0
+    mov     x10, x1
     ldp     x0, x1, [sp, #0]
     ldr     x2, [sp, #16]
     add     sp, sp, #32
+    cbz     x10, 1f
+    mov     sp, x10
+1:
     br      x9
 
 .global __ldso_tlsdesc_static

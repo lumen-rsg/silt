@@ -187,6 +187,9 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
     out->load_bias = load_bias;
     out->entry = load_bias + (uintptr_t)hdr.e_entry;
 
+    uint64_t vmo_page_size = (info.size_bytes + LDSO_PAGE_SIZE - 1U)
+        & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+
     for (uint16_t i = 0; i < hdr.e_phnum; i++) {
         const LdsoElf64Phdr* ph = &phdrs[i];
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
@@ -195,11 +198,11 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
         uintptr_t seg_page_start = load_bias + page_down((uintptr_t)ph->p_vaddr);
         uintptr_t seg_page_end = load_bias
             + page_up((uintptr_t)(ph->p_vaddr + ph->p_memsz));
-        size_t seg_page_len = seg_page_end - seg_page_start;
         uint64_t file_page_off = ph->p_offset
             & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
 
         if ((ph->p_flags & PF_W) != 0) {
+            size_t seg_page_len = seg_page_end - seg_page_start;
             if (map_writable_segment(vmo, seg_page_start, seg_page_len,
                                      load_bias + (uintptr_t)ph->p_vaddr,
                                      ph->p_offset, ph->p_filesz) < 0) {
@@ -208,6 +211,34 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
         } else {
             VmProt prot = (ph->p_flags & PF_X) != 0
                 ? (VM_PROT_READ | VM_PROT_EXEC) : VM_PROT_READ;
+            if (ph->p_filesz == ph->p_memsz) {
+                for (uint16_t j = (uint16_t)(i + 1U); j < hdr.e_phnum; j++) {
+                    const LdsoElf64Phdr* next = &phdrs[j];
+                    if (next->p_type != PT_LOAD || next->p_memsz == 0) continue;
+                    if ((next->p_flags & PF_W) != 0
+                        || next->p_filesz != next->p_memsz) {
+                        break;
+                    }
+                    uintptr_t next_page_start = load_bias
+                        + page_down((uintptr_t)next->p_vaddr);
+                    uintptr_t next_page_end = load_bias
+                        + page_up((uintptr_t)(next->p_vaddr + next->p_memsz));
+                    uint64_t next_file_page_off = next->p_offset
+                        & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+                    uint64_t cur_span = (uint64_t)(seg_page_end - seg_page_start);
+                    if (next_page_start == seg_page_end
+                        && next_file_page_off == file_page_off + cur_span
+                        && (uint64_t)(next_page_end - seg_page_start)
+                               <= vmo_page_size - file_page_off) {
+                        seg_page_end = next_page_end;
+                        if ((next->p_flags & PF_X) != 0) prot |= VM_PROT_EXEC;
+                        i = j;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            size_t seg_page_len = seg_page_end - seg_page_start;
             int64_t mapped = sys_mmap_raw(
                 (void*)seg_page_start, seg_page_len, prot,
                 VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
@@ -216,7 +247,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
         }
         out->segments[out->segment_count++] = (LdsoSegment){
             .start = seg_page_start,
-            .len = seg_page_len,
+            .len = seg_page_end - seg_page_start,
         };
     }
 

@@ -1,0 +1,15 @@
+{
+  "name": "wayland-protocols",
+  "version": "1.44",
+  "release": 1,
+  "summary": "Wayland protocols that add functionality not available in the Wayland core protocol",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.44/downloads/wayland-protocols-1.44.tar.xz",
+  "sha256": "3df1107ecf8bfd6ee878aeca5d3b7afd81248a48031e14caf6ae01f14eebb50e",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dtests=false"
+  ],
+  "depends": [],
+  "requires": []
+}

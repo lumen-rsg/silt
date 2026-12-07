@@ -491,3 +491,45 @@ int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_p
     free(blob);
     return rc;
 }
+
+int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
+                                         const char* dl_stage_dir,
+                                         size_t step_idx,
+                                         PkgPackage* out_pkg,
+                                         char* err,
+                                         size_t err_sz) {
+    if (pkgd_ensure_dir(PKGD_CACHE_DIR) != 0) {
+        snprintf(err, err_sz, "cannot create %s", PKGD_CACHE_DIR);
+        return -1;
+    }
+    char cache_path[512];
+    snprintf(cache_path, sizeof(cache_path), "%s/%s", PKGD_CACHE_DIR, entry->filename);
+
+    char hex[65] = {0};
+    int have_cached = (sha256_hex_file(cache_path, hex, NULL) == 0 && strcmp(hex, entry->pkg_sha256) == 0);
+    if (!have_cached) {
+        char url[1024];
+        size_t ulen = strlen(entry->repo_url);
+        const char* sep = (ulen > 0 && entry->repo_url[ulen - 1] == '/') ? "" : "/";
+        snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
+
+        char tmp_path[544];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.part", cache_path);
+        if (pkgd_http_get_to_file(url, tmp_path, err, err_sz) != 0) {
+            return -1;
+        }
+        if (sha256_hex_file(tmp_path, hex, NULL) != 0 || strcmp(hex, entry->pkg_sha256) != 0) {
+            unlink(tmp_path);
+            snprintf(err, err_sz, "downloaded %s SHA-256 mismatch", entry->filename);
+            return -1;
+        }
+        unlink(cache_path);
+        if (rename(tmp_path, cache_path) != 0) {
+            unlink(tmp_path);
+            snprintf(err, err_sz, "failed caching %s", entry->filename);
+            return -1;
+        }
+    }
+
+    return spkg_load_and_verify_file(cache_path, PKGD_KEYS_PATH, dl_stage_dir, step_idx, out_pkg, err, err_sz);
+}

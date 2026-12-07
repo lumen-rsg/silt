@@ -79,6 +79,14 @@
 #define LDSO_TLS_GAP_ABOVE_TP 16U
 #define LDSO_TLS_SURPLUS 16384U
 
+#define LDSO_MAIN_STACK_SIZE (1024U * 1024U)
+#define LDSO_MAIN_STACK_GUARD LDSO_PAGE_SIZE
+
+typedef struct {
+    uintptr_t entry;
+    uintptr_t stack_top;
+} LdsoStartTarget;
+
 typedef struct {
     uint8_t e_ident[16];
     uint16_t e_type;

@@ -1,0 +1,12 @@
+--- a/meson.build
++++ b/meson.build
+@@ -226,7 +226,9 @@
+ subdir('po/')
+ subdir('data/')
+ subdir('contrib/')
++if get_option('docs') or get_option('apidocs') or get_option('install-docs')
+ subdir('docs/')
++endif
+ subdir('tests/')
+ if get_option('qt')
+     subdir('qt/')

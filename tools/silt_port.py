@@ -94,8 +94,7 @@ def _extract_archive(archive: Path, dst_src: Path) -> None:
         shutil.rmtree(dst_src)
     dst_src.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst_src.parent, prefix=".extract-") as tmp:
-        with tarfile.open(archive) as tf:
-            tf.extractall(tmp, filter="data")
+        subprocess.run(["tar", "-xf", str(archive), "-C", tmp], check=True)
         entries = list(Path(tmp).iterdir())
         if len(entries) == 1 and entries[0].is_dir():
             entries[0].rename(dst_src)
@@ -104,7 +103,12 @@ def _extract_archive(archive: Path, dst_src: Path) -> None:
                 e.rename(dst_src / e.name)
 
 
-def _stage_runtime_pkg(staging: Path, pkg_root: Path, sdk: Path) -> list[str]:
+def _stage_runtime_pkg(
+    staging: Path,
+    pkg_root: Path,
+    sdk: Path,
+    exclude_paths: set[str] | None = None,
+) -> list[str]:
     if pkg_root.exists():
         shutil.rmtree(pkg_root)
     pkg_root.mkdir(parents=True, exist_ok=True)
@@ -112,8 +116,11 @@ def _stage_runtime_pkg(staging: Path, pkg_root: Path, sdk: Path) -> list[str]:
     sonames: list[str] = []
     strip_bin = str(sdk / "bin" / "silt-strip")
     readelf_bin = str(sdk / "bin" / "silt-readelf")
+    excluded = exclude_paths or set()
 
     def copy_item(src: Path, dst: Path, strip_flag: str | None) -> None:
+        if str(dst.relative_to(pkg_root)) in excluded:
+            return
         real_src = src.resolve() if src.is_symlink() else src
         if not real_src.exists() or real_src.is_dir():
             return
@@ -168,6 +175,8 @@ def _stage_runtime_pkg(staging: Path, pkg_root: Path, sdk: Path) -> list[str]:
             elif rel_cur == Path("glib-2.0"):
                 dirs[:] = [d for d in dirs if d not in {"codegen", "gdb", "valgrind"}]
             for fn in files:
+                if rel_cur == Path("glib-2.0") / "schemas" and fn == "gschemas.compiled":
+                    continue
                 src_f = cur / fn
                 dst_f = pkg_root / "usr" / "share" / rel_cur / fn
                 copy_item(src_f, dst_f, None)
@@ -229,12 +238,13 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
 
     env = os.environ.copy()
     env["PATH"] = f"{sdk / 'bin'}:/usr/bin:/bin"
-    env["PKG_CONFIG_DIR"] = ""
-    env["PKG_CONFIG_LIBDIR"] = f"{sdk / 'lib' / 'pkgconfig'}:{sdk / 'usr' / 'share' / 'pkgconfig'}"
-    env["PKG_CONFIG_SYSROOT_DIR"] = str(sdk)
     env["DESTDIR"] = str(stg_dir)
 
     bs = recipe["build_system"]
+    if bs != "meson":
+        env["PKG_CONFIG_DIR"] = ""
+        env["PKG_CONFIG_LIBDIR"] = f"{sdk / 'lib' / 'pkgconfig'}:{sdk / 'usr' / 'share' / 'pkgconfig'}"
+        env["PKG_CONFIG_SYSROOT_DIR"] = str(sdk)
     cfg_args = list(recipe.get("configure_args", []))
 
     print(f"[{name}] Configuring ({bs})...")
@@ -287,7 +297,21 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         _merge_tree(stg_dir, sdk)
 
     # Package runtime files as .spkg
-    sonames = _stage_runtime_pkg(stg_dir, pkg_dir, sdk)
+    exclude_paths = set(recipe.get("exclude_paths", []))
+    sonames = _stage_runtime_pkg(stg_dir, pkg_dir, sdk, exclude_paths)
+    for rel_path, content in recipe.get("extra_files", {}).items():
+        dst = pkg_dir / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8")
+    if recipe.get("update_icon_cache"):
+        icons_root = pkg_dir / "usr" / "share" / "icons"
+        if icons_root.is_dir():
+            for theme_dir in sorted(icons_root.iterdir()):
+                if (theme_dir / "index.theme").is_file():
+                    subprocess.run(["gtk4-update-icon-cache", "-f", str(theme_dir)], check=True)
+                    cache_file = theme_dir / "icon-theme.cache"
+                    if not cache_file.is_file() or cache_file.stat().st_size < 16:
+                        raise RuntimeError(f"gtk4-update-icon-cache did not produce {cache_file}")
     provides = list(dict.fromkeys([name, *recipe.get("provides", []), *sonames]))
     manifest = {
         "name": name,
@@ -340,6 +364,7 @@ def main() -> int:
     ap.add_argument("ports", nargs="*", help="Port names to build")
     ap.add_argument("--all", action="store_true", help="Build all recipes under ports/recipes/")
     ap.add_argument("--skip-sdk-stage", action="store_true", help="Reuse already-staged build/sdk/")
+    ap.add_argument("--no-deps", action="store_true", help="Build only the requested port(s), assuming deps are already in build/sdk/")
     ap.add_argument("--silt-source", type=Path, default=Path(__file__).resolve().parent.parent)
     ap.add_argument("--silt-build", type=Path, default=None)
     ap.add_argument("--repo-dir", type=Path, default=None)
@@ -359,7 +384,7 @@ def main() -> int:
         with _flock(silt_build / ".sdk.lock"):
             sdk = stage_sdk(silt_source, silt_build)
 
-    order = _resolve_order(recipes_dir, requested)
+    order = list(requested) if args.no_deps else _resolve_order(recipes_dir, requested)
     for name in order:
         build_port(name, silt_source, silt_build, sdk, repo_dir)
 

@@ -149,11 +149,51 @@ silt_wayland_server_so = custom_target(
   build_by_default: true,
 )
 
+wayland_egl_includes = include_directories(
+  '.',
+  'include',
+  '../../vendor/wayland-1.23.1/src',
+  '../../vendor/wayland-1.23.1/egl',
+)
+
+silt_wayland_egl = static_library(
+  'silt-wayland-egl',
+  [
+    files('../../vendor/wayland-1.23.1/egl/wayland-egl.c'),
+    musl_gen_headers,
+  ],
+  include_directories: wayland_egl_includes,
+  c_args: wayland_c_args,
+  install: false,
+)
+
+silt_wayland_egl_so = custom_target(
+  'silt-wayland-egl-so',
+  output: 'libwayland-egl.so.1',
+  command: [
+    cross_cc,
+  ] + silt_dyn_so_link_args + [
+    '-Wl,-soname,libwayland-egl.so.1',
+    '-Wl,--no-undefined',
+    '-Wl,--exclude-libs,libgcc.a',
+    '-Wl,--whole-archive',
+    silt_wayland_egl,
+    '-Wl,--no-whole-archive',
+    silt_musl_so,
+    ld_silt_so,
+    libgcc_path,
+    '-o', '@OUTPUT@',
+  ],
+  depends: [silt_wayland_egl, silt_musl_so, ld_silt_so],
+  build_by_default: true,
+)
+
 silt_lib_targets += {
   'libwayland-client.so.0': silt_wayland_client_so,
   'libwayland-server.so.0': silt_wayland_server_so,
+  'libwayland-egl.so.1': silt_wayland_egl_so,
 }
-silt_lib_names += ['libwayland-client.so.0', 'libwayland-server.so.0']
+silt_lib_names += ['libwayland-client.so.0', 'libwayland-server.so.0', 'libwayland-egl.so.1']
 
 wayland_include_dirs = [
   include_directories('include', '../../vendor/wayland-1.23.1/src'),

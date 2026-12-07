@@ -20,6 +20,7 @@
 #define FSD_OVERLAY_PAGE_COUNT 2U
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
 #define FSD_PAGER_BINDING_MAX 256U
+#define FSD_PAGER_CONTROL_MAX 48U
 #define FSD_NEVFS_TAG_MASK 0xF000000000000000ULL
 #define FSD_NEVFS_DIR_TAG 0x1000000000000000ULL
 #define FSD_NEVFS_FILE_TAG 0x2000000000000000ULL
@@ -83,6 +84,7 @@ typedef struct {
     uint64_t object_generation;
     uint64_t backing_generation;
     uint64_t size_bytes;
+    uint64_t last_used_seq;
     uint64_t dirty_generation[FSD_OVERLAY_PAGE_COUNT];
     uint32_t vmo_control;
     uint32_t pager;
@@ -140,6 +142,7 @@ typedef struct {
     FsdOverlay journal_payload;
     FsdOverlay journal_home;
     FsdPagerBinding pager_bindings[FSD_PAGER_BINDING_MAX];
+    uint64_t pager_use_seq;
     FsdPageCacheEntry page_cache[FSD_PAGE_CACHE_LIMIT];
     uint64_t page_cache_sequence;
     uint64_t page_cache_policy_evictions;

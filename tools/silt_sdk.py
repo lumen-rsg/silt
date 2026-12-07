@@ -10,6 +10,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import urllib.request
 
 
 XPACK_BIN = Path("/home/cv2/.local/share/toolchains/xpack-aarch64-none-elf-gcc-15.2.1-1.1/bin")
@@ -774,6 +776,184 @@ void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(pt
     obj.unlink()
 
 
+def _stage_khronos_headers(usr_inc: Path) -> None:
+    khr_dir = usr_inc / "KHR"
+    egl_dir = usr_inc / "EGL"
+    linux_dir = usr_inc / "linux"
+    asm_dir = usr_inc / "asm"
+    khr_dir.mkdir(parents=True, exist_ok=True)
+    egl_dir.mkdir(parents=True, exist_ok=True)
+    linux_dir.mkdir(parents=True, exist_ok=True)
+    asm_dir.mkdir(parents=True, exist_ok=True)
+
+    (asm_dir / "types.h").write_text("""#ifndef _SILT_ASM_TYPES_H
+#define _SILT_ASM_TYPES_H
+#include <linux/types.h>
+#endif
+""", encoding="utf-8")
+
+    (asm_dir / "ioctl.h").write_text("""#ifndef _SILT_ASM_IOCTL_H
+#define _SILT_ASM_IOCTL_H
+#define _IOC_NRBITS 8
+#define _IOC_TYPEBITS 8
+#define _IOC_SIZEBITS 14
+#define _IOC_DIRBITS 2
+#define _IOC_NRSHIFT 0
+#define _IOC_TYPESHIFT (_IOC_NRSHIFT + _IOC_NRBITS)
+#define _IOC_SIZESHIFT (_IOC_TYPESHIFT + _IOC_TYPEBITS)
+#define _IOC_DIRSHIFT (_IOC_SIZESHIFT + _IOC_SIZEBITS)
+#define _IOC_NONE 0U
+#define _IOC_WRITE 1U
+#define _IOC_READ 2U
+#define _IOC(dir, type, nr, size) \\
+    (((dir) << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | ((nr) << _IOC_NRSHIFT) | ((size) << _IOC_SIZESHIFT))
+#define _IO(type, nr) _IOC(_IOC_NONE, (type), (nr), 0)
+#define _IOR(type, nr, size) _IOC(_IOC_READ, (type), (nr), sizeof(size))
+#define _IOW(type, nr, size) _IOC(_IOC_WRITE, (type), (nr), sizeof(size))
+#define _IOWR(type, nr, size) _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), sizeof(size))
+#define _IOC_DIR(nr) (((nr) >> _IOC_DIRSHIFT) & ((1U << _IOC_DIRBITS) - 1U))
+#define _IOC_TYPE(nr) (((nr) >> _IOC_TYPESHIFT) & ((1U << _IOC_TYPEBITS) - 1U))
+#define _IOC_NR(nr) (((nr) >> _IOC_NRSHIFT) & ((1U << _IOC_NRBITS) - 1U))
+#define _IOC_SIZE(nr) (((nr) >> _IOC_SIZESHIFT) & ((1U << _IOC_SIZEBITS) - 1U))
+#endif
+""", encoding="utf-8")
+
+    (linux_dir / "types.h").write_text("""#ifndef _SILT_LINUX_TYPES_H
+#define _SILT_LINUX_TYPES_H
+#include <stddef.h>
+#include <stdint.h>
+typedef int8_t __s8;
+typedef uint8_t __u8;
+typedef int16_t __s16;
+typedef uint16_t __u16;
+typedef int32_t __s32;
+typedef uint32_t __u32;
+typedef int64_t __s64;
+typedef uint64_t __u64;
+typedef uint16_t __le16;
+typedef uint16_t __be16;
+typedef uint32_t __le32;
+typedef uint32_t __be32;
+typedef uint64_t __le64;
+typedef uint64_t __be64;
+typedef size_t __kernel_size_t;
+typedef ptrdiff_t __kernel_ssize_t;
+#endif
+""", encoding="utf-8")
+
+    (khr_dir / "khrplatform.h").write_text("""#ifndef __khrplatform_h_
+#define __khrplatform_h_
+#include <stdint.h>
+#define KHRONOS_APICALL
+#define KHRONOS_APIENTRY
+#define KHRONOS_APIATTRIBUTES
+typedef int32_t khronos_int32_t;
+typedef uint32_t khronos_uint32_t;
+typedef int64_t khronos_int64_t;
+typedef uint64_t khronos_uint64_t;
+typedef int8_t khronos_int8_t;
+typedef uint8_t khronos_uint8_t;
+typedef int16_t khronos_int16_t;
+typedef uint16_t khronos_uint16_t;
+typedef intptr_t khronos_intptr_t;
+typedef uintptr_t khronos_uintptr_t;
+typedef intptr_t khronos_ssize_t;
+typedef uintptr_t khronos_usize_t;
+typedef float khronos_float_t;
+typedef uint64_t khronos_utime_nanoseconds_t;
+typedef int64_t khronos_stime_nanoseconds_t;
+#define KHRONOS_MAX_ENUM 0x7FFFFFFF
+#define KHRONOS_SUPPORT_INT64 1
+#define KHRONOS_SUPPORT_FLOAT 1
+typedef enum {
+    KHRONOS_FALSE = 0,
+    KHRONOS_TRUE  = 1,
+    KHRONOS_BOOLEAN_ENUM_FORCE_SIZE = KHRONOS_MAX_ENUM
+} khronos_boolean_enum_t;
+#endif
+""", encoding="utf-8")
+
+    (egl_dir / "eglplatform.h").write_text("""#ifndef __eglplatform_h_
+#define __eglplatform_h_
+#include <KHR/khrplatform.h>
+#include <stdint.h>
+#define EGLAPI KHRONOS_APICALL
+#define EGLAPIENTRY KHRONOS_APIENTRY
+#define EGLAPIENTRYP EGLAPIENTRY*
+typedef void* EGLNativeDisplayType;
+typedef uintptr_t EGLNativePixmapType;
+typedef uintptr_t EGLNativeWindowType;
+typedef EGLNativeDisplayType NativeDisplayType;
+typedef EGLNativePixmapType NativePixmapType;
+typedef EGLNativeWindowType NativeWindowType;
+typedef khronos_int32_t EGLint;
+#ifdef __cplusplus
+#define EGL_CAST(type, value) (static_cast<type>(value))
+#else
+#define EGL_CAST(type, value) ((type)(value))
+#endif
+#endif
+""", encoding="utf-8")
+
+
+def _stage_sassc(silt_source: Path, silt_build: Path, bin_dir: Path) -> None:
+    dst = bin_dir / "sassc"
+    host_sassc = shutil.which("sassc")
+    if host_sassc:
+        _symlink(host_sassc, dst)
+        return
+    if dst.exists() and not dst.is_symlink():
+        return
+
+    cache_dir = silt_source / "subprojects" / "packagecache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    sources = [
+        ("libsass-3.6.6.tar.gz", "https://github.com/sass/libsass/archive/refs/tags/3.6.6.tar.gz"),
+        ("sassc-3.6.2.tar.gz", "https://github.com/sass/sassc/archive/refs/tags/3.6.2.tar.gz"),
+    ]
+    archives = {}
+    for fname, url in sources:
+        arch = cache_dir / fname
+        if not arch.exists():
+            print(f"[sassc] Downloading {url}...")
+            part = arch.with_suffix(f"{arch.suffix}.part.{os.getpid()}")
+            urllib.request.urlretrieve(url, part)
+            part.replace(arch)
+        archives[fname] = arch
+
+    work = silt_build / "host-sassc"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    for fname, arch in archives.items():
+        with tarfile.open(arch) as tf:
+            tf.extractall(work, filter="data")
+
+    libsass_dir = next(work.glob("libsass-*"))
+    sassc_dir = next(work.glob("sassc-*"))
+    jobs = str(os.cpu_count() or 4)
+
+    subprocess.run(
+        ["make", "-C", str(libsass_dir), f"-j{jobs}", "CC=/usr/bin/clang", "CXX=/usr/bin/clang++", "BUILD=static"],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "make",
+            "-C",
+            str(sassc_dir),
+            f"-j{jobs}",
+            "CC=/usr/bin/clang",
+            "CXX=/usr/bin/clang++",
+            f"SASS_LIBSASS_PATH={libsass_dir}",
+        ],
+        check=True,
+    )
+    shutil.copy2(sassc_dir / "bin" / "sassc", dst)
+    dst.chmod(0o755)
+
+
 def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
     sdk = silt_build / "sdk"
     usr_inc = sdk / "usr" / "include"
@@ -813,9 +993,16 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
     # wayland
     for hdr in (silt_source / "vendor" / "wayland-1.23.1" / "src").glob("wayland-*.h"):
         shutil.copy2(hdr, usr_inc / hdr.name)
+    for hdr in (silt_source / "vendor" / "wayland-1.23.1" / "egl").glob("wayland-egl*.h"):
+        shutil.copy2(hdr, usr_inc / hdr.name)
     shutil.copy2(silt_source / "ports" / "wayland" / "include" / "wayland-version.h", usr_inc / "wayland-version.h")
     for hdr in (silt_build / "ports" / "wayland").glob("wayland-*-protocol.h"):
         shutil.copy2(hdr, usr_inc / hdr.name)
+
+    # Freestanding Khronos KHR/khrplatform.h + EGL/eglplatform.h (for libepoxy EGL headers)
+    _stage_khronos_headers(usr_inc)
+    for hdr_name in ("input.h", "input-event-codes.h"):
+        shutil.copy2(silt_source / "ports" / "weston" / "include" / "linux" / hdr_name, usr_inc / "linux" / hdr_name)
 
     # libxkbcommon
     _copy_tree_contents(silt_source / "vendor" / "libxkbcommon-1.7.0" / "include" / "xkbcommon", usr_inc / "xkbcommon")
@@ -844,6 +1031,7 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
         ("ports/pixman/libpixman-1.so.0", "libpixman-1.so.0"),
         ("ports/wayland/libwayland-client.so.0", "libwayland-client.so.0"),
         ("ports/wayland/libwayland-server.so.0", "libwayland-server.so.0"),
+        ("ports/wayland/libwayland-egl.so.1", "libwayland-egl.so.1"),
         ("ports/libxkbcommon/libxkbcommon.so.0", "libxkbcommon.so.0"),
         ("ports/libressl/libcrypto.so.1", "libcrypto.so.1"),
         ("ports/libressl/libssl.so.1", "libssl.so.1"),
@@ -861,6 +1049,7 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
         "libpixman-1.so": "libpixman-1.so.0",
         "libwayland-client.so": "libwayland-client.so.0",
         "libwayland-server.so": "libwayland-server.so.0",
+        "libwayland-egl.so": "libwayland-egl.so.1",
         "libxkbcommon.so": "libxkbcommon.so.0",
         "libcrypto.so": "libcrypto.so.1",
         "libssl.so": "libssl.so.1",
@@ -914,6 +1103,11 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
             "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
             "Name: Wayland Server\nDescription: Wayland server side library\nVersion: 1.23.1\n"
             "Requires.private: libffi\nLibs: -L${libdir} -lwayland-server\nCflags: -I${includedir}\n"
+        ),
+        "wayland-egl.pc": (
+            "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
+            "Name: wayland-egl\nDescription: Frontend wayland-egl library\nVersion: 1.23.1\n"
+            "Requires: wayland-client\nLibs: -L${libdir} -lwayland-egl\nCflags: -I${includedir}\n"
         ),
         "xkbcommon.pc": (
             "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
@@ -1313,12 +1507,23 @@ set(CMAKE_INSTALL_SYSCONFDIR "/etc/conf.d" CACHE PATH "Sysconf dir")
 """
     (sdk / "toolchain.cmake").write_text(toolchain_cmake, encoding="utf-8")
 
-    host_glib_tools = []
-    for tool_name in ("glib-mkenums", "glib-genmarshal", "glib-compile-resources", "glib-compile-schemas"):
+    _stage_sassc(silt_source, silt_build, bin_dir)
+
+    host_tools = []
+    for tool_name in (
+        "glib-mkenums",
+        "glib-genmarshal",
+        "glib-compile-resources",
+        "glib-compile-schemas",
+        "gdbus-codegen",
+        "wayland-scanner",
+        "gtk4-update-icon-cache",
+    ):
         found = shutil.which(tool_name)
         if found:
-            host_glib_tools.append(f"{tool_name} = '{found}'")
-    extra_bins = ("\n" + "\n".join(host_glib_tools)) if host_glib_tools else ""
+            host_tools.append(f"{tool_name} = '{found}'")
+    host_tools.append(f"sassc = '{bin_dir / 'sassc'}'")
+    extra_bins = ("\n" + "\n".join(host_tools)) if host_tools else ""
 
     meson_cross = f"""[binaries]
 c = '{bin_dir / 'silt-cc'}'
