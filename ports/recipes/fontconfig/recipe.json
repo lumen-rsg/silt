@@ -1,0 +1,24 @@
+{
+  "name": "fontconfig",
+  "version": "2.18.3",
+  "release": 1,
+  "summary": "Font configuration and customization library",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.3/fontconfig-2.18.3.tar.xz",
+  "sha256": "4f7b554a38cdf78c033f666c8871f3749e14a094f65a07f630c91ed0b43d35e3",
+  "build_system": "meson",
+  "configure_args": [
+    "-Ddoc=disabled",
+    "-Dnls=disabled",
+    "-Dtests=disabled",
+    "-Dtools=enabled",
+    "-Dcache-build=disabled",
+    "-Dxml-backend=expat",
+    "-Dbaseconfig-dir=/etc/conf.d/fonts",
+    "-Dconfig-dir=/etc/conf.d/fonts/conf.d",
+    "-Dcache-dir=/tmp/fontconfig-cache",
+    "-Ddefault-fonts-dirs=[\"/usr/share/fonts\"]"
+  ],
+  "depends": ["freetype", "expat"],
+  "requires": ["silt-musl", "freetype", "expat"]
+}

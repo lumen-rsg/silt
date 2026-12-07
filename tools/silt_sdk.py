@@ -302,6 +302,154 @@ exec /usr/bin/pkg-config "$@"
 """
     _write_exec(bin_dir / "silt-pkg-config", pkg_cfg_script)
 
+    host_gperf = shutil.which("gperf")
+    if host_gperf:
+        _symlink(host_gperf, bin_dir / "gperf")
+    else:
+        gperf_script = r'''#!/usr/bin/env python3
+"""Minimal gperf-compatible lookup generator for Meson cross-builds (e.g. fontconfig)."""
+import re
+import sys
+
+args = sys.argv[1:]
+out_file = None
+in_file = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--output-file", "-o") and i + 1 < len(args):
+        out_file = args[i + 1]
+        i += 2
+    elif a.startswith("--output-file="):
+        out_file = a.split("=", 1)[1]
+        i += 1
+    elif a in ("-L", "-m") and i + 1 < len(args):
+        i += 2
+    elif a.startswith("-"):
+        i += 1
+    else:
+        in_file = a
+        i += 1
+
+text = open(in_file, "r", encoding="utf-8").read() if in_file else sys.stdin.read()
+lines = text.splitlines()
+
+hash_fn = "hash"
+lookup_fn = "in_word_set"
+pool_name = "stringpool"
+struct_type = False
+c_prolog = []
+struct_lines = []
+entries = []
+
+in_c = False
+in_struct = False
+section = 0
+for line in lines:
+    s = line.strip()
+    if s == "%%":
+        section += 1
+        continue
+    if section == 0:
+        if s == "%{":
+            in_c = True
+            continue
+        if s == "%}":
+            in_c = False
+            continue
+        if in_c:
+            c_prolog.append(line)
+            continue
+        if s.startswith("%struct-type"):
+            struct_type = True
+            continue
+        if s.startswith("%define hash-function-name"):
+            hash_fn = s.split()[-1]
+            continue
+        if s.startswith("%define lookup-function-name"):
+            lookup_fn = s.split()[-1]
+            continue
+        if s.startswith("%define string-pool-name"):
+            pool_name = s.split()[-1]
+            continue
+        if s.startswith("%"):
+            continue
+        if s.startswith("struct "):
+            in_struct = True
+        if in_struct:
+            struct_lines.append(line)
+            if "};" in s:
+                in_struct = False
+    elif section == 1:
+        if not s or s.startswith("#") or s.startswith("/*"):
+            continue
+        if "," in s:
+            k, v = s.split(",", 1)
+            k = k.strip()
+            v = v.strip()
+            if k.startswith('"') and k.endswith('"'):
+                k = k[1:-1]
+            entries.append((k, v))
+        else:
+            entries.append((s, None))
+
+out = ["#include <stddef.h>", "#include <string.h>"]
+if c_prolog:
+    out.extend(c_prolog)
+
+if struct_type and struct_lines:
+    out.extend(struct_lines)
+    m_st = re.search(r"struct\s+([A-Za-z_][A-Za-z0-9_]*)", "\n".join(struct_lines))
+    st_name = m_st.group(1) if m_st else "WordEntry"
+    pool_bytes = []
+    offsets = []
+    off = 0
+    for k, _ in entries:
+        offsets.append(off)
+        b = k.encode("utf-8") + b"\x00"
+        pool_bytes.append(b)
+        off += len(b)
+    raw = b"".join(pool_bytes)
+    hex_bytes = ", ".join(f"0x{x:02x}" for x in raw) if raw else "0"
+    out.append(f"static const char {pool_name}[] = {{ {hex_bytes} }};")
+    out.append(f"static const struct {st_name} wordlist[] = {{")
+    for idx, (k, v) in enumerate(entries):
+        val = v if v is not None else "0"
+        out.append(f"  {{ {offsets[idx]}, {val} }},")
+    out.append("};")
+    out.append(f"static unsigned int __attribute__((unused)) {hash_fn}(register const char *str, register size_t len) {{")
+    out.append("  unsigned int h = 5381U;")
+    out.append("  for (size_t i = 0; i < len; i++) h = ((h << 5) + h) + (unsigned char)str[i];")
+    out.append("  return h;")
+    out.append("}")
+    out.append(f"static const struct {st_name} *{lookup_fn}(register const char *str, register size_t len) {{")
+    out.append("  for (size_t i = 0; i < sizeof(wordlist) / sizeof(wordlist[0]); i++) {")
+    out.append(f"    const char *w = {pool_name} + wordlist[i].name;")
+    out.append("    if (strlen(w) == len && memcmp(str, w, len) == 0) return &wordlist[i];")
+    out.append("  }")
+    out.append("  return NULL;")
+    out.append("}")
+else:
+    out.append("static const char * const wordlist[] = {")
+    for k, _ in entries:
+        esc = k.replace('"', '\\"')
+        out.append(f'  "{esc}",')
+    out.append("};")
+    out.append(f"const char *{lookup_fn}(const char *str, size_t len) {{")
+    out.append("  for (size_t i = 0; i < sizeof(wordlist) / sizeof(wordlist[0]); i++) {")
+    out.append("    if (strlen(wordlist[i]) == len && memcmp(str, wordlist[i], len) == 0) return wordlist[i];")
+    out.append("  }")
+    out.append("  return NULL;")
+    out.append("}")
+
+result = "\n".join(out) + "\n"
+if out_file:
+    open(out_file, "w", encoding="utf-8").write(result)
+else:
+    sys.stdout.write(result)
+'''
+        _write_exec(bin_dir / "gperf", gperf_script)
+
     # 6. CMake toolchain & Meson cross file
     toolchain_cmake = f"""set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)

@@ -1,0 +1,21 @@
+{
+  "name": "freetype",
+  "version": "2.14.3",
+  "release": 1,
+  "summary": "FreeType 2 font rendering library",
+  "license": "FTL OR GPL-2.0-or-later",
+  "source_url": "https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz",
+  "sha256": "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dbrotli=disabled",
+    "-Dbzip2=disabled",
+    "-Dharfbuzz=disabled",
+    "-Dmmap=enabled",
+    "-Dpng=enabled",
+    "-Dzlib=enabled",
+    "-Dtests=disabled"
+  ],
+  "depends": ["libpng"],
+  "requires": ["silt-musl", "silt-zlib", "libpng"]
+}
