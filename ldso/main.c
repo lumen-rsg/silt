@@ -95,6 +95,8 @@ uintptr_t _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
     }
 
     ldso_register_dlfcn_state(&g_ldso);
-    ldso_run_init_arrays(&g_ldso, 0);
+    if (!ldso_find_loaded(&g_ldso, "libmusl_silt.so.1")) {
+        ldso_run_init_arrays(&g_ldso, 0);
+    }
     return g_ldso.objects[0].entry;
 }

@@ -12,13 +12,21 @@ LdsoState* ldso_get_dlfcn_state(void) {
     return g_dlfcn_state;
 }
 
-void ldso_run_init_arrays(LdsoState* state, size_t first_index) {
-    if (!state) return;
-    for (size_t i = state->object_count; i > first_index; i--) {
-        LdsoObject* obj = &state->objects[i - 1U];
-        if (!obj->used || obj->initialized || obj->is_ldso) continue;
-        obj->initialized = 1;
-        if (!obj->init_array || obj->init_arraysz == 0) continue;
+static void run_init_recursive(LdsoState* state, size_t idx,
+                               uint8_t visiting[LDSO_MAX_OBJECTS]) {
+    if (idx >= state->object_count) return;
+    LdsoObject* obj = &state->objects[idx];
+    if (!obj->used || obj->initialized || obj->is_ldso || visiting[idx]) return;
+    visiting[idx] = 1;
+    for (size_t n = 0; n < obj->needed_count; n++) {
+        LdsoObject* dep = ldso_find_loaded(state, obj->needed[n]);
+        if (dep) {
+            size_t dep_idx = (size_t)(dep - state->objects);
+            run_init_recursive(state, dep_idx, visiting);
+        }
+    }
+    obj->initialized = 1;
+    if (obj->init_array && obj->init_arraysz > 0) {
         size_t count = obj->init_arraysz / sizeof(uintptr_t);
         for (size_t fn_idx = 0; fn_idx < count; fn_idx++) {
             typedef void (*InitFn)(void);
@@ -26,6 +34,21 @@ void ldso_run_init_arrays(LdsoState* state, size_t first_index) {
             if (fn && (uintptr_t)fn != (uintptr_t)-1) fn();
         }
     }
+    visiting[idx] = 0;
+}
+
+void ldso_run_init_arrays(LdsoState* state, size_t first_index) {
+    if (!state) return;
+    uint8_t visiting[LDSO_MAX_OBJECTS];
+    ld_memset(visiting, 0, sizeof(visiting));
+    for (size_t i = state->object_count; i > first_index; i--) {
+        run_init_recursive(state, i - 1U, visiting);
+    }
+}
+
+__attribute__((visibility("default")))
+void _dl_run_init_arrays(void) {
+    if (g_dlfcn_state) ldso_run_init_arrays(g_dlfcn_state, 0);
 }
 
 void ldso_run_fini_array(LdsoObject* obj) {

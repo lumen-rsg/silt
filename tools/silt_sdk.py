@@ -216,11 +216,13 @@ compile_only_flags = {{"-c", "-S", "-E", "-M", "-MM"}}
 probe_flags = {{"--version", "-dumpmachine", "-dumpversion"}}
 
 is_compile_only = any(a in compile_only_flags for a in args)
-is_probe = any(a in probe_flags or a.startswith("-print-") for a in args)
-if "-v" in args and not any(
-    a.endswith((".c", ".cc", ".cpp", ".cxx", ".S", ".s", ".o", ".a", ".so")) or a.startswith("-Wl,")
+has_inputs = any(
+    a.endswith((".c", ".cc", ".cpp", ".cxx", ".S", ".s", ".o", ".a", ".so"))
     for a in args
-):
+)
+is_ld_probe = any(a in ("-Wl,--version", "-Wl,-v") for a in args) and not has_inputs
+is_probe = any(a in probe_flags or a.startswith("-print-") for a in args)
+if "-v" in args and not has_inputs and not any(a.startswith("-Wl,") for a in args):
     is_probe = True
 
 base = [
@@ -233,6 +235,9 @@ base = [
     "-isystem", f"{{SDK}}/usr/include",
     "-isystem", CLANG_INC,
 ]
+
+if is_ld_probe:
+    os.execv("/usr/bin/clang", ["/usr/bin/clang", "--target=aarch64-linux-musl", "-fuse-ld=lld"] + args)
 
 if is_probe:
     os.execv("/usr/bin/clang", ["/usr/bin/clang", "--target=aarch64-linux-musl"] + args)
@@ -339,6 +344,10 @@ endian = 'little'
 [properties]
 sys_root = '{sdk}'
 pkg_config_libdir = '{sdk}/lib/pkgconfig:{sdk}/usr/share/pkgconfig'
+growing_stack = false
+have_c99_vsnprintf = true
+have_c99_snprintf = true
+have_unix98_printf = true
 """
     (sdk / "meson-cross.ini").write_text(meson_cross, encoding="utf-8")
 

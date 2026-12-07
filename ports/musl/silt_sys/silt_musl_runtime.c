@@ -19,6 +19,7 @@ extern int _dl_tls_layout(size_t* above_tp_out, size_t* align_out,
 extern int _dl_tls_get_module(size_t index, void** image_out,
                               size_t* filesz_out, size_t* memsz_out,
                               size_t* align_out, size_t* offset_out);
+extern void _dl_run_init_arrays(void);
 extern void __init_libc(char** envp, char* pn);
 
 static uintptr_t g_static_dtv[33] = { 1, 0 };
@@ -204,6 +205,7 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
 
     char* prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char*)"";
     __init_libc((char**)envp_and_auxv, prog);
+    _dl_run_init_arrays();
     if (envp_out) *envp_out = (char**)envp_and_auxv;
 }
 

@@ -21,6 +21,7 @@ int pkgd_ensure_dir(const char* path) {
         if (tmp[i] == '/') {
             tmp[i] = '\0';
             if (strcmp(tmp, "/sysroot") != 0 && strcmp(tmp, "/sysroot/usr") != 0 &&
+                strcmp(tmp, "/sysroot/etc") != 0 &&
                 strcmp(tmp, "/var") != 0 && strcmp(tmp, "/var/lib") != 0 &&
                 !(stat(tmp, &st) == 0 && S_ISDIR(st.st_mode))) {
                 if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
@@ -72,11 +73,18 @@ static int copy_file_contents(const char* src, const char* dst, uint32_t mode) {
         close(in_fd);
         return -1;
     }
-    uint8_t buf[4096];
+    size_t buf_sz = 65536U;
+    uint8_t* buf = malloc(buf_sz);
+    if (!buf) {
+        close(in_fd);
+        close(out_fd);
+        return -1;
+    }
     for (;;) {
-        ssize_t r = read(in_fd, buf, sizeof(buf));
+        ssize_t r = read(in_fd, buf, buf_sz);
         if (r < 0) {
             if (errno == EINTR) continue;
+            free(buf);
             close(in_fd);
             close(out_fd);
             return -1;
@@ -87,6 +95,7 @@ static int copy_file_contents(const char* src, const char* dst, uint32_t mode) {
             ssize_t w = write(out_fd, buf + off, (size_t)(r - off));
             if (w < 0) {
                 if (errno == EINTR) continue;
+                free(buf);
                 close(in_fd);
                 close(out_fd);
                 return -1;
@@ -94,6 +103,7 @@ static int copy_file_contents(const char* src, const char* dst, uint32_t mode) {
             off += w;
         }
     }
+    free(buf);
     fsync(out_fd);
     close(out_fd);
     close(in_fd);

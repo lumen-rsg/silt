@@ -592,10 +592,17 @@ uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
         return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : NEVA_INVALID_HANDLE;
     }
     if (d->kind == SILT_SYS_SOCKETPAIR) {
-        uint32_t h = (events & POLLOUT) && d->aux_handle ? d->aux_handle : d->handle;
+        uint32_t h = ((events & POLLOUT) && !(events & POLLIN) && d->aux_handle)
+            ? d->aux_handle : d->handle;
         if (!h) return NEVA_INVALID_HANDLE;
         int64_t ev = (int64_t)sys_rpc(
             h, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+        return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : NEVA_INVALID_HANDLE;
+    }
+    if (d->kind == SILT_SYS_UNIX_LISTEN) {
+        if (!d->handle) return NEVA_INVALID_HANDLE;
+        int64_t ev = (int64_t)sys_rpc(
+            d->handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
         return (ev > 0 && ev <= UINT32_MAX) ? (uint32_t)ev : NEVA_INVALID_HANDLE;
     }
     if (d->kind == SILT_SYS_SOCKET) return silt_sys_socket_dup_wait_event();

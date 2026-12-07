@@ -151,15 +151,20 @@ def _stage_runtime_pkg(staging: Path, pkg_root: Path, sdk: Path) -> list[str]:
                 chosen = m.group(1)
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
 
-    # 3. /usr/share (excluding docs/man/info/pkgconfig)
+    # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
-    skip_share_top = {"man", "doc", "info", "gtk-doc", "pkgconfig"}
+    skip_share_top = {
+        "man", "doc", "info", "gtk-doc", "pkgconfig",
+        "aclocal", "bash-completion", "gdb", "valgrind", "gettext",
+    }
     if share_dir.is_dir():
         for root_str, dirs, files in os.walk(share_dir, followlinks=False):
             cur = Path(root_str)
             rel_cur = cur.relative_to(share_dir)
             if rel_cur == Path("."):
                 dirs[:] = [d for d in dirs if d not in skip_share_top]
+            elif rel_cur == Path("glib-2.0"):
+                dirs[:] = [d for d in dirs if d not in {"codegen", "gdb", "valgrind"}]
             for fn in files:
                 src_f = cur / fn
                 dst_f = pkg_root / "usr" / "share" / rel_cur / fn
@@ -263,6 +268,7 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
                 "--datadir=/usr/share",
                 "--sysconfdir=/etc/conf.d",
                 "--buildtype=release",
+                "--wrap-mode=nodownload",
                 *cfg_args,
             ],
             env=env,

@@ -688,15 +688,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
         (void)sys_handle_close(call->handle);
         return cache_status;
     }
-    int64_t mapping = (int64_t)sys_rpc(
-        call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
-    if (mapping < (int64_t)USER_MMAP_BASE
-        || mapping >= (int64_t)USER_MMAP_TOP) {
-        (void)sys_pager_fail(
-            binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
-        (void)sys_handle_close(call->handle);
-        return NEVA_STATUS_IO;
-    }
+    const void* src_buf = NULL;
     if (state->nevfs_native) {
         if (nevfs_read_at(&state->nevfs, binding->node,
                           binding->inode_generation, file_offset,
@@ -706,10 +698,9 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
             (void)sys_handle_close(call->handle);
             return NEVA_STATUS_IO;
         }
-        memcpy((void*)(uintptr_t)mapping, state->data, valid_bytes);
+        src_buf = state->data;
     } else if (binding->node == FSD_OVERLAY_NODE) {
-        memcpy((void*)(uintptr_t)mapping,
-               state->overlay.data + file_offset, valid_bytes);
+        src_buf = state->overlay.data + file_offset;
     } else {
         uint32_t sector_count = (uint32_t)((valid_bytes + 511U) / 512U);
         if (sector_count == 0 || sector_count > 8U
@@ -722,8 +713,18 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
             (void)sys_handle_close(call->handle);
             return NEVA_STATUS_IO;
         }
-        memcpy((void*)(uintptr_t)mapping, state->data, valid_bytes);
+        src_buf = state->data;
     }
+    int64_t mapping = (int64_t)sys_rpc(
+        call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
+    if (mapping < (int64_t)USER_MMAP_BASE
+        || mapping >= (int64_t)USER_MMAP_TOP) {
+        (void)sys_pager_fail(
+            binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
+        (void)sys_handle_close(call->handle);
+        return NEVA_STATUS_IO;
+    }
+    memcpy((void*)(uintptr_t)mapping, src_buf, valid_bytes);
     memset((uint8_t*)(uintptr_t)mapping + valid_bytes, 0,
            USER_PAGE_SIZE - valid_bytes);
     uint64_t supplied_generation = fault->object_generation;

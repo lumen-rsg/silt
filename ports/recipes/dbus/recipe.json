@@ -1,0 +1,32 @@
+{
+  "name": "dbus",
+  "version": "1.16.4",
+  "release": 1,
+  "summary": "D-Bus message bus system and client library",
+  "license": "AFL-2.1 OR GPL-2.0-or-later",
+  "source_url": "https://dbus.freedesktop.org/releases/dbus/dbus-1.16.4.tar.xz",
+  "sha256": "d08b05526c2cb7966a5fb79210d6112b1aca3d135f315c1b302e14b4b0297dac",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dmodular_tests=disabled",
+    "-Dinstalled_tests=false",
+    "-Ddoxygen_docs=disabled",
+    "-Dducktype_docs=disabled",
+    "-Dxml_docs=disabled",
+    "-Dqt_help=disabled",
+    "-Dsystemd=disabled",
+    "-Duser_session=false",
+    "-Dselinux=disabled",
+    "-Dapparmor=disabled",
+    "-Dlibaudit=disabled",
+    "-Dx11_autolaunch=disabled",
+    "-Dinotify=disabled",
+    "-Depoll=enabled",
+    "-Dtools=true",
+    "-Ddbus_user=root",
+    "-Druntime_dir=/tmp",
+    "-Dsession_socket_dir=/tmp"
+  ],
+  "depends": ["expat"],
+  "requires": ["silt-musl", "expat"]
+}
