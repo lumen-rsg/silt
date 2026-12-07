@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -155,7 +157,7 @@ def _stage_runtime_pkg(staging: Path, pkg_root: Path, sdk: Path) -> list[str]:
     share_dir = staging / "usr" / "share"
     skip_share_top = {
         "man", "doc", "info", "gtk-doc", "pkgconfig",
-        "aclocal", "bash-completion", "gdb", "valgrind", "gettext",
+        "aclocal", "bash-completion", "gdb", "valgrind", "gettext", "locale",
     }
     if share_dir.is_dir():
         for root_str, dirs, files in os.walk(share_dir, followlinks=False):
@@ -201,7 +203,7 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
     archive = cache_dir / filename
     if not archive.exists():
         print(f"[{name}] Downloading {url}...")
-        partial = archive.with_suffix(archive.suffix + ".part")
+        partial = archive.with_suffix(f"{archive.suffix}.part.{os.getpid()}")
         urllib.request.urlretrieve(url, partial)
         partial.replace(archive)
 
@@ -281,7 +283,8 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         raise ValueError(f"unsupported build_system: {bs}")
 
     # Merge dev headers, .pc files, and shared libs into SDK for downstream ports
-    _merge_tree(stg_dir, sdk)
+    with _flock(silt_build / ".sdk.lock"):
+        _merge_tree(stg_dir, sdk)
 
     # Package runtime files as .spkg
     sonames = _stage_runtime_pkg(stg_dir, pkg_dir, sdk)
@@ -321,10 +324,22 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
     return out_spkg
 
 
+@contextmanager
+def _flock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ports", nargs="*", help="Port names to build")
     ap.add_argument("--all", action="store_true", help="Build all recipes under ports/recipes/")
+    ap.add_argument("--skip-sdk-stage", action="store_true", help="Reuse already-staged build/sdk/")
     ap.add_argument("--silt-source", type=Path, default=Path(__file__).resolve().parent.parent)
     ap.add_argument("--silt-build", type=Path, default=None)
     ap.add_argument("--repo-dir", type=Path, default=None)
@@ -339,21 +354,26 @@ def main() -> int:
     if not requested:
         ap.error("specify at least one port name or --all")
 
-    sdk = stage_sdk(silt_source, silt_build)
+    sdk = silt_build / "sdk"
+    if not args.skip_sdk_stage or not (sdk / "meson-cross.ini").is_file():
+        with _flock(silt_build / ".sdk.lock"):
+            sdk = stage_sdk(silt_source, silt_build)
+
     order = _resolve_order(recipes_dir, requested)
     for name in order:
         build_port(name, silt_source, silt_build, sdk, repo_dir)
 
-    subprocess.run(
-        [
-            sys.executable,
-            str(silt_source / "tools" / "mkpkg.py"),
-            "repo",
-            "--dir", str(repo_dir),
-            "--key", str(silt_source / "tests" / "pkg" / "dev-signing-key.pem"),
-        ],
-        check=True,
-    )
+    with _flock(repo_dir / ".repo.lock"):
+        subprocess.run(
+            [
+                sys.executable,
+                str(silt_source / "tools" / "mkpkg.py"),
+                "repo",
+                "--dir", str(repo_dir),
+                "--key", str(silt_source / "tests" / "pkg" / "dev-signing-key.pem"),
+            ],
+            check=True,
+        )
     print(f"Updated signed repo index at {repo_dir}")
     return 0
 

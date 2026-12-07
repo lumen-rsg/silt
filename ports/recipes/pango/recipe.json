@@ -1,0 +1,25 @@
+{
+  "name": "pango",
+  "version": "1.58.2",
+  "release": 1,
+  "summary": "Internationalized text layout and rendering library",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz",
+  "sha256": "342385b6ca3b7c73455d7c80a13b7dbe4489e00bc3bd4c5bd6ed4dce421e374a",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dfontconfig=enabled",
+    "-Dfreetype=enabled",
+    "-Dcairo=enabled",
+    "-Dintrospection=disabled",
+    "-Ddocumentation=false",
+    "-Dman-pages=false",
+    "-Dbuild-testsuite=false",
+    "-Dbuild-examples=false",
+    "-Dlibthai=disabled",
+    "-Dsysprof=disabled",
+    "-Dxft=disabled"
+  ],
+  "depends": ["glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"],
+  "requires": ["silt-musl", "glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"]
+}

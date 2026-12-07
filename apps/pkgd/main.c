@@ -622,6 +622,17 @@ static void handle_client(sqlite3* db, int cfd) {
             send_resp(cfd, -1, msg);
             break;
         }
+        const char* dl_stage_dir = PKGD_STAGE_DIR "/dl-tmp";
+        pkgd_remove_dir_tree(dl_stage_dir);
+        if (pkgd_ensure_dir(dl_stage_dir) != 0) {
+            free(names);
+            free(names_buf);
+            pkgd_steps_free(steps, step_count);
+            free(sources);
+            pkgd_cached_entries_free(cached, cached_count);
+            send_resp(cfd, -1, "transaction failed: cannot create download staging directory\n");
+            break;
+        }
         size_t dl_total = 0;
         for (size_t i = 0; i < step_count; i++) {
             if (sources[i]) dl_total++;
@@ -639,7 +650,8 @@ static void handle_client(sqlite3* db, int cfd) {
                 send_progress(cfd, req.flags, pmsg);
                 steps[i].new_pkg = calloc(1, sizeof(PkgPackage));
                 if (!steps[i].new_pkg ||
-                    pkgd_download_and_verify_spkg(sources[i], steps[i].new_pkg, err, sizeof(err)) != 0) {
+                    pkgd_download_and_verify_spkg(sources[i], steps[i].new_pkg, err, sizeof(err)) != 0 ||
+                    pkgd_stage_pkg_files(steps[i].new_pkg, dl_stage_dir, i, err, sizeof(err)) != 0) {
                     dl_ok = 0;
                     break;
                 }
@@ -660,6 +672,7 @@ static void handle_client(sqlite3* db, int cfd) {
         free(names);
         free(names_buf);
         if (!dl_ok) {
+            pkgd_remove_dir_tree(dl_stage_dir);
             for (size_t i = 0; i < step_count; i++) {
                 if (steps[i].new_pkg) {
                     pkg_package_free(steps[i].new_pkg);
@@ -678,6 +691,7 @@ static void handle_client(sqlite3* db, int cfd) {
         char notes[1024] = {0};
         int txrc = pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count,
                                    &tx_id, notes, sizeof(notes), err, sizeof(err));
+        pkgd_remove_dir_tree(dl_stage_dir);
         for (size_t i = 0; i < step_count; i++) {
             if (steps[i].new_pkg) {
                 pkg_package_free(steps[i].new_pkg);

@@ -102,6 +102,7 @@ void pkg_package_free(PkgPackage* pkg) {
     for (size_t i = 0; i < pkg->files_count; i++) {
         free(pkg->files[i].path);
         free(pkg->files[i].data);
+        free(pkg->files[i].staged_path);
     }
     free(pkg->files);
     free(pkg->raw_manifest_json);

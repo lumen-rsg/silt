@@ -1,0 +1,28 @@
+{
+  "name": "harfbuzz",
+  "version": "11.2.1",
+  "release": 1,
+  "summary": "Text shaping engine with FreeType, GLib, GObject, and Cairo support",
+  "license": "MIT",
+  "source_url": "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz",
+  "sha256": "093714c8548a285094685f0bdc999e202d666b59eeb3df2ff921ab68b8336a49",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dfreetype=enabled",
+    "-Dglib=enabled",
+    "-Dgobject=enabled",
+    "-Dcairo=enabled",
+    "-Dicu=disabled",
+    "-Dgraphite=disabled",
+    "-Dgraphite2=disabled",
+    "-Dchafa=disabled",
+    "-Dintrospection=disabled",
+    "-Ddocs=disabled",
+    "-Dtests=disabled",
+    "-Dutilities=disabled",
+    "-Dbenchmark=disabled",
+    "-Dwith_libstdcxx=false"
+  ],
+  "depends": ["freetype", "glib2", "cairo"],
+  "requires": ["silt-musl", "freetype", "glib2", "cairo"]
+}

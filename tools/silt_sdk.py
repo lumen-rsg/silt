@@ -40,6 +40,740 @@ def _write_exec(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def _stage_cxx_headers(cxx_inc: Path) -> None:
+    headers: dict[str, str] = {
+        "cstddef": """#pragma once
+#include <stddef.h>
+namespace std {
+using ::ptrdiff_t;
+using ::size_t;
+using ::max_align_t;
+using nullptr_t = decltype(nullptr);
+}
+""",
+        "cstdint": """#pragma once
+#include <stdint.h>
+namespace std {
+using ::int8_t; using ::int16_t; using ::int32_t; using ::int64_t;
+using ::uint8_t; using ::uint16_t; using ::uint32_t; using ::uint64_t;
+using ::int_least8_t; using ::int_least16_t; using ::int_least32_t; using ::int_least64_t;
+using ::uint_least8_t; using ::uint_least16_t; using ::uint_least32_t; using ::uint_least64_t;
+using ::int_fast8_t; using ::int_fast16_t; using ::int_fast32_t; using ::int_fast64_t;
+using ::uint_fast8_t; using ::uint_fast16_t; using ::uint_fast32_t; using ::uint_fast64_t;
+using ::intptr_t; using ::uintptr_t; using ::intmax_t; using ::uintmax_t;
+}
+""",
+        "cstdlib": """#pragma once
+#include <stdlib.h>
+namespace std {
+using ::size_t;
+using ::malloc; using ::calloc; using ::realloc; using ::free;
+using ::abort; using ::exit; using ::_Exit; using ::atexit;
+using ::atoi; using ::atol; using ::atoll; using ::atof;
+using ::strtol; using ::strtoul; using ::strtoll; using ::strtoull;
+using ::strtod; using ::strtof;
+using ::bsearch; using ::qsort;
+using ::abs; using ::labs; using ::llabs;
+using ::div; using ::ldiv; using ::lldiv;
+using ::div_t; using ::ldiv_t; using ::lldiv_t;
+using ::getenv;
+inline long abs(long x) { return ::labs(x); }
+inline long long abs(long long x) { return ::llabs(x); }
+}
+""",
+        "cstdio": """#pragma once
+#include <stdio.h>
+namespace std {
+using ::FILE; using ::size_t; using ::fpos_t;
+using ::fopen; using ::freopen; using ::fclose; using ::fflush;
+using ::fread; using ::fwrite; using ::fseek; using ::ftell; using ::rewind;
+using ::feof; using ::ferror; using ::clearerr;
+using ::fgetc; using ::fgets; using ::fputc; using ::fputs;
+using ::getc; using ::getchar; using ::putc; using ::putchar; using ::puts;
+using ::ungetc; using ::printf; using ::fprintf; using ::sprintf; using ::snprintf;
+using ::vprintf; using ::vfprintf; using ::vsprintf; using ::vsnprintf;
+using ::scanf; using ::fscanf; using ::sscanf;
+using ::perror; using ::remove; using ::rename;
+}
+""",
+        "cstring": """#pragma once
+#include <string.h>
+namespace std {
+using ::size_t;
+using ::memcpy; using ::memmove; using ::memset; using ::memcmp; using ::memchr;
+using ::strcpy; using ::strncpy; using ::strcat; using ::strncat;
+using ::strcmp; using ::strncmp; using ::strcoll; using ::strxfrm;
+using ::strchr; using ::strrchr; using ::strcspn; using ::strspn;
+using ::strpbrk; using ::strstr; using ::strtok; using ::strlen; using ::strerror;
+}
+""",
+        "cmath": """#pragma once
+#include <math.h>
+#include <stdlib.h>
+#ifdef isnan
+#undef isnan
+#endif
+#ifdef isinf
+#undef isinf
+#endif
+#ifdef isfinite
+#undef isfinite
+#endif
+#ifdef signbit
+#undef signbit
+#endif
+namespace std {
+using ::acos; using ::acosf; using ::asin; using ::asinf;
+using ::atan; using ::atanf; using ::atan2; using ::atan2f;
+using ::ceil; using ::ceilf; using ::cos; using ::cosf;
+using ::cosh; using ::coshf; using ::exp; using ::expf;
+using ::fabs; using ::fabsf; using ::floor; using ::floorf;
+using ::fmod; using ::fmodf; using ::frexp; using ::frexpf;
+using ::ldexp; using ::ldexpf; using ::log; using ::logf;
+using ::log10; using ::log10f; using ::log2; using ::log2f;
+using ::modf; using ::modff; using ::pow; using ::powf;
+using ::sin; using ::sinf; using ::sinh; using ::sinhf;
+using ::sqrt; using ::sqrtf; using ::tan; using ::tanf;
+using ::tanh; using ::tanhf; using ::round; using ::roundf;
+using ::trunc; using ::truncf; using ::copysign; using ::copysignf;
+using ::lrint; using ::lrintf; using ::lround; using ::lroundf;
+using ::scalbn; using ::scalbnf; using ::hypot; using ::hypotf;
+using ::fma; using ::fmaf; using ::fmin; using ::fminf; using ::fmax; using ::fmaxf;
+inline float abs(float x) { return ::fabsf(x); }
+inline double abs(double x) { return ::fabs(x); }
+inline long double abs(long double x) { return ::fabsl(x); }
+inline float floor(float x) { return ::floorf(x); }
+inline float ceil(float x) { return ::ceilf(x); }
+inline float round(float x) { return ::roundf(x); }
+inline float trunc(float x) { return ::truncf(x); }
+inline float sqrt(float x) { return ::sqrtf(x); }
+inline float pow(float x, float y) { return ::powf(x, y); }
+inline float sin(float x) { return ::sinf(x); }
+inline float cos(float x) { return ::cosf(x); }
+inline float tan(float x) { return ::tanf(x); }
+inline float atan2(float y, float x) { return ::atan2f(y, x); }
+inline float fmod(float x, float y) { return ::fmodf(x, y); }
+inline float copysign(float x, float y) { return ::copysignf(x, y); }
+inline float exp(float x) { return ::expf(x); }
+inline float log(float x) { return ::logf(x); }
+inline float log2(float x) { return ::log2f(x); }
+inline bool isnan(float x) { return __builtin_isnan(x); }
+inline bool isnan(double x) { return __builtin_isnan(x); }
+inline bool isnan(long double x) { return __builtin_isnan(x); }
+inline bool isinf(float x) { return __builtin_isinf(x); }
+inline bool isinf(double x) { return __builtin_isinf(x); }
+inline bool isinf(long double x) { return __builtin_isinf(x); }
+inline bool isfinite(float x) { return __builtin_isfinite(x); }
+inline bool isfinite(double x) { return __builtin_isfinite(x); }
+inline bool isfinite(long double x) { return __builtin_isfinite(x); }
+inline bool signbit(float x) { return __builtin_signbit(x); }
+inline bool signbit(double x) { return __builtin_signbit(x); }
+inline bool signbit(long double x) { return __builtin_signbit(x); }
+}
+""",
+        "climits": """#pragma once
+#include <limits.h>
+""",
+        "cfloat": """#pragma once
+#include <float.h>
+""",
+        "cstdarg": """#pragma once
+#include <stdarg.h>
+namespace std { using ::va_list; }
+""",
+        "cerrno": """#pragma once
+#include <errno.h>
+""",
+        "ctime": """#pragma once
+#include <time.h>
+namespace std {
+using ::clock_t; using ::time_t; using ::tm; using ::timespec;
+using ::clock; using ::difftime; using ::mktime; using ::time;
+using ::asctime; using ::ctime; using ::gmtime; using ::localtime; using ::strftime;
+}
+""",
+        "cassert": """#pragma once
+#include <assert.h>
+""",
+        "cinttypes": """#pragma once
+#include <inttypes.h>
+""",
+        "cwchar": """#pragma once
+#include <wchar.h>
+namespace std { using ::wchar_t; using ::wint_t; using ::mbstate_t; }
+""",
+        "new": """#pragma once
+#include <cstddef>
+namespace std {
+struct nothrow_t { explicit nothrow_t() = default; };
+extern const nothrow_t nothrow;
+enum class align_val_t : size_t {};
+}
+void* operator new(std::size_t size);
+void* operator new[](std::size_t size);
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept;
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept;
+void operator delete(void* ptr) noexcept;
+void operator delete[](void* ptr) noexcept;
+void operator delete(void* ptr, std::size_t size) noexcept;
+void operator delete[](void* ptr, std::size_t size) noexcept;
+void operator delete(void* ptr, const std::nothrow_t&) noexcept;
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept;
+inline void* operator new(std::size_t, void* p) noexcept { return p; }
+inline void* operator new[](std::size_t, void* p) noexcept { return p; }
+inline void operator delete(void*, void*) noexcept {}
+inline void operator delete[](void*, void*) noexcept {}
+""",
+        "initializer_list": """#pragma once
+#include <cstddef>
+namespace std {
+template <class T>
+class initializer_list {
+public:
+    using value_type = T;
+    using reference = const T&;
+    using const_reference = const T&;
+    using size_type = size_t;
+    using iterator = const T*;
+    using const_iterator = const T*;
+private:
+    const T* _M_array;
+    size_t _M_len;
+    constexpr initializer_list(const T* p, size_t l) noexcept : _M_array(p), _M_len(l) {}
+public:
+    constexpr initializer_list() noexcept : _M_array(nullptr), _M_len(0) {}
+    constexpr size_t size() const noexcept { return _M_len; }
+    constexpr const T* begin() const noexcept { return _M_array; }
+    constexpr const T* end() const noexcept { return _M_array + _M_len; }
+};
+}
+""",
+        "type_traits": """#pragma once
+#include <cstddef>
+namespace std {
+template <class T, T v>
+struct integral_constant {
+    static constexpr T value = v;
+    using value_type = T;
+    using type = integral_constant;
+    constexpr operator value_type() const noexcept { return value; }
+    constexpr value_type operator()() const noexcept { return value; }
+};
+using true_type = integral_constant<bool, true>;
+using false_type = integral_constant<bool, false>;
+template <bool B> using bool_constant = integral_constant<bool, B>;
+
+template <class...> using void_t = void;
+
+template <bool B, class T = void> struct enable_if {};
+template <class T> struct enable_if<true, T> { using type = T; };
+template <bool B, class T = void> using enable_if_t = typename enable_if<B, T>::type;
+
+template <bool B, class T, class F> struct conditional { using type = T; };
+template <class T, class F> struct conditional<false, T, F> { using type = F; };
+template <bool B, class T, class F> using conditional_t = typename conditional<B, T, F>::type;
+
+template <class T, class U> struct is_same : false_type {};
+template <class T> struct is_same<T, T> : true_type {};
+template <class T, class U> inline constexpr bool is_same_v = is_same<T, U>::value;
+
+template <class T> struct remove_const { using type = T; };
+template <class T> struct remove_const<const T> { using type = T; };
+template <class T> using remove_const_t = typename remove_const<T>::type;
+
+template <class T> struct remove_volatile { using type = T; };
+template <class T> struct remove_volatile<volatile T> { using type = T; };
+template <class T> using remove_volatile_t = typename remove_volatile<T>::type;
+
+template <class T> struct remove_cv { using type = remove_volatile_t<remove_const_t<T>>; };
+template <class T> using remove_cv_t = typename remove_cv<T>::type;
+
+template <class T> struct remove_reference { using type = T; };
+template <class T> struct remove_reference<T&> { using type = T; };
+template <class T> struct remove_reference<T&&> { using type = T; };
+template <class T> using remove_reference_t = typename remove_reference<T>::type;
+
+template <class T> struct remove_cvref { using type = remove_cv_t<remove_reference_t<T>>; };
+template <class T> using remove_cvref_t = typename remove_cvref<T>::type;
+
+template <class T> struct remove_pointer { using type = T; };
+template <class T> struct remove_pointer<T*> { using type = T; };
+template <class T> struct remove_pointer<T* const> { using type = T; };
+template <class T> struct remove_pointer<T* volatile> { using type = T; };
+template <class T> struct remove_pointer<T* const volatile> { using type = T; };
+template <class T> using remove_pointer_t = typename remove_pointer<T>::type;
+
+template <class T> struct add_lvalue_reference { using type = T&; };
+template <> struct add_lvalue_reference<void> { using type = void; };
+template <class T> struct add_rvalue_reference { using type = T&&; };
+template <> struct add_rvalue_reference<void> { using type = void; };
+
+template <class T> struct is_const : false_type {};
+template <class T> struct is_const<const T> : true_type {};
+template <class T> inline constexpr bool is_const_v = is_const<T>::value;
+
+template <class T> struct is_lvalue_reference : false_type {};
+template <class T> struct is_lvalue_reference<T&> : true_type {};
+template <class T> struct is_rvalue_reference : false_type {};
+template <class T> struct is_rvalue_reference<T&&> : true_type {};
+template <class T> struct is_reference : bool_constant<is_lvalue_reference<T>::value || is_rvalue_reference<T>::value> {};
+
+template <class T> struct is_pointer_helper : false_type {};
+template <class T> struct is_pointer_helper<T*> : true_type {};
+template <class T> struct is_pointer : is_pointer_helper<remove_cv_t<T>> {};
+template <class T> inline constexpr bool is_pointer_v = is_pointer<T>::value;
+
+template <class T> struct is_void : is_same<void, remove_cv_t<T>> {};
+template <class T> inline constexpr bool is_void_v = is_void<T>::value;
+
+template <class T> struct is_array : false_type {};
+template <class T> struct is_array<T[]> : true_type {};
+template <class T, size_t N> struct is_array<T[N]> : true_type {};
+template <class T> struct remove_extent { using type = T; };
+template <class T> struct remove_extent<T[]> { using type = T; };
+template <class T, size_t N> struct remove_extent<T[N]> { using type = T; };
+
+template <class T> struct is_integral_helper : false_type {};
+template <> struct is_integral_helper<bool> : true_type {};
+template <> struct is_integral_helper<char> : true_type {};
+template <> struct is_integral_helper<signed char> : true_type {};
+template <> struct is_integral_helper<unsigned char> : true_type {};
+template <> struct is_integral_helper<short> : true_type {};
+template <> struct is_integral_helper<unsigned short> : true_type {};
+template <> struct is_integral_helper<int> : true_type {};
+template <> struct is_integral_helper<unsigned int> : true_type {};
+template <> struct is_integral_helper<long> : true_type {};
+template <> struct is_integral_helper<unsigned long> : true_type {};
+template <> struct is_integral_helper<long long> : true_type {};
+template <> struct is_integral_helper<unsigned long long> : true_type {};
+template <class T> struct is_integral : is_integral_helper<remove_cv_t<T>> {};
+template <class T> inline constexpr bool is_integral_v = is_integral<T>::value;
+
+template <class T> struct is_floating_point_helper : false_type {};
+template <> struct is_floating_point_helper<float> : true_type {};
+template <> struct is_floating_point_helper<double> : true_type {};
+template <> struct is_floating_point_helper<long double> : true_type {};
+template <class T> struct is_floating_point : is_floating_point_helper<remove_cv_t<T>> {};
+template <class T> inline constexpr bool is_floating_point_v = is_floating_point<T>::value;
+
+template <class T> struct is_arithmetic : bool_constant<is_integral_v<T> || is_floating_point_v<T>> {};
+template <class T> inline constexpr bool is_arithmetic_v = is_arithmetic<T>::value;
+
+template <class T, bool = is_arithmetic_v<T>> struct is_signed_helper : bool_constant<T(-1) < T(0)> {};
+template <class T> struct is_signed_helper<T, false> : false_type {};
+template <class T> struct is_signed : is_signed_helper<remove_cv_t<T>> {};
+template <class T> inline constexpr bool is_signed_v = is_signed<T>::value;
+
+template <class T, bool = is_arithmetic_v<T>> struct is_unsigned_helper : bool_constant<T(0) < T(-1)> {};
+template <class T> struct is_unsigned_helper<T, false> : false_type {};
+template <class T> struct is_unsigned : is_unsigned_helper<remove_cv_t<T>> {};
+template <class T> inline constexpr bool is_unsigned_v = is_unsigned<T>::value;
+
+template <class T> struct is_enum : bool_constant<__is_enum(T)> {};
+template <class T> struct is_class : bool_constant<__is_class(T)> {};
+template <class T> struct is_union : bool_constant<__is_union(T)> {};
+template <class T> struct is_trivially_copyable : bool_constant<__is_trivially_copyable(T)> {};
+template <class T> inline constexpr bool is_trivially_copyable_v = is_trivially_copyable<T>::value;
+template <class T> struct is_trivially_destructible : bool_constant<__is_trivially_destructible(T)> {};
+template <class T> struct is_destructible : bool_constant<__is_destructible(T)> {};
+template <class T, class... Args> struct is_trivially_constructible : bool_constant<__is_trivially_constructible(T, Args...)> {};
+template <class T> struct is_trivially_default_constructible : is_trivially_constructible<T> {};
+template <class T> struct is_trivially_copy_constructible : is_trivially_constructible<T, typename add_lvalue_reference<const T>::type> {};
+template <class T> struct is_trivially_move_constructible : is_trivially_constructible<T, typename add_rvalue_reference<T>::type> {};
+template <class T, class... Args> struct is_constructible : bool_constant<__is_constructible(T, Args...)> {};
+template <class T> struct is_default_constructible : is_constructible<T> {};
+template <class T> struct is_copy_constructible : is_constructible<T, typename add_lvalue_reference<const T>::type> {};
+template <class T> struct is_move_constructible : is_constructible<T, typename add_rvalue_reference<T>::type> {};
+template <class T, class U> struct is_assignable : bool_constant<__is_assignable(T, U)> {};
+template <class T> struct is_copy_assignable : is_assignable<typename add_lvalue_reference<T>::type, typename add_lvalue_reference<const T>::type> {};
+template <class T> struct is_move_assignable : is_assignable<typename add_lvalue_reference<T>::type, typename add_rvalue_reference<T>::type> {};
+template <class T, class U> struct is_trivially_assignable : bool_constant<__is_trivially_assignable(T, U)> {};
+template <class T> struct is_trivially_copy_assignable : is_trivially_assignable<typename add_lvalue_reference<T>::type, typename add_lvalue_reference<const T>::type> {};
+template <class T> struct is_trivially_move_assignable : is_trivially_assignable<typename add_lvalue_reference<T>::type, typename add_rvalue_reference<T>::type> {};
+template <class From, class To> struct is_convertible : bool_constant<__is_convertible(From, To)> {};
+template <class Base, class Derived> struct is_base_of : bool_constant<__is_base_of(Base, Derived)> {};
+template <class T> struct underlying_type { using type = __underlying_type(T); };
+template <class T> using underlying_type_t = typename underlying_type<T>::type;
+
+template <class T> struct decay {
+private:
+    using U = remove_reference_t<T>;
+public:
+    using type = conditional_t<is_array<U>::value, typename remove_extent<U>::type*, remove_cv_t<U>>;
+};
+template <class T> using decay_t = typename decay<T>::type;
+
+template <class T> struct make_signed { using type = T; };
+template <> struct make_signed<unsigned char> { using type = signed char; };
+template <> struct make_signed<unsigned short> { using type = short; };
+template <> struct make_signed<unsigned int> { using type = int; };
+template <> struct make_signed<unsigned long> { using type = long; };
+template <> struct make_signed<unsigned long long> { using type = long long; };
+template <class T> using make_signed_t = typename make_signed<T>::type;
+
+template <class T> struct make_unsigned { using type = T; };
+template <> struct make_unsigned<signed char> { using type = unsigned char; };
+template <> struct make_unsigned<char> { using type = unsigned char; };
+template <> struct make_unsigned<short> { using type = unsigned short; };
+template <> struct make_unsigned<int> { using type = unsigned int; };
+template <> struct make_unsigned<long> { using type = unsigned long; };
+template <> struct make_unsigned<long long> { using type = unsigned long long; };
+template <class T> using make_unsigned_t = typename make_unsigned<T>::type;
+
+template <size_t Len, size_t Align = alignof(max_align_t)>
+struct aligned_storage {
+    struct type { alignas(Align) unsigned char data[Len]; };
+};
+template <size_t Len, size_t Align = alignof(max_align_t)>
+using aligned_storage_t = typename aligned_storage<Len, Align>::type;
+}
+""",
+        "utility": """#pragma once
+#include <type_traits>
+namespace std {
+template <class T>
+constexpr remove_reference_t<T>&& move(T&& t) noexcept {
+    return static_cast<remove_reference_t<T>&&>(t);
+}
+template <class T>
+constexpr T&& forward(remove_reference_t<T>& t) noexcept {
+    return static_cast<T&&>(t);
+}
+template <class T>
+constexpr T&& forward(remove_reference_t<T>&& t) noexcept {
+    return static_cast<T&&>(t);
+}
+template <class T>
+typename add_rvalue_reference<T>::type declval() noexcept;
+template <class T>
+void swap(T& a, T& b) noexcept {
+    T tmp = move(a);
+    a = move(b);
+    b = move(tmp);
+}
+template <class T1, class T2>
+struct pair {
+    T1 first;
+    T2 second;
+    constexpr pair() = default;
+    constexpr pair(const T1& a, const T2& b) : first(a), second(b) {}
+    template <class U1, class U2>
+    constexpr pair(U1&& a, U2&& b) : first(forward<U1>(a)), second(forward<U2>(b)) {}
+};
+template <class T, T... Ints>
+struct integer_sequence {
+    using value_type = T;
+    static constexpr size_t size() noexcept { return sizeof...(Ints); }
+};
+template <size_t... Ints>
+using index_sequence = integer_sequence<size_t, Ints...>;
+template <size_t N>
+using make_index_sequence = __make_integer_seq<integer_sequence, size_t, N>;
+}
+""",
+        "limits": """#pragma once
+#include <climits>
+#include <cfloat>
+namespace std {
+template <class T> struct numeric_limits {
+    static constexpr bool is_specialized = false;
+    static constexpr T min() noexcept { return T(); }
+    static constexpr T max() noexcept { return T(); }
+};
+template <> struct numeric_limits<bool> {
+    static constexpr bool is_specialized = true;
+    static constexpr bool min() noexcept { return false; }
+    static constexpr bool max() noexcept { return true; }
+};
+template <> struct numeric_limits<char> {
+    static constexpr bool is_specialized = true;
+    static constexpr char min() noexcept { return CHAR_MIN; }
+    static constexpr char max() noexcept { return CHAR_MAX; }
+};
+template <> struct numeric_limits<signed char> {
+    static constexpr bool is_specialized = true;
+    static constexpr signed char min() noexcept { return SCHAR_MIN; }
+    static constexpr signed char max() noexcept { return SCHAR_MAX; }
+};
+template <> struct numeric_limits<unsigned char> {
+    static constexpr bool is_specialized = true;
+    static constexpr unsigned char min() noexcept { return 0; }
+    static constexpr unsigned char max() noexcept { return UCHAR_MAX; }
+};
+template <> struct numeric_limits<short> {
+    static constexpr bool is_specialized = true;
+    static constexpr short min() noexcept { return SHRT_MIN; }
+    static constexpr short max() noexcept { return SHRT_MAX; }
+};
+template <> struct numeric_limits<unsigned short> {
+    static constexpr bool is_specialized = true;
+    static constexpr unsigned short min() noexcept { return 0; }
+    static constexpr unsigned short max() noexcept { return USHRT_MAX; }
+};
+template <> struct numeric_limits<int> {
+    static constexpr bool is_specialized = true;
+    static constexpr int min() noexcept { return INT_MIN; }
+    static constexpr int max() noexcept { return INT_MAX; }
+};
+template <> struct numeric_limits<unsigned int> {
+    static constexpr bool is_specialized = true;
+    static constexpr unsigned int min() noexcept { return 0; }
+    static constexpr unsigned int max() noexcept { return UINT_MAX; }
+};
+template <> struct numeric_limits<long> {
+    static constexpr bool is_specialized = true;
+    static constexpr long min() noexcept { return LONG_MIN; }
+    static constexpr long max() noexcept { return LONG_MAX; }
+};
+template <> struct numeric_limits<unsigned long> {
+    static constexpr bool is_specialized = true;
+    static constexpr unsigned long min() noexcept { return 0; }
+    static constexpr unsigned long max() noexcept { return ULONG_MAX; }
+};
+template <> struct numeric_limits<long long> {
+    static constexpr bool is_specialized = true;
+    static constexpr long long min() noexcept { return LLONG_MIN; }
+    static constexpr long long max() noexcept { return LLONG_MAX; }
+};
+template <> struct numeric_limits<unsigned long long> {
+    static constexpr bool is_specialized = true;
+    static constexpr unsigned long long min() noexcept { return 0; }
+    static constexpr unsigned long long max() noexcept { return ULLONG_MAX; }
+};
+template <> struct numeric_limits<float> {
+    static constexpr bool is_specialized = true;
+    static constexpr float min() noexcept { return FLT_MIN; }
+    static constexpr float max() noexcept { return FLT_MAX; }
+    static constexpr float lowest() noexcept { return -FLT_MAX; }
+    static constexpr float epsilon() noexcept { return FLT_EPSILON; }
+    static constexpr float infinity() noexcept { return __builtin_huge_valf(); }
+    static constexpr float quiet_NaN() noexcept { return __builtin_nanf(""); }
+};
+template <> struct numeric_limits<double> {
+    static constexpr bool is_specialized = true;
+    static constexpr double min() noexcept { return DBL_MIN; }
+    static constexpr double max() noexcept { return DBL_MAX; }
+    static constexpr double lowest() noexcept { return -DBL_MAX; }
+    static constexpr double epsilon() noexcept { return DBL_EPSILON; }
+    static constexpr double infinity() noexcept { return __builtin_huge_val(); }
+    static constexpr double quiet_NaN() noexcept { return __builtin_nan(""); }
+};
+}
+""",
+        "algorithm": """#pragma once
+#include <utility>
+namespace std {
+template <class T>
+constexpr const T& min(const T& a, const T& b) { return (b < a) ? b : a; }
+template <class T>
+constexpr const T& max(const T& a, const T& b) { return (a < b) ? b : a; }
+template <class T>
+constexpr const T& clamp(const T& v, const T& lo, const T& hi) {
+    return (v < lo) ? lo : (hi < v) ? hi : v;
+}
+}
+""",
+        "iterator": """#pragma once
+#include <cstddef>
+namespace std {
+struct input_iterator_tag {};
+struct output_iterator_tag {};
+struct forward_iterator_tag : input_iterator_tag {};
+struct bidirectional_iterator_tag : forward_iterator_tag {};
+struct random_access_iterator_tag : bidirectional_iterator_tag {};
+}
+""",
+        "functional": """#pragma once
+#include <cstddef>
+namespace std {
+template <class T> struct hash;
+template <> struct hash<bool> {
+    size_t operator()(bool v) const noexcept { return static_cast<size_t>(v); }
+};
+template <> struct hash<char> {
+    size_t operator()(char v) const noexcept { return static_cast<size_t>(v); }
+};
+template <> struct hash<int> {
+    size_t operator()(int v) const noexcept { return static_cast<size_t>(v); }
+};
+template <> struct hash<unsigned int> {
+    size_t operator()(unsigned int v) const noexcept { return static_cast<size_t>(v); }
+};
+template <> struct hash<long> {
+    size_t operator()(long v) const noexcept { return static_cast<size_t>(v); }
+};
+template <> struct hash<unsigned long> {
+    size_t operator()(unsigned long v) const noexcept { return static_cast<size_t>(v); }
+};
+template <class T> struct hash<T*> {
+    size_t operator()(T* p) const noexcept { return reinterpret_cast<size_t>(p); }
+};
+template <class T = void> struct less {
+    constexpr bool operator()(const T& a, const T& b) const { return a < b; }
+};
+template <> struct less<void> {
+    template <class T, class U>
+    constexpr auto operator()(T&& a, U&& b) const -> decltype(a < b) { return a < b; }
+};
+template <class T = void> struct equal_to {
+    constexpr bool operator()(const T& a, const T& b) const { return a == b; }
+};
+}
+""",
+        "memory": """#pragma once
+#include <cstddef>
+#include <type_traits>
+namespace std {
+template <class T>
+constexpr T* addressof(T& arg) noexcept {
+    return __builtin_addressof(arg);
+}
+template <class T>
+const T* addressof(const T&&) = delete;
+}
+""",
+        "atomic": """#pragma once
+#include <cstddef>
+#include <cstdint>
+namespace std {
+enum memory_order {
+    memory_order_relaxed = __ATOMIC_RELAXED,
+    memory_order_consume = __ATOMIC_CONSUME,
+    memory_order_acquire = __ATOMIC_ACQUIRE,
+    memory_order_release = __ATOMIC_RELEASE,
+    memory_order_acq_rel = __ATOMIC_ACQ_REL,
+    memory_order_seq_cst = __ATOMIC_SEQ_CST
+};
+template <class T>
+struct atomic {
+    T _val;
+    constexpr atomic() noexcept = default;
+    constexpr atomic(T v) noexcept : _val(v) {}
+    atomic(const atomic&) = delete;
+    atomic& operator=(const atomic&) = delete;
+    T load(memory_order m = memory_order_seq_cst) const noexcept {
+        return __atomic_load_n(&_val, static_cast<int>(m));
+    }
+    void store(T v, memory_order m = memory_order_seq_cst) noexcept {
+        __atomic_store_n(&_val, v, static_cast<int>(m));
+    }
+    T exchange(T v, memory_order m = memory_order_seq_cst) noexcept {
+        return __atomic_exchange_n(&_val, v, static_cast<int>(m));
+    }
+    bool compare_exchange_weak(T& expected, T desired, memory_order s = memory_order_seq_cst, memory_order f = memory_order_seq_cst) noexcept {
+        return __atomic_compare_exchange_n(&_val, &expected, desired, true, static_cast<int>(s), static_cast<int>(f));
+    }
+    bool compare_exchange_strong(T& expected, T desired, memory_order s = memory_order_seq_cst, memory_order f = memory_order_seq_cst) noexcept {
+        return __atomic_compare_exchange_n(&_val, &expected, desired, false, static_cast<int>(s), static_cast<int>(f));
+    }
+    T fetch_add(T v, memory_order m = memory_order_seq_cst) noexcept {
+        return __atomic_fetch_add(&_val, v, static_cast<int>(m));
+    }
+    T fetch_sub(T v, memory_order m = memory_order_seq_cst) noexcept {
+        return __atomic_fetch_sub(&_val, v, static_cast<int>(m));
+    }
+    operator T() const noexcept { return load(); }
+    T operator=(T v) noexcept { store(v); return v; }
+    T operator++() noexcept { return fetch_add(1) + 1; }
+    T operator++(int) noexcept { return fetch_add(1); }
+    T operator--() noexcept { return fetch_sub(1) - 1; }
+    T operator--(int) noexcept { return fetch_sub(1); }
+};
+inline void atomic_thread_fence(memory_order m) noexcept { __atomic_thread_fence(static_cast<int>(m)); }
+}
+""",
+    }
+    for name, body in headers.items():
+        (cxx_inc / name).write_text(body, encoding="utf-8")
+
+
+def _build_libcxx_min(sdk: Path, usr_inc: Path, cxx_inc: Path, clang_inc: Path, lib_dir: Path, ar_bin: Path) -> None:
+    src = sdk / "libcxx_min.cpp"
+    obj = sdk / "libcxx_min.o"
+    archive = lib_dir / "libcxx_min.a"
+    src.write_text("""#include <cstdint>
+#include <cstdlib>
+#include <new>
+
+namespace std {
+const nothrow_t nothrow{};
+}
+
+extern "C" {
+void* __dso_handle __attribute__((visibility("hidden"))) = &__dso_handle;
+
+void __cxa_pure_virtual(void) { __builtin_trap(); }
+void __cxa_deleted_virtual(void) { __builtin_trap(); }
+
+int __cxa_guard_acquire(uint64_t* g) {
+    uint64_t v = __atomic_load_n(g, __ATOMIC_ACQUIRE);
+    if (v & 1ULL) return 0;
+    for (;;) {
+        uint64_t expected = 0ULL;
+        if (__atomic_compare_exchange_n(g, &expected, 0x100ULL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return 1;
+        }
+        v = __atomic_load_n(g, __ATOMIC_ACQUIRE);
+        if (v & 1ULL) return 0;
+        __builtin_arm_yield();
+    }
+}
+
+void __cxa_guard_release(uint64_t* g) {
+    __atomic_store_n(g, 1ULL, __ATOMIC_RELEASE);
+}
+
+void __cxa_guard_abort(uint64_t* g) {
+    __atomic_store_n(g, 0ULL, __ATOMIC_RELEASE);
+}
+}
+
+void* operator new(std::size_t size) {
+    void* p = std::malloc(size ? size : 1);
+    if (!p) __builtin_trap();
+    return p;
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    return std::malloc(size ? size : 1);
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    return std::malloc(size ? size : 1);
+}
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+""", encoding="utf-8")
+    subprocess.run(
+        [
+            "/usr/bin/clang++",
+            "--target=aarch64-linux-musl",
+            "-march=armv8-a",
+            "-mno-outline-atomics",
+            "-fPIC",
+            "-O2",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-nostdinc",
+            "-nostdinc++",
+            "-isystem", str(cxx_inc),
+            "-isystem", str(usr_inc),
+            "-isystem", str(clang_inc),
+            "-c", str(src),
+            "-o", str(obj),
+        ],
+        check=True,
+    )
+    if archive.exists():
+        archive.unlink()
+    subprocess.run([str(ar_bin), "rcs", str(archive), str(obj)], check=True)
+    src.unlink()
+    obj.unlink()
+
+
 def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
     sdk = silt_build / "sdk"
     usr_inc = sdk / "usr" / "include"
@@ -88,6 +822,11 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
 
     # libressl (openssl/)
     _copy_tree_contents(silt_source / "vendor" / "libressl-4.4.1" / "include" / "openssl", usr_inc / "openssl")
+
+    # Minimal freestanding C++ headers (for -fno-exceptions -fno-rtti ports like HarfBuzz)
+    cxx_inc = usr_inc / "c++" / "silt"
+    cxx_inc.mkdir(parents=True, exist_ok=True)
+    _stage_cxx_headers(cxx_inc)
 
     # Convenience symlinks
     _symlink("usr/include", sdk / "include")
@@ -204,6 +943,9 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
     clang_res = Path(subprocess.check_output(["/usr/bin/clang", "-print-resource-dir"], text=True).strip())
     clang_inc = clang_res / "include"
 
+    # Minimal C++ runtime archive (operator new/delete, __dso_handle, __cxa_guard_*)
+    _build_libcxx_min(sdk, usr_inc, cxx_inc, clang_inc, lib_dir, XPACK_BIN / "aarch64-none-elf-ar")
+
     silt_cc_script = f"""#!/usr/bin/env python3
 import os
 import sys
@@ -290,6 +1032,100 @@ else:
 os.execv("/usr/bin/clang", cmd)
 """
     _write_exec(bin_dir / "silt-cc", silt_cc_script)
+
+    silt_cxx_script = f"""#!/usr/bin/env python3
+import os
+import sys
+
+SDK = {str(sdk)!r}
+CLANG_INC = {str(clang_inc)!r}
+args = sys.argv[1:]
+
+compile_only_flags = {{"-c", "-S", "-E", "-M", "-MM"}}
+probe_flags = {{"--version", "-dumpmachine", "-dumpversion"}}
+
+is_compile_only = any(a in compile_only_flags for a in args)
+has_inputs = any(
+    a.endswith((".c", ".cc", ".cpp", ".cxx", ".S", ".s", ".o", ".a", ".so"))
+    for a in args
+)
+is_ld_probe = any(a in ("-Wl,--version", "-Wl,-v") for a in args) and not has_inputs
+is_probe = any(a in probe_flags or a.startswith("-print-") for a in args)
+if "-v" in args and not has_inputs and not any(a.startswith("-Wl,") for a in args):
+    is_probe = True
+
+base = [
+    "/usr/bin/clang++",
+    "--target=aarch64-linux-musl",
+    "-march=armv8-a",
+    "-mno-outline-atomics",
+    "-fPIC",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-nostdinc",
+    "-nostdinc++",
+    "-isystem", f"{{SDK}}/usr/include/c++/silt",
+    "-isystem", f"{{SDK}}/usr/include",
+    "-isystem", CLANG_INC,
+]
+
+if is_ld_probe:
+    os.execv("/usr/bin/clang++", ["/usr/bin/clang++", "--target=aarch64-linux-musl", "-fuse-ld=lld"] + args)
+
+if is_probe:
+    os.execv("/usr/bin/clang++", ["/usr/bin/clang++", "--target=aarch64-linux-musl"] + args)
+
+if is_compile_only:
+    os.execv("/usr/bin/clang++", base + args)
+
+strip_libs = {{"-no-pie", "-fno-pie", "-lstdc++", "-lc++", "-lc++abi", "-lgcc_s"}}
+filtered = [a for a in args if a not in strip_libs]
+is_shared = "-shared" in filtered
+is_reloc = ("-r" in filtered) or ("-Wl,-r" in filtered)
+
+link_common = [
+    "-nostdlib",
+    "-fuse-ld=lld",
+    f"-L{{SDK}}/lib",
+    f"-Wl,-rpath-link,{{SDK}}/lib",
+    "-Wl,-z,relro",
+    "-Wl,-z,now",
+    "-Wl,-z,max-page-size=4096",
+    "-Wl,-z,separate-code",
+    "-Wl,--hash-style=both",
+]
+
+runtime_libs = [
+    f"{{SDK}}/lib/libcxx_min.a",
+    "-Wl,--exclude-libs,libcxx_min.a",
+    f"{{SDK}}/lib/libmusl_silt.so.1",
+    f"{{SDK}}/lib/ld-silt.so.1",
+    f"{{SDK}}/lib/libgcc.a",
+    "-Wl,--exclude-libs,libgcc.a",
+]
+
+if is_reloc:
+    cmd = base + ["-nostdlib", "-fuse-ld=lld"] + filtered
+elif is_shared:
+    cmd = base + link_common + filtered + runtime_libs
+else:
+    cmd = (
+        base
+        + link_common
+        + [
+            "-pie",
+            "-Wl,-e,_start",
+            "-Wl,--dynamic-linker=/lib/ld-silt.so.1",
+            f"{{SDK}}/lib/musl_crt0.o",
+            f"{{SDK}}/lib/silt_musl_start.o",
+        ]
+        + filtered
+        + runtime_libs
+    )
+
+os.execv("/usr/bin/clang++", cmd)
+"""
+    _write_exec(bin_dir / "silt-c++", silt_cxx_script)
 
     for tool in ("ar", "ranlib", "strip", "nm", "objcopy", "readelf"):
         _symlink(str(XPACK_BIN / f"aarch64-none-elf-{tool}"), bin_dir / f"silt-{tool}")
@@ -455,6 +1291,7 @@ else:
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 
 set(CMAKE_C_COMPILER "{bin_dir / 'silt-cc'}")
+set(CMAKE_CXX_COMPILER "{bin_dir / 'silt-c++'}")
 set(CMAKE_AR "{bin_dir / 'silt-ar'}" CACHE FILEPATH "Archiver")
 set(CMAKE_RANLIB "{bin_dir / 'silt-ranlib'}" CACHE FILEPATH "Ranlib")
 set(CMAKE_STRIP "{bin_dir / 'silt-strip'}" CACHE FILEPATH "Strip")
@@ -476,12 +1313,20 @@ set(CMAKE_INSTALL_SYSCONFDIR "/etc/conf.d" CACHE PATH "Sysconf dir")
 """
     (sdk / "toolchain.cmake").write_text(toolchain_cmake, encoding="utf-8")
 
+    host_glib_tools = []
+    for tool_name in ("glib-mkenums", "glib-genmarshal", "glib-compile-resources", "glib-compile-schemas"):
+        found = shutil.which(tool_name)
+        if found:
+            host_glib_tools.append(f"{tool_name} = '{found}'")
+    extra_bins = ("\n" + "\n".join(host_glib_tools)) if host_glib_tools else ""
+
     meson_cross = f"""[binaries]
 c = '{bin_dir / 'silt-cc'}'
+cpp = '{bin_dir / 'silt-c++'}'
 ar = '{bin_dir / 'silt-ar'}'
 strip = '{bin_dir / 'silt-strip'}'
 pkg-config = '{bin_dir / 'silt-pkg-config'}'
-pkgconfig = '{bin_dir / 'silt-pkg-config'}'
+pkgconfig = '{bin_dir / 'silt-pkg-config'}'{extra_bins}
 
 [host_machine]
 system = 'linux'

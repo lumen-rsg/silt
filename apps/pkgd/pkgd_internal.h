@@ -25,6 +25,7 @@ typedef struct {
     char sha256_hex[65];
     uint8_t is_config;
     uint8_t* data; /* populated for .spkg payload extraction */
+    char* staged_path; /* non-NULL when streamed to disk during multi-pkg download */
 } PkgFileEntry;
 
 typedef struct {
@@ -200,6 +201,8 @@ void pkgd_steps_free(PkgdTxStep* steps, size_t count);
 /* pkgd_tx.c */
 int pkgd_ensure_dir(const char* path);
 int pkgd_sysroot_path(const char* pkg_path, char* out, size_t out_sz);
+int pkgd_stage_pkg_files(PkgPackage* pkg, const char* dl_stage_dir, size_t step_idx, char* err, size_t err_sz);
+void pkgd_remove_dir_tree(const char* path);
 int pkgd_check_disk_space(const PkgdTxStep* steps,
                           size_t step_count,
                           const PkgCachedEntry* const* sources,

@@ -1,0 +1,22 @@
+{
+  "name": "graphene",
+  "version": "1.10.8",
+  "release": 1,
+  "summary": "Thin layer of graphic data types",
+  "license": "MIT",
+  "source_url": "https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz",
+  "sha256": "a37bb0e78a419dcbeaa9c7027bcff52f5ec2367c25ec859da31dfde2928f279a",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dgobject_types=true",
+    "-Dintrospection=disabled",
+    "-Dgtk_doc=false",
+    "-Dtests=false",
+    "-Dinstalled_tests=false",
+    "-Dsse2=false",
+    "-Dgcc_vector=true",
+    "-Darm_neon=true"
+  ],
+  "depends": ["glib2"],
+  "requires": ["silt-musl", "glib2"]
+}

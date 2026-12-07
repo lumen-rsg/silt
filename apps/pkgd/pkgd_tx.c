@@ -295,6 +295,32 @@ static void remove_dir_recursive(const char* dir_path, size_t* out_files, uint64
     rmdir(dir_path);
 }
 
+void pkgd_remove_dir_tree(const char* path) {
+    if (path && *path) remove_dir_recursive(path, NULL, NULL);
+}
+
+int pkgd_stage_pkg_files(PkgPackage* pkg, const char* dl_stage_dir, size_t step_idx, char* err, size_t err_sz) {
+    if (!pkg || !dl_stage_dir) return 0;
+    for (size_t f = 0; f < pkg->files_count; f++) {
+        PkgFileEntry* fe = &pkg->files[f];
+        if (S_ISLNK(fe->mode) || !fe->data) continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/p%zu_f%zu", dl_stage_dir, step_idx, f);
+        if (write_staged_file(path, fe->data, fe->size, fe->mode) != 0) {
+            snprintf(err, err_sz, "failed staging %s", fe->path);
+            return -1;
+        }
+        fe->staged_path = strdup(path);
+        if (!fe->staged_path) {
+            snprintf(err, err_sz, "out of memory");
+            return -1;
+        }
+        free(fe->data);
+        fe->data = NULL;
+    }
+    return 0;
+}
+
 static void prune_empty_sysroot_parents(const char* sys_file_path) {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", sys_file_path);
@@ -529,7 +555,10 @@ int pkgd_execute_tx(sqlite3* db,
             if (S_ISLNK(fe->mode)) continue;
             char st_path[512];
             snprintf(st_path, sizeof(st_path), "%s/s%zu", stage_dir, stage_idx++);
-            if (write_staged_file(st_path, fe->data, fe->size, fe->mode) != 0) {
+            int s_rc = fe->staged_path
+                ? move_or_copy_file(fe->staged_path, st_path, fe->mode)
+                : write_staged_file(st_path, fe->data, fe->size, fe->mode);
+            if (s_rc != 0) {
                 remove_dir_recursive(stage_dir, NULL, NULL);
                 remove_dir_recursive(undo_dir, NULL, NULL);
                 pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
