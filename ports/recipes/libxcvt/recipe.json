@@ -1,0 +1,15 @@
+{
+  "name": "libxcvt",
+  "version": "0.1.3",
+  "release": 1,
+  "summary": "VESA CVT standard timing modelines generator",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/xorg/lib/libxcvt/-/archive/libxcvt-0.1.3/libxcvt-libxcvt-0.1.3.tar.bz2",
+  "sha256": "1568702e1b62f4a82c97b3e072e038d5f6123f190e2d220e29f63a8fe29d3943",
+  "build_system": "meson",
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "configure_args": []
+}

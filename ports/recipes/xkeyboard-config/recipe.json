@@ -1,0 +1,16 @@
+{
+  "name": "xkeyboard-config",
+  "version": "2.44",
+  "release": 1,
+  "summary": "X Keyboard Extension (XKB) configuration database",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/xkeyboard-config/xkeyboard-config/-/archive/xkeyboard-config-2.44/xkeyboard-config-xkeyboard-config-2.44.tar.bz2",
+  "sha256": "fee204d811e81f32393abd10984f0ea2db0480ae84062ec285111a060f31925a",
+  "build_system": "meson",
+  "depends": [],
+  "requires": [],
+  "configure_args": [
+    "-Dxorg-rules-symlinks=false",
+    "-Dnon-latin-layouts-list=false"
+  ]
+}

@@ -130,6 +130,55 @@ static int map_writable_segment(uint32_t vmo, uintptr_t seg_page_start,
     return 0;
 }
 
+static int64_t reserve_vmo_window(uint32_t vmo, uint64_t vmo_page_size,
+                                  size_t span) {
+    if (span == 0 || vmo_page_size < LDSO_PAGE_SIZE) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    size_t ro_len = (span <= vmo_page_size) ? span : (size_t)vmo_page_size;
+    int64_t top = sys_mmap_raw(
+        NULL, ro_len, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
+    if (top >= (int64_t)USER_MMAP_BASE) {
+        if (span <= ro_len) {
+            (void)sys_munmap((void*)(uintptr_t)top, ro_len);
+            return top;
+        }
+        size_t extra = span - ro_len;
+        if ((uintptr_t)top >= USER_MMAP_BASE + extra) {
+            uintptr_t base = (uintptr_t)top - extra;
+            uintptr_t cur = base;
+            size_t mapped_extra = 0;
+            int ok = 1;
+            while (mapped_extra < extra) {
+                size_t chunk = extra - mapped_extra;
+                if (chunk > (size_t)vmo_page_size) chunk = (size_t)vmo_page_size;
+                int64_t probe = sys_mmap_raw(
+                    (void*)cur, chunk, VM_PROT_READ,
+                    VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE | VM_MAP_DONTFORK,
+                    vmo, 0);
+                if (probe != (int64_t)cur) {
+                    ok = 0;
+                    break;
+                }
+                cur += chunk;
+                mapped_extra += chunk;
+            }
+            if (mapped_extra > 0) {
+                (void)sys_munmap((void*)base, mapped_extra);
+            }
+            (void)sys_munmap((void*)(uintptr_t)top, ro_len);
+            if (ok) return (int64_t)base;
+        } else {
+            (void)sys_munmap((void*)(uintptr_t)top, ro_len);
+        }
+    }
+    return sys_mmap_raw(
+        NULL, span, VM_PROT_NONE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+        NEVA_INVALID_HANDLE, 0);
+}
+
 int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                  LdsoObject* out) {
     if (!state || !vmo || !out) return -1;
@@ -175,20 +224,15 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                           &min_va, &max_va) < 0) {
         return -1;
     }
+    uint64_t vmo_page_size = (info.size_bytes + LDSO_PAGE_SIZE - 1U)
+        & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
     size_t span = max_va - min_va;
-    int64_t window = sys_mmap_raw(
-        NULL, span, VM_PROT_NONE,
-        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
-        NEVA_INVALID_HANDLE, 0);
+    int64_t window = reserve_vmo_window(vmo, vmo_page_size, span);
     if (window < (int64_t)USER_MMAP_BASE) return -1;
-    (void)sys_munmap((void*)(uintptr_t)window, span);
 
     uintptr_t load_bias = (uintptr_t)window - min_va;
     out->load_bias = load_bias;
     out->entry = load_bias + (uintptr_t)hdr.e_entry;
-
-    uint64_t vmo_page_size = (info.size_bytes + LDSO_PAGE_SIZE - 1U)
-        & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
 
     for (uint16_t i = 0; i < hdr.e_phnum; i++) {
         const LdsoElf64Phdr* ph = &phdrs[i];

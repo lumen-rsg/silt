@@ -1,0 +1,73 @@
+--- a/src/gallium/drivers/softpipe/sp_context.c
++++ b/src/gallium/drivers/softpipe/sp_context.c
+@@ -240,15 +240,6 @@
+       softpipe->cbuf_cache[i] = sp_create_tile_cache( &softpipe->pipe );
+    softpipe->zsbuf_cache = sp_create_tile_cache( &softpipe->pipe );
+ 
+-   /* Allocate texture caches */
+-   for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+-      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
+-         softpipe->tex_cache[sh][i] = sp_create_tex_tile_cache(&softpipe->pipe);
+-         if (!softpipe->tex_cache[sh][i])
+-            goto fail;
+-      }
+-   }
+-
+    softpipe->fs_machine = tgsi_exec_machine_create(PIPE_SHADER_FRAGMENT);
+ 
+    /* setup quad rendering stages */
+--- a/src/gallium/drivers/softpipe/sp_state_sampler.c
++++ b/src/gallium/drivers/softpipe/sp_state_sampler.c
+@@ -125,8 +125,15 @@
+       } else {
+          pipe_sampler_view_reference(pview, views[i]);
+       }
+-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+-                                         views[i]);
++      if (views[i] && !softpipe->tex_cache[shader][start + i]) {
++         softpipe->tex_cache[shader][start + i] =
++            sp_create_tex_tile_cache(&softpipe->pipe);
++      }
++      if (softpipe->tex_cache[shader][start + i]) {
++         sp_tex_tile_cache_set_sampler_view(
++            softpipe->tex_cache[shader][start + i],
++            views[i]);
++      }
+       /*
+        * We don't really have variants, however some bits are different per shader,
+        * so just copy?
+@@ -145,8 +152,11 @@
+    for (; i < num + unbind_num_trailing_slots; i++) {
+       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+       pipe_sampler_view_reference(pview, NULL);
+-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+-                                         NULL);
++      if (softpipe->tex_cache[shader][start + i]) {
++         sp_tex_tile_cache_set_sampler_view(
++            softpipe->tex_cache[shader][start + i],
++            NULL);
++      }
+    }
+ 
+ 
+--- a/src/gallium/drivers/softpipe/sp_flush.c
++++ b/src/gallium/drivers/softpipe/sp_flush.c
+@@ -58,6 +58,8 @@
+ 
+       for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+          for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
++            if (softpipe->tex_cache[sh][i])
++               if (softpipe->tex_cache[sh][i])
+             sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
+          }
+       }
+@@ -176,7 +178,8 @@
+ 
+    for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+       for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
+-         sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
++         if (softpipe->tex_cache[sh][i])
++            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
+       }
+    }
+ 

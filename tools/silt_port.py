@@ -89,12 +89,18 @@ def _is_elf(path: Path) -> bool:
         return False
 
 
-def _extract_archive(archive: Path, dst_src: Path) -> None:
+def _extract_archive(archive: Path, dst_src: Path, subpaths: list[str] | None = None) -> None:
     if dst_src.exists():
         shutil.rmtree(dst_src)
     dst_src.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst_src.parent, prefix=".extract-") as tmp:
-        subprocess.run(["tar", "-xf", str(archive), "-C", tmp], check=True)
+        cmd = ["tar", "-xf", str(archive), "-C", tmp]
+        if subpaths:
+            top = subprocess.check_output(
+                ["tar", "-tf", str(archive)], text=True
+            ).splitlines()[0].split("/", 1)[0]
+            cmd.extend(f"{top}/{sp}" for sp in subpaths)
+        subprocess.run(cmd, check=True)
         entries = list(Path(tmp).iterdir())
         if len(entries) == 1 and entries[0].is_dir():
             entries[0].rename(dst_src)
@@ -158,25 +164,38 @@ def _stage_runtime_pkg(
             for item in sorted(lib_dir.iterdir()):
                 if item.is_dir() and not item.is_symlink():
                     continue
-                if ".so." in item.name:
+                if ".so." in item.name or item.name.endswith(".so"):
                     real = item.resolve()
                     if real.is_file():
                         by_real.setdefault(real, []).append(item.name)
     for real, names in by_real.items():
-        chosen = min(names, key=len)
+        # Skip unversioned dev symlinks when a versioned .so.N name exists
+        versioned = [n for n in names if ".so." in n]
+        chosen = min(versioned, key=len) if versioned else min(names, key=len)
         if _is_elf(real):
             out = subprocess.check_output([readelf_bin, "-d", str(real)], text=True, errors="replace")
             m = re.search(r"\(SONAME\)\s+Library soname:\s+\[([^\]]+)\]", out)
             if m:
                 chosen = m.group(1)
+            elif not versioned:
+                # Non-SONAME unversioned .so without versioned alias is likely a dev/plugin symlink; skip
+                continue
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
 
-    # 2b. GIO loadable modules (/lib/gio/modules/*.so)
-    for gio_mod_dir in (staging / "lib" / "gio" / "modules", staging / "usr" / "lib" / "gio" / "modules"):
-        if gio_mod_dir.is_dir():
-            for item in sorted(gio_mod_dir.iterdir()):
-                if not item.is_dir() and (item.name.endswith(".so") or ".so." in item.name):
-                    copy_item(item, pkg_root / "lib" / "gio" / "modules" / item.name, "--strip-unneeded")
+    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so)
+    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",)):
+        for base_lib in (staging / "lib", staging / "usr" / "lib"):
+            mod_dir = base_lib.joinpath(*mod_sub)
+            if mod_dir.is_dir():
+                mod_seen: dict[Path, list[str]] = {}
+                for item in sorted(mod_dir.iterdir()):
+                    if not item.is_dir() and (item.name.endswith(".so") or ".so." in item.name):
+                        real = item.resolve()
+                        if real.is_file():
+                            mod_seen.setdefault(real, []).append(item.name)
+                for real, names in mod_seen.items():
+                    chosen = min(names, key=len)
+                    copy_item(real, pkg_root.joinpath("lib", *mod_sub, chosen), "--strip-unneeded")
 
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
@@ -231,7 +250,10 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
     if not archive.exists():
         print(f"[{name}] Downloading {url}...")
         partial = archive.with_suffix(f"{archive.suffix}.part.{os.getpid()}")
-        urllib.request.urlretrieve(url, partial)
+        try:
+            urllib.request.urlretrieve(url, partial)
+        except Exception:
+            subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "--retry-all-errors", "-o", str(partial), url], check=True)
         partial.replace(archive)
 
     actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -247,7 +269,25 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
     for d in (bld_dir, stg_dir, pkg_dir):
         if d.exists():
             shutil.rmtree(d)
-    _extract_archive(archive, src_dir)
+    _extract_archive(archive, src_dir, recipe.get("extract_subpaths"))
+
+    for extra in recipe.get("extra_sources", []):
+        ex_url = extra["url"]
+        ex_sha = extra.get("sha256", "")
+        ex_name = extra.get("archive_name") or ex_url.rsplit("/", 1)[-1]
+        ex_arch = cache_dir / ex_name
+        if not ex_arch.exists():
+            print(f"[{name}] Downloading {ex_url}...")
+            part = ex_arch.with_suffix(f"{ex_arch.suffix}.part.{os.getpid()}")
+            try:
+                urllib.request.urlretrieve(ex_url, part)
+            except Exception:
+                subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "--retry-all-errors", "-o", str(part), ex_url], check=True)
+            part.replace(ex_arch)
+        ex_actual = hashlib.sha256(ex_arch.read_bytes()).hexdigest()
+        if ex_sha and ex_actual != ex_sha:
+            raise ValueError(f"{name}: SHA-256 mismatch for {ex_arch}: expected {ex_sha}, got {ex_actual}")
+        _extract_archive(ex_arch, src_dir / extra["dest"])
 
     patches_dir = recipe_dir / "patches"
     if patches_dir.is_dir():
@@ -256,6 +296,10 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
 
     env = os.environ.copy()
     env["PATH"] = f"{sdk / 'bin'}:/usr/bin:/bin"
+    pylib = sdk / "pylib"
+    if pylib.is_dir():
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pylib}:{prev_pp}" if prev_pp else str(pylib)
     env["DESTDIR"] = str(stg_dir)
 
     bs = recipe["build_system"]
@@ -264,13 +308,14 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         env["PKG_CONFIG_LIBDIR"] = f"{sdk / 'lib' / 'pkgconfig'}:{sdk / 'usr' / 'share' / 'pkgconfig'}"
         env["PKG_CONFIG_SYSROOT_DIR"] = str(sdk)
     cfg_args = list(recipe.get("configure_args", []))
+    cfg_src_dir = src_dir / recipe["source_subdir"] if recipe.get("source_subdir") else src_dir
 
     print(f"[{name}] Configuring ({bs})...")
     if bs == "cmake":
         subprocess.run(
             [
                 "cmake",
-                "-S", str(src_dir),
+                "-S", str(cfg_src_dir),
                 "-B", str(bld_dir),
                 "-G", "Ninja",
                 f"-DCMAKE_TOOLCHAIN_FILE={sdk / 'toolchain.cmake'}",
@@ -290,7 +335,7 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
                 "meson",
                 "setup",
                 str(bld_dir),
-                str(src_dir),
+                str(cfg_src_dir),
                 "--cross-file", str(sdk / "meson-cross.ini"),
                 "--prefix=/usr",
                 "--libdir=/lib",

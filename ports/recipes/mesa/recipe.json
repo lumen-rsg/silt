@@ -1,0 +1,44 @@
+{
+  "name": "mesa",
+  "version": "24.3.4",
+  "release": 3,
+  "summary": "Mesa 3D Graphics Library (softpipe software EGL, GLES2, and GBM)",
+  "license": "MIT",
+  "source_url": "https://archive.mesa3d.org/mesa-24.3.4.tar.xz",
+  "sha256": "e641ae27191d387599219694560d221b7feaa91c900bcec46bf444218ed66025",
+  "build_system": "meson",
+  "depends": [
+    "libcxx",
+    "libdrm",
+    "expat",
+    "wayland-protocols"
+  ],
+  "requires": [
+    "silt-musl",
+    "silt-wayland",
+    "libcxx",
+    "libdrm",
+    "expat"
+  ],
+  "configure_args": [
+    "-Dplatforms=wayland",
+    "-Dgallium-drivers=softpipe",
+    "-Dvulkan-drivers=",
+    "-Dllvm=disabled",
+    "-Degl=enabled",
+    "-Dgles1=disabled",
+    "-Dgles2=enabled",
+    "-Dgbm=enabled",
+    "-Dopengl=false",
+    "-Dglx=disabled",
+    "-Dglvnd=disabled",
+    "-Dshared-glapi=enabled",
+    "-Dzstd=disabled",
+    "-Dlibunwind=disabled",
+    "-Dvalgrind=disabled",
+    "-Dselinux=false",
+    "-Dxmlconfig=disabled",
+    "-Dbuild-tests=false",
+    "-Dcpp_rtti=false"
+  ]
+}

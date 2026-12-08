@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 
@@ -841,6 +843,20 @@ typedef ptrdiff_t __kernel_ssize_t;
 #endif
 """, encoding="utf-8")
 
+    (linux_dir / "futex.h").write_text("""#ifndef _SILT_LINUX_FUTEX_H
+#define _SILT_LINUX_FUTEX_H
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#define FUTEX_WAIT_BITSET 9
+#define FUTEX_WAKE_BITSET 10
+#define FUTEX_PRIVATE_FLAG 128
+#define FUTEX_CLOCK_REALTIME 256
+#define FUTEX_WAIT_PRIVATE (FUTEX_WAIT | FUTEX_PRIVATE_FLAG)
+#define FUTEX_WAKE_PRIVATE (FUTEX_WAKE | FUTEX_PRIVATE_FLAG)
+#define FUTEX_BITSET_MATCH_ANY 0xffffffff
+#endif
+""", encoding="utf-8")
+
     (khr_dir / "khrplatform.h").write_text("""#ifndef __khrplatform_h_
 #define __khrplatform_h_
 #include <stdint.h>
@@ -894,6 +910,52 @@ typedef khronos_int32_t EGLint;
 #endif
 #endif
 """, encoding="utf-8")
+
+
+def _stage_pylib(silt_source: Path, sdk: Path) -> None:
+    """Stage pure-Python build dependencies (MarkupSafe, Mako) into build/sdk/pylib/."""
+    pylib = sdk / "pylib"
+    if (pylib / "mako" / "__init__.py").is_file() and (pylib / "markupsafe" / "__init__.py").is_file():
+        return
+    cache_dir = silt_source / "subprojects" / "packagecache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    deps = [
+        (
+            "markupsafe-3.0.4.tar.gz",
+            "https://files.pythonhosted.org/packages/38/9b/e422a865e1d5d57d0e509b4e0bf1c1a70a7f6382c29a5aa428df994c8bc8/markupsafe-3.0.4.tar.gz",
+            "2e9ad7dd851bf45fab9f75cbff4cb493fee9979e8d8c7c9c3ee119022518edd6",
+            "src/markupsafe",
+            "markupsafe",
+        ),
+        (
+            "mako-1.4.3.tar.gz",
+            "https://files.pythonhosted.org/packages/5a/09/e07c4b5579a79f4b16f8d4f29f6c54514ac787c4ad506b8c4f28a0e6b0bf/mako-1.4.3.tar.gz",
+            "cd6537fe88d5fec315c55c2f8529bc4ce7a9a352ad7db3eeaa6a66e2dd4ec37a",
+            "mako",
+            "mako",
+        ),
+    ]
+    if pylib.exists():
+        shutil.rmtree(pylib)
+    pylib.mkdir(parents=True, exist_ok=True)
+    for fname, url, sha256, src_sub, dst_name in deps:
+        arch = cache_dir / fname
+        if not arch.exists():
+            print(f"[sdk-pylib] Downloading {url}...")
+            part = arch.with_suffix(f"{arch.suffix}.part.{os.getpid()}")
+            try:
+                urllib.request.urlretrieve(url, part)
+            except Exception:
+                subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "--retry-all-errors", "-o", str(part), url], check=True)
+            part.replace(arch)
+        actual = hashlib.sha256(arch.read_bytes()).hexdigest()
+        if actual != sha256:
+            raise ValueError(f"{fname}: sha256 mismatch: expected {sha256}, got {actual}")
+        with tempfile.TemporaryDirectory(dir=sdk, prefix=".pylib-") as tmp:
+            with tarfile.open(arch) as tf:
+                tf.extractall(tmp, filter="data")
+            root = next(Path(tmp).iterdir())
+            shutil.copytree(root / src_sub, pylib / dst_name)
 
 
 def _stage_sassc(silt_source: Path, silt_build: Path, bin_dir: Path) -> None:
@@ -1109,6 +1171,11 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
             "Name: wayland-egl\nDescription: Frontend wayland-egl library\nVersion: 1.23.1\n"
             "Requires: wayland-client\nLibs: -L${libdir} -lwayland-egl\nCflags: -I${includedir}\n"
         ),
+        "wayland-egl-backend.pc": (
+            "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
+            "Name: wayland-egl-backend\nDescription: Backend wayland-egl interface\nVersion: 3\n"
+            "Cflags: -I${includedir}\n"
+        ),
         "xkbcommon.pc": (
             "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
             "Name: xkbcommon\nDescription: XKB API common to servers and clients\nVersion: 1.7.0\n"
@@ -1248,19 +1315,46 @@ is_probe = any(a in probe_flags or a.startswith("-print-") for a in args)
 if "-v" in args and not has_inputs and not any(a.startswith("-Wl,") for a in args):
     is_probe = True
 
+no_stdincxx = "-nostdinc++" in args
+no_stdlibxx = "-nostdlib++" in args
+has_libcxx = os.path.isdir(f"{{SDK}}/usr/include/c++/v1") and os.path.isfile(f"{{SDK}}/lib/libc++.so.1")
+use_libcxx = has_libcxx and not no_stdincxx and not no_stdlibxx
+
+if use_libcxx:
+    cxx_flags = [
+        "-fno-exceptions",
+        "-nostdinc",
+        "-nostdinc++",
+        "-isystem", f"{{SDK}}/usr/include/c++/v1",
+        "-isystem", f"{{SDK}}/usr/include",
+        "-isystem", CLANG_INC,
+    ]
+elif no_stdincxx or no_stdlibxx:
+    cxx_flags = [
+        "-fno-exceptions",
+        "-nostdinc",
+        "-nostdinc++",
+        "-isystem", f"{{SDK}}/usr/include",
+        "-isystem", CLANG_INC,
+    ]
+else:
+    cxx_flags = [
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-nostdinc",
+        "-nostdinc++",
+        "-isystem", f"{{SDK}}/usr/include/c++/silt",
+        "-isystem", f"{{SDK}}/usr/include",
+        "-isystem", CLANG_INC,
+    ]
+
 base = [
     "/usr/bin/clang++",
     "--target=aarch64-linux-musl",
     "-march=armv8-a",
     "-mno-outline-atomics",
     "-fPIC",
-    "-fno-exceptions",
-    "-fno-rtti",
-    "-nostdinc",
-    "-nostdinc++",
-    "-isystem", f"{{SDK}}/usr/include/c++/silt",
-    "-isystem", f"{{SDK}}/usr/include",
-    "-isystem", CLANG_INC,
+    *cxx_flags,
 ]
 
 if is_ld_probe:
@@ -1289,9 +1383,15 @@ link_common = [
     "-Wl,--hash-style=both",
 ]
 
+if use_libcxx:
+    cxx_runtime = [f"{{SDK}}/lib/libc++.so.1"]
+elif no_stdincxx or no_stdlibxx:
+    cxx_runtime = []
+else:
+    cxx_runtime = [f"{{SDK}}/lib/libcxx_min.a", "-Wl,--exclude-libs,libcxx_min.a"]
+
 runtime_libs = [
-    f"{{SDK}}/lib/libcxx_min.a",
-    "-Wl,--exclude-libs,libcxx_min.a",
+    *cxx_runtime,
     f"{{SDK}}/lib/libmusl_silt.so.1",
     f"{{SDK}}/lib/ld-silt.so.1",
     f"{{SDK}}/lib/libgcc.a",
@@ -1507,6 +1607,7 @@ set(CMAKE_INSTALL_SYSCONFDIR "/etc/conf.d" CACHE PATH "Sysconf dir")
 """
     (sdk / "toolchain.cmake").write_text(toolchain_cmake, encoding="utf-8")
 
+    _stage_pylib(silt_source, sdk)
     _stage_sassc(silt_source, silt_build, bin_dir)
 
     host_tools = []
