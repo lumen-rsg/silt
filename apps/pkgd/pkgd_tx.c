@@ -52,6 +52,7 @@ int pkgd_sysroot_path(const char* pkg_path, char* out, size_t out_sz) {
     if (strstr(pkg_path, "..") != NULL) return -1;
     if (strncmp(pkg_path, "/bin/", 5) != 0 &&
         strncmp(pkg_path, "/lib/", 5) != 0 &&
+        strncmp(pkg_path, "/usr/libexec/", 13) != 0 &&
         strncmp(pkg_path, "/usr/share/", 11) != 0 &&
         strncmp(pkg_path, "/etc/conf.d/", 12) != 0) {
         return -1;
@@ -111,8 +112,30 @@ static int copy_file_contents(const char* src, const char* dst, uint32_t mode) {
     return 0;
 }
 
-static int move_or_copy_file(const char* src, const char* dst, uint32_t mode) {
-    if (ensure_parent_dir(dst) != 0) return -1;
+static int ensure_parent_dir_cached(const char* file_path, char* last_parent, size_t last_parent_sz) {
+    const char* slash = strrchr(file_path, '/');
+    if (!slash || slash == file_path) return 0;
+    size_t len = (size_t)(slash - file_path);
+    if (len >= 512) return -1;
+    char dir[512];
+    memcpy(dir, file_path, len);
+    dir[len] = '\0';
+    if (last_parent && last_parent_sz > 0 && strcmp(dir, last_parent) == 0) {
+        return 0;
+    }
+    if (pkgd_ensure_dir(dir) != 0) return -1;
+    if (last_parent && len < last_parent_sz) {
+        memcpy(last_parent, dir, len + 1);
+    }
+    return 0;
+}
+
+static int move_or_copy_file_cached(const char* src,
+                                     const char* dst,
+                                     uint32_t mode,
+                                     char* last_parent,
+                                     size_t last_parent_sz) {
+    if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
     unlink(dst);
     if (rename(src, dst) == 0) {
         chmod(dst, mode & 0777U);
@@ -123,6 +146,10 @@ static int move_or_copy_file(const char* src, const char* dst, uint32_t mode) {
         return 0;
     }
     return -1;
+}
+
+static int move_or_copy_file(const char* src, const char* dst, uint32_t mode) {
+    return move_or_copy_file_cached(src, dst, mode, NULL, 0);
 }
 
 static int write_staged_file(const char* dst, const uint8_t* data, uint64_t len, uint32_t mode) {
@@ -140,7 +167,6 @@ static int write_staged_file(const char* dst, const uint8_t* data, uint64_t len,
         }
         off += (uint64_t)w;
     }
-    fsync(fd);
     close(fd);
     chmod(dst, mode & 0777U);
     return 0;
@@ -450,6 +476,55 @@ int pkgd_check_disk_space(const PkgdTxStep* steps,
     return 0;
 }
 
+static void collect_icon_themes_from_pkg(const PkgPackage* pkg,
+                                         char themes[16][64],
+                                         size_t* nthemes) {
+    static const char k_prefix[] = "/usr/share/icons/";
+    const size_t prefix_len = sizeof(k_prefix) - 1;
+    if (!pkg) return;
+
+    for (size_t f = 0; f < pkg->files_count && *nthemes < 16; f++) {
+        const char* p = pkg->files[f].path;
+        if (strncmp(p, k_prefix, prefix_len) != 0) continue;
+        const char* start = p + prefix_len;
+        const char* slash = strchr(start, '/');
+        size_t len = slash ? (size_t)(slash - start) : strlen(start);
+        if (len == 0 || len >= 64) continue;
+        if ((len == 1 && start[0] == '.') || (len == 2 && start[0] == '.' && start[1] == '.')) {
+            continue;
+        }
+        int seen = 0;
+        for (size_t t = 0; t < *nthemes; t++) {
+            if (strlen(themes[t]) == len && strncmp(themes[t], start, len) == 0) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) {
+            memcpy(themes[*nthemes], start, len);
+            themes[*nthemes][len] = '\0';
+            (*nthemes)++;
+        }
+    }
+}
+
+static void refresh_touched_icon_caches(const PkgdTxStep* steps, size_t step_count) {
+    char themes[16][64];
+    size_t nthemes = 0;
+    for (size_t i = 0; i < step_count && nthemes < 16; i++) {
+        collect_icon_themes_from_pkg(steps[i].new_pkg, themes, &nthemes);
+        collect_icon_themes_from_pkg(steps[i].old_pkg, themes, &nthemes);
+    }
+    for (size_t t = 0; t < nthemes; t++) {
+        char cache_path[128];
+        char sys_path[512];
+        snprintf(cache_path, sizeof(cache_path), "/usr/share/icons/%s/icon-theme.cache", themes[t]);
+        if (pkgd_sysroot_path(cache_path, sys_path, sizeof(sys_path)) == 0) {
+            (void)utimensat(AT_FDCWD, sys_path, NULL, 0);
+        }
+    }
+}
+
 int pkgd_execute_tx(sqlite3* db,
                     const char* op_name,
                     const PkgdTxStep* steps,
@@ -556,7 +631,8 @@ int pkgd_execute_tx(sqlite3* db,
             char st_path[512];
             snprintf(st_path, sizeof(st_path), "%s/s%zu", stage_dir, stage_idx++);
             int s_rc = fe->staged_path
-                ? move_or_copy_file(fe->staged_path, st_path, fe->mode)
+                ? ((rename(fe->staged_path, st_path) == 0) ? 0
+                   : move_or_copy_file(fe->staged_path, st_path, fe->mode))
                 : write_staged_file(st_path, fe->data, fe->size, fe->mode);
             if (s_rc != 0) {
                 remove_dir_recursive(stage_dir, NULL, NULL);
@@ -569,6 +645,13 @@ int pkgd_execute_tx(sqlite3* db,
     }
 
     /* Backup all affected existing files (from old_pkg and new_pkg paths) */
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        remove_dir_recursive(stage_dir, NULL, NULL);
+        remove_dir_recursive(undo_dir, NULL, NULL);
+        pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
+        snprintf(err, err_sz, "failed beginning backup transaction");
+        return -1;
+    }
     size_t backup_idx = 0;
     for (size_t i = 0; i < step_count; i++) {
         const PkgPackage* pkgs[2] = {steps[i].old_pkg, steps[i].new_pkg};
@@ -617,6 +700,7 @@ int pkgd_execute_tx(sqlite3* db,
                         ? copy_file_contents(sys_path, bk_path, (uint32_t)st.st_mode)
                         : move_or_copy_file(sys_path, bk_path, (uint32_t)st.st_mode);
                     if (brc != 0) {
+                        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
                         rollback_tx_files(db, tx_id);
                         remove_dir_recursive(stage_dir, NULL, NULL);
                         remove_dir_recursive(undo_dir, NULL, NULL);
@@ -638,11 +722,21 @@ int pkgd_execute_tx(sqlite3* db,
             }
         }
     }
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        rollback_tx_files(db, tx_id);
+        remove_dir_recursive(stage_dir, NULL, NULL);
+        remove_dir_recursive(undo_dir, NULL, NULL);
+        pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
+        snprintf(err, err_sz, "failed committing backup transaction");
+        return -1;
+    }
 
     pkgd_db_set_tx_state(db, tx_id, "APPLYING");
 
     /* Move staged files into /sysroot */
     stage_idx = 0;
+    char last_parent[512] = {0};
     for (size_t i = 0; i < step_count; i++) {
         const PkgPackage* np = steps[i].new_pkg;
         if (!np) continue;
@@ -655,7 +749,7 @@ int pkgd_execute_tx(sqlite3* db,
                 size_t tlen = fe->size < sizeof(target) - 1 ? (size_t)fe->size : sizeof(target) - 1;
                 memcpy(target, fe->data, tlen);
                 target[tlen] = '\0';
-                ensure_parent_dir(sys_path);
+                ensure_parent_dir_cached(sys_path, last_parent, sizeof(last_parent));
                 unlink(sys_path);
                 if (symlink(target, sys_path) != 0) {
                     rollback_tx_files(db, tx_id);
@@ -684,29 +778,14 @@ int pkgd_execute_tx(sqlite3* db,
                         append_note(notes, notes_sz, wmsg);
                     }
                 }
-                if (move_or_copy_file(st_path, dst_path, fe->mode) != 0) {
+                if (move_or_copy_file_cached(st_path, dst_path, fe->mode,
+                                             last_parent, sizeof(last_parent)) != 0) {
                     rollback_tx_files(db, tx_id);
                     remove_dir_recursive(stage_dir, NULL, NULL);
                     remove_dir_recursive(undo_dir, NULL, NULL);
                     pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
                     snprintf(err, err_sz, "failed installing %s", fe->path);
                     return -1;
-                }
-            }
-        }
-    }
-
-    for (size_t i = 0; i < step_count; i++) {
-        if (!steps[i].new_pkg) continue;
-        for (size_t f = 0; f < steps[i].new_pkg->files_count; f++) {
-            const char* p = steps[i].new_pkg->files[f].path;
-            size_t plen = strlen(p);
-            static const char k_suffix[] = "/icon-theme.cache";
-            if (plen >= sizeof(k_suffix) - 1 &&
-                strcmp(p + plen - (sizeof(k_suffix) - 1), k_suffix) == 0) {
-                char sys_path[512];
-                if (pkgd_sysroot_path(p, sys_path, sizeof(sys_path)) == 0) {
-                    (void)utimensat(AT_FDCWD, sys_path, NULL, 0);
                 }
             }
         }
@@ -735,6 +814,7 @@ int pkgd_execute_tx(sqlite3* db,
             }
         }
     }
+    refresh_touched_icon_caches(steps, step_count);
     prune_old_undo_dirs(db, PKGD_UNDO_KEEP, NULL, NULL);
     if (out_tx_id) *out_tx_id = tx_id;
     return 0;

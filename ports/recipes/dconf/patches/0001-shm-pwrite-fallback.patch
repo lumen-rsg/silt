@@ -1,0 +1,23 @@
+--- a/shm/dconf-shm.c
++++ b/shm/dconf-shm.c
+@@ -138,12 +138,16 @@
+            * why we need to have PROT_READ even though we only write.
+            */
+           shm = mmap (NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-          g_assert (shm != MAP_FAILED);
+-
+-          *shm = 1;
+-
+-          munmap (shm, 1);
++          if (shm != MAP_FAILED)
++            {
++              *shm = 1;
++              munmap (shm, 1);
++            }
++          else
++            {
++              (void) dconf_shm_pwrite (fd, "\1", 1, 0);
++            }
+         }
+ 
+       close (fd);

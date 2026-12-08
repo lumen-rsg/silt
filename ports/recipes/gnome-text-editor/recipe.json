@@ -1,0 +1,27 @@
+{
+  "name": "gnome-text-editor",
+  "version": "48.3",
+  "release": 1,
+  "summary": "Simple text editor for GNOME",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-text-editor/48/gnome-text-editor-48.3.tar.xz",
+  "sha256": "3f9e9722394edb4d2145c06d69210b3d3fca5cd2b90d632643be750843d556ba",
+  "build_system": "meson",
+  "configure_args": [
+    "-Deditorconfig=disabled"
+  ],
+  "depends": ["glib2", "gtk4", "libadwaita", "cairo", "gtksourceview", "libspelling"],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "cairo",
+    "gtksourceview",
+    "libspelling",
+    "dconf",
+    "shared-mime-info",
+    "adwaita-icon-theme",
+    "cantarell-fonts"
+  ]
+}

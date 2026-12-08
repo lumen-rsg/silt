@@ -1,0 +1,19 @@
+{
+  "name": "libspelling",
+  "version": "0.4.8",
+  "release": 1,
+  "summary": "Spellcheck library for GTK 4 and GtkSourceView 5",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libspelling/0.4/libspelling-0.4.8.tar.xz",
+  "sha256": "277646285818da7b295ef007b2c5ebd815d0930b3ad097505b3ced96965af517",
+  "build_system": "meson",
+  "configure_args": [
+    "-Denchant=disabled",
+    "-Dintrospection=disabled",
+    "-Dvapi=false",
+    "-Ddocs=false",
+    "-Dsysprof=false"
+  ],
+  "depends": ["glib2", "gtk4", "gtksourceview"],
+  "requires": ["silt-musl", "glib2", "gtk4", "gtksourceview"]
+}

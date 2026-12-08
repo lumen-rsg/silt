@@ -1,0 +1,19 @@
+{
+  "name": "dconf",
+  "version": "0.40.0",
+  "release": 2,
+  "summary": "Low-level configuration system and GSettings backend",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/dconf/0.40/dconf-0.40.0.tar.xz",
+  "sha256": "cf7f22a4c9200421d8d3325c5c1b8b93a36843650c9f95d6451e20f0bcb24533",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dbash_completion=false",
+    "-Dman=false",
+    "-Dvapi=false",
+    "-Dgtk_doc=false",
+    "-Dsystemduserunitdir=no"
+  ],
+  "depends": ["glib2", "dbus"],
+  "requires": ["silt-musl", "glib2", "dbus"]
+}

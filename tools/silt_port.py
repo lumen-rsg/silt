@@ -140,6 +140,17 @@ def _stage_runtime_pkg(
                 if not item.is_dir():
                     copy_item(item, pkg_root / "bin" / item.name, "--strip-all")
 
+    # 1b. /usr/libexec (daemons such as dconf-service)
+    for libexec_dir in (staging / "libexec", staging / "usr" / "libexec"):
+        if libexec_dir.is_dir():
+            for root_str, _, files in os.walk(libexec_dir, followlinks=False):
+                cur = Path(root_str)
+                rel_cur = cur.relative_to(libexec_dir)
+                for fn in sorted(files):
+                    src_f = cur / fn
+                    if not src_f.is_dir():
+                        copy_item(src_f, pkg_root / "usr" / "libexec" / rel_cur / fn, "--strip-all")
+
     # 2. /lib (deduplicate versioned symlinks: install each shared library once under its DT_SONAME)
     by_real: dict[Path, list[str]] = {}
     for lib_dir in (staging / "lib", staging / "usr" / "lib"):
@@ -159,6 +170,13 @@ def _stage_runtime_pkg(
             if m:
                 chosen = m.group(1)
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
+
+    # 2b. GIO loadable modules (/lib/gio/modules/*.so)
+    for gio_mod_dir in (staging / "lib" / "gio" / "modules", staging / "usr" / "lib" / "gio" / "modules"):
+        if gio_mod_dir.is_dir():
+            for item in sorted(gio_mod_dir.iterdir()):
+                if not item.is_dir() and (item.name.endswith(".so") or ".so." in item.name):
+                    copy_item(item, pkg_root / "lib" / "gio" / "modules" / item.name, "--strip-unneeded")
 
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
@@ -312,6 +330,13 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
                     cache_file = theme_dir / "icon-theme.cache"
                     if not cache_file.is_file() or cache_file.stat().st_size < 16:
                         raise RuntimeError(f"gtk4-update-icon-cache did not produce {cache_file}")
+    if recipe.get("update_mime_database"):
+        mime_root = pkg_dir / "usr" / "share" / "mime"
+        if mime_root.is_dir():
+            subprocess.run(["update-mime-database", str(mime_root)], check=True)
+            mime_cache = mime_root / "mime.cache"
+            if not mime_cache.is_file() or mime_cache.stat().st_size < 16:
+                raise RuntimeError(f"update-mime-database did not produce {mime_cache}")
     provides = list(dict.fromkeys([name, *recipe.get("provides", []), *sonames]))
     manifest = {
         "name": name,

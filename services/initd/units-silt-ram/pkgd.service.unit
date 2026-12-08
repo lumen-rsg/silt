@@ -24,5 +24,5 @@ Require=console=bootstrap.console|write+rpc+transfer,system=bootstrap.system|rea
 Root=empty
 PrivateTmp=yes
 ReadOnly=/bin,/lib,/etc/hosts,/etc/services,/etc/resolv.conf,/etc/ssl,/etc/pkg
-ReadWrite=/bin->/sysroot/bin,/lib->/sysroot/lib,/usr/share->/sysroot/usr/share,/etc/conf.d->/sysroot/etc/conf.d,/var/lib/pkg
+ReadWrite=/bin->/sysroot/bin,/lib->/sysroot/lib,/usr/libexec->/sysroot/usr/libexec,/usr/share->/sysroot/usr/share,/etc/conf.d->/sysroot/etc/conf.d,/var/lib/pkg
 Directory=/etc,/var,/var/lib,/usr

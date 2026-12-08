@@ -120,7 +120,8 @@ void main(void) {
     while (1) {
         NevaServiceInvocation call = sys_service_recv(
             binding, NEVA_DEADLINE_INFINITE);
-        if (call.status == NEVA_STATUS_WOULD_BLOCK) continue;
+        if (call.status == NEVA_STATUS_WOULD_BLOCK
+            || call.status == NEVA_STATUS_CANCELLED) continue;
         if (call.status != NEVA_STATUS_OK) sys_exit(1);
         uint32_t reply_handle = 0;
         NevaStatus status = call.interface_id == NEVA_NAMESPACE_INTERFACE_ID

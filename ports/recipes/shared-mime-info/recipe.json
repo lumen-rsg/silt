@@ -1,0 +1,19 @@
+{
+  "name": "shared-mime-info",
+  "version": "2.4",
+  "release": 1,
+  "summary": "Freedesktop shared MIME database and update-mime-database tool",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://gitlab.freedesktop.org/xdg/shared-mime-info/-/archive/2.4/shared-mime-info-2.4.tar.gz",
+  "sha256": "531291d0387eb94e16e775d7e73788d06d2b2fdd8cd2ac6b6b15287593b6a2de",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dupdate-mimedb=false",
+    "-Dbuild-translations=false",
+    "-Dbuild-tests=false",
+    "-Dbuild-tools=false"
+  ],
+  "update_mime_database": true,
+  "depends": ["glib2", "libxml2"],
+  "requires": ["silt-musl", "glib2", "libxml2"]
+}

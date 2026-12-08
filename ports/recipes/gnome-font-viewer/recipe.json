@@ -1,0 +1,24 @@
+{
+  "name": "gnome-font-viewer",
+  "version": "48.0",
+  "release": 1,
+  "summary": "GNOME font viewer utility",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-font-viewer/48/gnome-font-viewer-48.0.tar.xz",
+  "sha256": "732624231b624ff5c7ac03a8ce71be12393daa53551d11550b20d7b0a3a872a7",
+  "build_system": "meson",
+  "configure_args": [],
+  "depends": ["glib2", "gtk4", "libadwaita", "harfbuzz", "fontconfig", "freetype", "fribidi"],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "harfbuzz",
+    "fontconfig",
+    "freetype",
+    "fribidi",
+    "adwaita-icon-theme",
+    "cantarell-fonts"
+  ]
+}

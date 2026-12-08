@@ -1071,7 +1071,6 @@ int spkg_load_and_verify_file(const char* spkg_path,
                 }
                 f_rem -= chunk;
             }
-            fsync(out_fd);
             close(out_fd);
             chmod(st_path, mode & 0777U);
             fe->staged_path = strdup(st_path);

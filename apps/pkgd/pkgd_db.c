@@ -196,6 +196,7 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
         "  is_config INTEGER NOT NULL DEFAULT 0,"
         "  PRIMARY KEY(pkg_name, path)"
         ");"
+        "CREATE INDEX IF NOT EXISTS idx_pkg_files_path ON pkg_files(path);"
         "CREATE TABLE IF NOT EXISTS transactions ("
         "  tx_id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  op TEXT NOT NULL,"

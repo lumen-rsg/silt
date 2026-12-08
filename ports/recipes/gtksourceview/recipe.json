@@ -1,0 +1,20 @@
+{
+  "name": "gtksourceview",
+  "version": "5.16.0",
+  "release": 1,
+  "summary": "Source code editing widget for GTK 4",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/gtksourceview/5.16/gtksourceview-5.16.0.tar.xz",
+  "sha256": "ab35d420102f3e8b055dd3b8642d3a48209f888189e6254d0ffb4b6a7e8c3566",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dintrospection=disabled",
+    "-Dvapi=false",
+    "-Ddocumentation=false",
+    "-Dinstall-tests=false",
+    "-Dsysprof=false",
+    "-Dbuild-testsuite=false"
+  ],
+  "depends": ["glib2", "gtk4", "libxml2", "fribidi", "fontconfig", "pango", "pcre2"],
+  "requires": ["silt-musl", "glib2", "gtk4", "libxml2", "fribidi", "fontconfig", "pango", "pcre2"]
+}
