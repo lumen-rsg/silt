@@ -1,0 +1,29 @@
+--- a/gcr/gcr-library.c
++++ b/gcr/gcr-library.c
+@@ -125,7 +125,7 @@
+ {
+ 	static gint gcr_initialize = 0;
+ 
+-	if (g_atomic_int_add (&gcr_initialize, 1) == 0)
++	if (g_atomic_int_add (&gcr_initialize, 1) != 0)
+ 		return;
+ 
+ #ifdef WITH_GCRYPT
+--- a/gcr/gcr-secret-exchange.c
++++ b/gcr/gcr-secret-exchange.c
+@@ -20,6 +20,7 @@
+ #include "config.h"
+ 
+ #include "gcr-secret-exchange.h"
++#include "gcr-internal.h"
+ 
+ #include "egg/egg-crypto.h"
+ #include "egg/egg-dh.h"
+@@ -124,6 +125,7 @@
+ static void
+ gcr_secret_exchange_init (GcrSecretExchange *self)
+ {
++	_gcr_initialize_library ();
+ 	self->pv = gcr_secret_exchange_get_instance_private (self);
+ }
+ 

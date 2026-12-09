@@ -1,0 +1,32 @@
+{
+  "name": "pulseaudio",
+  "version": "17.0",
+  "release": 1,
+  "summary": "PulseAudio client libraries and GLib mainloop integration",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://freedesktop.org/software/pulseaudio/releases/pulseaudio-17.0.tar.xz",
+  "sha256": "053794d6671a3e397d849e478a80b82a63cb9d8ca296bd35b73317bb5ceb87b5",
+  "build_system": "meson",
+  "depends": ["glib2", "dbus", "libsndfile"],
+  "requires": ["silt-musl", "glib2", "dbus", "libsndfile"],
+  "configure_args": [
+    "-Ddaemon=false",
+    "-Dclient=true",
+    "-Ddoxygen=false",
+    "-Dman=false",
+    "-Dtests=false",
+    "-Dglib=enabled",
+    "-Ddbus=enabled",
+    "-Dx11=disabled",
+    "-Dsystemd=disabled",
+    "-Delogind=disabled",
+    "-Dasyncns=disabled",
+    "-Dgtk=disabled",
+    "-Dfftw=disabled",
+    "-Dipv6=false",
+    "-Dvalgrind=disabled",
+    "-Doss-output=disabled",
+    "-Dbashcompletiondir=no",
+    "-Dzshcompletiondir=no"
+  ]
+}

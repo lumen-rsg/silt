@@ -1,0 +1,11 @@
+--- a/meson.build
++++ b/meson.build
+@@ -277,7 +277,7 @@
+ 
+   auth_deps += pam_dep
+ elif auth_fw == 'shadow'
+-  auth_deps += cc.find_library('crypt')
++  auth_deps += cc.find_library('crypt', required: false)
+ endif
+ config_data.set('POLKIT_AUTHFW_' + auth_fw.to_upper(), true)
+ 

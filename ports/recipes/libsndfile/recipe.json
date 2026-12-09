@@ -1,0 +1,21 @@
+{
+  "name": "libsndfile",
+  "version": "1.2.2",
+  "release": 1,
+  "summary": "C library for reading and writing sampled audio files",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://github.com/libsndfile/libsndfile/releases/download/1.2.2/libsndfile-1.2.2.tar.xz",
+  "sha256": "3799ca9924d3125038880367bf1468e53a1b7e3686a934f098b7e1d286cdb80e",
+  "build_system": "cmake",
+  "depends": [],
+  "requires": ["silt-musl"],
+  "configure_args": [
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+    "-DBUILD_PROGRAMS=OFF",
+    "-DBUILD_EXAMPLES=OFF",
+    "-DBUILD_TESTING=OFF",
+    "-DENABLE_EXTERNAL_LIBS=OFF",
+    "-DENABLE_MPEG=OFF",
+    "-DENABLE_CPACK=OFF"
+  ]
+}

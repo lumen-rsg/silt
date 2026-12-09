@@ -1,0 +1,12 @@
+{
+  "name": "libgcrypt",
+  "version": "1.11.0",
+  "release": 1,
+  "summary": "General purpose cryptographic library based on GnuPG",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.11.0.tar.bz2",
+  "sha256": "09120c9867ce7f2081d6aaa1775386b98c2f2f246135761aae47d81f58685b9c",
+  "build_system": "script",
+  "depends": ["libgpg-error"],
+  "requires": ["silt-musl", "libgpg-error"]
+}

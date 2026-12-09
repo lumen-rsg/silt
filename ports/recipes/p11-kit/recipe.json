@@ -1,0 +1,22 @@
+{
+  "name": "p11-kit",
+  "version": "0.25.5",
+  "release": 1,
+  "summary": "Library for loading and enumerating PKCS#11 modules",
+  "license": "BSD-3-Clause",
+  "source_url": "https://github.com/p11-glue/p11-kit/releases/download/0.25.5/p11-kit-0.25.5.tar.xz",
+  "sha256": "04d0a86450cdb1be018f26af6699857171a188ac6d5b8c90786a60854e1198e5",
+  "build_system": "meson",
+  "depends": [],
+  "requires": ["silt-musl", "silt-libffi"],
+  "configure_args": [
+    "-Dtrust_module=disabled",
+    "-Dnls=false",
+    "-Dman=false",
+    "-Dgtk_doc=false",
+    "-Dtest=false",
+    "-Dsystemd=disabled",
+    "-Dbash_completion=disabled",
+    "-Dlibffi=enabled"
+  ]
+}

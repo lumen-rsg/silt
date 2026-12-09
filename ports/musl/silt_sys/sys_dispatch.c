@@ -121,6 +121,11 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_msync((void*)(uintptr_t)a1, (size_t)a2, (int)a3);
         case SYS_madvise:
             return silt_sys_madvise((void*)(uintptr_t)a1, (size_t)a2, (int)a3);
+        case SYS_mlock:
+        case SYS_munlock:
+        case SYS_mlockall:
+        case SYS_munlockall:
+            return 0;
         case SYS_brk:
             return silt_sys_brk((uintptr_t)a1);
         case SYS_memfd_create:

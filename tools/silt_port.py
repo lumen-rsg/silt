@@ -182,8 +182,8 @@ def _stage_runtime_pkg(
                 continue
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
 
-    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-16/...)
-    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-16",), ("mutter-16", "plugins")):
+    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-16/..., /lib/pulseaudio/...)
+    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-16",), ("mutter-16", "plugins"), ("pulseaudio",)):
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             mod_dir = base_lib.joinpath(*mod_sub)
             if mod_dir.is_dir():
