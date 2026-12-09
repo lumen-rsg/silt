@@ -23,6 +23,7 @@
 #define PT_LOAD 1U
 #define PT_DYNAMIC 2U
 #define PT_INTERP 3U
+#define PT_PHDR 6U
 #define PT_TLS 7U
 #define PT_GNU_RELRO 0x6474E552U
 
@@ -156,6 +157,8 @@ typedef struct {
     char soname[LDSO_NAME_MAX];
     uintptr_t load_bias;
     uintptr_t entry;
+    const LdsoElf64Phdr* phdr;
+    uint16_t phnum;
     LdsoSegment segments[LDSO_MAX_SEGMENTS];
     size_t segment_count;
     const LdsoElf64Dyn* dyn;

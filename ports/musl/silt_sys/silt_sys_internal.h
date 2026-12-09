@@ -313,6 +313,8 @@ long silt_sys_setresuid(uid_t ruid, uid_t euid, uid_t suid);
 long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid);
 long silt_sys_futex(volatile int* uaddr, int op, int val,
                     uintptr_t arg4, volatile int* uaddr2, int val3);
+long silt_sys_prctl(int option, unsigned long arg2, unsigned long arg3,
+                    unsigned long arg4, unsigned long arg5);
 void silt_sys_children_clear_in_child(void);
 
 typedef struct {

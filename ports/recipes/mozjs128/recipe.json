@@ -1,0 +1,13 @@
+{
+  "name": "mozjs128",
+  "version": "128.11.0",
+  "release": 1,
+  "summary": "SpiderMonkey 128 ESR JavaScript engine (interpreter + Intl)",
+  "license": "MPL-2.0",
+  "source_url": "https://archive.mozilla.org/pub/firefox/releases/128.11.0esr/source/firefox-128.11.0esr.source.tar.xz",
+  "sha256": "f2ed90374a670fe5eccfd5bf36d2e311affd955d1f3507861c738b9aa7a1ffec",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": ["libcxx", "icu"],
+  "requires": ["silt-musl", "silt-zlib", "libcxx", "icu"]
+}

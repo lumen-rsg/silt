@@ -16,7 +16,7 @@ libffi_sources = [
     '../../vendor/libffi-3.4.6/src/prep_cif.c',
     '../../vendor/libffi-3.4.6/src/types.c',
     '../../vendor/libffi-3.4.6/src/raw_api.c',
-    '../../vendor/libffi-3.4.6/src/closures.c',
+    'silt_closures.c',
     '../../vendor/libffi-3.4.6/src/aarch64/ffi.c',
   ),
   musl_gen_headers,
@@ -59,6 +59,26 @@ libffi_asm_obj = custom_target(
   ],
 )
 
+libffi_tramp_obj = custom_target(
+  'silt-libffi-tramp-obj',
+  input: 'silt_tramp.S',
+  output: 'libffi_silt_tramp.o',
+  depfile: 'libffi_silt_tramp.o.d',
+  command: [
+    cross_cc,
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-fPIC',
+    '-DLIBFFI_ASM',
+    '-I' + source_root / 'ports/libffi/include',
+    '-I' + source_root / 'vendor/libffi-3.4.6/include',
+    '-I' + source_root / 'vendor/libffi-3.4.6/src/aarch64',
+    '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
+    '-c', '@INPUT@', '-o', '@OUTPUT@',
+  ],
+)
+
 silt_libffi = static_library(
   'silt-ffi',
   libffi_sources,
@@ -69,7 +89,7 @@ silt_libffi = static_library(
 
 silt_libffi_so = custom_target(
   'silt-libffi-so',
-  input: libffi_asm_obj,
+  input: [libffi_asm_obj, libffi_tramp_obj],
   output: 'libffi.so.8',
   command: [
     cross_cc,

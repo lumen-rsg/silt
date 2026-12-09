@@ -203,10 +203,19 @@ def _stage_runtime_pkg(
                             chosen = m.group(1)
                     copy_item(real, pkg_root.joinpath("lib", *mod_sub, chosen), "--strip-unneeded")
 
+    # 2c. GObject Introspection typelibs (/lib/girepository-1.0/*.typelib, /lib/gjs/girepository-1.0/*.typelib)
+    for tl_sub in (("girepository-1.0",), ("gjs", "girepository-1.0")):
+        for base_lib in (staging / "lib", staging / "usr" / "lib"):
+            tl_dir = base_lib.joinpath(*tl_sub)
+            if tl_dir.is_dir():
+                for item in sorted(tl_dir.iterdir()):
+                    if not item.is_dir() and item.name.endswith(".typelib"):
+                        copy_item(item, pkg_root.joinpath("lib", *tl_sub, item.name), None)
+
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
     skip_share_top = {
-        "man", "doc", "info", "gtk-doc", "pkgconfig",
+        "man", "doc", "info", "gtk-doc", "pkgconfig", "gir-1.0",
         "aclocal", "bash-completion", "gdb", "valgrind", "gettext", "locale",
     }
     if share_dir.is_dir():
@@ -307,6 +316,8 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         prev_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{pylib}:{prev_pp}" if prev_pp else str(pylib)
     env["DESTDIR"] = str(stg_dir)
+    for ek, ev in recipe.get("extra_env", {}).items():
+        env[ek] = str(ev)
 
     bs = recipe["build_system"]
     if bs != "meson":
@@ -358,6 +369,23 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         print(f"[{name}] Building...")
         subprocess.run(["ninja", "-C", str(bld_dir)], env=env, check=True)
         subprocess.run(["ninja", "-C", str(bld_dir), "install"], env=env, check=True)
+    elif bs == "script":
+        script_path = recipe_dir / recipe.get("build_script", "build.py")
+        if not script_path.is_file():
+            raise FileNotFoundError(f"{name}: missing build_script {script_path}")
+        env["SILT_SOURCE"] = str(silt_source)
+        env["SILT_BUILD"] = str(silt_build)
+        env["SILT_SDK"] = str(sdk)
+        env["SILT_RECIPE_DIR"] = str(recipe_dir)
+        env["SILT_SRC_DIR"] = str(cfg_src_dir)
+        env["SILT_BLD_DIR"] = str(bld_dir)
+        env["SILT_STAGING"] = str(stg_dir)
+        env["SILT_PORT_NAME"] = name
+        env["SILT_PORT_VERSION"] = version
+        bld_dir.mkdir(parents=True, exist_ok=True)
+        stg_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, str(script_path)] if script_path.suffix == ".py" else ["bash", str(script_path)]
+        subprocess.run(cmd, cwd=cfg_src_dir, env=env, check=True)
     else:
         raise ValueError(f"unsupported build_system: {bs}")
 

@@ -205,6 +205,16 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
 
     char* prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char*)"";
     __init_libc((char**)envp_and_auxv, prog);
+    {
+        volatile uintptr_t stack_probe = (uintptr_t)&stack_probe;
+        uintptr_t stack_top = (stack_probe + USER_PAGE_SIZE - 1U)
+            & ~(uintptr_t)(USER_PAGE_SIZE - 1U);
+        struct pthread* self = __pthread_self();
+        if (self && !self->stack) {
+            self->stack = (void*)stack_top;
+            self->stack_size = 512U * 1024U;
+        }
+    }
     _dl_run_init_arrays();
     if (envp_out) *envp_out = (char**)envp_and_auxv;
 }

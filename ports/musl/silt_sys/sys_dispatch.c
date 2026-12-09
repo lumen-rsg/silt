@@ -47,6 +47,7 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_newfstatat((int)a1, (const char*)(uintptr_t)a2,
                                        (struct stat*)(uintptr_t)a3, (int)a4);
         case SYS_faccessat:
+        case SYS_faccessat2:
             return silt_sys_faccessat((int)a1, (const char*)(uintptr_t)a2, (int)a3, (int)a4);
         case SYS_mkdirat:
             return silt_sys_mkdirat((int)a1, (const char*)(uintptr_t)a2, (mode_t)a3);
@@ -311,6 +312,10 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_prlimit64((pid_t)a1, (unsigned int)a2,
                                       (const void*)(uintptr_t)a3,
                                       (void*)(uintptr_t)a4);
+        case SYS_prctl:
+            return silt_sys_prctl((int)a1, (unsigned long)a2,
+                                  (unsigned long)a3, (unsigned long)a4,
+                                  (unsigned long)a5);
         default:
             return -ENOSYS;
     }

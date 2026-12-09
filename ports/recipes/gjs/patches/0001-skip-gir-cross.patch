@@ -1,0 +1,97 @@
+--- a/meson.build
++++ b/meson.build
+@@ -255,20 +255,24 @@
+ # Check if a minimal SpiderMonkey program compiles, links, and runs. If not,
+ # it's most likely the case that SpiderMonkey was configured incorrectly, for
+ # example by building mozglue as a shared library.
+-minimal_program = cxx.run('''
++minimal_code = '''
+ #include <js/Initialization.h>
+ int main(void) {
+     if (!JS_Init()) return 1;
+     JS_ShutDown();
+     return 0;
+ }
+-''',
+-    args: debug_arg, dependencies: spidermonkey,
+-    name: 'SpiderMonkey sanity check')
++'''
++if meson.is_cross_build()
++    minimal_ok = cxx.links(minimal_code, args: debug_arg, dependencies: spidermonkey, name: 'SpiderMonkey sanity check')
++else
++    minimal_program = cxx.run(minimal_code, args: debug_arg, dependencies: spidermonkey, name: 'SpiderMonkey sanity check')
++    minimal_ok = minimal_program.compiled()
++endif
+ 
+ recommended_configuration = ''' Check the recommended configuration:
+ https://github.com/spidermonkey-embedders/spidermonkey-embedding-examples/blob/esr91/docs/Building%20SpiderMonkey.md'''
+-if not minimal_program.compiled()
++if not minimal_ok
+     error('''A minimal SpiderMonkey program
+ could not be compiled or linked. Most likely you should build it with a
+ different configuration.''' + recommended_configuration)
+@@ -547,12 +551,16 @@
+ 
+ ### Build GjsPrivate introspection library #####################################
+ 
+-gjs_private_gir = gnome.generate_gir(libgjs,
+-    includes: ['GObject-2.0', 'Gio-2.0'], sources: libgjs_private_sources,
+-    namespace: 'GjsPrivate', nsversion: '1.0', identifier_prefix: 'Gjs',
+-    symbol_prefix: 'gjs_', fatal_warnings: get_option('werror'), install: true,
+-    install_gir: false, install_dir_typelib: pkglibdir / 'girepository-1.0')
+-gjs_private_typelib = gjs_private_gir[1]
++if not meson.is_cross_build()
++  gjs_private_gir = gnome.generate_gir(libgjs,
++      includes: ['GObject-2.0', 'Gio-2.0'], sources: libgjs_private_sources,
++      namespace: 'GjsPrivate', nsversion: '1.0', identifier_prefix: 'Gjs',
++      symbol_prefix: 'gjs_', fatal_warnings: get_option('werror'), install: true,
++      install_gir: false, install_dir_typelib: pkglibdir / 'girepository-1.0')
++  gjs_private_typelib = gjs_private_gir[1]
++else
++  gjs_private_typelib = disabler()
++endif
+ 
+ ### Build gjs-console interpreter ##############################################
+ 
+@@ -561,7 +569,9 @@
+ gjs_console = executable('gjs-console', gjs_console_srcs,
+     dependencies: libgjs_dep, install: true)
+ 
+-meson.add_install_script('build/symlink-gjs.py', bindir)
++if not meson.is_cross_build()
++    meson.add_install_script('build/symlink-gjs.py', bindir)
++endif
+ 
+ ### Install data files #########################################################
+ 
+@@ -642,17 +652,19 @@
+ 
+ ### Tests and test setups ######################################################
+ 
+-# External code should not error out even when building with -Werror
+-gi_tests = subproject('gobject-introspection-tests',
+-    default_options: ['werror=false', 'cairo=true',
+-        'install_dir=@0@'.format(installed_tests_execdir)])
+-
+-subdir('installed-tests')
+-
+-# Note: The test program in test/ needs to be ported
+-#       to Windows before we can build it on Windows.
+-if host_machine.system() != 'windows'
+-    subdir('test')
++if not meson.is_cross_build()
++    # External code should not error out even when building with -Werror
++    gi_tests = subproject('gobject-introspection-tests',
++        default_options: ['werror=false', 'cairo=true',
++            'install_dir=@0@'.format(installed_tests_execdir)])
++
++    subdir('installed-tests')
++
++    # Note: The test program in test/ needs to be ported
++    #       to Windows before we can build it on Windows.
++    if host_machine.system() != 'windows'
++        subdir('test')
++    endif
+ endif
+ 
+ valgrind_environment = environment()

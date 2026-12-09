@@ -1,0 +1,24 @@
+--- a/meson.build
++++ b/meson.build
+@@ -228,7 +228,9 @@
+ )
+ 
+ # python headers
+-cc.check_header('Python.h', dependencies: [python.dependency()], required: true)
++if get_option('build_introspection_data')
++  cc.check_header('Python.h', dependencies: [python.dependency()], required: true)
++endif
+ 
+ # cairo
+ cairo_option = get_option('cairo')
+@@ -284,7 +286,9 @@
+ 
+ subdir('girepository')
+ subdir('tools')
+-subdir('giscanner')
++if get_option('build_introspection_data')
++  subdir('giscanner')
++endif
+ 
+ # Not building gir data might be useful in cross-compilation
+ # scenarios where running target binaries through software emulation

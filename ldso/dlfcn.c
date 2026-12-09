@@ -275,6 +275,40 @@ int dladdr(const void* addr, Dl_info* info) {
     return 1;
 }
 
+typedef struct {
+    uintptr_t dlpi_addr;
+    const char* dlpi_name;
+    const LdsoElf64Phdr* dlpi_phdr;
+    uint16_t dlpi_phnum;
+    unsigned long long int dlpi_adds;
+    unsigned long long int dlpi_subs;
+    size_t dlpi_tls_modid;
+    void* dlpi_tls_data;
+} LdsoDlPhdrInfo;
+
+__attribute__((visibility("default")))
+int dl_iterate_phdr(int (*callback)(LdsoDlPhdrInfo*, size_t, void*), void* data) {
+    LdsoState* state = g_dlfcn_state;
+    if (!state || !callback) return 0;
+    for (size_t i = 0; i < state->object_count; i++) {
+        const LdsoObject* obj = &state->objects[i];
+        if (!obj->used || !obj->phdr || obj->phnum == 0) continue;
+        LdsoDlPhdrInfo info = {
+            .dlpi_addr = obj->load_bias,
+            .dlpi_name = obj->is_main ? "" : obj->path,
+            .dlpi_phdr = obj->phdr,
+            .dlpi_phnum = obj->phnum,
+            .dlpi_adds = state->object_count,
+            .dlpi_subs = 0,
+            .dlpi_tls_modid = (size_t)obj->tls_modid,
+            .dlpi_tls_data = NULL,
+        };
+        int rc = callback(&info, sizeof(info), data);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default")))
 void _dl_fini(void) {
     LdsoState* state = g_dlfcn_state;

@@ -75,11 +75,19 @@ static void child_remove(int idx) {
 
 static SiltSysLock g_proc_lock;
 
+#define SILT_THREAD_NAME_MAX 32U
+typedef struct {
+    uint32_t tid;
+    char name[16];
+} SiltThreadName;
+static SiltThreadName g_thread_names[SILT_THREAD_NAME_MAX];
+
 void silt_sys_children_clear_in_child(void) {
     silt_sys_lock_reset(&g_proc_lock);
     silt_sys_lock_reset(&g_silt_fd_lock);
     silt_sys_event_reset_locks_in_child();
     silt_sys_mem_reset_locks_in_child();
+    memset(g_thread_names, 0, sizeof(g_thread_names));
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
         if (g_children[i].in_use) {
             if (g_children[i].handle) (void)sys_handle_close(g_children[i].handle);
@@ -1054,4 +1062,69 @@ long silt_sys_futex(volatile int* uaddr, int op, int val,
         return rc == NEVA_STATUS_FAULT ? -EFAULT : -EINVAL;
     }
     return -ENOSYS;
+}
+
+long silt_sys_prctl(int option, unsigned long arg2, unsigned long arg3,
+                    unsigned long arg4, unsigned long arg5) {
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    switch (option) {
+        case 3 /* PR_GET_DUMPABLE */:
+            return 1;
+        case 4 /* PR_SET_DUMPABLE */:
+            return 0;
+        case 15 /* PR_SET_NAME */: {
+            const char* src = (const char*)(uintptr_t)arg2;
+            if (!src) return -EFAULT;
+            uint32_t tid = (uint32_t)sys_gettid();
+            silt_sys_lock(&g_proc_lock);
+            int slot = -1;
+            int free_slot = -1;
+            for (uint32_t i = 0; i < SILT_THREAD_NAME_MAX; i++) {
+                if (g_thread_names[i].tid == tid) {
+                    slot = (int)i;
+                    break;
+                }
+                if (g_thread_names[i].tid == 0 && free_slot < 0) {
+                    free_slot = (int)i;
+                }
+            }
+            if (slot < 0) {
+                slot = free_slot >= 0 ? free_slot
+                                      : (int)(tid % SILT_THREAD_NAME_MAX);
+            }
+            g_thread_names[slot].tid = tid;
+            size_t len = strnlen(src, 15U);
+            memset(g_thread_names[slot].name, 0, sizeof(g_thread_names[slot].name));
+            memcpy(g_thread_names[slot].name, src, len);
+            silt_sys_unlock(&g_proc_lock);
+            return 0;
+        }
+        case 16 /* PR_GET_NAME */: {
+            char* dst = (char*)(uintptr_t)arg2;
+            if (!dst) return -EFAULT;
+            uint32_t tid = (uint32_t)sys_gettid();
+            silt_sys_lock(&g_proc_lock);
+            int slot = -1;
+            for (uint32_t i = 0; i < SILT_THREAD_NAME_MAX; i++) {
+                if (g_thread_names[i].tid == tid) {
+                    slot = (int)i;
+                    break;
+                }
+            }
+            if (slot >= 0) {
+                memcpy(dst, g_thread_names[slot].name, 16U);
+            } else {
+                memset(dst, 0, 16U);
+            }
+            silt_sys_unlock(&g_proc_lock);
+            return 0;
+        }
+        case 38 /* PR_SET_NO_NEW_PRIVS */:
+        case 39 /* PR_GET_NO_NEW_PRIVS */:
+            return 0;
+        default:
+            return -EINVAL;
+    }
 }

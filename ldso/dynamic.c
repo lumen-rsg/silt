@@ -100,8 +100,20 @@ int ldso_parse_phdrs(LdsoObject* obj, uintptr_t base,
                      const LdsoElf64Phdr* phdrs, uint16_t phnum) {
     if (!obj || !phdrs) return -1;
     const LdsoElf64Dyn* dyn = NULL;
+    const LdsoElf64Phdr* mapped_phdr = NULL;
     for (uint16_t i = 0; i < phnum; i++) {
-        if (phdrs[i].p_type == PT_DYNAMIC) {
+        if (phdrs[i].p_type == PT_PHDR) {
+            mapped_phdr = (const LdsoElf64Phdr*)(base + (uintptr_t)phdrs[i].p_vaddr);
+        } else if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_offset == 0
+                   && !mapped_phdr && phdrs[i].p_filesz >= sizeof(LdsoElf64Ehdr)) {
+            const LdsoElf64Ehdr* eh =
+                (const LdsoElf64Ehdr*)(base + (uintptr_t)phdrs[i].p_vaddr);
+            if (eh->e_phoff <= phdrs[i].p_filesz
+                && (uint64_t)phnum * sizeof(LdsoElf64Phdr)
+                    <= phdrs[i].p_filesz - eh->e_phoff) {
+                mapped_phdr = (const LdsoElf64Phdr*)((uintptr_t)eh + (uintptr_t)eh->e_phoff);
+            }
+        } else if (phdrs[i].p_type == PT_DYNAMIC) {
             dyn = (const LdsoElf64Dyn*)(base + (uintptr_t)phdrs[i].p_vaddr);
         } else if (phdrs[i].p_type == PT_GNU_RELRO && phdrs[i].p_memsz > 0) {
             obj->relro_start = base + (uintptr_t)phdrs[i].p_vaddr;
@@ -113,6 +125,10 @@ int ldso_parse_phdrs(LdsoObject* obj, uintptr_t base,
             obj->tls_memsz = (size_t)phdrs[i].p_memsz;
             obj->tls_align = phdrs[i].p_align ? (size_t)phdrs[i].p_align : 1U;
         }
+    }
+    if (mapped_phdr) {
+        obj->phdr = mapped_phdr;
+        obj->phnum = phnum;
     }
     if (dyn) return ldso_parse_dynamic(obj, base, dyn);
     return 0;

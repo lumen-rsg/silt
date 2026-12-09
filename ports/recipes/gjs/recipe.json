@@ -1,0 +1,22 @@
+{
+  "name": "gjs",
+  "version": "1.84.2",
+  "release": 1,
+  "summary": "JavaScript bindings for GNOME (GJS 1.84.2)",
+  "license": "MIT AND LGPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gjs/1.84/gjs-1.84.2.tar.xz",
+  "sha256": "35142edf345705636300291ec3a7d583f14969ff3fae0ff30f4a95b1e6740166",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": ["glib2", "cairo", "gobject-introspection", "icu", "mozjs128"],
+  "requires": [
+    "silt-musl",
+    "silt-libffi",
+    "libcxx",
+    "glib2",
+    "cairo",
+    "gobject-introspection",
+    "icu",
+    "mozjs128"
+  ]
+}
