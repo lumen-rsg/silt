@@ -1,0 +1,17 @@
+{
+  "name": "iso-codes",
+  "version": "4.17.0",
+  "release": 1,
+  "summary": "ISO language, territory, currency, and script code lists",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://salsa.debian.org/iso-codes-team/iso-codes/-/archive/v4.17.0/iso-codes-v4.17.0.tar.gz",
+  "sha256": "dd5ca13db77ec6dd1cc25f5c0184290a870ec1fed245d8e39a04ff34f59076c3",
+  "extract_subpaths": [
+    "data",
+    "iso-codes.pc.in"
+  ],
+  "build_system": "meson",
+  "depends": [],
+  "requires": [],
+  "configure_args": []
+}

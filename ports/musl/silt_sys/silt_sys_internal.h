@@ -323,6 +323,7 @@ void silt_sys_lock(SiltSysLock* lock);
 void silt_sys_unlock(SiltSysLock* lock);
 void silt_sys_lock_reset(SiltSysLock* lock);
 void silt_sys_event_reset_locks_in_child(void);
+void silt_sys_mem_reset_locks_in_child(void);
 extern SiltSysLock g_silt_fd_lock;
 
 // Time, RNG, & misc syscalls (sys_time_misc.c)

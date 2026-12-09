@@ -439,8 +439,30 @@ long silt_sys_signalfd_read(SiltSysDesc* d, void* buf, size_t len) {
     return sizeof(si);
 }
 
-int silt_sys_desc_poll_ready(int fd, short events, short* revents_out,
-                             int* waitable_out) {
+static size_t snapshot_epoll_children(uint32_t ep_handle,
+                                      struct pollfd out[SILT_SYS_FD_MAX]) {
+    size_t n = 0;
+    if (ep_handle == 0 || ep_handle > SILT_EPOLL_MAX) return 0;
+    silt_sys_lock(&g_event_lock);
+    SiltEpollInst* inst = &g_epolls[ep_handle - 1U];
+    if (inst->active) {
+        for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
+            if (!inst->entries[i].in_use || inst->entries[i].events == 0) continue;
+            short pev = 0;
+            if (inst->entries[i].events & EPOLLIN) pev |= POLLIN;
+            if (inst->entries[i].events & EPOLLOUT) pev |= POLLOUT;
+            if (inst->entries[i].events & EPOLLPRI) pev |= POLLPRI;
+            if (pev != 0) {
+                out[n++] = (struct pollfd){ .fd = inst->entries[i].fd, .events = pev };
+            }
+        }
+    }
+    silt_sys_unlock(&g_event_lock);
+    return n;
+}
+
+static int desc_poll_ready_depth(int fd, short events, short* revents_out,
+                                 int* waitable_out, int depth) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) {
         if (revents_out) *revents_out = POLLNVAL;
@@ -563,6 +585,23 @@ int silt_sys_desc_poll_ready(int fd, short events, short* revents_out,
             }
             waitable = 1;
             break;
+        case SILT_SYS_EPOLL:
+            if (depth < 2 && d->handle >= 1U && d->handle <= SILT_EPOLL_MAX
+                && (events & (POLLIN | POLLRDNORM)) != 0) {
+                struct pollfd children[SILT_SYS_FD_MAX];
+                size_t n = snapshot_epoll_children(d->handle, children);
+                for (size_t i = 0; i < n; i++) {
+                    short child_rev = 0;
+                    if (desc_poll_ready_depth(children[i].fd, children[i].events,
+                                              &child_rev, NULL, depth + 1) == 0
+                        && (child_rev & (POLLIN | POLLOUT | POLLPRI | POLLHUP | POLLERR)) != 0) {
+                        rev |= (short)(events & (POLLIN | POLLRDNORM));
+                        break;
+                    }
+                }
+            }
+            waitable = 1;
+            break;
         default:
             rev = POLLNVAL;
             break;
@@ -570,6 +609,10 @@ int silt_sys_desc_poll_ready(int fd, short events, short* revents_out,
     if (revents_out) *revents_out = rev;
     if (waitable_out) *waitable_out = waitable;
     return 0;
+}
+
+int silt_sys_desc_poll_ready(int fd, short events, short* revents_out, int* waitable_out) {
+    return desc_poll_ready_depth(fd, events, revents_out, waitable_out, 0);
 }
 
 uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
@@ -622,6 +665,63 @@ uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
     return NEVA_INVALID_HANDLE;
 }
 
+static void collect_wait_events_depth(int fd, short events, uint32_t* out,
+                                      size_t* count, size_t cap,
+                                      int* has_untracked, int depth) {
+    if (fd < 0 || *count >= cap) return;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return;
+    if (d->kind == SILT_SYS_EPOLL) {
+        if (depth >= 2 || d->handle == 0 || d->handle > SILT_EPOLL_MAX) {
+            *has_untracked = 1;
+            return;
+        }
+        struct pollfd children[SILT_SYS_FD_MAX];
+        size_t n = snapshot_epoll_children(d->handle, children);
+        if (n == 0) {
+            *has_untracked = 1;
+            return;
+        }
+        for (size_t i = 0; i < n && *count < cap; i++) {
+            collect_wait_events_depth(children[i].fd, children[i].events,
+                                      out, count, cap, has_untracked, depth + 1);
+        }
+        return;
+    }
+    if (d->kind == SILT_SYS_TIMERFD) return;
+    uint32_t h = silt_sys_desc_dup_wait_event(fd, events);
+    if (h) {
+        out[(*count)++] = h;
+    } else {
+        *has_untracked = 1;
+    }
+}
+
+static void collect_timerfd_deadline_depth(int fd, short events,
+                                           uint64_t* effective_deadline,
+                                           int depth) {
+    if (fd < 0 || (events & (POLLIN | POLLRDNORM)) == 0) return;
+    SiltSysDesc* td = silt_sys_fd_get(fd, NULL);
+    if (!td) return;
+    if (td->kind == SILT_SYS_TIMERFD
+        && td->handle >= 1U && td->handle <= SILT_TIMER_MAX) {
+        SiltTimerInst* t = &g_timers[td->handle - 1U];
+        if (t->armed && t->deadline_ns != 0
+            && (*effective_deadline == UINT64_MAX
+                || t->deadline_ns < *effective_deadline)) {
+            *effective_deadline = t->deadline_ns;
+        }
+    } else if (td->kind == SILT_SYS_EPOLL && depth < 2
+               && td->handle >= 1U && td->handle <= SILT_EPOLL_MAX) {
+        struct pollfd children[SILT_SYS_FD_MAX];
+        size_t n = snapshot_epoll_children(td->handle, children);
+        for (size_t i = 0; i < n; i++) {
+            collect_timerfd_deadline_depth(children[i].fd, children[i].events,
+                                           effective_deadline, depth + 1);
+        }
+    }
+}
+
 long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
                     const sigset_t* sigmask, size_t sigsetsize) {
     if (nfds > 0 && !fds) return -EFAULT;
@@ -659,10 +759,12 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
 
         uint32_t events[SILT_SYS_FD_MAX];
         size_t ev_count = 0;
+        int has_untracked = 0;
         for (nfds_t i = 0; i < nfds && ev_count < SILT_SYS_FD_MAX; i++) {
             if (fds[i].fd < 0) continue;
-            uint32_t h = silt_sys_desc_dup_wait_event(fds[i].fd, fds[i].events);
-            if (h) events[ev_count++] = h;
+            collect_wait_events_depth(fds[i].fd, fds[i].events, events,
+                                      &ev_count, SILT_SYS_FD_MAX,
+                                      &has_untracked, 0);
         }
 
         // Re-scan after snapshotting one-shot wait events to avoid lost wakeups.
@@ -688,17 +790,8 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
 
         uint64_t effective_deadline = deadline;
         for (nfds_t i = 0; i < nfds; i++) {
-            if (fds[i].fd < 0 || (fds[i].events & POLLIN) == 0) continue;
-            SiltSysDesc* td = silt_sys_fd_get(fds[i].fd, NULL);
-            if (td && td->kind == SILT_SYS_TIMERFD
-                && td->handle >= 1U && td->handle <= SILT_TIMER_MAX) {
-                SiltTimerInst* t = &g_timers[td->handle - 1U];
-                if (t->armed && t->deadline_ns != 0
-                    && (effective_deadline == UINT64_MAX
-                        || t->deadline_ns < effective_deadline)) {
-                    effective_deadline = t->deadline_ns;
-                }
-            }
+            collect_timerfd_deadline_depth(fds[i].fd, fds[i].events,
+                                           &effective_deadline, 0);
         }
 
         uint64_t step_ns = 5000000ULL;
@@ -708,7 +801,7 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
         }
         if (ev_count > 0) {
             NevaStatus st = NEVA_STATUS_WOULD_BLOCK;
-            if (ev_count == 1) {
+            if (ev_count == 1 && !has_untracked) {
                 st = sys_event_wait_epoch(events[0], effective_deadline, epoch);
             } else {
                 for (size_t i = 1; i < ev_count; i++) {

@@ -240,6 +240,7 @@ def build_disk_image(silt_source: Path, neva_source: Path, silt_build: Path, out
         "--output", str(out_img),
         "--size-mib", str(size_mib),
     ]
+    skip_dirs = {"sdk", "ports-work", "ports-stage", "ports-sysroot", "ports-repo"}
     for app in manifest["applications"]:
         if app == "dash":
             p = silt_build / "ports" / "dash" / "dash.elf"
@@ -258,15 +259,24 @@ def build_disk_image(silt_source: Path, neva_source: Path, silt_build: Path, out
         else:
             p = silt_build / "apps" / app / f"{app}.elf"
         if not p.is_file():
-            matches = [m for m in silt_build.rglob(f"{app}.elf") if m.is_file()]
+            matches = sorted(
+                m for m in silt_build.rglob(f"{app}.elf")
+                if m.is_file() and not (set(m.relative_to(silt_build).parts) & skip_dirs)
+            )
             if not matches:
-                matches = [m for m in silt_build.rglob(app) if m.is_file()]
+                matches = sorted(
+                    m for m in silt_build.rglob(app)
+                    if m.is_file() and not (set(m.relative_to(silt_build).parts) & skip_dirs)
+                )
             assert matches, f"missing {app}.elf in {silt_build}"
             p = matches[0]
         cmd.extend(["--app", app, str(p)])
 
     for lib in manifest["libraries"]:
-        matches = list(silt_build.rglob(lib))
+        matches = sorted(
+            m for m in silt_build.rglob(lib)
+            if m.is_file() and not (set(m.relative_to(silt_build).parts) & skip_dirs)
+        )
         assert matches, f"missing {lib} in {silt_build}"
         cmd.extend(["--lib", lib, str(matches[0])])
 

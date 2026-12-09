@@ -1,0 +1,21 @@
+--- /dev/null
++++ b/meson.build
+@@ -0,0 +1,18 @@
++project('iso-codes', version: '4.17.0', meson_version: '>= 1.0')
++
++datadir = get_option('prefix') / get_option('datadir')
++install_subdir('data', install_dir: datadir / 'iso-codes', strip_directory: true)
++
++conf = configuration_data()
++conf.set('prefix', get_option('prefix'))
++conf.set('PACKAGE', 'iso-codes')
++conf.set('VERSION', meson.project_version())
++conf.set('DOMAINS', 'iso_639-2 iso_639-3 iso_639-5 iso_3166-1 iso_3166-2 iso_3166-3 iso_4217 iso_15924')
++
++configure_file(
++  input: 'iso-codes.pc.in',
++  output: 'iso-codes.pc',
++  configuration: conf,
++  install: true,
++  install_dir: datadir / 'pkgconfig',
++)

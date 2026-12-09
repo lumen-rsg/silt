@@ -79,7 +79,7 @@
 #define LDSO_TLS_GAP_ABOVE_TP 16U
 #define LDSO_TLS_SURPLUS 16384U
 
-#define LDSO_MAIN_STACK_SIZE (1024U * 1024U)
+#define LDSO_MAIN_STACK_SIZE (512U * 1024U)
 #define LDSO_MAIN_STACK_GUARD LDSO_PAGE_SIZE
 
 typedef struct {
@@ -150,6 +150,7 @@ typedef struct {
     int global;
     int relocated;
     int initialized;
+    int relro_protected;
     uint32_t ref_count;
     char path[LDSO_PATH_MAX];
     char soname[LDSO_NAME_MAX];

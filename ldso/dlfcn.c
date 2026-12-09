@@ -63,6 +63,21 @@ void ldso_run_fini_array(LdsoObject* obj) {
     }
 }
 
+static void rollback_dlopen_objects(LdsoState* state,
+                                    const uint8_t was_used[LDSO_MAX_OBJECTS],
+                                    size_t prev_count) {
+    for (size_t i = 0; i < state->object_count; i++) {
+        if (!was_used[i] && state->objects[i].used) {
+            ldso_unmap_object(&state->objects[i]);
+            ld_memset(&state->objects[i], 0, sizeof(LdsoObject));
+        }
+    }
+    while (state->object_count > prev_count
+           && !state->objects[state->object_count - 1U].used) {
+        state->object_count--;
+    }
+}
+
 __attribute__((visibility("default")))
 void* dlopen(const char* filename, int flags) {
     LdsoState* state = g_dlfcn_state;
@@ -79,25 +94,23 @@ void* dlopen(const char* filename, int flags) {
 
     int global = (flags & RTLD_GLOBAL) != 0;
     size_t prev_count = state->object_count;
+    uint8_t was_used[LDSO_MAX_OBJECTS];
+    ld_memset(was_used, 0, sizeof(was_used));
+    for (size_t i = 0; i < prev_count; i++) {
+        if (state->objects[i].used) was_used[i] = 1;
+    }
+
     LdsoObject* loaded = NULL;
     if (ldso_load_library(state, filename, state->objects[0].runpath,
                           global, &loaded) < 0) {
-        for (size_t i = prev_count; i < state->object_count; i++) {
-            ldso_unmap_object(&state->objects[i]);
-            ld_memset(&state->objects[i], 0, sizeof(LdsoObject));
-        }
-        state->object_count = prev_count;
+        rollback_dlopen_objects(state, was_used, prev_count);
         return NULL;
     }
-    if (ldso_relocate_and_protect_from(state, prev_count) < 0) {
-        for (size_t i = prev_count; i < state->object_count; i++) {
-            ldso_unmap_object(&state->objects[i]);
-            ld_memset(&state->objects[i], 0, sizeof(LdsoObject));
-        }
-        state->object_count = prev_count;
+    if (ldso_relocate_and_protect_from(state, 0) < 0) {
+        rollback_dlopen_objects(state, was_used, prev_count);
         return NULL;
     }
-    ldso_run_init_arrays(state, prev_count);
+    ldso_run_init_arrays(state, 0);
     return loaded;
 }
 

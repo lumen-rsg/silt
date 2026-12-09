@@ -1,0 +1,84 @@
+--- a/src/gallium/drivers/softpipe/sp_tile_cache.h
++++ b/src/gallium/drivers/softpipe/sp_tile_cache.h
+@@ -76,7 +76,7 @@
+    } data;
+ };
+ 
+-#define NUM_ENTRIES 50
++#define NUM_ENTRIES 4
+ 
+ 
+ struct softpipe_tile_cache
+--- a/src/gallium/drivers/softpipe/sp_tex_tile_cache.h
++++ b/src/gallium/drivers/softpipe/sp_tex_tile_cache.h
+@@ -77,7 +77,7 @@
+  * seems too low to avoid cache thrashing in some cases (because
+  * the cache is direct mapped, see tex_cache_pos() function).
+  */
+-#define NUM_TEX_TILE_ENTRIES 16
++#define NUM_TEX_TILE_ENTRIES 4
+ 
+ struct softpipe_tex_tile_cache
+ {
+--- a/src/gallium/drivers/softpipe/sp_context.c
++++ b/src/gallium/drivers/softpipe/sp_context.c
+@@ -247,7 +247,11 @@
+    softpipe->quad.depth_test = sp_quad_depth_test_stage(softpipe);
+    softpipe->quad.blend = sp_quad_blend_stage(softpipe);
+ 
+-   softpipe->pipe.stream_uploader = u_upload_create_default(&softpipe->pipe);
++   softpipe->pipe.stream_uploader = u_upload_create(&softpipe->pipe, 128 * 1024,
++                                                    PIPE_BIND_VERTEX_BUFFER |
++                                                    PIPE_BIND_INDEX_BUFFER |
++                                                    PIPE_BIND_CONSTANT_BUFFER,
++                                                    PIPE_USAGE_STREAM, 0);
+    if (!softpipe->pipe.stream_uploader)
+       goto fail;
+    softpipe->pipe.const_uploader = softpipe->pipe.stream_uploader;
+--- a/src/gallium/drivers/softpipe/sp_tile_cache.c
++++ b/src/gallium/drivers/softpipe/sp_tile_cache.c
+@@ -112,12 +112,7 @@
+       /* this allocation allows us to guarantee that allocation
+        * failures are never fatal later
+        */
+-      tc->tile = MALLOC_STRUCT( softpipe_cached_tile );
+-      if (!tc->tile)
+-      {
+-         FREE(tc);
+-         return NULL;
+-      }
++      tc->tile = NULL;
+ 
+       /* XXX this code prevents valgrind warnings about use of uninitialized
+        * memory in programs that don't clear the surface before rendering.
+@@ -194,6 +189,9 @@
+    tc->surface = ps;
+ 
+    if (ps) {
++      if (!tc->tile) {
++         tc->tile = MALLOC_STRUCT( softpipe_cached_tile );
++      }
+       tc->num_maps = ps->u.tex.last_layer - ps->u.tex.first_layer + 1;
+       tc->transfer = CALLOC(tc->num_maps, sizeof(struct pipe_transfer *));
+       tc->transfer_map = CALLOC(tc->num_maps, sizeof(void *));
+@@ -347,6 +345,9 @@
+ 
+    assert(pt->resource);
+ 
++   if (!tc->tile) {
++      tc->tile = MALLOC_STRUCT( softpipe_cached_tile );
++   }
+    /* clear the scratch tile to the clear value */
+    if (tc->depth_stencil) {
+       clear_tile(tc->tile, pt->resource->format, tc->clear_val);
+--- a/src/gallium/auxiliary/tgsi/tgsi_exec.h
++++ b/src/gallium/auxiliary/tgsi/tgsi_exec.h
+@@ -213,7 +213,7 @@
+                      float lod[TGSI_QUAD_SIZE]);
+ };
+ 
+-#define TGSI_EXEC_NUM_TEMPS       4096
++#define TGSI_EXEC_NUM_TEMPS       512
+ 
+ #define TGSI_EXEC_MAX_NESTING  32
+ #define TGSI_EXEC_MAX_COND_NESTING  TGSI_EXEC_MAX_NESTING

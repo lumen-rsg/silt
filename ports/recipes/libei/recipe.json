@@ -1,0 +1,20 @@
+{
+  "name": "libei",
+  "version": "1.4.0",
+  "release": 1,
+  "summary": "Library for Emulated Input (client + EIS server)",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/libinput/libei/-/archive/1.4.0/libei-1.4.0.tar.gz",
+  "sha256": "f09b21d014a892daf2916026b73a06988180c7c6e696bfd952583cd013d6aaed",
+  "build_system": "meson",
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "configure_args": [
+    "-Dlibei=enabled",
+    "-Dlibeis=enabled",
+    "-Dliboeffis=disabled",
+    "-Dtests=disabled"
+  ]
+}

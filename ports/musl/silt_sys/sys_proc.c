@@ -79,6 +79,7 @@ void silt_sys_children_clear_in_child(void) {
     silt_sys_lock_reset(&g_proc_lock);
     silt_sys_lock_reset(&g_silt_fd_lock);
     silt_sys_event_reset_locks_in_child();
+    silt_sys_mem_reset_locks_in_child();
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
         if (g_children[i].in_use) {
             if (g_children[i].handle) (void)sys_handle_close(g_children[i].handle);
@@ -551,10 +552,19 @@ long silt_sys_execve(const char* pathname, char* const argv[],
         }
         info.dyn_flags |= SILT_EXEC_DYN_FLAG_PRESENT;
         info.dyn_exec_vmo = exec_vmo;
+        if (neva_prepare_exec_vmo(ldso_vmo) < 0) {
+            silt_cleanup_end(&interp_guard);
+            silt_cleanup_end(&exec_guard);
+            return -ENOEXEC;
+        }
         (void)sys_exec_image(ldso_vmo, argv_buf, argv_len, argv_cnt, &info,
                              sizeof(info));
         silt_cleanup_end(&interp_guard);
     } else {
+        if (neva_prepare_exec_vmo(exec_vmo) < 0) {
+            silt_cleanup_end(&exec_guard);
+            return -ENOEXEC;
+        }
         (void)sys_exec_image(exec_vmo, argv_buf, argv_len, argv_cnt, &info,
                              sizeof(info));
     }

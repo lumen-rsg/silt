@@ -1,0 +1,30 @@
+{
+  "name": "at-spi2-core",
+  "version": "2.56.1",
+  "release": 1,
+  "summary": "Assistive Technology Service Provider Interface (ATK + AT-SPI2)",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/at-spi2-core/2.56/at-spi2-core-2.56.1.tar.xz",
+  "sha256": "fd177fecd8c95006ff0a355eafd7066fe110a2e17eb5eb5fe17ff70e49a4eace",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "dbus",
+    "libxml2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "dbus",
+    "libxml2"
+  ],
+  "configure_args": [
+    "-Dx11=disabled",
+    "-Duse_systemd=false",
+    "-Dgtk2_atk_adaptor=false",
+    "-Dintrospection=disabled",
+    "-Ddocs=false",
+    "-Ddefault_bus=dbus-daemon",
+    "-Ddbus_daemon=/usr/bin/dbus-daemon"
+  ]
+}

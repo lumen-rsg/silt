@@ -250,11 +250,12 @@ int ldso_relocate_and_protect_from(LdsoState* state, size_t first_index) {
     }
     for (size_t i = first_index; i < state->object_count; i++) {
         LdsoObject* obj = &state->objects[i];
-        if (!obj->used || obj->is_ldso) continue;
+        if (!obj->used || obj->is_ldso || obj->relro_protected) continue;
         if (ldso_protect_relro(obj) < 0) {
             ld_set_error(state, "RELRO protect failed: ", obj->soname);
             return -1;
         }
+        obj->relro_protected = 1;
     }
     return 0;
 }

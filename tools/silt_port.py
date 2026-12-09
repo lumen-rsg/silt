@@ -182,8 +182,8 @@ def _stage_runtime_pkg(
                 continue
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
 
-    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so)
-    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",)):
+    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-16/...)
+    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-16",), ("mutter-16", "plugins")):
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             mod_dir = base_lib.joinpath(*mod_sub)
             if mod_dir.is_dir():
@@ -194,7 +194,13 @@ def _stage_runtime_pkg(
                         if real.is_file():
                             mod_seen.setdefault(real, []).append(item.name)
                 for real, names in mod_seen.items():
-                    chosen = min(names, key=len)
+                    versioned = [n for n in names if ".so." in n]
+                    chosen = min(versioned, key=len) if versioned else min(names, key=len)
+                    if _is_elf(real):
+                        out = subprocess.check_output([readelf_bin, "-d", str(real)], text=True, errors="replace")
+                        m = re.search(r"\(SONAME\)\s+Library soname:\s+\[([^\]]+)\]", out)
+                        if m:
+                            chosen = m.group(1)
                     copy_item(real, pkg_root.joinpath("lib", *mod_sub, chosen), "--strip-unneeded")
 
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)

@@ -1,0 +1,25 @@
+{
+  "name": "libgudev",
+  "version": "238",
+  "release": 1,
+  "summary": "GObject bindings for libudev",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libgudev/238/libgudev-238.tar.xz",
+  "sha256": "61266ab1afc9d73dbc60a8b2af73e99d2fdff47d99544d085760e4fa667b5dd1",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "libudev-zero"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "libudev-zero"
+  ],
+  "configure_args": [
+    "-Dtests=disabled",
+    "-Dvapi=disabled",
+    "-Dgtk_doc=false",
+    "-Dintrospection=disabled"
+  ]
+}

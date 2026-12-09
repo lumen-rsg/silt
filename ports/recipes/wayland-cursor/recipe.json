@@ -1,0 +1,20 @@
+{
+  "name": "wayland-cursor",
+  "version": "1.23.1",
+  "release": 1,
+  "summary": "Wayland cursor helper library",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.23.1/downloads/wayland-1.23.1.tar.xz",
+  "sha256": "864fb2a8399e2d0ec39d56e9d9b753c093775beadc6022ce81f441929a81e5ed",
+  "extract_subpaths": [
+    "cursor",
+    "src/wayland-util.h"
+  ],
+  "source_subdir": "cursor",
+  "build_system": "meson",
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "configure_args": []
+}

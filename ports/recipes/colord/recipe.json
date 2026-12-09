@@ -1,0 +1,35 @@
+{
+  "name": "colord",
+  "version": "1.4.7",
+  "release": 1,
+  "summary": "Color management client library (libcolord + libcolordprivate)",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://www.freedesktop.org/software/colord/releases/colord-1.4.7.tar.xz",
+  "sha256": "de02d9910634ae159547585cec414e450f711c27235453b4f9b38a9f2361a653",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "lcms2",
+    "libudev-zero",
+    "libgudev"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "lcms2",
+    "libudev-zero",
+    "libgudev"
+  ],
+  "configure_args": [
+    "-Ddaemon=false",
+    "-Dudev_rules=false",
+    "-Dsystemd=false",
+    "-Dargyllcms_sensor=false",
+    "-Dintrospection=false",
+    "-Dtests=false",
+    "-Dman=false",
+    "-Ddocs=false",
+    "-Dbash_completion=false",
+    "-Dpnp_ids=/usr/share/hwdata/pnp.ids"
+  ]
+}

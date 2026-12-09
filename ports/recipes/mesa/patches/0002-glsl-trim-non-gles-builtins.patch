@@ -1,46 +1,426 @@
 --- a/src/compiler/glsl/builtin_functions.cpp
 +++ b/src/compiler/glsl/builtin_functions.cpp
-@@ -1892,6 +1892,7 @@
-                                            ir_intrinsic_atomic_counter_comp_swap),
+@@ -1744,6 +1744,7 @@
+ void
+ builtin_builder::create_intrinsics()
+ {
++   return;
+    add_function("__intrinsic_atomic_read",
+                 _atomic_counter_intrinsic(shader_atomic_counters,
+                                           ir_intrinsic_atomic_counter_read),
+@@ -2061,10 +2062,6 @@
+                 _##NAME(always_available, &glsl_type_builtin_vec2),  \
+                 _##NAME(always_available, &glsl_type_builtin_vec3),  \
+                 _##NAME(always_available, &glsl_type_builtin_vec4),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),  \
+                 NULL);
+ 
+ #define FHF_DERIVATIVES(NAME)                                               \
+@@ -2073,10 +2070,6 @@
+                 _##NAME(derivatives, &glsl_type_builtin_vec2),                 \
+                 _##NAME(derivatives, &glsl_type_builtin_vec3),                 \
+                 _##NAME(derivatives, &glsl_type_builtin_vec4),                 \
+-                _##NAME(half_float_derivatives, &glsl_type_builtin_float16_t), \
+-                _##NAME(half_float_derivatives, &glsl_type_builtin_f16vec2),   \
+-                _##NAME(half_float_derivatives, &glsl_type_builtin_f16vec3),   \
+-                _##NAME(half_float_derivatives, &glsl_type_builtin_f16vec4),   \
+                 NULL);
+ 
+ #define FHF_DERIVATIVE_CONTROL(NAME)                                               \
+@@ -2085,10 +2078,6 @@
+                 _##NAME(derivative_control, &glsl_type_builtin_vec2),                 \
+                 _##NAME(derivative_control, &glsl_type_builtin_vec3),                 \
+                 _##NAME(derivative_control, &glsl_type_builtin_vec4),                 \
+-                _##NAME(half_float_derivative_control, &glsl_type_builtin_float16_t), \
+-                _##NAME(half_float_derivative_control, &glsl_type_builtin_f16vec2),   \
+-                _##NAME(half_float_derivative_control, &glsl_type_builtin_f16vec3),   \
+-                _##NAME(half_float_derivative_control, &glsl_type_builtin_f16vec4),   \
+                 NULL);
+ 
+ #define FHF130(NAME)                                 \
+@@ -2097,10 +2086,6 @@
+                 _##NAME(v130, &glsl_type_builtin_vec2),  \
+                 _##NAME(v130, &glsl_type_builtin_vec3),  \
+                 _##NAME(v130, &glsl_type_builtin_vec4),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),  \
+                 NULL);
+ 
+ #define FDHF(NAME)                                 \
+@@ -2109,14 +2094,6 @@
+                 _##NAME(always_available, &glsl_type_builtin_vec2),  \
+                 _##NAME(always_available, &glsl_type_builtin_vec3),  \
+                 _##NAME(always_available, &glsl_type_builtin_vec4),  \
+-                _##NAME(fp64, &glsl_type_builtin_double),  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2),    \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3),     \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4),      \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),  \
+                 NULL);
+ 
+ #define FDHF130(NAME)                                                      \
+@@ -2125,14 +2102,6 @@
+                 _##NAME(v130, &glsl_type_builtin_vec2),                       \
+                 _##NAME(v130, &glsl_type_builtin_vec3),                       \
+                 _##NAME(v130, &glsl_type_builtin_vec4),                       \
+-                _##NAME(fp64, &glsl_type_builtin_double),                     \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2),                      \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3),                      \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4),                      \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),   \
+                 NULL);
+ 
+ #define FDHF130GS4(NAME)                                                   \
+@@ -2141,14 +2110,6 @@
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_vec2),     \
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_vec3),     \
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_vec4),     \
+-                _##NAME(fp64, &glsl_type_builtin_double),                  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2),                      \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3),                      \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4),                      \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),   \
+                 NULL);
+ 
+ #define FDHFGS5(NAME)                                                      \
+@@ -2157,14 +2118,6 @@
+                 _##NAME(gpu_shader5_es, &glsl_type_builtin_vec2),             \
+                 _##NAME(gpu_shader5_es, &glsl_type_builtin_vec3),             \
+                 _##NAME(gpu_shader5_es, &glsl_type_builtin_vec4),             \
+-                _##NAME(fp64, &glsl_type_builtin_double),                     \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2),                      \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3),                      \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4),                      \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),   \
+                 NULL);
+ 
+ #define FI64HF(NAME)                                \
+@@ -2177,18 +2130,6 @@
+                 _##NAME(always_available, &glsl_type_builtin_ivec2), \
+                 _##NAME(always_available, &glsl_type_builtin_ivec3), \
+                 _##NAME(always_available, &glsl_type_builtin_ivec4), \
+-                _##NAME(fp64, &glsl_type_builtin_double), \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2),  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3),  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_int64_t), \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec2),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec3),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec4),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),  \
+                 NULL);
+ 
+ #define FIUDHF_VEC(NAME)                                          \
+@@ -2204,20 +2145,6 @@
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_uvec2), \
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_uvec3), \
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_uvec4), \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2),  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3),  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_int64_t), \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec2),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec3),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec4),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_uint64_t), \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec2),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec3),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec4),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),  \
+                 NULL);
+ 
+ #define IU(NAME)                                \
+@@ -2251,20 +2178,6 @@
+                 _##NAME(always_available, &glsl_type_builtin_bvec3), \
+                 _##NAME(always_available, &glsl_type_builtin_bvec4), \
+                                                                   \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2), \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3), \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4), \
+-                _##NAME(int64_avail, &glsl_type_builtin_int64_t), \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec2),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec3),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec4),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_uint64_t), \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec2),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec3),  \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec4),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3),  \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4),  \
+                 NULL);
+ 
+ #define FIUDHF2_MIXED(NAME)                                                                           \
+@@ -2296,37 +2209,9 @@
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_uvec3, &glsl_type_builtin_uvec3),     \
+                 _##NAME(v130_or_gpu_shader4, &glsl_type_builtin_uvec4, &glsl_type_builtin_uvec4),     \
+                                                                                                       \
+-                _##NAME(fp64, &glsl_type_builtin_double, &glsl_type_builtin_double),                  \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2, &glsl_type_builtin_double),                   \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3, &glsl_type_builtin_double),                   \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4, &glsl_type_builtin_double),                   \
+-                _##NAME(fp64, &glsl_type_builtin_dvec2, &glsl_type_builtin_dvec2),                    \
+-                _##NAME(fp64, &glsl_type_builtin_dvec3, &glsl_type_builtin_dvec3),                    \
+-                _##NAME(fp64, &glsl_type_builtin_dvec4, &glsl_type_builtin_dvec4),                    \
+                                                                                                       \
+-                _##NAME(int64_avail, &glsl_type_builtin_int64_t, &glsl_type_builtin_int64_t),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec2, &glsl_type_builtin_int64_t),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec3, &glsl_type_builtin_int64_t),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec4, &glsl_type_builtin_int64_t),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec2, &glsl_type_builtin_i64vec2),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec3, &glsl_type_builtin_i64vec3),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_i64vec4, &glsl_type_builtin_i64vec4),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_uint64_t, &glsl_type_builtin_uint64_t),       \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec2, &glsl_type_builtin_uint64_t),        \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec3, &glsl_type_builtin_uint64_t),        \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec4, &glsl_type_builtin_uint64_t),        \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec2, &glsl_type_builtin_u64vec2),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec3, &glsl_type_builtin_u64vec3),         \
+-                _##NAME(int64_avail, &glsl_type_builtin_u64vec4, &glsl_type_builtin_u64vec4),         \
+                                                                                                       \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_float16_t, &glsl_type_builtin_float16_t), \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2, &glsl_type_builtin_float16_t),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3, &glsl_type_builtin_float16_t),   \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4, &glsl_type_builtin_float16_t),   \
+                                                                                                             \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec2, &glsl_type_builtin_f16vec2),     \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec3, &glsl_type_builtin_f16vec3),     \
+-                _##NAME(gpu_shader_half_float, &glsl_type_builtin_f16vec4, &glsl_type_builtin_f16vec4),     \
+                 NULL);
+ 
+    FHF(radians)
+@@ -2564,6 +2449,7 @@
+                 _uintBitsToFloat(&glsl_type_builtin_uvec4),
                  NULL);
  
 +#if 0
-    add_image_functions(false);
+    add_function("doubleBitsToInt64",
+                 _doubleBitsToInt64(int64_fp64, &glsl_type_builtin_double),
+                 _doubleBitsToInt64(int64_fp64, &glsl_type_builtin_dvec2),
+@@ -2592,6 +2478,7 @@
+                 _uint64BitsToDouble(int64_fp64, &glsl_type_builtin_u64vec4),
+                 NULL);
  
-    add_function("__intrinsic_memory_barrier",
-@@ -2037,6 +2038,7 @@
-                 FIUBD(_quad_swap_intrinsic, ir_intrinsic_quad_swap_vertical), NULL);
-    add_function("__intrinsic_quad_swap_diagonal",
-                 FIUBD(_quad_swap_intrinsic, ir_intrinsic_quad_swap_diagonal), NULL);
 +#endif
- }
- 
- /**
-@@ -4531,6 +4533,7 @@
-                 _texture(ir_tg4, gpu_shader5, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DRectShadow, &glsl_type_builtin_vec2, TEX_OFFSET_ARRAY),
-                 NULL);
- 
+    add_function("packUnorm2x16",   _packUnorm2x16(shader_packing_or_es3_or_gpu_shader5),   NULL);
+    add_function("packSnorm2x16",   _packSnorm2x16(shader_packing_or_es3),                  NULL);
+    add_function("packUnorm4x8",    _packUnorm4x8(shader_packing_or_es31_or_gpu_shader5),   NULL);
+@@ -2604,6 +2491,7 @@
+    add_function("unpackHalf2x16",  _unpackHalf2x16(shader_packing_or_es3),                 NULL);
+    add_function("packFloat2x16",    _packFloat2x16(gpu_shader_half_float),                 NULL);
+    add_function("unpackFloat2x16",  _unpackFloat2x16(gpu_shader_half_float),               NULL);
 +#if 0
-    add_function("sparseTextureARB",
-                 _texture(ir_tex, v130_desktop_and_sparse, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2D,  &glsl_type_builtin_vec2, TEX_SPARSE),
-                 _texture(ir_tex, v130_desktop_and_sparse, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler2D, &glsl_type_builtin_vec2, TEX_SPARSE),
-@@ -5216,6 +5219,7 @@
-    IU(findMSB)
-    FDHFGS5(fma)
+    add_function("packDouble2x32",    _packDouble2x32(fp64),                   NULL);
+    add_function("unpackDouble2x32",  _unpackDouble2x32(fp64),                 NULL);
+ 
+@@ -2616,6 +2504,7 @@
+    FDHF(distance)
+    FDHF(dot)
  
 +#endif
-    add_function("ldexp",
-                 _ldexp(&glsl_type_builtin_float, &glsl_type_builtin_int),
-                 _ldexp(&glsl_type_builtin_vec2,  &glsl_type_builtin_ivec2),
-@@ -5269,6 +5273,7 @@
-                 _mulExtended(&glsl_type_builtin_uvec3),
-                 _mulExtended(&glsl_type_builtin_uvec4),
+    add_function("cross", _cross(always_available, &glsl_type_builtin_vec3),
+                 _cross(fp64, &glsl_type_builtin_dvec3),
+                 _cross(gpu_shader_half_float, &glsl_type_builtin_f16vec3),
+@@ -2816,6 +2705,7 @@
+                 _textureSize(texture_external_es3, &glsl_type_builtin_ivec2, &glsl_type_builtin_samplerExternalOES),
                  NULL);
+ 
 +#if 0
-    add_function("interpolateAtCentroid",
-                 _interpolateAtCentroid(fs_interpolate_at, &glsl_type_builtin_float),
-                 _interpolateAtCentroid(fs_interpolate_at, &glsl_type_builtin_vec2),
-@@ -5985,6 +5990,7 @@
+    add_function("textureSize1D",
+                 _textureSize(gpu_shader4, &glsl_type_builtin_int,   &glsl_type_builtin_sampler1D),
+                 _textureSize(gpu_shader4_integer, &glsl_type_builtin_int,   &glsl_type_builtin_isampler1D),
+@@ -2874,6 +2764,7 @@
+                 _textureSamples(shader_samples, &glsl_type_builtin_usampler2DMSArray),
+                 NULL);
+ 
++#endif
+    add_function("texture",
+                 _texture(ir_tex, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_float),
+                 _texture(ir_tex, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_float),
+@@ -3067,6 +2958,7 @@
+                 _texture(ir_txb, v130_or_gpu_shader4_and_tex_shadow_lod, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4, TEX_OFFSET),
+                 NULL);
+ 
++#if 0
+    add_function("texture1DOffset",
+                 _texture(ir_tex, gpu_shader4,             &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_float, TEX_OFFSET),
+                 _texture(ir_tex, gpu_shader4_integer,     &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_float, TEX_OFFSET),
+@@ -3141,6 +3033,7 @@
+                 _texture(ir_tex, gpu_shader4_array, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4, TEX_OFFSET),
+                 NULL);
+ 
++#endif
+    add_function("textureProj",
+                 _texture(ir_tex, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT),
+                 _texture(ir_tex, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT),
+@@ -3238,6 +3131,7 @@
+ 
+                 NULL);
+ 
++#if 0
+    add_function("texelFetch1D",
+                 _texelFetch(gpu_shader4, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_int),
+                 _texelFetch(gpu_shader4_integer, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_int),
+@@ -3280,6 +3174,7 @@
+                 _texelFetch(gpu_shader4_tbo_integer, &glsl_type_builtin_uvec4, &glsl_type_builtin_usamplerBuffer, &glsl_type_builtin_int),
+                 NULL);
+ 
++#endif
+    add_function("texelFetchOffset",
+                 _texelFetch(v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_int, &glsl_type_builtin_int),
+                 _texelFetch(v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_int, &glsl_type_builtin_int),
+@@ -3307,6 +3202,7 @@
+ 
+                 NULL);
+ 
++#if 0
+    add_function("texelFetch1DOffset",
+                 _texelFetch(gpu_shader4, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_int, &glsl_type_builtin_int),
+                 _texelFetch(gpu_shader4_integer, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_int, &glsl_type_builtin_int),
+@@ -3343,6 +3239,7 @@
+                 _texelFetch(gpu_shader4_array_integer, &glsl_type_builtin_uvec4, &glsl_type_builtin_usampler2DArray, &glsl_type_builtin_ivec3, &glsl_type_builtin_ivec2),
+                 NULL);
+ 
++#endif
+    add_function("textureProjOffset",
+                 _texture(ir_tex, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+                 _texture(ir_tex, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+@@ -3396,6 +3293,7 @@
+                 _texture(ir_txb, v130_derivatives_only, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec4, TEX_PROJECT | TEX_OFFSET),
+                 NULL);
+ 
++#if 0
+    add_function("texture1DProjOffset",
+                 _texture(ir_tex, gpu_shader4,             &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+                 _texture(ir_tex, gpu_shader4_integer,     &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+@@ -3458,6 +3356,7 @@
+                 _texture(ir_tex, gpu_shader4_rect, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DRectShadow, &glsl_type_builtin_vec4, TEX_PROJECT | TEX_OFFSET),
+                 NULL);
+ 
++#endif
+    add_function("textureLodOffset",
+                 _texture(ir_txl, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_float, TEX_OFFSET),
+                 _texture(ir_txl, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_float, TEX_OFFSET),
+@@ -3486,6 +3385,7 @@
+                 _texture(ir_txl, v130_or_gpu_shader4_and_tex_shadow_lod, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4, TEX_OFFSET),
+                 NULL);
+ 
++#if 0
+    add_function("texture1DLodOffset",
+                 _texture(ir_txl, gpu_shader4, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_float, TEX_OFFSET),
+                 _texture(ir_txl, gpu_shader4_integer, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_float, TEX_OFFSET),
+@@ -3528,6 +3428,7 @@
+                 _texture(ir_txl, gpu_shader4_array, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler1DArrayShadow, &glsl_type_builtin_vec3, TEX_OFFSET),
+                 NULL);
+ 
++#endif
+    add_function("textureProjLod",
+                 _texture(ir_txl, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT),
+                 _texture(ir_txl, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT),
+@@ -3574,6 +3475,7 @@
+                 _texture(ir_txl, v130, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec4, TEX_PROJECT | TEX_OFFSET),
+                 NULL);
+ 
++#if 0
+    add_function("texture1DProjLodOffset",
+                 _texture(ir_txl, gpu_shader4, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+                 _texture(ir_txl, gpu_shader4_integer, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+@@ -3606,6 +3508,7 @@
+                 _texture(ir_txl, gpu_shader4, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec4, TEX_PROJECT | TEX_OFFSET),
+                 NULL);
+ 
++#endif
+    add_function("textureGrad",
+                 _texture(ir_txd, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_float),
+                 _texture(ir_txd, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_float),
+@@ -3683,6 +3586,7 @@
+                 _texture(ir_txd, v130, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4, TEX_OFFSET),
+                 NULL);
+ 
++#if 0
+    add_function("texture1DGradOffset",
+                 _texture(ir_txd, gpu_shader4, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_float, TEX_OFFSET),
+                 _texture(ir_txd, gpu_shader4_integer, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_float, TEX_OFFSET),
+@@ -3739,6 +3643,7 @@
+                 _texture(ir_txd, gpu_shader4_array, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4, TEX_OFFSET),
+                 NULL);
+ 
++#endif
+    add_function("textureProjGrad",
+                 _texture(ir_txd, v130, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT),
+                 _texture(ir_txd, v130, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT),
+@@ -3803,6 +3708,7 @@
+                 _texture(ir_txd, v130, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec4, TEX_PROJECT | TEX_OFFSET),
+                 NULL);
+ 
++#if 0
+    add_function("texture1DProjGradOffset",
+                 _texture(ir_txd, gpu_shader4, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D,  &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+                 _texture(ir_txd, gpu_shader4_integer, &glsl_type_builtin_ivec4, &glsl_type_builtin_isampler1D, &glsl_type_builtin_vec2, TEX_PROJECT | TEX_OFFSET),
+@@ -3848,6 +3754,8 @@
+                 _texture(ir_txd, gpu_shader4, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec4, TEX_PROJECT | TEX_OFFSET),
+                 NULL);
+ 
++#if 0
++#endif
+    add_function("EmitVertex",   _EmitVertex(),   NULL);
+    add_function("EndPrimitive", _EndPrimitive(), NULL);
+    add_function("EmitStreamVertex",
+@@ -4031,6 +3939,7 @@
+                 _texture(ir_txl, gpu_shader4_integer, &glsl_type_builtin_uvec4,  &glsl_type_builtin_usampler1D, &glsl_type_builtin_vec4, TEX_PROJECT),
+                 NULL);
+ 
++#endif
+    add_function("texture2D",
+                 _texture(ir_tex, deprecated_texture,                  &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec2),
+                 _texture(ir_txb, deprecated_texture_derivatives_only, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec2),
+@@ -4133,6 +4042,7 @@
+                 _texture(ir_txl, gpu_shader4_integer, &glsl_type_builtin_uvec4,  &glsl_type_builtin_usamplerCube, &glsl_type_builtin_vec3),
+                 NULL);
+ 
++#if 0
+    add_function("texture2DRect",
+                 _texture(ir_tex, texture_rectangle, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2DRect, &glsl_type_builtin_vec2),
+                 _texture(ir_tex, gpu_shader4_rect_integer, &glsl_type_builtin_ivec4,  &glsl_type_builtin_isampler2DRect, &glsl_type_builtin_vec2),
+@@ -4158,6 +4068,7 @@
+                 _texture(ir_txb, texture_array_derivs_only, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1DArrayShadow, &glsl_type_builtin_vec3),
+                 NULL);
+ 
++#endif
+    add_function("shadow2D",
+                 _texture(ir_tex, v110_deprecated_texture,                  &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec3),
+                 _texture(ir_txb, v110_derivatives_only_deprecated_texture, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec3),
+@@ -4168,6 +4079,7 @@
+                 _texture(ir_txb, texture_shadow2Dext, &glsl_type_builtin_float,  &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec3),
+                 NULL);
+ 
++#if 0
+    add_function("shadow2DArray",
+                 _texture(ir_tex, texture_array,    &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4),
+                 _texture(ir_txb, texture_array_derivs_only, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4),
+@@ -5985,6 +5897,7 @@
     add_function("subgroupQuadSwapDiagonal",
                  FIUBD(_quad_swap, "__intrinsic_quad_swap_diagonal"), NULL);
  
@@ -48,3 +428,90 @@
  #undef F
  #undef FI
  #undef FIUDHF_VEC
+@@ -5992,6 +5905,24 @@
+ #undef FIU2_MIXED
+ }
+ 
++static ir_function_signature *const k_skipped_sig =
++   (ir_function_signature *)(uintptr_t)1;
++
++static bool
++gles_sampler_supported(const glsl_type *sampler_type)
++{
++   if (!sampler_type) return false;
++   switch (sampler_type->sampler_dimensionality) {
++   case GLSL_SAMPLER_DIM_2D:
++   case GLSL_SAMPLER_DIM_3D:
++   case GLSL_SAMPLER_DIM_CUBE:
++   case GLSL_SAMPLER_DIM_EXTERNAL:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ void
+ builtin_builder::add_function(const char *name, ...)
+ {
+@@ -6004,6 +5935,8 @@
+       ir_function_signature *sig = va_arg(ap, ir_function_signature *);
+       if (sig == NULL)
+          break;
++      if (sig == k_skipped_sig)
++         continue;
+ 
+       if (false) {
+          exec_list stuff;
+@@ -6015,6 +5948,10 @@
+    }
+    va_end(ap);
+ 
++   if (f->signatures.is_empty()) {
++      ralloc_free(f);
++      return;
++   }
+    shader->symbols->add_function(f);
+ }
+ 
+@@ -7736,6 +7673,13 @@
+                               const glsl_type *return_type,
+                               const glsl_type *sampler_type)
+ {
++   if (!gles_sampler_supported(sampler_type) ||
++       avail == v130_desktop || avail == v460_desktop ||
++       avail == v400_derivatives_only ||
++       avail == texture_cube_map_array ||
++       avail == v130_or_gpu_shader4_and_tex_cube_map_array)
++      return k_skipped_sig;
++
+    ir_variable *s = in_var(sampler_type, "sampler");
+    /* The sampler always exists; add optional lod later. */
+    MAKE_SIG(return_type, avail, 1, s);
+@@ -7803,6 +7747,13 @@
+                           const glsl_type *coord_type,
+                           int flags)
+ {
++   if (!gles_sampler_supported(sampler_type) ||
++       avail == v130_desktop || avail == v460_desktop ||
++       avail == v400_derivatives_only ||
++       avail == texture_cube_map_array ||
++       avail == v130_or_gpu_shader4_and_tex_cube_map_array)
++      return k_skipped_sig;
++
+    ir_variable *s = in_var(sampler_type, "sampler");
+    ir_variable *P = in_var(coord_type, "P");
+    /* Sparse texture return residency info. */
+@@ -7984,6 +7935,13 @@
+                              const glsl_type *offset_type,
+                              bool sparse)
+ {
++   if (!gles_sampler_supported(sampler_type) ||
++       avail == v130_desktop || avail == v460_desktop ||
++       avail == v400_derivatives_only ||
++       avail == texture_cube_map_array ||
++       avail == v130_or_gpu_shader4_and_tex_cube_map_array)
++      return k_skipped_sig;
++
+    ir_variable *s = in_var(sampler_type, "sampler");
+    ir_variable *P = in_var(coord_type, "P");
+    /* Sparse texture return residency info. */

@@ -1,0 +1,21 @@
+--- /dev/null
++++ b/cursor/config.h
+@@ -0,0 +1,5 @@
++#pragma once
++#define _POSIX_C_SOURCE 200809L
++#define HAVE_MEMFD_CREATE 1
++#define HAVE_MKOSTEMP 1
++#define HAVE_POSIX_FALLOCATE 1
+--- a/cursor/meson.build
++++ b/cursor/meson.build
+@@ -1,4 +1,6 @@
+-icondir = get_option('icon_directory')
+-if icondir == ''
+-	icondir = join_paths(get_option('prefix'), get_option('datadir'), 'icons')
+-endif
++project('wayland-cursor', 'c', version: '1.23.1', default_options: ['c_std=c99'])
++pkgconfig = import('pkgconfig')
++wayland_version = meson.project_version().split('.')
++wayland_client_dep = dependency('wayland-client')
++root_inc = include_directories('..')
++icondir = join_paths(get_option('prefix'), get_option('datadir'), 'icons')

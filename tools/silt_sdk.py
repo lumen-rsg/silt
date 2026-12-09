@@ -913,9 +913,13 @@ typedef khronos_int32_t EGLint;
 
 
 def _stage_pylib(silt_source: Path, sdk: Path) -> None:
-    """Stage pure-Python build dependencies (MarkupSafe, Mako) into build/sdk/pylib/."""
+    """Stage pure-Python build dependencies (MarkupSafe, Mako, Jinja2) into build/sdk/pylib/."""
     pylib = sdk / "pylib"
-    if (pylib / "mako" / "__init__.py").is_file() and (pylib / "markupsafe" / "__init__.py").is_file():
+    if (
+        (pylib / "mako" / "__init__.py").is_file()
+        and (pylib / "markupsafe" / "__init__.py").is_file()
+        and (pylib / "jinja2" / "__init__.py").is_file()
+    ):
         return
     cache_dir = silt_source / "subprojects" / "packagecache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -933,6 +937,13 @@ def _stage_pylib(silt_source: Path, sdk: Path) -> None:
             "cd6537fe88d5fec315c55c2f8529bc4ce7a9a352ad7db3eeaa6a66e2dd4ec37a",
             "mako",
             "mako",
+        ),
+        (
+            "jinja2-3.1.6.tar.gz",
+            "https://files.pythonhosted.org/packages/df/bf/f7da0350254c0ed7c72f3e33cef02e048281fec7ecec5f032d4aac52226b/jinja2-3.1.6.tar.gz",
+            "0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d",
+            "src/jinja2",
+            "jinja2",
         ),
     ]
     if pylib.exists():
@@ -1063,8 +1074,11 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
 
     # Freestanding Khronos KHR/khrplatform.h + EGL/eglplatform.h (for libepoxy EGL headers)
     _stage_khronos_headers(usr_inc)
-    for hdr_name in ("input.h", "input-event-codes.h"):
-        shutil.copy2(silt_source / "ports" / "weston" / "include" / "linux" / hdr_name, usr_inc / "linux" / hdr_name)
+    for hdr_name in ("input.h", "input-event-codes.h", "dma-buf.h", "random.h", "ioctl.h", "irqnr.h"):
+        host_hdr = Path("/usr/include/linux") / hdr_name
+        src_hdr = host_hdr if host_hdr.is_file() else (silt_source / "ports" / "weston" / "include" / "linux" / hdr_name)
+        if src_hdr.is_file():
+            shutil.copy2(src_hdr, usr_inc / "linux" / hdr_name)
 
     # libxkbcommon
     _copy_tree_contents(silt_source / "vendor" / "libxkbcommon-1.7.0" / "include" / "xkbcommon", usr_inc / "xkbcommon")
@@ -1209,23 +1223,34 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
 
     silt_cc_script = f"""#!/usr/bin/env python3
 import os
+import shlex
 import sys
 
 SDK = {str(sdk)!r}
 CLANG_INC = {str(clang_inc)!r}
 args = sys.argv[1:]
+scan_args = []
+for _a in args:
+    if _a.startswith("@") and os.path.isfile(_a[1:]):
+        try:
+            with open(_a[1:], "r", encoding="utf-8", errors="ignore") as _rf:
+                scan_args.extend(shlex.split(_rf.read()))
+        except OSError:
+            scan_args.append(_a)
+    else:
+        scan_args.append(_a)
 
 compile_only_flags = {{"-c", "-S", "-E", "-M", "-MM"}}
 probe_flags = {{"--version", "-dumpmachine", "-dumpversion"}}
 
-is_compile_only = any(a in compile_only_flags for a in args)
+is_compile_only = any(a in compile_only_flags for a in scan_args)
 has_inputs = any(
     a.endswith((".c", ".cc", ".cpp", ".cxx", ".S", ".s", ".o", ".a", ".so"))
-    for a in args
+    for a in scan_args
 )
-is_ld_probe = any(a in ("-Wl,--version", "-Wl,-v") for a in args) and not has_inputs
-is_probe = any(a in probe_flags or a.startswith("-print-") for a in args)
-if "-v" in args and not has_inputs and not any(a.startswith("-Wl,") for a in args):
+is_ld_probe = any(a in ("-Wl,--version", "-Wl,-v") for a in scan_args) and not has_inputs
+is_probe = any(a in probe_flags or a.startswith("-print-") for a in scan_args)
+if "-v" in scan_args and not has_inputs and not any(a.startswith("-Wl,") for a in scan_args):
     is_probe = True
 
 base = [
@@ -1249,8 +1274,8 @@ if is_compile_only:
     os.execv("/usr/bin/clang", base + args)
 
 filtered = [a for a in args if a not in ("-no-pie", "-fno-pie")]
-is_shared = "-shared" in filtered
-is_reloc = ("-r" in filtered) or ("-Wl,-r" in filtered)
+is_shared = "-shared" in scan_args
+is_reloc = ("-r" in scan_args) or ("-Wl,-r" in scan_args)
 
 link_common = [
     "-nostdlib",
@@ -1296,23 +1321,34 @@ os.execv("/usr/bin/clang", cmd)
 
     silt_cxx_script = f"""#!/usr/bin/env python3
 import os
+import shlex
 import sys
 
 SDK = {str(sdk)!r}
 CLANG_INC = {str(clang_inc)!r}
 args = sys.argv[1:]
+scan_args = []
+for _a in args:
+    if _a.startswith("@") and os.path.isfile(_a[1:]):
+        try:
+            with open(_a[1:], "r", encoding="utf-8", errors="ignore") as _rf:
+                scan_args.extend(shlex.split(_rf.read()))
+        except OSError:
+            scan_args.append(_a)
+    else:
+        scan_args.append(_a)
 
 compile_only_flags = {{"-c", "-S", "-E", "-M", "-MM"}}
 probe_flags = {{"--version", "-dumpmachine", "-dumpversion"}}
 
-is_compile_only = any(a in compile_only_flags for a in args)
+is_compile_only = any(a in compile_only_flags for a in scan_args)
 has_inputs = any(
     a.endswith((".c", ".cc", ".cpp", ".cxx", ".S", ".s", ".o", ".a", ".so"))
-    for a in args
+    for a in scan_args
 )
-is_ld_probe = any(a in ("-Wl,--version", "-Wl,-v") for a in args) and not has_inputs
-is_probe = any(a in probe_flags or a.startswith("-print-") for a in args)
-if "-v" in args and not has_inputs and not any(a.startswith("-Wl,") for a in args):
+is_ld_probe = any(a in ("-Wl,--version", "-Wl,-v") for a in scan_args) and not has_inputs
+is_probe = any(a in probe_flags or a.startswith("-print-") for a in scan_args)
+if "-v" in scan_args and not has_inputs and not any(a.startswith("-Wl,") for a in scan_args):
     is_probe = True
 
 no_stdincxx = "-nostdinc++" in args
@@ -1368,8 +1404,18 @@ if is_compile_only:
 
 strip_libs = {{"-no-pie", "-fno-pie", "-lstdc++", "-lc++", "-lc++abi", "-lgcc_s"}}
 filtered = [a for a in args if a not in strip_libs]
-is_shared = "-shared" in filtered
-is_reloc = ("-r" in filtered) or ("-Wl,-r" in filtered)
+scan_args_cxx = []
+for _a in filtered:
+    if _a.startswith("@") and os.path.isfile(_a[1:]):
+        try:
+            with open(_a[1:], "r", encoding="utf-8", errors="ignore") as _rf:
+                scan_args_cxx.extend(__import__("shlex").split(_rf.read()))
+        except OSError:
+            scan_args_cxx.append(_a)
+    else:
+        scan_args_cxx.append(_a)
+is_shared = "-shared" in scan_args_cxx
+is_reloc = ("-r" in scan_args_cxx) or ("-Wl,-r" in scan_args_cxx)
 
 link_common = [
     "-nostdlib",
@@ -1580,6 +1626,76 @@ else:
 '''
         _write_exec(bin_dir / "gperf", gperf_script)
 
+    # VESA CVT 1.2 modeline generator (used by Mutter's gen-default-modes.py)
+    cvt_script = r'''#!/usr/bin/env python3
+import math
+import sys
+
+def calc_cvt(h_pixels: int, v_lines: int, refresh: float = 60.0) -> tuple[float, int, int, int, int, int, int, int, int]:
+    CELL_GRAN = 8
+    MIN_PORCH = 3
+    MIN_V_BPORCH = 6
+    MIN_VSYNC_BP = 550.0
+    CLOCK_STEP = 0.25
+    HSYNC_PERCENT = 8.0
+    C_PRIME = 30.0
+    M_PRIME = 300.0
+
+    h_pixels_rnd = (h_pixels // CELL_GRAN) * CELL_GRAN
+    v_lines_rnd = v_lines
+    aspect = h_pixels_rnd / float(v_lines_rnd)
+    if abs(aspect - 4.0 / 3.0) < 0.05:
+        v_sync_rnd = 4
+    elif abs(aspect - 16.0 / 9.0) < 0.05:
+        v_sync_rnd = 5
+    elif abs(aspect - 16.0 / 10.0) < 0.05:
+        v_sync_rnd = 6
+    elif abs(aspect - 5.0 / 4.0) < 0.05 or abs(aspect - 15.0 / 9.0) < 0.05:
+        v_sync_rnd = 7
+    else:
+        v_sync_rnd = 10
+
+    h_period_est = ((1.0 / refresh) - (MIN_VSYNC_BP / 1000000.0)) / (v_lines_rnd + MIN_PORCH) * 1000000.0
+    v_sync_bp = int(math.floor(MIN_VSYNC_BP / h_period_est)) + 1
+    if v_sync_bp < (v_sync_rnd + MIN_V_BPORCH):
+        v_sync_bp = v_sync_rnd + MIN_V_BPORCH
+    v_bporch = v_sync_bp - v_sync_rnd
+    total_v_lines = v_lines_rnd + v_sync_bp + MIN_PORCH
+
+    ideal_duty_cycle = C_PRIME - (M_PRIME * h_period_est / 1000.0)
+    if ideal_duty_cycle < 20.0:
+        ideal_duty_cycle = 20.0
+    h_blank = int(math.floor(h_pixels_rnd * ideal_duty_cycle / (100.0 - ideal_duty_cycle) / (2.0 * CELL_GRAN))) * (2 * CELL_GRAN)
+    total_pixels = h_pixels_rnd + h_blank
+
+    act_pixel_freq = CLOCK_STEP * math.floor((total_pixels / h_period_est) / CLOCK_STEP)
+    h_sync_w = int(math.floor(total_pixels * HSYNC_PERCENT / 100.0 / CELL_GRAN)) * CELL_GRAN
+    h_sync_start = h_pixels_rnd + (h_blank // 2) - h_sync_w
+    h_sync_end = h_sync_start + h_sync_w
+    v_sync_start = v_lines_rnd + MIN_PORCH
+    v_sync_end = v_sync_start + v_sync_rnd
+    return (act_pixel_freq, h_pixels_rnd, h_sync_start, h_sync_end, total_pixels, v_lines_rnd, v_sync_start, v_sync_end, total_v_lines)
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    if len(args) < 2:
+        return 1
+    h = int(args[0])
+    v = int(args[1])
+    r = float(args[2]) if len(args) >= 3 else 60.0
+    pclk, hd, hss, hse, ht, vd, vss, vse, vt = calc_cvt(h, v, r)
+    hsync_khz = (pclk * 1000.0) / ht
+    vfreq = (pclk * 1000000.0) / (ht * vt)
+    m_hz = (pclk * 1000000.0) / (ht * vt)
+    print(f"# {hd}x{vd} {vfreq:.2f} Hz (CVT {hd*vd/1000000.0:.2f}M) hsync: {hsync_khz:.2f} kHz; pclk: {pclk:.2f} MHz")
+    print(f'Modeline "{hd}x{vd}_{r:.2f}"  {pclk:.2f}  {hd} {hss} {hse} {ht}  {vd} {vss} {vse} {vt} -hsync +vsync')
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+    _write_exec(bin_dir / "cvt", cvt_script)
+
     # 6. CMake toolchain & Meson cross file
     toolchain_cmake = f"""set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
@@ -1624,6 +1740,7 @@ set(CMAKE_INSTALL_SYSCONFDIR "/etc/conf.d" CACHE PATH "Sysconf dir")
         if found:
             host_tools.append(f"{tool_name} = '{found}'")
     host_tools.append(f"sassc = '{bin_dir / 'sassc'}'")
+    host_tools.append(f"cvt = '{bin_dir / 'cvt'}'")
     extra_bins = ("\n" + "\n".join(host_tools)) if host_tools else ""
 
     meson_cross = f"""[binaries]

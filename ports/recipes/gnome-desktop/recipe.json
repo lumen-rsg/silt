@@ -1,0 +1,40 @@
+{
+  "name": "gnome-desktop",
+  "version": "44.1",
+  "release": 1,
+  "summary": "Common desktop APIs for GNOME applications and compositors",
+  "license": "LGPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-desktop/44/gnome-desktop-44.1.tar.xz",
+  "sha256": "ae7ca55dc9e08914999741523a17d29ce223915626bd2462a120bf96f47a79ab",
+  "build_system": "meson",
+  "depends": [
+    "gtk4",
+    "gdk-pixbuf",
+    "glib2",
+    "gsettings-desktop-schemas",
+    "fontconfig",
+    "xkeyboard-config",
+    "iso-codes"
+  ],
+  "requires": [
+    "silt-musl",
+    "gtk4",
+    "gdk-pixbuf",
+    "glib2",
+    "gsettings-desktop-schemas",
+    "fontconfig",
+    "xkeyboard-config",
+    "iso-codes"
+  ],
+  "configure_args": [
+    "-Dbuild_gtk4=true",
+    "-Dlegacy_library=false",
+    "-Dudev=disabled",
+    "-Dsystemd=disabled",
+    "-Dintrospection=false",
+    "-Ddesktop_docs=false",
+    "-Ddebug_tools=false",
+    "-Dgtk_doc=false",
+    "-Dinstalled_tests=false"
+  ]
+}

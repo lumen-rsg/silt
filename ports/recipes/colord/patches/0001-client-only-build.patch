@@ -1,0 +1,39 @@
+--- a/meson.build
++++ b/meson.build
+@@ -116,8 +116,10 @@
+ gmodule = dependency('gmodule-2.0')
+ giounix = dependency('gio-unix-2.0', version : '>= 2.45.8')
+ lcms = dependency('lcms2', version : '>= 2.6')
+-sqlite = dependency('sqlite3')
+-gusb = dependency('gusb', version : '>= 0.2.7')
++if get_option('daemon')
++  sqlite = dependency('sqlite3')
++  gusb = dependency('gusb', version : '>= 0.2.7')
++endif
+ gudev = dependency('gudev-1.0')
+ libm = cc.find_library('m', required: false)
+ libudev = dependency('libudev')
+@@ -264,7 +266,9 @@
+ endif
+ 
+ # this needs client/cd-create-profile
+-subdir('data')
++if get_option('daemon')
++  subdir('data')
++endif
+ 
+ # this needs data/profiles/*.icc
+ if get_option('man')
+--- a/lib/meson.build
++++ b/lib/meson.build
+@@ -1,7 +1,9 @@
+ lib_incdir = include_directories('.')
+ 
+ subdir('colord')
+-subdir('colorhug')
++if get_option('daemon')
++  subdir('colorhug')
++endif
+ 
+ if get_option('libcolordcompat')
+   subdir('compat')

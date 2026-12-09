@@ -1,0 +1,15 @@
+{
+  "name": "libudev-zero",
+  "version": "1.0.3",
+  "release": 1,
+  "summary": "Daemonless replacement for libudev",
+  "license": "ISC",
+  "source_url": "https://github.com/illiliti/libudev-zero/archive/refs/tags/1.0.3.tar.gz",
+  "sha256": "0bd89b657d62d019598e6c7ed726ff8fed80e8ba092a83b484d66afb80b77da5",
+  "build_system": "meson",
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "configure_args": []
+}

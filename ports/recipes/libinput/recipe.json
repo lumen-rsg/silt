@@ -1,0 +1,30 @@
+{
+  "name": "libinput",
+  "version": "1.27.1",
+  "release": 1,
+  "summary": "Input device management and event handling library",
+  "license": "MIT",
+  "source_url": "https://gitlab.freedesktop.org/libinput/libinput/-/archive/1.27.1/libinput-1.27.1.tar.gz",
+  "sha256": "f6d623dd8230db337a6457645ebca96b9d4788a56385463bb14b8174910dfe23",
+  "build_system": "meson",
+  "depends": [
+    "libevdev",
+    "mtdev",
+    "libudev-zero"
+  ],
+  "requires": [
+    "silt-musl",
+    "libevdev",
+    "mtdev",
+    "libudev-zero"
+  ],
+  "configure_args": [
+    "-Dlibwacom=false",
+    "-Ddebug-gui=false",
+    "-Dtests=false",
+    "-Ddocumentation=false",
+    "-Dinstall-tests=false",
+    "-Dzshcompletiondir=no",
+    "-Dudev-dir=/lib/udev"
+  ]
+}
