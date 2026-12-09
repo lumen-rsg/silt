@@ -258,8 +258,9 @@ uint32_t fsd_nevfs_file_method_mask(const NevfsInode* inode,
     if ((requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
         methods |= 1U << (REMOTE_FILE_RPC_SET_METADATA - 1U);
     }
-    if ((inode->mode & 0111U) != 0
-        && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0) {
+    if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0
+        || ((inode->mode & 0111U) != 0
+            && (requested_rights & HANDLE_RIGHT_EXECUTE_MAP) != 0)) {
         methods |= 1U << (REMOTE_FILE_RPC_OPEN_PAGER - 1U);
     }
     return methods;

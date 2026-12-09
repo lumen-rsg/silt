@@ -10,6 +10,9 @@
 #define INITD_CONTROL_READY 1U
 #define FSD_QUEUE_DEPTH 8U
 #define FSD_DATA_BYTES 4096U
+#define FSD_DATA_BYTES_MAX 65536U
+#define FSD_MAX_REQUEST_SECTORS 128U
+#define FSD_FILE_IO_BYTES 65536U
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
@@ -129,6 +132,8 @@ typedef struct {
     uint64_t file_start_sector;
     uint64_t file_size;
     uint32_t volume_generation;
+    uint32_t max_request_sectors;
+    uint32_t data_bytes;
     uint32_t health_generation;
     uint32_t directory_generation;
     FsdNode nodes[FSD_NODE_MAX];
@@ -180,6 +185,8 @@ int fsd_block_submit(FsdState* state, uint64_t sector, uint32_t sector_count,
                      uint8_t* bytes);
 int fsd_block_write(FsdState* state, uint64_t sector, uint32_t sector_count,
                     uint8_t* bytes);
+int fsd_block_write_nofua(FsdState* state, uint64_t sector, uint32_t sector_count,
+                          uint8_t* bytes);
 int fsd_block_extent(FsdState* state, uint8_t opcode, uint64_t sector,
                      uint32_t sector_count, uint8_t* bytes);
 
@@ -192,6 +199,7 @@ int fsd_parse_ext4(FsdState* state);
 int fsd_init_ext4_nodes(FsdState* state);
 
 // nevfs.c
+void fsd_nevfs_cache_reset(void);
 int fsd_parse_nevfs(FsdState* state);
 int fsd_init_nevfs_nodes(FsdState* state);
 NevaStatus fsd_nevfs_status(int rc);

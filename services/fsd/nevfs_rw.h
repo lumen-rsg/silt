@@ -48,6 +48,10 @@ typedef struct {
                        const uint8_t in[NEVFS_BLOCK_SIZE]);
     int (*flush)(void* ctx);
     uint64_t (*now_sec)(void* ctx);
+    int (*read_blocks)(void* ctx, uint32_t start_block, uint32_t count,
+                       uint8_t* out);
+    int (*write_blocks)(void* ctx, uint32_t start_block, uint32_t count,
+                        const uint8_t* in);
 } NevfsIo;
 
 typedef struct {
@@ -96,6 +100,7 @@ typedef struct {
     uint8_t failed;
     uint8_t journal_enabled;
     uint8_t journal_replayed;
+    uint8_t tx_data_dirty;
     uint32_t journal_start;
     uint32_t journal_max_entries;
     uint32_t journal_seq;

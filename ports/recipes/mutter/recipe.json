@@ -1,7 +1,7 @@
 {
   "name": "mutter",
   "version": "48.3",
-  "release": 1,
+  "release": 2,
   "summary": "GNOME Wayland compositor and window manager",
   "license": "GPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/mutter/48/mutter-48.3.tar.xz",
@@ -77,5 +77,36 @@
     "-Dtests=disabled",
     "-Ddocs=false",
     "-Dbash_completion=false"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/mutter/48.3/2.fc42/aarch64/mutter-48.3-2.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Mtk-16.gir",
+          "shared_library": "/lib/mutter-16/libmutter-mtk-16.so.0",
+          "gir_dir": "lib/mutter-16",
+          "typelib_dir": "lib/mutter-16"
+        },
+        {
+          "name": "Cogl-16.gir",
+          "shared_library": "/lib/mutter-16/libmutter-cogl-16.so.0",
+          "gir_dir": "lib/mutter-16",
+          "typelib_dir": "lib/mutter-16"
+        },
+        {
+          "name": "Clutter-16.gir",
+          "shared_library": "/lib/mutter-16/libmutter-clutter-16.so.0",
+          "gir_dir": "lib/mutter-16",
+          "typelib_dir": "lib/mutter-16"
+        },
+        {
+          "name": "Meta-16.gir",
+          "shared_library": "libmutter-16.so.0",
+          "gir_dir": "lib/mutter-16",
+          "typelib_dir": "lib/mutter-16"
+        }
+      ]
+    }
   ]
 }

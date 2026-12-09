@@ -77,8 +77,9 @@ def main() -> int:
         check=True,
     )
     for tool in ("g-ir-compiler", "g-ir-generate"):
-        shutil.copy2(host_bld / "tools" / tool, sdk / "bin" / tool)
-        (sdk / "bin" / tool).chmod(0o755)
+        host_dst = sdk / "bin" / f"silt-{tool}"
+        shutil.copy2(host_bld / "tools" / tool, host_dst)
+        host_dst.chmod(0o755)
 
     # 3. Stage core .gir files in SDK and compile .typelib files for target runtime
     gir_dir = stg_dir / "usr" / "share" / "gir-1.0"
@@ -99,7 +100,7 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    static_girs = ("DBus-1.0.gir", "fontconfig-2.0.gir", "freetype2-2.0.gir", "libxml2-2.0.gir", "xlib-2.0.gir")
+    static_girs = ("DBus-1.0.gir", "GL-1.0.gir", "fontconfig-2.0.gir", "freetype2-2.0.gir", "libxml2-2.0.gir", "xfixes-4.0.gir", "xlib-2.0.gir")
     for gf in static_girs:
         shutil.copy2(src_dir / "gir" / gf, gir_dir / gf)
 
@@ -111,13 +112,15 @@ def main() -> int:
         "GioUnix-2.0.gir",
         "cairo-1.0.gir",
         "DBus-1.0.gir",
+        "GL-1.0.gir",
         "fontconfig-2.0.gir",
         "freetype2-2.0.gir",
         "libxml2-2.0.gir",
+        "xfixes-4.0.gir",
         "xlib-2.0.gir",
     ]
-    gir_compiler = str(sdk / "bin" / "g-ir-compiler")
-    gir_generate = str(sdk / "bin" / "g-ir-generate")
+    gir_compiler = str(sdk / "bin" / "silt-g-ir-compiler")
+    gir_generate = str(sdk / "bin" / "silt-g-ir-generate")
 
     for gf in compile_order:
         stem = gf[:-4]

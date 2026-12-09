@@ -1,7 +1,7 @@
 {
   "name": "gdk-pixbuf",
   "version": "2.44.8",
-  "release": 1,
+  "release": 2,
   "summary": "Image loading and pixel buffer manipulation library with builtin PNG and JPEG loaders",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.tar.xz",
@@ -25,5 +25,16 @@
     "-Dthumbnailer=disabled"
   ],
   "depends": ["glib2", "libpng", "libjpeg-turbo"],
-  "requires": ["silt-musl", "glib2", "libpng", "libjpeg-turbo"]
+  "requires": ["silt-musl", "glib2", "libpng", "libjpeg-turbo"],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gdk-pixbuf2/2.44.4/2.fc44/aarch64/gdk-pixbuf2-devel-2.44.4-2.fc44.aarch64.rpm",
+      "girs": [
+        {
+          "name": "GdkPixbuf-2.0.gir",
+          "shared_library": "libgdk_pixbuf-2.0.so.0"
+        }
+      ]
+    }
+  ]
 }

@@ -203,8 +203,8 @@ def _stage_runtime_pkg(
                             chosen = m.group(1)
                     copy_item(real, pkg_root.joinpath("lib", *mod_sub, chosen), "--strip-unneeded")
 
-    # 2c. GObject Introspection typelibs (/lib/girepository-1.0/*.typelib, /lib/gjs/girepository-1.0/*.typelib)
-    for tl_sub in (("girepository-1.0",), ("gjs", "girepository-1.0")):
+    # 2c. GObject Introspection typelibs (/lib/girepository-1.0/*.typelib, /lib/gjs/girepository-1.0/*.typelib, /lib/mutter-16/*.typelib, /lib/gnome-shell/*.typelib)
+    for tl_sub in (("girepository-1.0",), ("gjs", "girepository-1.0"), ("mutter-16",), ("gnome-shell",)):
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             tl_dir = base_lib.joinpath(*tl_sub)
             if tl_dir.is_dir():
@@ -389,6 +389,10 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
     else:
         raise ValueError(f"unsupported build_system: {bs}")
 
+    if recipe.get("gir_sources"):
+        import silt_gir
+        silt_gir.process_recipe_girs(recipe, silt_build, sdk, stg_dir)
+
     # Merge dev headers, .pc files, and shared libs into SDK for downstream ports
     with _flock(silt_build / ".sdk.lock"):
         _merge_tree(stg_dir, sdk)
@@ -435,6 +439,9 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     repo_dir.mkdir(parents=True, exist_ok=True)
+    for old_spkg in repo_dir.glob(f"{name}-*.spkg"):
+        if re.match(rf"^{re.escape(name)}-[0-9]", old_spkg.name):
+            old_spkg.unlink()
     out_spkg = repo_dir / f"{name}-{version}-{release}.spkg"
     subprocess.run(
         [

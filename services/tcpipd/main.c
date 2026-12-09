@@ -58,6 +58,75 @@ uint32_t g_my_pid;
 uint32_t g_state_event = 0;
 uint16_t g_ip_id = 1;
 
+static uint32_t g_endpoint;
+static int g_activation_ready;
+static int g_timers_active;
+static uint8_t g_act_stack[16384] __attribute__((aligned(16)));
+static uint8_t g_rx_stack[16384] __attribute__((aligned(16)));
+static uint8_t g_timer_stack[16384] __attribute__((aligned(16)));
+
+static void activation_thread(uint64_t arg) {
+    (void)arg;
+    uint32_t act = neva_activation_bind();
+    __atomic_store_n(&g_activation_ready, act ? 1 : -1, __ATOMIC_RELEASE);
+    if (!act) sys_thread_exit(1, 0, 0);
+    while (1) {
+        neva_activation_serve_once(act, g_endpoint, NEVA_DEADLINE_INFINITE);
+    }
+}
+
+static void rx_wake_thread(uint64_t arg) {
+    (void)arg;
+    while (1) {
+        if (sys_event_wait(g_net_event_h, NEVA_DEADLINE_INFINITE, 0)
+            == NEVA_STATUS_OK) {
+            (void)sys_ipc_call(g_endpoint, TCPIP_INTERNAL_RX_WAKE, 0, 0, 0);
+        }
+    }
+}
+
+static void timer_wake_thread(uint64_t arg) {
+    (void)arg;
+    while (1) {
+        int active = __atomic_load_n(&g_timers_active, __ATOMIC_ACQUIRE);
+        sys_sleep(active ? 50U : 250U);
+        if (__atomic_load_n(&g_timers_active, __ATOMIC_ACQUIRE)) {
+            (void)sys_ipc_call(g_endpoint, TCPIP_INTERNAL_TIMER_WAKE, 0, 0, 0);
+        }
+    }
+}
+
+static void update_timers_active(void) {
+    int active = (g_net_ready && g_arp_pending_ip != 0)
+        || (g_net_ready && g_dhcp_state > 0 && g_dhcp_state < 4);
+    if (!active) {
+        for (int i = 0; i < MAX_SOCKETS; i++) {
+            const Socket* s = &g_sockets[i];
+            if (!s->active || s->type != SOCK_STREAM) continue;
+            if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_TIME_WAIT
+                || ((s->tcp_state == TCP_ESTABLISHED
+                     || s->tcp_state == TCP_CLOSE_WAIT)
+                    && s->send_buf_len > 0 && s->retransmit_time > 0)) {
+                active = 1;
+                break;
+            }
+        }
+    }
+    __atomic_store_n(&g_timers_active, active, __ATOMIC_RELEASE);
+}
+
+static int spawn_helper_thread(void (*entry)(uint64_t), uint8_t* stack,
+                               size_t stack_size) {
+    NevaThreadCreateV1 req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(req),
+        .entry = (uint64_t)(uintptr_t)entry,
+        .stack = (uint64_t)(uintptr_t)(stack + stack_size),
+    };
+    return sys_thread_create(&req) > 0 ? 0 : -1;
+}
+
 
 static void process_frame(const uint8_t* frame, uint32_t len) {
     NetPacketView packet;
@@ -89,6 +158,7 @@ static int drain_packets(void) {
         process_frame(buf, (uint32_t)len);
         processed = 1;
     }
+    if (processed) tcpip_tcp_flush_acks();
     return processed;
 }
 
@@ -164,9 +234,19 @@ static void process_timers(void) {
 void main(void) {
     g_my_pid = sys_getpid();
     g_system_h = startup_handle("system", 0);
-    uint32_t endpoint = sys_ipc_endpoint_create();
-    uint32_t activation = neva_activation_bind();
-    if (!g_system_h || !endpoint || !activation) {
+    g_endpoint = sys_ipc_endpoint_create();
+    if (!g_system_h || !g_endpoint
+        || spawn_helper_thread(activation_thread, g_act_stack,
+                               sizeof(g_act_stack)) < 0) {
+        neva_println("tcpipd: activation binding failed");
+        sys_exit(1);
+    }
+    int act_state = 0;
+    while ((act_state = __atomic_load_n(&g_activation_ready, __ATOMIC_ACQUIRE))
+           == 0) {
+        sys_yield();
+    }
+    if (act_state < 0) {
         neva_println("tcpipd: activation binding failed");
         sys_exit(1);
     }
@@ -200,10 +280,18 @@ void main(void) {
         g_subnet_mask = pack_ip(255, 255, 255, 0);
         g_dns_ip = pack_ip(10, 0, 2, 3);
         tcpip_dhcp_start();
+        if (spawn_helper_thread(rx_wake_thread, g_rx_stack,
+                                sizeof(g_rx_stack)) < 0) {
+            sys_exit(1);
+        }
     } else {
         neva_println("tcpipd: headless ready");
     }
 
+    if (spawn_helper_thread(timer_wake_thread, g_timer_stack,
+                            sizeof(g_timer_stack)) < 0) {
+        sys_exit(1);
+    }
     if (!notify_ready()) sys_exit(1);
 
     while (1) {
@@ -214,13 +302,26 @@ void main(void) {
             if (tcpip_drain_loopback()) busy = 1;
             IpcMessage msg;
             while (sys_ipc_poll(&msg) != (uint64_t)-1) {
-                tcpip_handle_request(&msg);
+                if (msg.method == TCPIP_INTERNAL_RX_WAKE
+                    || msg.method == TCPIP_INTERNAL_TIMER_WAKE) {
+                    sys_ipc_reply(0, 0);
+                } else {
+                    tcpip_handle_request(&msg);
+                }
                 busy = 1;
             }
             if (tcpip_drain_loopback()) busy = 1;
             process_timers();
         }
-        uint64_t now = tcpip_uptime_ms();
-        neva_activation_serve_once(activation, endpoint, (now + 1U) * 1000000ULL);
+        update_timers_active();
+        IpcMessage msg;
+        if (sys_ipc_recv(&msg) != UINT32_MAX) {
+            if (msg.method == TCPIP_INTERNAL_RX_WAKE
+                || msg.method == TCPIP_INTERNAL_TIMER_WAKE) {
+                sys_ipc_reply(0, 0);
+            } else {
+                tcpip_handle_request(&msg);
+            }
+        }
     }
 }

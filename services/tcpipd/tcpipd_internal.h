@@ -5,6 +5,8 @@
 #include "net_packet.h"
 
 #define INITD_CONTROL_READY 1U
+#define TCPIP_INTERNAL_RX_WAKE    0x7FFF0001U
+#define TCPIP_INTERNAL_TIMER_WAKE 0x7FFF0002U
 
 #define ETH_ADDR_LEN     6
 #define ETH_TYPE_ARP     0x0806
@@ -41,15 +43,15 @@
 #define TCP_CLOSE_WAIT   TCPIP_TCP_CLOSE_WAIT
 #define TCP_LAST_ACK     TCPIP_TCP_LAST_ACK
 
-#define MAX_SOCKETS       32
-#define SOCK_BUF_CAP      16384U
+#define MAX_SOCKETS       16
+#define SOCK_BUF_CAP      131072U
 #define MAX_UDP_PACKETS   32
 #define UDP_PAYLOAD_MAX   1500U
 #define MAX_PENDING_CONNS 8
 #define ARP_CACHE_SIZE    8
 #define ARP_PENDING_PKTS  4
 #define LO_QUEUE_CAP      16
-#define TCP_WINDOW        SOCK_BUF_CAP
+#define TCP_WINDOW        65535U
 #define TCP_MSS           1400U
 #define TCP_RETRANSMIT_MS 500U
 #define TCP_MAX_RETRIES   5
@@ -152,6 +154,8 @@ typedef struct {
     uint32_t recv_buf_len;
     uint64_t retransmit_time;
     int      retransmit_count;
+    uint8_t  ack_pending;
+    uint8_t  ack_packets;
 
     int      pending[MAX_PENDING_CONNS];
     int      pending_count;
@@ -295,6 +299,7 @@ void tcpip_tcp_send_rst(uint32_t src_ip, uint32_t dst_ip,
 uint32_t tcpip_socket_ready_mask(const Socket* s);
 void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t* data, uint32_t len);
+void tcpip_tcp_flush_acks(void);
 
 // ipc.c
 void tcpip_handle_request(IpcMessage* msg);

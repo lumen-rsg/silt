@@ -161,7 +161,7 @@ static void test_single_and_multigroup(void) {
 
     NevfsFs* fs = calloc(1, sizeof(NevfsFs));
     assert(fs != NULL);
-    NevfsIo io = { &md, mem_read, mem_write, mem_flush, NULL };
+    NevfsIo io = { &md, mem_read, mem_write, mem_flush, NULL, NULL, NULL };
     assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
     assert(fs->num_groups == 2U);
     uint32_t baseline_fb = fs->free_blocks;

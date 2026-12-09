@@ -1,7 +1,7 @@
 {
   "name": "gjs",
   "version": "1.84.2",
-  "release": 1,
+  "release": 4,
   "summary": "JavaScript bindings for GNOME (GJS 1.84.2)",
   "license": "MIT AND LGPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gjs/1.84/gjs-1.84.2.tar.xz",

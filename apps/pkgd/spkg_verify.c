@@ -937,7 +937,11 @@ int spkg_load_and_verify_file(const char* spkg_path,
         return -1;
     }
 
+#define SPKG_MEM_FILE_MAX 16384U
+#define SPKG_MEM_PKG_BUDGET (2U * 1024U * 1024U)
+
     static const char hex[] = "0123456789abcdef";
+    size_t mem_used = 0;
     for (size_t rec_idx = 0; rec_idx < out_pkg->files_count; rec_idx++) {
         uint8_t rec_hdr[sizeof(SpkgFileRecHeader)];
         if (spkg_stream_read_exact(sr, rec_hdr, sizeof(rec_hdr)) != 0) {
@@ -1021,10 +1025,37 @@ int spkg_load_and_verify_file(const char* spkg_path,
                     return -1;
                 }
             }
+        } else if (data_len <= SPKG_MEM_FILE_MAX && mem_used + (size_t)data_len <= SPKG_MEM_PKG_BUDGET) {
+            fe->data = malloc(data_len > 0 ? (size_t)data_len : 1U);
+            if (!fe->data) {
+                EVP_MD_CTX_free(fctx);
+                spkg_stream_free(sr);
+                free(sr);
+                free(io_buf);
+                pkg_package_free(out_pkg);
+                close(fd);
+                snprintf(err, err_sz, "out of memory");
+                return -1;
+            }
+            if (data_len > 0 &&
+                (spkg_stream_read_exact(sr, fe->data, (size_t)data_len) != 0 ||
+                 EVP_DigestUpdate(fctx, fe->data, (size_t)data_len) != 1)) {
+                EVP_MD_CTX_free(fctx);
+                spkg_stream_free(sr);
+                free(sr);
+                free(io_buf);
+                pkg_package_free(out_pkg);
+                close(fd);
+                snprintf(err, err_sz, "failed decompressing %s", fe->path);
+                return -1;
+            }
+            mem_used += (size_t)data_len;
         } else {
             char st_path[512];
             snprintf(st_path, sizeof(st_path), "%s/p%zu_f%zu", dl_stage_dir, step_idx, rec_idx);
+            mode_t old_um = umask(0);
             int out_fd = open(st_path, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777U);
+            umask(old_um);
             if (out_fd < 0) {
                 EVP_MD_CTX_free(fctx);
                 spkg_stream_free(sr);
@@ -1072,7 +1103,6 @@ int spkg_load_and_verify_file(const char* spkg_path,
                 f_rem -= chunk;
             }
             close(out_fd);
-            chmod(st_path, mode & 0777U);
             fe->staged_path = strdup(st_path);
             if (!fe->staged_path) {
                 unlink(st_path);

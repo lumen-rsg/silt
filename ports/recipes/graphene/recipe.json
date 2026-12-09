@@ -1,7 +1,7 @@
 {
   "name": "graphene",
   "version": "1.10.8",
-  "release": 1,
+  "release": 2,
   "summary": "Thin layer of graphic data types",
   "license": "MIT",
   "source_url": "https://download.gnome.org/sources/graphene/1.10/graphene-1.10.8.tar.xz",
@@ -18,5 +18,16 @@
     "-Darm_neon=true"
   ],
   "depends": ["glib2"],
-  "requires": ["silt-musl", "glib2"]
+  "requires": ["silt-musl", "glib2"],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/graphene/1.10.8/6.fc45/aarch64/graphene-devel-1.10.8-6.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Graphene-1.0.gir",
+          "shared_library": "libgraphene-1.0.so.0"
+        }
+      ]
+    }
+  ]
 }

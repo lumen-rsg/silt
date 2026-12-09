@@ -109,13 +109,14 @@ static FsdPagerBinding* pager_binding_find_reusable(
     return NULL;
 }
 
-static uint32_t pager_vmo_rights(const FsdState* state, uint32_t node) {
+static uint32_t pager_vmo_rights(const FsdState* state, uint32_t node,
+                               int is_exec) {
     uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
         | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN;
     if (!state->nevfs_native && node == FSD_OVERLAY_NODE) {
         rights |= HANDLE_RIGHT_WRITE;
     }
-    if (state->nevfs_native || fsd_node_is_executable(state, node)) {
+    if (is_exec) {
         rights |= HANDLE_RIGHT_EXECUTE_MAP;
     }
     return rights;
@@ -382,14 +383,16 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         NevfsInode inode;
         int vrc = nevfs_validate_inode(&state->nevfs, node, inode_gen,
                                        NEVFS_KIND_FILE, &inode);
-        if (vrc != NEVFS_OK || (inode.mode & 0111U) == 0) {
+        if (vrc != NEVFS_OK) {
             return NEVA_STATUS_STALE;
         }
         byte_size = inode.size;
         backing_generation = ((uint64_t)inode.generation << 32) | inode.change_gen;
         stable_file_id = fsd_nevfs_object_id(
             FSD_NEVFS_FILE_TAG, node, inode.generation);
-        is_exec = 1;
+        is_exec = (inode.mode & 0111U) != 0 ? 1 : 0;
+        pager_flags = NEVA_PAGER_FLAG_READ
+            | (is_exec ? NEVA_PAGER_FLAG_EXECUTE : 0);
     } else {
         if (call->object_id < state->provider_id + FSD_PAGER_OBJECT_OFFSET
             || call->object_id
@@ -482,7 +485,8 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             state, node, backing_generation, rounded_size);
         if (reusable) {
             uint32_t duplicate = sys_handle_dup(
-                reusable->vmo_control, pager_vmo_rights(state, node));
+                reusable->vmo_control,
+                pager_vmo_rights(state, node, is_exec));
             if (!duplicate) return NEVA_STATUS_NO_MEMORY;
             *reply_handle = duplicate;
             return NEVA_STATUS_OK;
@@ -494,7 +498,9 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             .flags = VM_OBJECT_FLAG_RESIZABLE
                 | (is_exec ? VM_OBJECT_FLAG_EXECUTABLE : 0),
             .max_prot = VM_PROT_READ
-                | (is_exec ? VM_PROT_EXEC : VM_PROT_WRITE),
+                | (is_exec ? VM_PROT_EXEC
+                    : (!state->nevfs_native && node == FSD_OVERLAY_NODE
+                        ? VM_PROT_WRITE : 0)),
             .stable_filesystem_id = state->volume_id,
             .stable_object_id = stable_file_id,
             .object_generation = backing_generation,
@@ -502,7 +508,7 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             .expected_pager_generation = 1,
         };
         uint32_t pager = state->pager;
-        if (is_exec) {
+        if (is_exec || state->nevfs_native) {
             if (!state->exec_pager) {
                 int64_t created_exec = sys_pager_create(
                     port, NEVA_PAGER_MAX_CACHE_PAGES, 0);
@@ -529,7 +535,7 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             return binding_status;
         }
         uint32_t duplicate = sys_handle_dup(
-            (uint32_t)created, pager_vmo_rights(state, node));
+            (uint32_t)created, pager_vmo_rights(state, node, is_exec));
         if (!duplicate) {
             *binding = (FsdPagerBinding){ 0 };
             (void)sys_handle_close((uint32_t)created);

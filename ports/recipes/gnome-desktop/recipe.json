@@ -1,7 +1,7 @@
 {
   "name": "gnome-desktop",
   "version": "44.1",
-  "release": 1,
+  "release": 2,
   "summary": "Common desktop APIs for GNOME applications and compositors",
   "license": "LGPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gnome-desktop/44/gnome-desktop-44.1.tar.xz",
@@ -36,5 +36,20 @@
     "-Ddebug_tools=false",
     "-Dgtk_doc=false",
     "-Dinstalled_tests=false"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gnome-desktop3/44.1/3.fc42/aarch64/gnome-desktop4-devel-44.1-3.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "GnomeDesktop-4.0.gir",
+          "shared_library": "libgnome-desktop-4.so.2"
+        },
+        {
+          "name": "GnomeBG-4.0.gir",
+          "shared_library": "libgnome-bg-4.so.2"
+        }
+      ]
+    }
   ]
 }

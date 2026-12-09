@@ -238,7 +238,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             return;
         }
         if (s->recv_buf_len > 0) {
-            uint32_t old_space = SOCK_BUF_CAP - s->recv_buf_len;
+            uint32_t old_win = tcpip_socket_window(s);
             uint32_t copy_len = s->recv_buf_len <= msg->buf_len
                 ? s->recv_buf_len : msg->buf_len;
             if (copy_len > 0) memcpy(ipc_buf, g_sock_recv_bufs[idx], copy_len);
@@ -249,11 +249,15 @@ void tcpip_handle_request(IpcMessage* msg) {
                             g_sock_recv_bufs[idx] + copy_len, rem);
                 }
                 s->recv_buf_len = rem;
-                uint32_t new_space = SOCK_BUF_CAP - s->recv_buf_len;
+                uint32_t new_win = tcpip_socket_window(s);
                 if ((s->tcp_state == TCP_ESTABLISHED
                      || s->tcp_state == TCP_FIN_WAIT_1
                      || s->tcp_state == TCP_FIN_WAIT_2)
-                    && old_space < 4096U && new_space >= 4096U) {
+                    && ((old_win < 16384U && new_win >= 32768U)
+                        || (old_win < 4096U && new_win >= 4096U)
+                        || (s->recv_buf_len == 0 && old_win < 49152U))) {
+                    s->ack_pending = 0;
+                    s->ack_packets = 0;
                     tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
                                                s->local_port, s->remote_port,
                                                s->seq_num, s->ack_num, TCP_ACK,

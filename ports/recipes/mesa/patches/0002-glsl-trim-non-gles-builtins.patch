@@ -235,14 +235,14 @@
     add_function("packDouble2x32",    _packDouble2x32(fp64),                   NULL);
     add_function("unpackDouble2x32",  _unpackDouble2x32(fp64),                 NULL);
  
-@@ -2616,6 +2504,7 @@
+@@ -2612,6 +2500,7 @@
+    add_function("packUint2x32",    _packUint2x32(int64_avail),                   NULL);
+    add_function("unpackUint2x32",  _unpackUint2x32(int64_avail),                 NULL);
++#endif
+ 
+    FDHF(length)
     FDHF(distance)
     FDHF(dot)
- 
-+#endif
-    add_function("cross", _cross(always_available, &glsl_type_builtin_vec3),
-                 _cross(fp64, &glsl_type_builtin_dvec3),
-                 _cross(gpu_shader_half_float, &glsl_type_builtin_f16vec3),
 @@ -2816,6 +2705,7 @@
                  _textureSize(texture_external_es3, &glsl_type_builtin_ivec2, &glsl_type_builtin_samplerExternalOES),
                  NULL);

@@ -1,7 +1,7 @@
 {
   "name": "at-spi2-core",
   "version": "2.56.1",
-  "release": 1,
+  "release": 2,
   "summary": "Assistive Technology Service Provider Interface (ATK + AT-SPI2)",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/at-spi2-core/2.56/at-spi2-core-2.56.1.tar.xz",
@@ -26,5 +26,25 @@
     "-Ddocs=false",
     "-Ddefault_bus=dbus-daemon",
     "-Ddbus_daemon=/usr/bin/dbus-daemon"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/at-spi2-core/2.56.1/1.fc42/aarch64/atk-devel-2.56.1-1.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Atk-1.0.gir",
+          "shared_library": "libatk-1.0.so.0"
+        }
+      ]
+    },
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/at-spi2-core/2.56.1/1.fc42/aarch64/at-spi2-core-devel-2.56.1-1.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Atspi-2.0.gir",
+          "shared_library": "libatspi.so.0"
+        }
+      ]
+    }
   ]
 }

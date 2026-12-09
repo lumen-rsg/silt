@@ -173,10 +173,14 @@ static int64_t reserve_vmo_window(uint32_t vmo, uint64_t vmo_page_size,
             (void)sys_munmap((void*)(uintptr_t)top, ro_len);
         }
     }
-    return sys_mmap_raw(
+    int64_t anon = sys_mmap_raw(
         NULL, span, VM_PROT_NONE,
         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
         NEVA_INVALID_HANDLE, 0);
+    if (anon >= (int64_t)USER_MMAP_BASE) {
+        (void)sys_munmap((void*)(uintptr_t)anon, span);
+    }
+    return anon;
 }
 
 int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,

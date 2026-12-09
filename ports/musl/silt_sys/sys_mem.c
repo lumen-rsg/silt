@@ -103,11 +103,11 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
         return 0;
     }
     size_t chunk_pages = 128U;
-    if (need_pages <= 16U && active_count < 4U) {
+    if (need_pages <= 16U && active_count < 2U) {
         chunk_pages = 16U;
-    } else if (need_pages <= 32U && active_count < 12U) {
+    } else if (need_pages <= 32U && active_count < 6U) {
         chunk_pages = 32U;
-    } else if (need_pages <= 64U && active_count < 24U) {
+    } else if (need_pages <= 64U && active_count < 12U) {
         chunk_pages = 64U;
     }
     if (chunk_pages < need_pages) chunk_pages = need_pages;
@@ -379,8 +379,9 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                         VM_MAP_PRIVATE | VM_MAP_INHERIT | fixed_flag,
                         vmo.handle, (uint64_t)offset);
                     (void)sys_handle_close(vmo.handle);
-                    if (mapped < (int64_t)USER_MMAP_BASE) return -ENOMEM;
-                    return (long)mapped;
+                    if (mapped >= (int64_t)USER_MMAP_BASE) {
+                        return (long)mapped;
+                    }
                 }
             }
         }

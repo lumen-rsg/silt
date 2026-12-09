@@ -510,6 +510,14 @@ static int hf_read_byte(HttpFileReader* r, uint8_t* out, int* out_err) {
 }
 
 static int stream_chunked_to_fd(HttpFileReader* r, int out_fd, char* err, size_t err_sz) {
+    uint8_t* wbuf = malloc(65536);
+    if (!wbuf) {
+        snprintf(err, err_sz, "out of memory");
+        return -1;
+    }
+    size_t wfill = 0;
+    int rc_out = 0;
+
     for (;;) {
         char sz_line[64];
         size_t slen = 0;
@@ -519,7 +527,8 @@ static int stream_chunked_to_fd(HttpFileReader* r, int out_fd, char* err, size_t
             int rc = hf_read_byte(r, &ch, &rerr);
             if (rc <= 0) {
                 snprintf(err, err_sz, "truncated chunked HTTP header");
-                return -1;
+                rc_out = -1;
+                goto done;
             }
             if (ch == '\n') break;
             if (ch != '\r' && slen + 1 < sizeof(sz_line)) {
@@ -532,43 +541,64 @@ static int stream_chunked_to_fd(HttpFileReader* r, int out_fd, char* err, size_t
 
         size_t rem = chunk_sz;
         while (rem > 0) {
+            const uint8_t* src = NULL;
+            size_t avail = 0;
             if (r->pre_off < r->pre_len) {
-                size_t take = r->pre_len - r->pre_off;
-                if (take > rem) take = rem;
-                if (write_all_fd(out_fd, r->pre + r->pre_off, take) != 0) {
-                    snprintf(err, err_sz, "write failed");
-                    return -1;
-                }
-                r->pre_off += take;
-                rem -= take;
+                avail = r->pre_len - r->pre_off;
+                if (avail > rem) avail = rem;
+                src = r->pre + r->pre_off;
+                r->pre_off += avail;
             } else if (r->buf_off < r->buf_len) {
-                size_t take = r->buf_len - r->buf_off;
-                if (take > rem) take = rem;
-                if (write_all_fd(out_fd, r->buf + r->buf_off, take) != 0) {
-                    snprintf(err, err_sz, "write failed");
-                    return -1;
-                }
-                r->buf_off += take;
-                rem -= take;
+                avail = r->buf_len - r->buf_off;
+                if (avail > rem) avail = rem;
+                src = r->buf + r->buf_off;
+                r->buf_off += avail;
             } else {
                 int rerr = 0;
                 ssize_t n = transport_read(r->fd, r->ssl, r->buf, sizeof(r->buf), &rerr);
                 if (n <= 0) {
                     snprintf(err, err_sz, "truncated chunked HTTP body");
-                    return -1;
+                    rc_out = -1;
+                    goto done;
                 }
                 r->buf_len = (size_t)n;
                 r->buf_off = 0;
+                continue;
             }
+            size_t off = 0;
+            while (off < avail) {
+                size_t room = 65536 - wfill;
+                size_t take = avail - off;
+                if (take > room) take = room;
+                memcpy(wbuf + wfill, src + off, take);
+                wfill += take;
+                off += take;
+                if (wfill == 65536) {
+                    if (write_all_fd(out_fd, wbuf, wfill) != 0) {
+                        snprintf(err, err_sz, "write failed");
+                        rc_out = -1;
+                        goto done;
+                    }
+                    wfill = 0;
+                }
+            }
+            rem -= avail;
         }
         uint8_t crlf[2];
         int rerr = 0;
         if (hf_read_byte(r, &crlf[0], &rerr) <= 0 || hf_read_byte(r, &crlf[1], &rerr) <= 0) {
             snprintf(err, err_sz, "malformed chunked HTTP trailer");
-            return -1;
+            rc_out = -1;
+            goto done;
         }
     }
-    return 0;
+    if (wfill > 0 && write_all_fd(out_fd, wbuf, wfill) != 0) {
+        snprintf(err, err_sz, "write failed");
+        rc_out = -1;
+    }
+done:
+    free(wbuf);
+    return rc_out;
 }
 
 static int http_get_to_file_once(const char* url,
@@ -789,43 +819,63 @@ static int http_get_to_file_once(const char* url,
         if (content_len >= 0 && first_take > (size_t)content_len) {
             first_take = (size_t)content_len;
         }
-        if (first_take > 0) {
-            if (write_all_fd(out_fd, body_ptr, first_take) != 0) {
-                snprintf(err, err_sz, "write failed");
-                rc = -1;
-            } else {
-                written += first_take;
-            }
-        }
-        if (rc == 0 && (content_len < 0 || written < (size_t)content_len)) {
-            uint8_t* io_buf = malloc(65536);
-            if (!io_buf) {
-                snprintf(err, err_sz, "out of memory");
-                rc = -1;
-            } else {
-                for (;;) {
-                    if (content_len >= 0 && written >= (size_t)content_len) break;
-                    size_t want = 65536;
-                    if (content_len >= 0 && (size_t)content_len - written < want) {
-                        want = (size_t)content_len - written;
-                    }
-                    int rerr = 0;
-                    ssize_t n = transport_read(fd, ssl, io_buf, want, &rerr);
-                    if (n < 0) {
-                        snprintf(err, err_sz, "HTTP read failed: %s", rerr ? strerror(errno) : "TLS error");
-                        rc = -1;
-                        break;
-                    }
-                    if (n == 0) break;
-                    if (write_all_fd(out_fd, io_buf, (size_t)n) != 0) {
+        uint8_t* io_buf = malloc(65536);
+        if (!io_buf) {
+            snprintf(err, err_sz, "out of memory");
+            rc = -1;
+        } else {
+            size_t buf_fill = 0;
+            size_t pre_off = 0;
+            while (pre_off < first_take) {
+                size_t take = first_take - pre_off;
+                if (take > 65536 - buf_fill) take = 65536 - buf_fill;
+                memcpy(io_buf + buf_fill, body_ptr + pre_off, take);
+                buf_fill += take;
+                pre_off += take;
+                if (buf_fill == 65536) {
+                    if (write_all_fd(out_fd, io_buf, buf_fill) != 0) {
                         snprintf(err, err_sz, "write failed");
                         rc = -1;
                         break;
                     }
-                    written += (size_t)n;
+                    written += buf_fill;
+                    buf_fill = 0;
                 }
-                free(io_buf);
             }
+            while (rc == 0 && (content_len < 0 || written + buf_fill < (size_t)content_len)) {
+                size_t want = 65536 - buf_fill;
+                if (content_len >= 0) {
+                    size_t rem = (size_t)content_len - (written + buf_fill);
+                    if (rem < want) want = rem;
+                }
+                int rerr = 0;
+                ssize_t n = transport_read(fd, ssl, io_buf + buf_fill, want, &rerr);
+                if (n < 0) {
+                    snprintf(err, err_sz, "HTTP read failed: %s", rerr ? strerror(errno) : "TLS error");
+                    rc = -1;
+                    break;
+                }
+                if (n == 0) break;
+                buf_fill += (size_t)n;
+                if (buf_fill == 65536) {
+                    if (write_all_fd(out_fd, io_buf, buf_fill) != 0) {
+                        snprintf(err, err_sz, "write failed");
+                        rc = -1;
+                        break;
+                    }
+                    written += buf_fill;
+                    buf_fill = 0;
+                }
+            }
+            if (rc == 0 && buf_fill > 0) {
+                if (write_all_fd(out_fd, io_buf, buf_fill) != 0) {
+                    snprintf(err, err_sz, "write failed");
+                    rc = -1;
+                } else {
+                    written += buf_fill;
+                }
+            }
+            free(io_buf);
         }
         if (rc == 0 && content_len >= 0 && written < (size_t)content_len) {
             snprintf(err, err_sz, "truncated HTTP body from %s", url);

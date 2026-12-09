@@ -40,8 +40,8 @@ static NevaStatus tree_file(FsdState* state, uint32_t node, const NevaServiceInv
     uint64_t limit = write ? FSD_TREE_FILE_BYTES : stored->length;
     if (io->magic != NEVA_FILE_IO_MAGIC || io->version != NEVA_FILESYSTEM_ABI_VERSION
         || io->size != sizeof(*io) || io->flags || io->reserved || io->offset > limit
-        || io->data_length > limit - io->offset || io->data_offset > FSD_DATA_BYTES
-        || io->data_length > FSD_DATA_BYTES - io->data_offset) return NEVA_STATUS_INVALID_ARGUMENT;
+        || io->data_length > limit - io->offset || io->data_offset > FSD_FILE_IO_BYTES
+        || io->data_length > FSD_FILE_IO_BYTES - io->data_offset) return NEVA_STATUS_INVALID_ARGUMENT;
     if (io->expected_change_generation != tree->current.generation) return NEVA_STATUS_STALE;
     void* mapping = sys_shm_map(call->handle);
     if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
@@ -100,7 +100,7 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         return fsd_nevfs_status(nevfs_sync(&state->nevfs));
     }
     if (call->method == REMOTE_FILE_RPC_OPEN_PAGER
-        && call->payload_length == 0 && (inode.mode & 0111U) != 0) {
+        && call->payload_length == 0) {
         *reply_handle = fsd_mint_object(
             port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
             fsd_nevfs_object_id(FSD_NEVFS_PAGER_TAG, ino, inode.generation),
@@ -156,8 +156,8 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         || io->version != NEVA_FILESYSTEM_ABI_VERSION
         || io->size != sizeof(*io) || io->flags || io->reserved
         || io->offset > limit || io->data_length > limit - io->offset
-        || io->data_offset > FSD_DATA_BYTES
-        || io->data_length > FSD_DATA_BYTES - io->data_offset) {
+        || io->data_offset > FSD_FILE_IO_BYTES
+        || io->data_length > FSD_FILE_IO_BYTES - io->data_offset) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     void* mapping = sys_shm_map(call->handle);
@@ -261,8 +261,8 @@ NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
                              ? FSD_OVERLAY_DATA_MAX : byte_size)
         || io->data_length > (call->method == REMOTE_FILE_RPC_WRITE_AT
                                   ? FSD_OVERLAY_DATA_MAX : byte_size) - io->offset
-        || io->data_offset > FSD_DATA_BYTES
-        || io->data_length > FSD_DATA_BYTES - io->data_offset) {
+        || io->data_offset > FSD_FILE_IO_BYTES
+        || io->data_length > FSD_FILE_IO_BYTES - io->data_offset) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     void* mapping = sys_shm_map(call->handle);

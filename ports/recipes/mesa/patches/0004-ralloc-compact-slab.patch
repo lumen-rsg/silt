@@ -1,0 +1,11 @@
+--- a/src/util/ralloc.c
++++ b/src/util/ralloc.c
+@@ -585,7 +585,7 @@
+ #define NUM_FREELIST_BUCKETS (MAX_FREELIST_SIZE / FREELIST_ALIGNMENT)
+ 
+ /* The size of a slab. */
+-#define SLAB_SIZE (32 * 1024)
++#define SLAB_SIZE (8 * 1024)
+ 
+ #define GC_CONTEXT_CANARY 0xAF6B6C83
+ #define GC_CANARY 0xAF6B5B72

@@ -104,11 +104,17 @@ static void eventfd_write_u64_le(uint8_t b[8], uint64_t v) {
     for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (i * 8));
 }
 
-static int wait_eventfd_change(uint32_t handle, uint64_t epoch) {
+static int wait_eventfd_change(uint32_t handle, int writing, uint64_t epoch) {
     int64_t ev = (int64_t)sys_rpc(
         handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
     if (ev <= 0 || ev > UINT32_MAX) {
         sys_sleep(1);
+        return (sys_signal_epoch() != epoch) ? -EINTR : 0;
+    }
+    uint32_t ready_bit = writing ? NEVA_BYTE_STREAM_WRITABLE : NEVA_BYTE_STREAM_READABLE;
+    int64_t q = (int64_t)sys_rpc(handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+    if (q < 0 || ((uint64_t)q & (ready_bit | NEVA_BYTE_STREAM_PEER_CLOSED)) != 0) {
+        (void)sys_handle_close((uint32_t)ev);
         return (sys_signal_epoch() != epoch) ? -EINTR : 0;
     }
     NevaStatus st = sys_event_wait_epoch(
@@ -174,7 +180,7 @@ long silt_sys_eventfd_io(SiltSysDesc* d, void* buf, size_t len, int writing) {
             if (rc == 8) return sizeof(uint64_t);
             if (rc != NEVA_STATUS_WOULD_BLOCK) return -EIO;
             if (d->status_flags & O_NONBLOCK) return -EAGAIN;
-            int wrc = wait_eventfd_change(d->aux_handle, epoch);
+            int wrc = wait_eventfd_change(d->aux_handle, 1, epoch);
             if (wrc < 0) return wrc;
         }
     }
@@ -206,7 +212,7 @@ long silt_sys_eventfd_io(SiltSysDesc* d, void* buf, size_t len, int writing) {
         }
         if (got != NEVA_STATUS_WOULD_BLOCK) return -EIO;
         if (d->status_flags & O_NONBLOCK) return -EAGAIN;
-        int wrc = wait_eventfd_change(d->handle, epoch);
+        int wrc = wait_eventfd_change(d->handle, 0, epoch);
         if (wrc < 0) return wrc;
     }
 }

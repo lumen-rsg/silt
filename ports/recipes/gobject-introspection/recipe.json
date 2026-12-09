@@ -1,7 +1,7 @@
 {
   "name": "gobject-introspection",
   "version": "1.84.0",
-  "release": 1,
+  "release": 2,
   "summary": "GObject Introspection runtime library (libgirepository-1.0) and core typelibs",
   "license": "LGPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gobject-introspection/1.84/gobject-introspection-1.84.0.tar.xz",

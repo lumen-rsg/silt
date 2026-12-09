@@ -74,10 +74,12 @@ static uint16_t dir_rec_len(uint8_t name_len) {
 
 static void tx_begin(NevfsFs* fs) {
     fs->tx_count = 0;
+    fs->tx_data_dirty = 0;
 }
 
 static void tx_abort(NevfsFs* fs) {
     fs->tx_count = 0;
+    fs->tx_data_dirty = 0;
 }
 
 static int tx_read(NevfsFs* fs, uint32_t block, uint8_t out[NEVFS_BLOCK_SIZE]) {
@@ -139,24 +141,57 @@ static uint8_t* tx_edit_zero(NevfsFs* fs, uint32_t block, int* err_out) {
     return fs->tx_data[fs->tx_count++];
 }
 
+static int io_read_blocks(NevfsFs* fs, uint32_t start_block, uint32_t count,
+                          uint8_t* out) {
+    if (count == 0) return 0;
+    if (count > 1U && fs->io.read_blocks) {
+        return fs->io.read_blocks(fs->io.ctx, start_block, count, out);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (fs->io.read_block(fs->io.ctx, start_block + i,
+                              out + (size_t)i * NEVFS_BLOCK_SIZE) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int io_write_blocks(NevfsFs* fs, uint32_t start_block, uint32_t count,
+                           const uint8_t* in) {
+    if (count == 0) return 0;
+    if (count > 1U && fs->io.write_blocks) {
+        return fs->io.write_blocks(fs->io.ctx, start_block, count, in);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (fs->io.write_block(fs->io.ctx, start_block + i,
+                               in + (size_t)i * NEVFS_BLOCK_SIZE) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int tx_commit(NevfsFs* fs) {
     if (fs->failed) return NEVFS_ERR_IO;
     if (fs->tx_count == 0) return NEVFS_OK;
 
-    if (fs->io.flush(fs->io.ctx) != 0) {
-        fs->failed = 1;
-        return NEVFS_ERR_IO;
+    if (fs->tx_data_dirty) {
+        if (fs->io.flush(fs->io.ctx) != 0) {
+            fs->failed = 1;
+            return NEVFS_ERR_IO;
+        }
+        fs->tx_data_dirty = 0;
     }
 
     if (fs->journal_enabled) {
         uint32_t payload_crc = 0xFFFFFFFFU;
         for (uint32_t i = 0; i < fs->tx_count; i++) {
             payload_crc = crc32_update(payload_crc, fs->tx_data[i], NEVFS_BLOCK_SIZE);
-            if (fs->io.write_block(fs->io.ctx, fs->journal_start + 1U + i,
-                                   fs->tx_data[i]) != 0) {
-                fs->failed = 1;
-                return NEVFS_ERR_IO;
-            }
+        }
+        if (io_write_blocks(fs, fs->journal_start + 1U, fs->tx_count,
+                            &fs->tx_data[0][0]) != 0) {
+            fs->failed = 1;
+            return NEVFS_ERR_IO;
         }
         payload_crc = ~payload_crc;
         if (fs->io.flush(fs->io.ctx) != 0) {
@@ -184,11 +219,32 @@ static int tx_commit(NevfsFs* fs) {
         }
     }
 
-    for (uint32_t i = 0; i < fs->tx_count; i++) {
-        if (fs->io.write_block(fs->io.ctx, fs->tx_blocks[i], fs->tx_data[i]) != 0) {
+    for (uint32_t i = 1; i < fs->tx_count; i++) {
+        uint32_t key_blk = fs->tx_blocks[i];
+        memcpy(fs->scratch, fs->tx_data[i], NEVFS_BLOCK_SIZE);
+        uint32_t j = i;
+        while (j > 0 && fs->tx_blocks[j - 1U] > key_blk) {
+            fs->tx_blocks[j] = fs->tx_blocks[j - 1U];
+            memcpy(fs->tx_data[j], fs->tx_data[j - 1U], NEVFS_BLOCK_SIZE);
+            j--;
+        }
+        fs->tx_blocks[j] = key_blk;
+        memcpy(fs->tx_data[j], fs->scratch, NEVFS_BLOCK_SIZE);
+    }
+
+    uint32_t idx = 0;
+    while (idx < fs->tx_count) {
+        uint32_t run_start = fs->tx_blocks[idx];
+        uint32_t run_len = 1U;
+        while (idx + run_len < fs->tx_count
+               && fs->tx_blocks[idx + run_len] == run_start + run_len) {
+            run_len++;
+        }
+        if (io_write_blocks(fs, run_start, run_len, &fs->tx_data[idx][0]) != 0) {
             fs->failed = 1;
             return NEVFS_ERR_IO;
         }
+        idx += run_len;
     }
     if (fs->io.flush(fs->io.ctx) != 0) {
         fs->failed = 1;
@@ -197,14 +253,14 @@ static int tx_commit(NevfsFs* fs) {
 
     if (fs->journal_enabled) {
         memset(fs->jhdr_buf, 0, NEVFS_BLOCK_SIZE);
-        if (fs->io.write_block(fs->io.ctx, fs->journal_start, fs->jhdr_buf) != 0
-            || fs->io.flush(fs->io.ctx) != 0) {
+        if (fs->io.write_block(fs->io.ctx, fs->journal_start, fs->jhdr_buf) != 0) {
             fs->failed = 1;
             return NEVFS_ERR_IO;
         }
     }
 
     fs->tx_count = 0;
+    fs->tx_data_dirty = 0;
     return NEVFS_OK;
 }
 
@@ -464,6 +520,7 @@ static int ensure_file_block(NevfsFs* fs, uint32_t ino, NevfsInode* inode,
             if (fs->io.write_block(fs->io.ctx, blk, fs->scratch2) != 0) {
                 return NEVFS_ERR_IO;
             }
+            fs->tx_data_dirty = 1;
         }
         inode->block[lbn] = blk;
         inode->blocks += NEVFS_SECTORS_PER_BLOCK;
@@ -496,6 +553,7 @@ static int ensure_file_block(NevfsFs* fs, uint32_t ino, NevfsInode* inode,
             if (fs->io.write_block(fs->io.ctx, blk, fs->scratch2) != 0) {
                 return NEVFS_ERR_IO;
             }
+            fs->tx_data_dirty = 1;
         }
         uint8_t* ind = tx_edit(fs, inode->block[12], &rc);
         if (!ind) return rc;
@@ -545,6 +603,7 @@ static int ensure_file_block(NevfsFs* fs, uint32_t ino, NevfsInode* inode,
         if (fs->io.write_block(fs->io.ctx, blk, fs->scratch2) != 0) {
             return NEVFS_ERR_IO;
         }
+        fs->tx_data_dirty = 1;
     }
     uint8_t* ind = tx_edit(fs, sblk, &rc);
     if (!ind) return rc;
@@ -860,6 +919,9 @@ int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
     if (!out) return NEVFS_ERR_INVAL;
 
     uint32_t done = 0;
+    uint32_t run_phys = 0;
+    uint8_t* run_dst = NULL;
+    uint32_t run_count = 0;
     while (done < len) {
         uint64_t pos = offset + done;
         uint32_t lbn = (uint32_t)(pos / NEVFS_BLOCK_SIZE);
@@ -870,14 +932,41 @@ int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
         uint32_t phys = 0;
         rc = get_file_block(fs, &inode, lbn, &phys);
         if (rc != NEVFS_OK) return rc;
-        if (phys == 0) {
-            memset(out + done, 0, chunk);
+        if (phys != 0 && blk_off == 0 && chunk == NEVFS_BLOCK_SIZE
+            && fs->tx_count == 0 && fs->io.read_blocks != NULL) {
+            if (run_count > 0 && phys == run_phys + run_count
+                && run_dst + (size_t)run_count * NEVFS_BLOCK_SIZE == out + done
+                && run_count < 16U) {
+                run_count++;
+            } else {
+                if (run_count > 0
+                    && io_read_blocks(fs, run_phys, run_count, run_dst) != 0) {
+                    return NEVFS_ERR_IO;
+                }
+                run_phys = phys;
+                run_dst = out + done;
+                run_count = 1U;
+            }
         } else {
-            rc = tx_read(fs, phys, fs->scratch);
-            if (rc != NEVFS_OK) return rc;
-            memcpy(out + done, fs->scratch + blk_off, chunk);
+            if (run_count > 0) {
+                if (io_read_blocks(fs, run_phys, run_count, run_dst) != 0) {
+                    return NEVFS_ERR_IO;
+                }
+                run_count = 0;
+            }
+            if (phys == 0) {
+                memset(out + done, 0, chunk);
+            } else {
+                rc = tx_read(fs, phys, fs->scratch);
+                if (rc != NEVFS_OK) return rc;
+                memcpy(out + done, fs->scratch + blk_off, chunk);
+            }
         }
         done += chunk;
+    }
+    if (run_count > 0
+        && io_read_blocks(fs, run_phys, run_count, run_dst) != 0) {
+        return NEVFS_ERR_IO;
     }
     return NEVFS_OK;
 }
@@ -903,8 +992,8 @@ int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
         return NEVFS_OK;
     }
 
-    uint64_t end = offset + len;
     uint32_t old_size = inode.size;
+    uint8_t pre_dirty = 0;
 
     /* Zero-fill partial tail if writing past current EOF within existing block */
     if (offset > old_size && (old_size % NEVFS_BLOCK_SIZE) != 0) {
@@ -921,12 +1010,35 @@ int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
             if (fs->io.write_block(fs->io.ctx, tail_phys, fs->scratch2) != 0) {
                 return NEVFS_ERR_IO;
             }
+            pre_dirty = 1;
         }
     }
 
     uint32_t done = 0;
+    uint32_t run_phys = 0;
+    const uint8_t* run_src = NULL;
+    uint32_t run_count = 0;
+    tx_begin(fs);
+    fs->tx_data_dirty = pre_dirty;
     while (done < len) {
-        tx_begin(fs);
+        if (fs->tx_count + 5U > NEVFS_TX_MAX_BLOCKS) {
+            if (run_count > 0) {
+                if (io_write_blocks(fs, run_phys, run_count, run_src) != 0) {
+                    tx_abort(fs);
+                    return NEVFS_ERR_IO;
+                }
+                fs->tx_data_dirty = 1;
+                run_count = 0;
+            }
+            rc = tx_write_inode(fs, ino, &inode);
+            if (rc != NEVFS_OK) {
+                tx_abort(fs);
+                return rc;
+            }
+            rc = tx_commit(fs);
+            if (rc != NEVFS_OK) return rc;
+            tx_begin(fs);
+        }
         uint64_t pos = offset + done;
         uint32_t lbn = (uint32_t)(pos / NEVFS_BLOCK_SIZE);
         uint32_t blk_off = (uint32_t)(pos % NEVFS_BLOCK_SIZE);
@@ -955,33 +1067,67 @@ int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                 return NEVFS_ERR_IO;
             }
         }
-        memcpy(fs->scratch2 + blk_off, data + done, chunk);
-        if (fs->io.write_block(fs->io.ctx, phys, fs->scratch2) != 0) {
-            tx_abort(fs);
-            return NEVFS_ERR_IO;
+        if (blk_off == 0 && chunk == NEVFS_BLOCK_SIZE) {
+            if (run_count > 0 && phys == run_phys + run_count
+                && run_src + (size_t)run_count * NEVFS_BLOCK_SIZE == data + done
+                && run_count < 16U) {
+                run_count++;
+            } else {
+                if (run_count > 0) {
+                    if (io_write_blocks(fs, run_phys, run_count, run_src) != 0) {
+                        tx_abort(fs);
+                        return NEVFS_ERR_IO;
+                    }
+                    fs->tx_data_dirty = 1;
+                }
+                run_phys = phys;
+                run_src = data + done;
+                run_count = 1U;
+            }
+        } else {
+            if (run_count > 0) {
+                if (io_write_blocks(fs, run_phys, run_count, run_src) != 0) {
+                    tx_abort(fs);
+                    return NEVFS_ERR_IO;
+                }
+                fs->tx_data_dirty = 1;
+                run_count = 0;
+            }
+            memcpy(fs->scratch2 + blk_off, data + done, chunk);
+            if (fs->io.write_block(fs->io.ctx, phys, fs->scratch2) != 0) {
+                tx_abort(fs);
+                return NEVFS_ERR_IO;
+            }
+            fs->tx_data_dirty = 1;
         }
 
         uint64_t written_end = pos + chunk;
         if (written_end > inode.size) inode.size = (uint32_t)written_end;
-        if (written_end == end) {
-            uint64_t now = nevfs_now_sec(fs);
-            if (now != 0) {
-                inode.mtime = now;
-                inode.ctime = now;
-            }
-            inode.change_gen++;
-            if (inode.change_gen == 0) inode.change_gen = 1;
-        }
-        rc = tx_write_inode(fs, ino, &inode);
-        if (rc != NEVFS_OK) {
-            tx_abort(fs);
-            return rc;
-        }
-        rc = tx_commit(fs);
-        if (rc != NEVFS_OK) return rc;
 
         done += chunk;
     }
+    if (run_count > 0) {
+        if (io_write_blocks(fs, run_phys, run_count, run_src) != 0) {
+            tx_abort(fs);
+            return NEVFS_ERR_IO;
+        }
+        fs->tx_data_dirty = 1;
+    }
+
+    uint64_t now = nevfs_now_sec(fs);
+    if (now != 0) {
+        inode.mtime = now;
+        inode.ctime = now;
+    }
+    inode.change_gen++;
+    if (inode.change_gen == 0) inode.change_gen = 1;
+    rc = tx_write_inode(fs, ino, &inode);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    rc = tx_commit(fs);
+    if (rc != NEVFS_OK) return rc;
 
     if (new_change_gen_out) *new_change_gen_out = inode.change_gen;
     return NEVFS_OK;
@@ -1027,6 +1173,7 @@ int nevfs_resize(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                     tx_abort(fs);
                     return NEVFS_ERR_IO;
                 }
+                fs->tx_data_dirty = 1;
             }
         }
     } else if ((inode.size % NEVFS_BLOCK_SIZE) != 0) {
@@ -1048,6 +1195,7 @@ int nevfs_resize(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                 tx_abort(fs);
                 return NEVFS_ERR_IO;
             }
+            fs->tx_data_dirty = 1;
         }
     }
 

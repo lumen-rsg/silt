@@ -1,11 +1,140 @@
 --- a/gjs/engine.cpp
 +++ b/gjs/engine.cpp
-@@ -197,7 +197,7 @@
+@@ -14,10 +14,12 @@
+ 
+ #include <gio/gio.h>
+ #include <glib.h>
++#include <pthread.h>
+ 
+ #include <js/Context.h>
+ #include <js/ContextOptions.h>
+ #include <js/GCAPI.h>           // for JS_SetGCParameter, JS_AddFin...
++#include <js/HelperThreadAPI.h>
+ #include <js/Initialization.h>  // for JS_Init, JS_ShutDown
+ #include <js/Principals.h>
+ #include <js/Promise.h>
+@@ -123,16 +125,96 @@
+ }
+ 
+ #else
++namespace {
++struct GjsHelperTaskNode {
++    JS::HelperThreadTask* task;
++    GjsHelperTaskNode* next;
++};
++
++struct GjsHelperPool {
++    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
++    pthread_t worker{};
++    bool started = false;
++    bool stopping = false;
++    GjsHelperTaskNode* head = nullptr;
++    GjsHelperTaskNode* tail = nullptr;
++};
++
++GjsHelperPool g_helper_pool;
++
++void* gjs_helper_worker(void*) {
++    while (true) {
++        pthread_mutex_lock(&g_helper_pool.lock);
++        while (!g_helper_pool.head && !g_helper_pool.stopping) {
++            pthread_cond_wait(&g_helper_pool.cond, &g_helper_pool.lock);
++        }
++        if (!g_helper_pool.head && g_helper_pool.stopping) {
++            pthread_mutex_unlock(&g_helper_pool.lock);
++            return nullptr;
++        }
++        GjsHelperTaskNode* node = g_helper_pool.head;
++        g_helper_pool.head = node->next;
++        if (!g_helper_pool.head) {
++            g_helper_pool.tail = nullptr;
++        }
++        pthread_mutex_unlock(&g_helper_pool.lock);
++
++        JS::RunHelperThreadTask(node->task);
++        g_free(node);
++    }
++}
++
++void gjs_dispatch_helper_task(JS::HelperThreadTask* task) {
++    auto* node = g_new(GjsHelperTaskNode, 1);
++    node->task = task;
++    node->next = nullptr;
++
++    pthread_mutex_lock(&g_helper_pool.lock);
++    if (!g_helper_pool.started && !g_helper_pool.stopping) {
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, 256 * 1024);
++        if (pthread_create(&g_helper_pool.worker, &attr, gjs_helper_worker,
++                           nullptr) == 0) {
++            g_helper_pool.started = true;
++        }
++        pthread_attr_destroy(&attr);
++    }
++    if (g_helper_pool.tail) {
++        g_helper_pool.tail->next = node;
++    } else {
++        g_helper_pool.head = node;
++    }
++    g_helper_pool.tail = node;
++    pthread_cond_signal(&g_helper_pool.cond);
++    pthread_mutex_unlock(&g_helper_pool.lock);
++}
++
++void gjs_helper_pool_shutdown() {
++    pthread_mutex_lock(&g_helper_pool.lock);
++    g_helper_pool.stopping = true;
++    bool was_started = g_helper_pool.started;
++    pthread_cond_broadcast(&g_helper_pool.cond);
++    pthread_mutex_unlock(&g_helper_pool.lock);
++    if (was_started) {
++        pthread_join(g_helper_pool.worker, nullptr);
++    }
++}
++}  // namespace
++
+ class GjsInit {
+ public:
+     GjsInit() {
+         const char* reason = JS_InitWithFailureDiagnostic();
+         if (reason)
+             g_error("Could not initialize JavaScript: %s", reason);
++        JS::SetHelperThreadTaskCallback(gjs_dispatch_helper_task, 1, 256 * 1024);
+     }
+ 
+     ~GjsInit() {
+         JS_ShutDown();
++        gjs_helper_pool_shutdown();
+     }
+ 
+     explicit operator bool() const { return true; }
+@@ -186,10 +268,16 @@
+ 
+ JSContext* gjs_create_js_context(GjsContextPrivate* uninitialized_gjs) {
+     g_assert(gjs_is_inited);
+-    JSContext *cx = JS_NewContext(32 * 1024 * 1024 /* max bytes */);
++    JSContext *cx = JS_NewContext(8 * 1024 * 1024 /* max bytes */);
+     if (!cx)
+         return nullptr;
+ 
++    JS_SetGCParameter(cx, JSGC_MAX_BYTES, 8 * 1024 * 1024);
++    JS_SetGCParameter(cx, JSGC_MAX_NURSERY_BYTES, 256 * 1024);
++    JS_SetGCParameter(cx, JSGC_MIN_EMPTY_CHUNK_COUNT, 0);
++    JS_SetGCParameter(cx, JSGC_MAX_EMPTY_CHUNK_COUNT, 0);
++    JS_SetGCParameter(cx, JSGC_ALLOCATION_THRESHOLD, 1);
++
+     if (!JS::InitSelfHostedCode(cx)) {
+         JS_DestroyContext(cx);
+         return nullptr;
+@@ -197,8 +285,7 @@
  
      // For additional context on these options, see
      // https://searchfox.org/mozilla-esr91/rev/c49725508e97c1e2e2bb3bf9ed0ba14b2016abac/js/public/GCAPI.h#53
 -    JS_SetNativeStackQuota(cx, 1024 * 1024);
+-    JS_SetGCParameter(cx, JSGC_MAX_BYTES, -1);
 +    JS_SetNativeStackQuota(cx, 384 * 1024);
-     JS_SetGCParameter(cx, JSGC_MAX_BYTES, -1);
      JS_SetGCParameter(cx, JSGC_INCREMENTAL_GC_ENABLED, 1);
      JS_SetGCParameter(cx, JSGC_SLICE_TIME_BUDGET_MS, 10); /* ms */
+ 

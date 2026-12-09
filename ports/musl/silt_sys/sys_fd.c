@@ -578,7 +578,12 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         offset = info.byte_size;
     }
 
-    uint32_t shm = sys_shm_create(SILT_SYS_IO_BYTES);
+#define SILT_SYS_FILE_IO_BYTES 65536U
+
+    size_t shm_bytes = count <= 4096U ? 4096U
+        : (count >= SILT_SYS_FILE_IO_BYTES ? SILT_SYS_FILE_IO_BYTES
+                                            : ((count + 4095U) & ~4095U));
+    uint32_t shm = sys_shm_create(shm_bytes);
     void* mapping = shm ? sys_shm_map(shm) : (void*)-1;
     if (!shm || mapping == (void*)-1) {
         if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
@@ -591,7 +596,7 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
     int stale_retried = 0;
     while (done < count) {
         size_t chunk = count - done;
-        if (chunk > SILT_SYS_IO_BYTES) chunk = SILT_SYS_IO_BYTES;
+        if (chunk > shm_bytes) chunk = shm_bytes;
         if (writing) memcpy(mapping, (const uint8_t*)buf + done, chunk);
         uint32_t transfer = sys_handle_dup(
             shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);

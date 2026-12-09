@@ -69,7 +69,9 @@ static int copy_file_contents(const char* src, const char* dst, uint32_t mode) {
         close(in_fd);
         return -1;
     }
+    mode_t old_um = umask(0);
     int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777U);
+    umask(old_um);
     if (out_fd < 0) {
         close(in_fd);
         return -1;
@@ -108,7 +110,6 @@ static int copy_file_contents(const char* src, const char* dst, uint32_t mode) {
     fsync(out_fd);
     close(out_fd);
     close(in_fd);
-    chmod(dst, mode & 0777U);
     return 0;
 }
 
@@ -136,9 +137,11 @@ static int move_or_copy_file_cached(const char* src,
                                      char* last_parent,
                                      size_t last_parent_sz) {
     if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
+    if (rename(src, dst) == 0) {
+        return 0;
+    }
     unlink(dst);
     if (rename(src, dst) == 0) {
-        chmod(dst, mode & 0777U);
         return 0;
     }
     if (copy_file_contents(src, dst, mode) == 0) {
@@ -152,9 +155,16 @@ static int move_or_copy_file(const char* src, const char* dst, uint32_t mode) {
     return move_or_copy_file_cached(src, dst, mode, NULL, 0);
 }
 
-static int write_staged_file(const char* dst, const uint8_t* data, uint64_t len, uint32_t mode) {
-    if (ensure_parent_dir(dst) != 0) return -1;
+static int write_file_cached(const char* dst,
+                             const uint8_t* data,
+                             uint64_t len,
+                             uint32_t mode,
+                             char* last_parent,
+                             size_t last_parent_sz) {
+    if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
+    mode_t old_um = umask(0);
     int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777U);
+    umask(old_um);
     if (fd < 0) return -1;
     uint64_t off = 0;
     while (off < len) {
@@ -168,8 +178,11 @@ static int write_staged_file(const char* dst, const uint8_t* data, uint64_t len,
         off += (uint64_t)w;
     }
     close(fd);
-    chmod(dst, mode & 0777U);
     return 0;
+}
+
+static int write_staged_file(const char* dst, const uint8_t* data, uint64_t len, uint32_t mode) {
+    return write_file_cached(dst, data, len, mode, NULL, 0);
 }
 
 static void sb_app(char** buf, size_t* len, size_t* cap, const char* s) {
@@ -610,43 +623,16 @@ int pkgd_execute_tx(sqlite3* db,
         }
     }
 
-    char stage_dir[256];
     char undo_dir[256];
-    snprintf(stage_dir, sizeof(stage_dir), "%s/%lld", PKGD_STAGE_DIR, (long long)tx_id);
     snprintf(undo_dir, sizeof(undo_dir), "%s/%lld", PKGD_UNDO_DIR, (long long)tx_id);
-    if (pkgd_ensure_dir(stage_dir) != 0 || pkgd_ensure_dir(undo_dir) != 0) {
+    if (pkgd_ensure_dir(undo_dir) != 0) {
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
-        snprintf(err, err_sz, "failed to create stage/undo directories");
+        snprintf(err, err_sz, "failed to create undo directory");
         return -1;
-    }
-
-    /* Stage new files */
-    size_t stage_idx = 0;
-    for (size_t i = 0; i < step_count; i++) {
-        const PkgPackage* np = steps[i].new_pkg;
-        if (!np) continue;
-        for (size_t f = 0; f < np->files_count; f++) {
-            const PkgFileEntry* fe = &np->files[f];
-            if (S_ISLNK(fe->mode)) continue;
-            char st_path[512];
-            snprintf(st_path, sizeof(st_path), "%s/s%zu", stage_dir, stage_idx++);
-            int s_rc = fe->staged_path
-                ? ((rename(fe->staged_path, st_path) == 0) ? 0
-                   : move_or_copy_file(fe->staged_path, st_path, fe->mode))
-                : write_staged_file(st_path, fe->data, fe->size, fe->mode);
-            if (s_rc != 0) {
-                remove_dir_recursive(stage_dir, NULL, NULL);
-                remove_dir_recursive(undo_dir, NULL, NULL);
-                pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
-                snprintf(err, err_sz, "failed staging %s", fe->path);
-                return -1;
-            }
-        }
     }
 
     /* Backup all affected existing files (from old_pkg and new_pkg paths) */
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
-        remove_dir_recursive(stage_dir, NULL, NULL);
         remove_dir_recursive(undo_dir, NULL, NULL);
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
         snprintf(err, err_sz, "failed beginning backup transaction");
@@ -702,7 +688,6 @@ int pkgd_execute_tx(sqlite3* db,
                     if (brc != 0) {
                         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
                         rollback_tx_files(db, tx_id);
-                        remove_dir_recursive(stage_dir, NULL, NULL);
                         remove_dir_recursive(undo_dir, NULL, NULL);
                         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
                         snprintf(err, err_sz, "failed backing up %s", pkg_path);
@@ -725,7 +710,6 @@ int pkgd_execute_tx(sqlite3* db,
     if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         rollback_tx_files(db, tx_id);
-        remove_dir_recursive(stage_dir, NULL, NULL);
         remove_dir_recursive(undo_dir, NULL, NULL);
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
         snprintf(err, err_sz, "failed committing backup transaction");
@@ -734,8 +718,7 @@ int pkgd_execute_tx(sqlite3* db,
 
     pkgd_db_set_tx_state(db, tx_id, "APPLYING");
 
-    /* Move staged files into /sysroot */
-    stage_idx = 0;
+    /* Install files directly from in-memory or dl-tmp staged path into /sysroot */
     char last_parent[512] = {0};
     for (size_t i = 0; i < step_count; i++) {
         const PkgPackage* np = steps[i].new_pkg;
@@ -753,15 +736,12 @@ int pkgd_execute_tx(sqlite3* db,
                 unlink(sys_path);
                 if (symlink(target, sys_path) != 0) {
                     rollback_tx_files(db, tx_id);
-                    remove_dir_recursive(stage_dir, NULL, NULL);
                     remove_dir_recursive(undo_dir, NULL, NULL);
                     pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
                     snprintf(err, err_sz, "failed creating symlink %s", fe->path);
                     return -1;
                 }
             } else {
-                char st_path[512];
-                snprintf(st_path, sizeof(st_path), "%s/s%zu", stage_dir, stage_idx++);
                 char dst_path[544];
                 snprintf(dst_path, sizeof(dst_path), "%s", sys_path);
                 if (fe->is_config) {
@@ -778,10 +758,13 @@ int pkgd_execute_tx(sqlite3* db,
                         append_note(notes, notes_sz, wmsg);
                     }
                 }
-                if (move_or_copy_file_cached(st_path, dst_path, fe->mode,
-                                             last_parent, sizeof(last_parent)) != 0) {
+                int inst_rc = fe->staged_path
+                    ? move_or_copy_file_cached(fe->staged_path, dst_path, fe->mode,
+                                               last_parent, sizeof(last_parent))
+                    : write_file_cached(dst_path, fe->data, fe->size, fe->mode,
+                                        last_parent, sizeof(last_parent));
+                if (inst_rc != 0) {
                     rollback_tx_files(db, tx_id);
-                    remove_dir_recursive(stage_dir, NULL, NULL);
                     remove_dir_recursive(undo_dir, NULL, NULL);
                     pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
                     snprintf(err, err_sz, "failed installing %s", fe->path);
@@ -793,7 +776,6 @@ int pkgd_execute_tx(sqlite3* db,
 
     if (pkgd_db_apply_pkg_changes(db, steps, step_count) != 0) {
         rollback_tx_files(db, tx_id);
-        remove_dir_recursive(stage_dir, NULL, NULL);
         remove_dir_recursive(undo_dir, NULL, NULL);
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
         snprintf(err, err_sz, "failed committing package database");
@@ -801,7 +783,6 @@ int pkgd_execute_tx(sqlite3* db,
     }
 
     pkgd_db_set_tx_state(db, tx_id, "COMMITTED");
-    remove_dir_recursive(stage_dir, NULL, NULL);
     for (size_t i = 0; i < step_count; i++) {
         if (!steps[i].old_pkg) continue;
         for (size_t f = 0; f < steps[i].old_pkg->files_count; f++) {

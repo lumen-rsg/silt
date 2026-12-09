@@ -1,17 +1,183 @@
 #include "fsd_internal.h"
 
+#include <string.h>
+
+#define FSD_NEVFS_CACHE_SETS 128U
+#define FSD_NEVFS_CACHE_WAYS 2U
+
+typedef struct {
+    uint32_t block;
+    uint8_t valid;
+    uint8_t data[NEVFS_BLOCK_SIZE];
+} FsdNevfsCacheEntry;
+
+static FsdNevfsCacheEntry g_nevfs_cache[FSD_NEVFS_CACHE_SETS][FSD_NEVFS_CACHE_WAYS];
+static uint8_t g_nevfs_cache_lru[FSD_NEVFS_CACHE_SETS];
+
+static int nevfs_is_journal_block(const FsdState* state, uint32_t block) {
+    return state && state->nevfs.journal_enabled
+        && block >= state->nevfs.journal_start
+        && block <= state->nevfs.journal_start + NEVFS_TX_MAX_BLOCKS;
+}
+
+void fsd_nevfs_cache_reset(void) {
+    for (uint32_t s = 0; s < FSD_NEVFS_CACHE_SETS; s++) {
+        g_nevfs_cache[s][0].valid = 0;
+        g_nevfs_cache[s][1].valid = 0;
+        g_nevfs_cache_lru[s] = 0;
+    }
+}
+
+static int cache_lookup(uint32_t block, uint8_t out[NEVFS_BLOCK_SIZE]) {
+    uint32_t set = block & (FSD_NEVFS_CACHE_SETS - 1U);
+    for (uint32_t w = 0; w < FSD_NEVFS_CACHE_WAYS; w++) {
+        if (g_nevfs_cache[set][w].valid && g_nevfs_cache[set][w].block == block) {
+            memcpy(out, g_nevfs_cache[set][w].data, NEVFS_BLOCK_SIZE);
+            g_nevfs_cache_lru[set] = (uint8_t)(w ^ 1U);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void cache_put(uint32_t block, const uint8_t in[NEVFS_BLOCK_SIZE]) {
+    uint32_t set = block & (FSD_NEVFS_CACHE_SETS - 1U);
+    for (uint32_t w = 0; w < FSD_NEVFS_CACHE_WAYS; w++) {
+        if (g_nevfs_cache[set][w].valid && g_nevfs_cache[set][w].block == block) {
+            memcpy(g_nevfs_cache[set][w].data, in, NEVFS_BLOCK_SIZE);
+            g_nevfs_cache_lru[set] = (uint8_t)(w ^ 1U);
+            return;
+        }
+    }
+    uint32_t victim = g_nevfs_cache_lru[set] & 1U;
+    if (!g_nevfs_cache[set][0].valid) victim = 0;
+    else if (!g_nevfs_cache[set][1].valid) victim = 1;
+    g_nevfs_cache[set][victim].block = block;
+    g_nevfs_cache[set][victim].valid = 1;
+    memcpy(g_nevfs_cache[set][victim].data, in, NEVFS_BLOCK_SIZE);
+    g_nevfs_cache_lru[set] = (uint8_t)(victim ^ 1U);
+}
+
+static void cache_update_if_present(uint32_t block,
+                                    const uint8_t in[NEVFS_BLOCK_SIZE]) {
+    uint32_t set = block & (FSD_NEVFS_CACHE_SETS - 1U);
+    for (uint32_t w = 0; w < FSD_NEVFS_CACHE_WAYS; w++) {
+        if (g_nevfs_cache[set][w].valid && g_nevfs_cache[set][w].block == block) {
+            memcpy(g_nevfs_cache[set][w].data, in, NEVFS_BLOCK_SIZE);
+            return;
+        }
+    }
+}
+
+static void cache_invalidate(uint32_t block) {
+    uint32_t set = block & (FSD_NEVFS_CACHE_SETS - 1U);
+    for (uint32_t w = 0; w < FSD_NEVFS_CACHE_WAYS; w++) {
+        if (g_nevfs_cache[set][w].valid && g_nevfs_cache[set][w].block == block) {
+            g_nevfs_cache[set][w].valid = 0;
+        }
+    }
+}
+
 static int nevfs_io_read_block(void* ctx, uint32_t block,
                                uint8_t out[NEVFS_BLOCK_SIZE]) {
     FsdState* state = ctx;
-    return fsd_block_submit(state, (uint64_t)block * NEVFS_SECTORS_PER_BLOCK,
-                            NEVFS_SECTORS_PER_BLOCK, out);
+    if (cache_lookup(block, out)) return 0;
+    if (fsd_block_submit(state, (uint64_t)block * NEVFS_SECTORS_PER_BLOCK,
+                         NEVFS_SECTORS_PER_BLOCK, out) < 0) {
+        return -1;
+    }
+    if (!nevfs_is_journal_block(state, block)) {
+        cache_put(block, out);
+    }
+    return 0;
 }
 
 static int nevfs_io_write_block(void* ctx, uint32_t block,
                                 const uint8_t in[NEVFS_BLOCK_SIZE]) {
     FsdState* state = ctx;
-    return fsd_block_write(state, (uint64_t)block * NEVFS_SECTORS_PER_BLOCK,
-                           NEVFS_SECTORS_PER_BLOCK, (uint8_t*)(uintptr_t)in);
+    if (fsd_block_write_nofua(state, (uint64_t)block * NEVFS_SECTORS_PER_BLOCK,
+                              NEVFS_SECTORS_PER_BLOCK,
+                              (uint8_t*)(uintptr_t)in) < 0) {
+        cache_invalidate(block);
+        return -1;
+    }
+    if (!nevfs_is_journal_block(state, block)) {
+        cache_put(block, in);
+    } else {
+        cache_update_if_present(block, in);
+    }
+    return 0;
+}
+
+static int nevfs_io_read_blocks(void* ctx, uint32_t start_block,
+                                uint32_t count, uint8_t* out) {
+    FsdState* state = ctx;
+    uint32_t cached = 0;
+    while (cached < count) {
+        if (!cache_lookup(start_block + cached,
+                          out + (size_t)cached * NEVFS_BLOCK_SIZE)) {
+            break;
+        }
+        cached++;
+    }
+    if (cached == count) return 0;
+
+    uint32_t max_blocks = (state && state->max_request_sectors >= NEVFS_SECTORS_PER_BLOCK)
+        ? (state->max_request_sectors / NEVFS_SECTORS_PER_BLOCK) : 1U;
+    uint32_t done = cached;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > max_blocks) chunk = max_blocks;
+        if (fsd_block_submit(state,
+                             (uint64_t)(start_block + done) * NEVFS_SECTORS_PER_BLOCK,
+                             chunk * NEVFS_SECTORS_PER_BLOCK,
+                             out + (size_t)done * NEVFS_BLOCK_SIZE) < 0) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < chunk; i++) {
+            uint32_t blk = start_block + done + i;
+            const uint8_t* src = out + (size_t)(done + i) * NEVFS_BLOCK_SIZE;
+            if (count <= 4U && !nevfs_is_journal_block(state, blk)) {
+                cache_put(blk, src);
+            } else {
+                cache_update_if_present(blk, src);
+            }
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
+static int nevfs_io_write_blocks(void* ctx, uint32_t start_block,
+                                 uint32_t count, const uint8_t* in) {
+    FsdState* state = ctx;
+    uint32_t max_blocks = (state && state->max_request_sectors >= NEVFS_SECTORS_PER_BLOCK)
+        ? (state->max_request_sectors / NEVFS_SECTORS_PER_BLOCK) : 1U;
+    uint32_t done = 0;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > max_blocks) chunk = max_blocks;
+        if (fsd_block_write_nofua(
+                state, (uint64_t)(start_block + done) * NEVFS_SECTORS_PER_BLOCK,
+                chunk * NEVFS_SECTORS_PER_BLOCK,
+                (uint8_t*)(uintptr_t)(in + (size_t)done * NEVFS_BLOCK_SIZE)) < 0) {
+            for (uint32_t b = 0; b < count; b++) {
+                cache_invalidate(start_block + b);
+            }
+            return -1;
+        }
+        done += chunk;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t blk = start_block + i;
+        const uint8_t* src = in + (size_t)i * NEVFS_BLOCK_SIZE;
+        if (count <= 2U && !nevfs_is_journal_block(state, blk)) {
+            cache_put(blk, src);
+        } else {
+            cache_update_if_present(blk, src);
+        }
+    }
+    return 0;
 }
 
 static int nevfs_io_flush(void* ctx) {
@@ -59,12 +225,15 @@ int fsd_nevfs_decode_id(uint64_t object_id, uint64_t expected_tag,
 }
 
 int fsd_parse_nevfs(FsdState* state) {
+    fsd_nevfs_cache_reset();
     NevfsIo io = {
         .ctx = state,
         .read_block = nevfs_io_read_block,
         .write_block = nevfs_io_write_block,
         .flush = nevfs_io_flush,
         .now_sec = nevfs_io_now_sec,
+        .read_blocks = nevfs_io_read_blocks,
+        .write_blocks = nevfs_io_write_blocks,
     };
     if (nevfs_mount(&state->nevfs, io, state->sector_count) != NEVFS_OK) {
         return -1;

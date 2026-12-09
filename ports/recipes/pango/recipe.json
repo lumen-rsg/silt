@@ -1,7 +1,7 @@
 {
   "name": "pango",
   "version": "1.58.2",
-  "release": 1,
+  "release": 2,
   "summary": "Internationalized text layout and rendering library",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz",
@@ -21,5 +21,32 @@
     "-Dxft=disabled"
   ],
   "depends": ["glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"],
-  "requires": ["silt-musl", "glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"]
+  "requires": ["silt-musl", "glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/pango/1.56.3/1.fc42/aarch64/pango-devel-1.56.3-1.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Pango-1.0.gir",
+          "shared_library": "libpango-1.0.so.0"
+        },
+        {
+          "name": "PangoFc-1.0.gir",
+          "shared_library": "libpangoft2-1.0.so.0"
+        },
+        {
+          "name": "PangoFT2-1.0.gir",
+          "shared_library": "libpangoft2-1.0.so.0"
+        },
+        {
+          "name": "PangoOT-1.0.gir",
+          "shared_library": "libpangoft2-1.0.so.0"
+        },
+        {
+          "name": "PangoCairo-1.0.gir",
+          "shared_library": "libpangocairo-1.0.so.0"
+        }
+      ]
+    }
+  ]
 }

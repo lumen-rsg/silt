@@ -4,6 +4,8 @@
 
 static LdsoState* g_dlfcn_state;
 
+static int object_contains_addr(const LdsoObject* obj, uintptr_t target);
+
 void ldso_register_dlfcn_state(LdsoState* state) {
     g_dlfcn_state = state;
 }
@@ -119,11 +121,41 @@ void* dlsym(void* handle, const char* symbol) {
     LdsoState* state = g_dlfcn_state;
     if (!state || !symbol) return NULL;
     uint64_t addr = 0;
-    if (handle == RTLD_DEFAULT || handle == RTLD_NEXT) {
+    if (handle == RTLD_DEFAULT) {
         if (ldso_resolve_symbol(state, &state->objects[0], symbol, 0,
                                 &addr, NULL, NULL) == 0) {
             return (void*)(uintptr_t)addr;
         }
+        ld_set_error(state, "symbol not found: ", symbol);
+        return NULL;
+    }
+    if (handle == RTLD_NEXT) {
+        uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0);
+        size_t start_idx = 0;
+        for (size_t i = 0; i < state->object_count; i++) {
+            if (object_contains_addr(&state->objects[i], caller_pc)) {
+                start_idx = i + 1U;
+                break;
+            }
+        }
+        int found_weak = 0;
+        uint64_t weak_addr = 0;
+        for (size_t i = start_idx; i < state->object_count; i++) {
+            const LdsoObject* cand = &state->objects[i];
+            if (!cand->used || !cand->global) continue;
+            const LdsoElf64Sym* sym = NULL;
+            if (ldso_lookup_in_object(cand, symbol, &addr, &sym) == 0) {
+                if (sym && ELF64_ST_BIND(sym->st_info) == STB_WEAK) {
+                    if (!found_weak) {
+                        found_weak = 1;
+                        weak_addr = addr;
+                    }
+                } else {
+                    return (void*)(uintptr_t)addr;
+                }
+            }
+        }
+        if (found_weak) return (void*)(uintptr_t)weak_addr;
         ld_set_error(state, "symbol not found: ", symbol);
         return NULL;
     }

@@ -85,7 +85,8 @@ static uint16_t tcp_checksum(uint32_t src_ip, uint32_t dst_ip,
 
 uint16_t tcpip_socket_window(const Socket* s) {
     if (!s || s->recv_buf_len >= SOCK_BUF_CAP) return 0U;
-    return (uint16_t)(SOCK_BUF_CAP - s->recv_buf_len);
+    uint32_t avail = SOCK_BUF_CAP - s->recv_buf_len;
+    return avail > TCP_WINDOW ? (uint16_t)TCP_WINDOW : (uint16_t)avail;
 }
 
 void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
@@ -287,7 +288,11 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 s->ack_num += copy;
                 state_changed = 1;
             }
-            send_ack = 1;
+            s->ack_pending = 1;
+            s->ack_packets++;
+            if (s->ack_packets >= 8U || (SOCK_BUF_CAP - s->recv_buf_len) < 8192U) {
+                send_ack = 1;
+            }
         } else if (payload_len > 0) {
             send_ack = 1;
         }
@@ -316,6 +321,8 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         }
 
         if (send_ack) {
+            s->ack_pending = 0;
+            s->ack_packets = 0;
             tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
                                        s->seq_num, s->ack_num, TCP_ACK, NULL, 0,
                                        tcpip_socket_window(s));
@@ -342,6 +349,22 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
 
     default:
         break;
+    }
+}
+
+void tcpip_tcp_flush_acks(void) {
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        Socket* s = &g_sockets[i];
+        if (!s->active || s->type != SOCK_STREAM || !s->ack_pending) continue;
+        s->ack_pending = 0;
+        s->ack_packets = 0;
+        if (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT
+            || s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_FIN_WAIT_2) {
+            tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                       s->local_port, s->remote_port,
+                                       s->seq_num, s->ack_num, TCP_ACK,
+                                       NULL, 0, tcpip_socket_window(s));
+        }
     }
 }
 
