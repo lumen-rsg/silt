@@ -1,7 +1,7 @@
 {
   "name": "gnome-desktop",
   "version": "51.0",
-  "release": 2,
+  "release": 3,
   "summary": "Common desktop APIs for GNOME applications and compositors",
   "license": "LGPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gnome-desktop/51/gnome-desktop-51.0.tar.xz",

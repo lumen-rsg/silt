@@ -1,0 +1,12 @@
+--- a/configure
++++ b/configure
+@@ -17149,9 +17149,6 @@
+ 
+ 
+ 
+-if test "x$LIBLTDL" = "x"; then :
+-  as_fn_error $? "Unable to find libltdl." "$LINENO" 5
+-fi
+ 
+ 
+ #### Determine build environment ####

@@ -1,0 +1,15 @@
+--- a/meson.build
++++ b/meson.build
+@@ -90,9 +90,9 @@
+   seccomp_dep = dependency('', required: false)
+ endif
+ 
+-fontconfig_cache_path = fontconfig_dep.get_variable(pkgconfig: 'cachedir')
+-xkb_base = xkb_config_dep.get_variable(pkgconfig: 'xkb_base')
+-iso_codes_prefix = iso_codes_dep.get_variable(pkgconfig: 'prefix')
++fontconfig_cache_path = '/var/cache/fontconfig'
++xkb_base = datadir / 'X11/xkb'
++iso_codes_prefix = prefix
+ 
+ cc = meson.get_compiler('c')
+ 

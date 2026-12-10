@@ -1,0 +1,26 @@
+{
+  "name": "libnotify",
+  "version": "0.8.9",
+  "release": 1,
+  "summary": "Desktop notification client library",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libnotify/0.8/libnotify-0.8.9.tar.xz",
+  "sha256": "c906bb084027ea512f94a60fbfc0cc8d4f17e4b4d525bed370d07a6d8714c923",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "gdk-pixbuf"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gdk-pixbuf"
+  ],
+  "configure_args": [
+    "-Dtests=false",
+    "-Dintrospection=disabled",
+    "-Dman=false",
+    "-Dgtk_doc=false",
+    "-Ddocbook_docs=disabled"
+  ]
+}

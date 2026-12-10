@@ -1,7 +1,7 @@
 {
   "name": "gnome-shell",
   "version": "51.2",
-  "release": 1,
+  "release": 2,
   "summary": "GNOME desktop shell",
   "license": "GPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gnome-shell/51/gnome-shell-51.2.tar.xz",
@@ -56,7 +56,18 @@
     "pulseaudio",
     "adwaita-icon-theme",
     "hicolor-icon-theme",
-    "cantarell-fonts"
+    "cantarell-fonts",
+    "accountsservice",
+    "upower",
+    "geoclue2",
+    "gdm",
+    "ibus",
+    "libgudev",
+    "libsoup3",
+    "geocode-glib",
+    "libgweather",
+    "gnome-autoar",
+    "gnome-settings-daemon"
   ],
   "configure_args": [
     "-Dsystemd=false",

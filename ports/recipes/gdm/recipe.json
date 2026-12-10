@@ -1,7 +1,7 @@
 {
   "name": "gdm",
   "version": "51.2",
-  "release": 1,
+  "release": 2,
   "summary": "GNOME Display Manager client library and introspection typelib",
   "license": "GPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gdm/51/gdm-51.2.tar.xz",
