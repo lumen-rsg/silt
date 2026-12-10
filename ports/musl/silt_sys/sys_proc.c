@@ -1061,6 +1061,11 @@ long silt_sys_futex(volatile int* uaddr, int op, int val,
         if (rc >= 0) return (long)rc;
         return rc == NEVA_STATUS_FAULT ? -EFAULT : -EINVAL;
     }
+    if (cmd == 6 /* FUTEX_LOCK_PI */ || cmd == 7 /* FUTEX_UNLOCK_PI */
+        || cmd == 8 /* FUTEX_TRYLOCK_PI */ || cmd == 11 /* FUTEX_WAIT_REQUEUE_PI */
+        || cmd == 12 /* FUTEX_CMP_REQUEUE_PI */ || cmd == 13 /* FUTEX_LOCK_PI2 */) {
+        return -ENOTSUP;
+    }
     return -ENOSYS;
 }
 

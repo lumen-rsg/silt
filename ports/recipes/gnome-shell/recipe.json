@@ -1,0 +1,100 @@
+{
+  "name": "gnome-shell",
+  "version": "48.2",
+  "release": 1,
+  "summary": "GNOME desktop shell",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-shell/48/gnome-shell-48.2.tar.xz",
+  "sha256": "5d26cc7efca63485b7ddb6c7a3932ca1af9fa8fcbe38b8c99ea3f4ab2173a6a9",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "gobject-introspection",
+    "gjs",
+    "gtk4",
+    "libadwaita",
+    "mutter",
+    "gnome-desktop",
+    "gsettings-desktop-schemas",
+    "at-spi2-core",
+    "gdk-pixbuf",
+    "pango",
+    "cairo",
+    "graphene",
+    "libxml2",
+    "gcr4",
+    "polkit",
+    "pulseaudio",
+    "adwaita-icon-theme",
+    "hicolor-icon-theme",
+    "cantarell-fonts"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gobject-introspection",
+    "gjs",
+    "gtk4",
+    "libadwaita",
+    "mutter",
+    "gnome-desktop",
+    "gsettings-desktop-schemas",
+    "at-spi2-core",
+    "gdk-pixbuf",
+    "pango",
+    "cairo",
+    "graphene",
+    "libxml2",
+    "gcr4",
+    "polkit",
+    "pulseaudio",
+    "adwaita-icon-theme",
+    "hicolor-icon-theme",
+    "cantarell-fonts"
+  ],
+  "configure_args": [
+    "-Dsystemd=false",
+    "-Dnetworkmanager=false",
+    "-Dportal_helper=false",
+    "-Dcamera_monitor=false",
+    "-Dman=false",
+    "-Dtests=false",
+    "-Dextensions_app=false",
+    "-Dextensions_tool=false",
+    "-Dgtk_doc=false",
+    "-Dintrospection=false",
+    "-Dcalendar_server=false"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gnome-shell/48.2/1.fc42/aarch64/gnome-shell-48.2-1.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Gvc-1.0.gir",
+          "shared_library": "/lib/gnome-shell/libgvc.so",
+          "gir_dir": "usr/share/gnome-shell",
+          "typelib_dir": "lib/gnome-shell"
+        },
+        {
+          "name": "Shew-0.gir",
+          "shared_library": "/lib/gnome-shell/libshew-0.so",
+          "gir_dir": "usr/share/gnome-shell/gir-1.0",
+          "typelib_dir": "lib/gnome-shell/girepository-1.0"
+        },
+        {
+          "name": "St-16.gir",
+          "shared_library": "/lib/gnome-shell/libst-16.so",
+          "gir_dir": "usr/share/gnome-shell",
+          "typelib_dir": "lib/gnome-shell"
+        },
+        {
+          "name": "Shell-16.gir",
+          "shared_library": "/lib/gnome-shell/libshell-16.so",
+          "gir_dir": "usr/share/gnome-shell",
+          "typelib_dir": "lib/gnome-shell",
+          "drop_includes": ["NM"]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+--- a/src/shell-util.c
++++ b/src/shell-util.c
+@@ -13,7 +13,11 @@
+ #include <sys/resource.h>
+ #endif
+ 
++#if __has_include(<GL/gl.h>)
+ #include <GL/gl.h>
++#else
++#include <GLES2/gl2.h>
++#endif
+ #include <cogl/cogl.h>
+ 
+ #include "shell-app-cache-private.h"

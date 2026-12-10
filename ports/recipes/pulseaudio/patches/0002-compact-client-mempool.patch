@@ -1,0 +1,25 @@
+--- a/src/pulsecore/memblock.c	2026-12-10 02:15:37.453350661 +0400
++++ b/src/pulsecore/memblock.c	2026-12-10 02:15:37.453465639 +0400
+@@ -54,7 +54,7 @@
+  * note that the footprint is usually much smaller, since the data is
+  * stored in SHM and our OS does not commit the memory before we use
+  * it for the first time. */
+-#define PA_MEMPOOL_SLOTS_MAX 1024
++#define PA_MEMPOOL_SLOTS_MAX 16
+ #define PA_MEMPOOL_SLOT_SIZE (64*1024)
+ 
+ #define PA_MEMEXPORT_SLOTS_MAX 128
+--- a/src/pulse/client-conf.c	2026-12-10 02:15:37.453417728 +0400
++++ b/src/pulse/client-conf.c	2026-12-10 02:15:37.453486448 +0400
+@@ -64,9 +64,9 @@
+     .cookie_file_from_application = NULL,
+     .cookie_file_from_client_conf = NULL,
+     .autospawn = true,
+-    .disable_shm = false,
++    .disable_shm = true,
+     .disable_memfd = false,
+-    .shm_size = 0,
++    .shm_size = 1024 * 1024,
+     .auto_connect_localhost = false,
+     .auto_connect_display = false
+ };

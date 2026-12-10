@@ -105,15 +105,8 @@ static int validate_and_span(const LdsoElf64Ehdr* hdr,
     return 0;
 }
 
-static int map_writable_segment(uint32_t vmo, uintptr_t seg_page_start,
-                                size_t seg_page_len, uintptr_t seg_vaddr,
-                                uint64_t p_offset, uint64_t p_filesz) {
-    int64_t mapped = sys_mmap_raw(
-        (void*)seg_page_start, seg_page_len, VM_PROT_READ | VM_PROT_WRITE,
-        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_FIXED_NOREPLACE
-            | VM_MAP_INHERIT,
-        NEVA_INVALID_HANDLE, 0);
-    if (mapped != (int64_t)seg_page_start) return -1;
+static int copy_segment_data(uint32_t vmo, uintptr_t dst_vaddr,
+                             uint64_t p_offset, uint64_t p_filesz) {
     if (p_filesz == 0) return 0;
 
     uint64_t file_page_start = p_offset & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
@@ -123,7 +116,7 @@ static int map_writable_segment(uint32_t vmo, uintptr_t seg_page_start,
         NULL, copy_map_len, VM_PROT_READ,
         VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, file_page_start);
     if (ro_src < (int64_t)USER_MMAP_BASE) return -1;
-    ld_memcpy((void*)seg_vaddr,
+    ld_memcpy((void*)dst_vaddr,
               (const uint8_t*)(uintptr_t)ro_src + file_page_off,
               (size_t)p_filesz);
     (void)sys_munmap((void*)(uintptr_t)ro_src, copy_map_len);
@@ -250,11 +243,42 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
             & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
 
         if ((ph->p_flags & PF_W) != 0) {
+            uint16_t first_w = i;
+            for (uint16_t j = (uint16_t)(i + 1U); j < hdr.e_phnum; j++) {
+                const LdsoElf64Phdr* next = &phdrs[j];
+                if (next->p_type != PT_LOAD || next->p_memsz == 0) continue;
+                if ((next->p_flags & PF_W) == 0) break;
+                uintptr_t next_page_start = load_bias
+                    + page_down((uintptr_t)next->p_vaddr);
+                uintptr_t next_page_end = load_bias
+                    + page_up((uintptr_t)(next->p_vaddr + next->p_memsz));
+                if (next_page_start == seg_page_end) {
+                    seg_page_end = next_page_end;
+                    i = j;
+                } else {
+                    break;
+                }
+            }
             size_t seg_page_len = seg_page_end - seg_page_start;
-            if (map_writable_segment(vmo, seg_page_start, seg_page_len,
-                                     load_bias + (uintptr_t)ph->p_vaddr,
-                                     ph->p_offset, ph->p_filesz) < 0) {
-                goto fail;
+            int64_t mapped = sys_mmap_raw(
+                (void*)seg_page_start, seg_page_len,
+                VM_PROT_READ | VM_PROT_WRITE,
+                VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_FIXED_NOREPLACE
+                    | VM_MAP_INHERIT,
+                NEVA_INVALID_HANDLE, 0);
+            if (mapped != (int64_t)seg_page_start) goto fail;
+            out->segments[out->segment_count++] = (LdsoSegment){
+                .start = seg_page_start,
+                .len = seg_page_len,
+            };
+            for (uint16_t m = first_w; m <= i; m++) {
+                const LdsoElf64Phdr* wp = &phdrs[m];
+                if (wp->p_type != PT_LOAD || wp->p_memsz == 0) continue;
+                if (copy_segment_data(vmo,
+                                      load_bias + (uintptr_t)wp->p_vaddr,
+                                      wp->p_offset, wp->p_filesz) < 0) {
+                    goto fail;
+                }
             }
         } else {
             VmProt prot = (ph->p_flags & PF_X) != 0
@@ -292,11 +316,11 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                 VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
                 vmo, file_page_off);
             if (mapped != (int64_t)seg_page_start) goto fail;
+            out->segments[out->segment_count++] = (LdsoSegment){
+                .start = seg_page_start,
+                .len = seg_page_len,
+            };
         }
-        out->segments[out->segment_count++] = (LdsoSegment){
-            .start = seg_page_start,
-            .len = seg_page_end - seg_page_start,
-        };
     }
 
     ld_strlcpy(out->path, path, sizeof(out->path));

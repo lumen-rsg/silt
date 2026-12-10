@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define LDSO_PAGE_SIZE 4096U
-#define LDSO_MAX_OBJECTS 128U
+#define LDSO_MAX_OBJECTS 256U
 #define LDSO_MAX_NEEDED 64U
 #define LDSO_MAX_SEGMENTS 8U
 #define LDSO_NAME_MAX 256U

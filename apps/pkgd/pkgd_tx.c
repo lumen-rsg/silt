@@ -439,10 +439,10 @@ int pkgd_check_disk_space(const PkgdTxStep* steps,
         if (np) {
             if (np->files_count > 0) {
                 for (size_t f = 0; f < np->files_count; f++) {
-                    if (!S_ISLNK(np->files[f].mode)) {
+                    if (!S_ISLNK(np->files[f].mode) && !np->files[f].staged_path) {
                         uint64_t blk_sz = (np->files[f].size + 4095ULL) & ~4095ULL;
                         if (blk_sz == 0) blk_sz = 4096ULL;
-                        new_bytes += 2ULL * blk_sz;
+                        new_bytes += blk_sz;
                     }
                     char sys_path[512];
                     struct stat st;
@@ -454,7 +454,7 @@ int pkgd_check_disk_space(const PkgdTxStep* steps,
                 }
             } else if (sources && sources[i] && sources[i]->raw_size > 0) {
                 uint64_t blk_sz = (sources[i]->raw_size + 4095ULL) & ~4095ULL;
-                new_bytes += 2ULL * blk_sz;
+                new_bytes += blk_sz;
             }
         }
         if (op) {
@@ -471,7 +471,7 @@ int pkgd_check_disk_space(const PkgdTxStep* steps,
         }
     }
 
-    if (dl_bytes + new_bytes > 0) {
+    if (dl_bytes + new_bytes + bk_bytes > 0) {
         uint64_t required_bytes = dl_bytes + new_bytes + bk_bytes + 256ULL * 1024ULL;
         struct statfs sfs;
         if (statfs("/var/lib/pkg", &sfs) == 0 && sfs.f_bsize > 0) {

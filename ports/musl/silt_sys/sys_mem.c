@@ -364,6 +364,25 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
 
     if (d->kind == SILT_SYS_FILE && d->handle
         && (sharing == VM_MAP_PRIVATE || (vprot & VM_PROT_WRITE) == 0)) {
+        if (addr == NULL && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == 0
+            && (vprot & VM_PROT_EXEC) == 0 && aligned <= 128U * 1024U) {
+            uintptr_t pooled = anon_pool_alloc(aligned / USER_PAGE_SIZE);
+            if (pooled) {
+                size_t got = 0;
+                while (got < aligned) {
+                    long r = silt_sys_pread64(
+                        fd, (uint8_t*)pooled + got, aligned - got,
+                        offset + (off_t)got);
+                    if (r < 0) {
+                        (void)silt_sys_munmap((void*)pooled, aligned);
+                        return r;
+                    }
+                    if (r == 0) break;
+                    got += (size_t)r;
+                }
+                return (long)pooled;
+            }
+        }
         if ((vprot & VM_PROT_WRITE) == 0) {
             NevaServiceResult pager = sys_service_call(
                 d->handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,

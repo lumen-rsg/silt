@@ -1,0 +1,32 @@
+--- a/meson.build	2026-12-10 01:51:54.090799104 +0400
++++ b/meson.build	2026-12-10 01:51:54.090943858 +0400
+@@ -141,7 +141,8 @@
+   subdir('man')
+ endif
+ 
+-mutter_typelibdir = mutter_dep.get_variable('typelibdir')
++mutter_typelibdir = mutter_dep.get_variable('typelibdir',
++  pkgconfig_define: ['libdir', libdir])
+ python = find_program('python3')
+ gjs = find_program('gjs', required: false)
+ if not meson.is_cross_build() and gjs.found()
+@@ -171,7 +172,8 @@
+ cdata.set('HAVE_MALLINFO2', cc.has_function('mallinfo2'))
+ cdata.set('HAVE_SYS_RESOURCE_H', cc.has_header('sys/resource.h'))
+ cdata.set('HAVE_EXE_INTROSPECTION',
+-  cc.has_header('elf.h') and cc.has_header('link.h'))
++  cc.has_header('elf.h') and cc.has_header('link.h') and
++  cc.has_function('dladdr1', args: '-D_GNU_SOURCE', prefix: '#include <dlfcn.h>'))
+ cdata.set('HAVE__NL_TIME_FIRST_WEEKDAY',
+   cc.has_header_symbol('langinfo.h', '_NL_TIME_FIRST_WEEKDAY')
+ )
+--- a/src/main.c	2026-12-10 01:51:54.090900125 +0400
++++ b/src/main.c	2026-12-10 01:51:54.090977441 +0400
+@@ -222,6 +222,7 @@
+ 
+   g_irepository_prepend_search_path (MUTTER_TYPELIB_DIR);
+   g_irepository_prepend_search_path (SHELL_TYPELIB_DIR);
++  g_irepository_prepend_search_path (SHELL_TYPELIB_DIR "/girepository-1.0");
+ 
+   /* We need to explicitly add the directories where the private libraries are
+    * installed to the GIR's library path, so that they can be found at runtime

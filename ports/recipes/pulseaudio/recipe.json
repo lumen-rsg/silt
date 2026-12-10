@@ -1,7 +1,7 @@
 {
   "name": "pulseaudio",
   "version": "17.0",
-  "release": 1,
+  "release": 2,
   "summary": "PulseAudio client libraries and GLib mainloop integration",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://freedesktop.org/software/pulseaudio/releases/pulseaudio-17.0.tar.xz",

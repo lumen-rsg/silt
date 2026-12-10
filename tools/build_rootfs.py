@@ -30,8 +30,8 @@ def main() -> int:
     if manifest.get("format") != "nevfs-v1":
         raise ValueError("Silt R0 requires the nevfs-v1 image format")
     size_mib = args.size_mib if args.size_mib > 0 else manifest.get("size_mib")
-    if not isinstance(size_mib, int) or size_mib < 4 or size_mib > 256:
-        raise ValueError("rootfs size_mib must be an integer in [4, 256]")
+    if not isinstance(size_mib, int) or size_mib < 4 or size_mib > 512:
+        raise ValueError("rootfs size_mib must be an integer in [4, 512]")
 
     expected_apps = manifest.get("applications")
     if not isinstance(expected_apps, list):
