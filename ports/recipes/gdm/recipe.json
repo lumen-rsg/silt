@@ -1,0 +1,34 @@
+{
+  "name": "gdm",
+  "version": "48.0",
+  "release": 1,
+  "summary": "GNOME Display Manager client library and introspection typelib",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gdm/48/gdm-48.0.tar.xz",
+  "archive_name": "gdm-48.0.tar.xz",
+  "sha256": "1bc06daff093ec7b5e37ecb4f92e5da3474a1b1ba076edb9151ee967d1c30adf",
+  "build_system": "meson",
+  "depends": ["glib2"],
+  "requires": ["silt-musl", "glib2"],
+  "configure_args": [
+    "-Dlibgdm-only=true",
+    "-Dintrospection=false",
+    "-Dx11-support=false",
+    "-Dwayland-support=true",
+    "-Dselinux=disabled",
+    "-Dlibaudit=disabled",
+    "-Dplymouth=disabled",
+    "-Dsystemd-journal=false"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gdm/48.0/3.fc42/aarch64/gdm-devel-48.0-3.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Gdm-1.0.gir",
+          "shared_library": "libgdm.so.1"
+        }
+      ]
+    }
+  ]
+}

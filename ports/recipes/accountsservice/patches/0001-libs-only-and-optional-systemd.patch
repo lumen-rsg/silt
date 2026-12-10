@@ -1,0 +1,229 @@
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -8,6 +8,8 @@
+ 
+ option('elogind', type: 'boolean', value: false, description: 'Use elogind')
+ 
++option('libs-only', type: 'boolean', value: false, description: 'Only build libaccountsservice client library')
++
+ option('introspection', type: 'boolean', value: true, description: 'Enable introspection for this build')
+ option('vapi', type: 'boolean', value: true, description : 'Enable Vala bindings for this build')
+ 
+--- a/meson.build
++++ b/meson.build
+@@ -1,6 +1,6 @@
+ project(
+   'accountsservice', 'c',
+-  version: run_command(['./generate-version.sh'], check: true).stdout().strip(),
++  version: '23.13.9',
+   license: 'GPL3+',
+   default_options: 'buildtype=debugoptimized',
+   meson_version: '>= 0.50.0',
+@@ -77,7 +77,11 @@
+   config_h.set('HAVE_' + func.underscorify().to_upper(), cc.has_function(func))
+ endforeach
+ 
+-if cc.has_header_symbol('utmpx.h', 'WTMPX_FILENAME', prefix: '#define _GNU_SOURCE')
++libs_only = get_option('libs-only')
++if libs_only
++  path_wtmp = '/var/log/utx.log'
++  config_h.set_quoted('PATH_WTMP', path_wtmp)
++elif cc.has_header_symbol('utmpx.h', 'WTMPX_FILENAME', prefix: '#define _GNU_SOURCE')
+   code = '''#define _GNU_SOURCE
+   #include <stdio.h>
+   #include <utmpx.h>
+@@ -146,7 +150,7 @@
+ gio_dep = dependency('gio-2.0', version: '>= ' + glib_min_version)
+ gio_unix_dep = dependency('gio-unix-2.0')
+ glib_dep = dependency('glib-2.0', version: '>= ' + glib_min_version)
+-polkit_gobject_dep = dependency('polkit-gobject-1')
++polkit_gobject_dep = dependency('polkit-gobject-1', required: not libs_only)
+ 
+ # Using libxcrypt >= 4 we can be sure `crypt_gensalt (NULL, 0, NULL, 0)`
+ # always returns a setting that is valid to use with `crypt (pw, setting)`.
+@@ -161,19 +165,21 @@
+ crypt_dep = dependency('libxcrypt', required: false, version: '>= 4')
+ config_h.set('HAVE_CRYPT_GENSALT', crypt_dep.found())
+ if not crypt_dep.found()
+-  crypt_dep = cc.find_library('crypt')
+-endif
+-
+-dbus_dep = dependency('dbus-1')
+-if dbus_dep.version().version_compare('>=1.9.18')
+-  dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('datadir', define_variable: ['datadir', act_datadir]), 'dbus-1', 'system.d')
+-else
+-  dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('sysconfdir', define_variable: ['sysconfdir', act_sysconfdir]), 'dbus-1', 'system.d')
+-endif
+-dbus_ifaces_dir = dbus_dep.get_pkgconfig_variable('interfaces_dir', define_variable: ['datadir', act_datadir])
+-dbus_sys_dir = dbus_dep.get_pkgconfig_variable('system_bus_services_dir', define_variable: ['datadir', act_datadir])
+-
+-policy_dir = polkit_gobject_dep.get_pkgconfig_variable('policydir', define_variable: ['prefix', act_prefix])
++  crypt_dep = cc.find_library('crypt', required: false)
++endif
++
++dbus_dep = dependency('dbus-1', required: not libs_only)
++if dbus_dep.found()
++  if dbus_dep.version().version_compare('>=1.9.18')
++    dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('datadir', define_variable: ['datadir', act_datadir]), 'dbus-1', 'system.d')
++  else
++    dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('sysconfdir', define_variable: ['sysconfdir', act_sysconfdir]), 'dbus-1', 'system.d')
++  endif
++  dbus_ifaces_dir = dbus_dep.get_pkgconfig_variable('interfaces_dir', define_variable: ['datadir', act_datadir])
++  dbus_sys_dir = dbus_dep.get_pkgconfig_variable('system_bus_services_dir', define_variable: ['datadir', act_datadir])
++endif
++
++policy_dir = polkit_gobject_dep.found() ? polkit_gobject_dep.get_pkgconfig_variable('policydir', define_variable: ['prefix', act_prefix]) : ''
+ 
+ # FIXME: systemd.pc file does not use variables with relative paths, so `define_variable` cannot be used
+ systemd_system_unit_dir = get_option('systemdsystemunitdir')
+@@ -214,14 +220,19 @@
+ config_h.set_quoted('PATH_LIGHTDM_CONF', lightdm_conf_file)
+ 
+ if get_option('elogind')
+-  logind_dep = dependency('libelogind', version: '>= 229.4')
++  logind_dep = dependency('libelogind', version: '>= 229.4', required: not libs_only)
+ else
+-  logind_dep = dependency('libsystemd', version: '>= 186')
+-endif
+-
+-subdir('data')
++  logind_dep = dependency('libsystemd', version: '>= 186', required: not libs_only)
++endif
++config_h.set('HAVE_SYSTEMD', logind_dep.found())
++
++if not libs_only
++  subdir('data')
++endif
+ subdir('src')
+-subdir('po')
++if not libs_only
++  subdir('po')
++endif
+ 
+ enable_docbook = get_option('docbook')
+ if enable_docbook
+@@ -232,17 +243,21 @@
+   subdir('doc/libaccountsservice')
+ endif
+ 
+-subdir('tests')
++if not libs_only
++  subdir('tests')
++endif
+ 
+ configure_file(
+   output: 'config.h',
+   configuration: config_h,
+ )
+ 
+-meson.add_install_script(
+-  'meson_post_install.py',
+-  act_localstatedir,
+-)
++if not libs_only
++  meson.add_install_script(
++    'meson_post_install.py',
++    act_localstatedir,
++  )
++endif
+ 
+ output = '\n' + meson.project_name() + ' was configured with the following options:\n'
+ output += '** DocBook documentation build: ' + enable_docbook.to_string() + '\n'
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -47,31 +47,33 @@
+   link_with: libaccounts_generated,
+ )
+ 
+-sources = files(
+-  'daemon.c',
+-  'extensions.c',
+-  'main.c',
+-  'user.c',
+-  'user-classify.c',
+-  'util.c',
+-  'wtmp-helper.c',
+-)
++if not libs_only
++  sources = files(
++    'daemon.c',
++    'extensions.c',
++    'main.c',
++    'user.c',
++    'user-classify.c',
++    'util.c',
++    'wtmp-helper.c',
++  )
+ 
+-deps = [
+-  gio_unix_dep,
+-  glib_dep,
+-  libaccounts_generated_dep,
+-  polkit_gobject_dep,
+-]
++  deps = [
++    gio_unix_dep,
++    glib_dep,
++    libaccounts_generated_dep,
++    polkit_gobject_dep,
++  ]
+ 
+-daemon = executable(
+-  'accounts-daemon',
+-  sources,
+-  include_directories: top_inc,
+-  dependencies: deps,
+-  c_args: cflags,
+-  install: true,
+-  install_dir: act_libexecdir,
+-)
++  daemon = executable(
++    'accounts-daemon',
++    sources,
++    include_directories: top_inc,
++    dependencies: deps,
++    c_args: cflags,
++    install: true,
++    install_dir: act_libexecdir,
++  )
++endif
+ 
+ subdir('libaccountsservice')
+--- a/src/libaccountsservice/meson.build
++++ b/src/libaccountsservice/meson.build
+@@ -73,7 +73,6 @@
+     'gio-2.0',
+     'glib-2.0',
+     'gobject-2.0',
+-    'polkit-gobject-1',
+   ],
+ )
+ 
+--- a/src/libaccountsservice/act-user-manager.c
++++ b/src/libaccountsservice/act-user-manager.c
+@@ -40,7 +40,25 @@
+ #include <glib-object.h>
+ #include <gio/gio.h>
+ #include <gio/gunixinputstream.h>
++#ifdef HAVE_SYSTEMD
+ #include <systemd/sd-login.h>
++#else
++#include <errno.h>
++typedef struct sd_login_monitor sd_login_monitor;
++static inline int sd_session_get_class(const char *s, char **c) { (void)s; (void)c; return -ENOSYS; }
++static inline int sd_session_get_seat(const char *s, char **c) { (void)s; (void)c; return -ENOSYS; }
++static inline int sd_session_get_type(const char *s, char **c) { (void)s; (void)c; return -ENOSYS; }
++static inline int sd_session_get_state(const char *s, char **c) { (void)s; (void)c; return -ENOSYS; }
++static inline int sd_session_get_uid(const char *s, uid_t *u) { (void)s; (void)u; return -ENOSYS; }
++static inline int sd_session_get_display(const char *s, char **c) { (void)s; (void)c; return -ENOSYS; }
++static inline int sd_seat_can_multi_session(const char *s) { (void)s; return 0; }
++static inline int sd_uid_get_sessions(uid_t u, int r, char ***s) { (void)u; (void)r; (void)s; return 0; }
++static inline int sd_get_sessions(char ***s) { (void)s; return 0; }
++static inline int sd_login_monitor_new(const char *c, sd_login_monitor **m) { (void)c; *m = NULL; return -ENOSYS; }
++static inline int sd_login_monitor_get_fd(sd_login_monitor *m) { (void)m; return -1; }
++static inline int sd_login_monitor_flush(sd_login_monitor *m) { (void)m; return 0; }
++static inline sd_login_monitor *sd_login_monitor_unref(sd_login_monitor *m) { (void)m; return NULL; }
++#endif
+ 
+ #include "act-user-manager.h"
+ #include "act-user-private.h"

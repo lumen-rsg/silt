@@ -1,0 +1,37 @@
+{
+  "name": "upower",
+  "version": "1.91.0",
+  "release": 1,
+  "summary": "Power management daemon client library and introspection typelib",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://gitlab.freedesktop.org/upower/upower/-/archive/v1.91.0/upower-v1.91.0.tar.bz2",
+  "archive_name": "upower-v1.91.0.tar.bz2",
+  "sha256": "954f8ee8d1422c813615862bc6249cb9b31ace1d905fd1f06549c4e47f4ba401",
+  "build_system": "meson",
+  "depends": ["glib2"],
+  "requires": ["silt-musl", "glib2"],
+  "configure_args": [
+    "-Dos_backend=dummy",
+    "-Dpolkit=disabled",
+    "-Didevice=disabled",
+    "-Dintrospection=disabled",
+    "-Dman=false",
+    "-Dgtk-doc=false",
+    "-Dinstalled_tests=false",
+    "-Dsystemdsystemunitdir=no",
+    "-Dudevrulesdir=no",
+    "-Dudevhwdbdir=no",
+    "-Dzshcompletiondir=no"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/upower/1.91.0/1.fc42/aarch64/upower-devel-1.91.0-1.fc42.aarch64.rpm",
+      "girs": [
+        {
+          "name": "UPowerGlib-1.0.gir",
+          "shared_library": "libupower-glib.so.3"
+        }
+      ]
+    }
+  ]
+}

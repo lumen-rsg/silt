@@ -1,0 +1,17 @@
+--- a/libgeoclue/meson.build
++++ b/libgeoclue/meson.build
+@@ -71,13 +71,12 @@
+                                                libgeoclue_priv_sources,
+                                                libgeoclue_headers ])
+ 
+-gir = find_program('g-ir-scanner', required: get_option('introspection'))
+ pkg_requirements = ['glib-2.0', 'gio-2.0', 'gio-unix-2.0']
+ gir_sources = [ libgeoclue_sources,
+                 libgeoclue_headers,
+                 libgeoclue_public_api_gen_sources[1] ]
+ 
+-if gir.found()
++if get_option('introspection')
+   geo_gir = gnome.generate_gir(libgeoclue,
+                                sources: gir_sources,
+                                namespace: 'Geoclue',
