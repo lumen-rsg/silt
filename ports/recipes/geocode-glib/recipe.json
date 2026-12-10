@@ -1,0 +1,38 @@
+{
+  "name": "geocode-glib",
+  "version": "3.26.4",
+  "release": 1,
+  "summary": "Geocoding and reverse geocoding library (API 2.0 / libsoup3)",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/geocode-glib/3.26/geocode-glib-3.26.4.tar.xz",
+  "sha256": "2d9a6826d158470449a173871221596da0f83ebdcff98b90c7049089056a37aa",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "json-glib",
+    "libsoup3"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "json-glib",
+    "libsoup3"
+  ],
+  "configure_args": [
+    "-Dsoup2=false",
+    "-Denable-installed-tests=false",
+    "-Denable-introspection=false",
+    "-Denable-gtk-doc=false"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/geocode-glib/3.26.4/21.fc45/aarch64/geocode-glib-devel-3.26.4-21.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "GeocodeGlib-2.0.gir",
+          "shared_library": "libgeocode-glib-2.so.0"
+        }
+      ]
+    }
+  ]
+}

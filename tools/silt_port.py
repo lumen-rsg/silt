@@ -212,6 +212,14 @@ def _stage_runtime_pkg(
                     if not item.is_dir() and item.name.endswith(".typelib"):
                         copy_item(item, pkg_root.joinpath("lib", *tl_sub, item.name), None)
 
+    # 2d. gweather-locations runtime database (/lib/gweather-locations/Locations.bin)
+    for base_lib in (staging / "lib", staging / "usr" / "lib"):
+        gw_dir = base_lib / "gweather-locations"
+        if gw_dir.is_dir():
+            for item in sorted(gw_dir.iterdir()):
+                if not item.is_dir():
+                    copy_item(item, pkg_root / "lib" / "gweather-locations" / item.name, None)
+
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
     skip_share_top = {

@@ -1,0 +1,47 @@
+{
+  "name": "libsoup3",
+  "version": "3.6.6",
+  "release": 1,
+  "summary": "HTTP client/server library for GNOME (API 3.0)",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libsoup/3.6/libsoup-3.6.6.tar.xz",
+  "sha256": "51ed0ae06f9d5a40f401ff459e2e5f652f9a510b7730e1359ee66d14d4872740",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "nghttp2",
+    "libpsl"
+  ],
+  "requires": [
+    "silt-musl",
+    "silt-zlib",
+    "silt-sqlite3",
+    "glib2",
+    "nghttp2",
+    "libpsl"
+  ],
+  "configure_args": [
+    "-Dtls_check=false",
+    "-Dgssapi=disabled",
+    "-Dntlm=disabled",
+    "-Dbrotli=disabled",
+    "-Dintrospection=disabled",
+    "-Dvapi=disabled",
+    "-Ddocs=disabled",
+    "-Dtests=false",
+    "-Dautobahn=disabled",
+    "-Dsysprof=disabled",
+    "-Dpkcs11_tests=disabled"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/libsoup3/3.6.6/8.fc45/aarch64/libsoup3-devel-3.6.6-8.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Soup-3.0.gir",
+          "shared_library": "libsoup-3.0.so.0"
+        }
+      ]
+    }
+  ]
+}

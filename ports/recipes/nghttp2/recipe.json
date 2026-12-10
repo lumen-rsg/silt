@@ -1,0 +1,22 @@
+{
+  "name": "nghttp2",
+  "version": "1.68.0",
+  "release": 1,
+  "summary": "HTTP/2 C library (libnghttp2)",
+  "license": "MIT",
+  "source_url": "https://github.com/nghttp2/nghttp2/releases/download/v1.68.0/nghttp2-1.68.0.tar.xz",
+  "sha256": "5511d3128850e01b5b26ec92bf39df15381c767a63441438b25ad6235def902c",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DENABLE_LIB_ONLY=ON",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DBUILD_STATIC_LIBS=OFF",
+    "-DENABLE_DOC=OFF",
+    "-DBUILD_TESTING=OFF",
+    "-DENABLE_FAILMALLOC=OFF"
+  ],
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ]
+}

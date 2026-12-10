@@ -1,7 +1,7 @@
 {
   "name": "json-glib",
   "version": "1.10.8",
-  "release": 1,
+  "release": 2,
   "summary": "JSON serialization and deserialization library for GLib",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/json-glib/1.10/json-glib-1.10.8.tar.xz",
@@ -15,5 +15,16 @@
     "-Dinstalled_tests=false"
   ],
   "depends": ["glib2"],
-  "requires": ["silt-musl", "glib2"]
+  "requires": ["silt-musl", "glib2"],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/json-glib/1.10.8/11.fc45/aarch64/json-glib-devel-1.10.8-11.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Json-1.0.gir",
+          "shared_library": "libjson-glib-1.0.so.0"
+        }
+      ]
+    }
+  ]
 }

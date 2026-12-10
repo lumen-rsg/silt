@@ -1,0 +1,43 @@
+{
+  "name": "libarchive",
+  "version": "3.8.6",
+  "release": 1,
+  "summary": "Multi-format archive and compression library",
+  "license": "BSD-2-Clause",
+  "source_url": "https://github.com/libarchive/libarchive/releases/download/v3.8.6/libarchive-3.8.6.tar.xz",
+  "sha256": "8ac57c1f5e99550948d1fe755c806d26026e71827da228f36bef24527e372e6f",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DENABLE_ZLIB=ON",
+    "-DENABLE_EXPAT=ON",
+    "-DENABLE_LIBXML2=OFF",
+    "-DENABLE_OPENSSL=ON",
+    "-DENABLE_LZMA=OFF",
+    "-DENABLE_ZSTD=OFF",
+    "-DENABLE_LZ4=OFF",
+    "-DENABLE_BZip2=OFF",
+    "-DENABLE_LZO=OFF",
+    "-DENABLE_LIBB2=OFF",
+    "-DENABLE_PCREPOSIX=OFF",
+    "-DENABLE_PCRE2POSIX=OFF",
+    "-DENABLE_TEST=OFF",
+    "-DENABLE_TAR=OFF",
+    "-DENABLE_CPIO=OFF",
+    "-DENABLE_CAT=OFF",
+    "-DENABLE_UNZIP=OFF",
+    "-DENABLE_WERROR=OFF",
+    "-DENABLE_CNG=OFF",
+    "-DENABLE_XATTR=OFF",
+    "-DENABLE_ACL=OFF"
+  ],
+  "depends": [
+    "expat"
+  ],
+  "requires": [
+    "silt-musl",
+    "silt-zlib",
+    "silt-libressl",
+    "expat"
+  ]
+}

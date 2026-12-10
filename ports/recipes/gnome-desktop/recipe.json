@@ -1,7 +1,7 @@
 {
   "name": "gnome-desktop",
   "version": "51.0",
-  "release": 1,
+  "release": 2,
   "summary": "Common desktop APIs for GNOME applications and compositors",
   "license": "LGPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/gnome-desktop/51/gnome-desktop-51.0.tar.xz",
@@ -36,7 +36,7 @@
     "-Ddebug_tools=false",
     "-Dgtk_doc=false",
     "-Dinstalled_tests=false",
-    "-Dqr=disabled"
+    "-Dqr=enabled"
   ],
   "gir_sources": [
     {
@@ -49,6 +49,14 @@
         {
           "name": "GnomeBG-4.0.gir",
           "shared_library": "libgnome-bg-4.so.2"
+        },
+        {
+          "name": "GnomeQR-4.0.gir",
+          "shared_library": "libgnome-qr-4.so.0"
+        },
+        {
+          "name": "GnomeQRGtk-4.0.gir",
+          "shared_library": "libgnome-qr-gtk-4.so.0"
         }
       ]
     }
