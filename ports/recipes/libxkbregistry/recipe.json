@@ -1,0 +1,13 @@
+{
+  "name": "libxkbregistry",
+  "version": "1.7.0",
+  "release": 1,
+  "summary": "XKB keyboard registry query library (libxkbregistry 1.7.0)",
+  "license": "MIT",
+  "source_url": "https://xkbcommon.org/download/libxkbcommon-1.7.0.tar.xz",
+  "sha256": "65782f0a10a4b455af9c6baab7040e2f537520caa2ec2092805cdfd36863b247",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": ["libxml2", "xkeyboard-config"],
+  "requires": ["silt-musl", "libxml2", "xkeyboard-config"]
+}

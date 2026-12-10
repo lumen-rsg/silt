@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 
 
@@ -80,10 +79,10 @@ def main() -> int:
     for rel in (
         "lib/libjs_static.ajs",
         "usr/lib/libjs_static.ajs",
-        "bin/js128",
-        "usr/bin/js128",
-        "bin/js128-config",
-        "usr/bin/js128-config",
+        "bin/js140",
+        "usr/bin/js140",
+        "bin/js140-config",
+        "usr/bin/js140-config",
     ):
         p = stg_dir / rel
         if p.exists():

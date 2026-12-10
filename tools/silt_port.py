@@ -182,8 +182,8 @@ def _stage_runtime_pkg(
                 continue
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
 
-    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-16/..., /lib/pulseaudio/..., /lib/gnome-shell/...)
-    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-16",), ("mutter-16", "plugins"), ("pulseaudio",), ("gnome-shell",)):
+    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-51/..., /lib/pulseaudio/..., /lib/gnome-shell/...)
+    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-51",), ("mutter-51", "plugins"), ("pulseaudio",), ("gnome-shell",)):
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             mod_dir = base_lib.joinpath(*mod_sub)
             if mod_dir.is_dir():
@@ -203,8 +203,8 @@ def _stage_runtime_pkg(
                             chosen = m.group(1)
                     copy_item(real, pkg_root.joinpath("lib", *mod_sub, chosen), "--strip-unneeded")
 
-    # 2c. GObject Introspection typelibs (/lib/girepository-1.0/*.typelib, /lib/gjs/girepository-1.0/*.typelib, /lib/mutter-16/*.typelib, /lib/gnome-shell/*.typelib)
-    for tl_sub in (("girepository-1.0",), ("gjs", "girepository-1.0"), ("mutter-16",), ("gnome-shell",), ("gnome-shell", "girepository-1.0")):
+    # 2c. GObject Introspection typelibs (/lib/girepository-1.0/*.typelib, /lib/gjs/girepository-1.0/*.typelib, /lib/mutter-51/*.typelib, /lib/gnome-shell/*.typelib)
+    for tl_sub in (("girepository-1.0",), ("gjs", "girepository-1.0"), ("mutter-51",), ("gnome-shell",), ("gnome-shell", "girepository-1.0")):
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             tl_dir = base_lib.joinpath(*tl_sub)
             if tl_dir.is_dir():

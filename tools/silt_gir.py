@@ -58,11 +58,11 @@ def _resolve_so(entry: str, stg_dir: Path, sdk: Path) -> Path:
     candidates = [
         stg_dir / rel,
         stg_dir / "lib" / rel,
-        stg_dir / "lib" / "mutter-16" / rel,
+        stg_dir / "lib" / "mutter-51" / rel,
         stg_dir / "lib" / "gnome-shell" / rel,
         sdk / rel,
         sdk / "lib" / rel,
-        sdk / "lib" / "mutter-16" / rel,
+        sdk / "lib" / "mutter-51" / rel,
         sdk / "lib" / "gnome-shell" / rel,
     ]
     for cand in candidates:
@@ -297,10 +297,10 @@ def process_recipe_girs(recipe: dict, silt_build: Path, sdk: Path, stg_dir: Path
                     out_gir_dir,
                     stg_dir / "usr" / "share" / "gir-1.0",
                     stg_dir / "usr" / "share" / "gnome-shell",
-                    stg_dir / "lib" / "mutter-16",
+                    stg_dir / "lib" / "mutter-51",
                     sdk / "usr" / "share" / "gir-1.0",
                     sdk / "usr" / "share" / "gnome-shell",
-                    sdk / "lib" / "mutter-16",
+                    sdk / "lib" / "mutter-51",
                 ):
                     if d.is_dir() and d not in inc_dirs:
                         inc_dirs.append(d)

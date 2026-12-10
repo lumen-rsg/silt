@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M16: Mutter 48.3 headless Wayland compositor + GNOME core pre-deps
+"""Verify M16: Mutter 51.2 headless Wayland compositor + GNOME core pre-deps
 (wayland-cursor, at-spi2-core, libei, iso-codes, libudev-zero, libevdev, mtdev,
 libgudev, colord, libinput, gnome-desktop) live in SMP4 QEMU."""
 
@@ -42,7 +42,7 @@ int main(void) {
         {"libmtdev.so.1", "mtdev_new"},
         {"libinput.so.10", "libinput_path_create_context"},
         {"libgnome-desktop-4.so.2", "gnome_get_language_from_locale"},
-        {"libmutter-16.so.0", "meta_create_context"},
+        {"libmutter-51.so.0", "meta_create_context"},
     };
     for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
         void* h = dlopen(checks[i].lib, RTLD_NOW | RTLD_LOCAL);
@@ -224,9 +224,9 @@ static gboolean on_tick(GtkWidget* widget, GdkFrameClock* clock, gpointer user_d
 static void on_activate(GtkApplication* app, gpointer user_data) {
     GMainLoop* loop = (GMainLoop*)user_data;
     GtkWidget* win = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(win), "Mutter 48.3 GTK4 Test");
+    gtk_window_set_title(GTK_WINDOW(win), "Mutter 51.2 GTK4 Test");
     gtk_window_set_default_size(GTK_WINDOW(win), 240, 140);
-    GtkWidget* lbl = gtk_label_new("Mutter 48.3 + GTK4 on Silt OS");
+    GtkWidget* lbl = gtk_label_new("Mutter 51.2 + GTK4 on Silt OS");
     gtk_window_set_child(GTK_WINDOW(win), lbl);
     gtk_widget_add_tick_callback(win, on_tick, loop, NULL);
     gtk_window_present(GTK_WINDOW(win));
@@ -334,7 +334,7 @@ def main() -> int:
                 "name": "m16-mutter-probes",
                 "version": "1.0.0",
                 "release": 1,
-                "summary": "M16 Mutter 48.3 and pre-deps verification probes",
+                "summary": "M16 Mutter 51.2 and pre-deps verification probes",
                 "license": "MIT",
                 "requires": [
                     "mutter",
@@ -390,10 +390,10 @@ def main() -> int:
                 run_cmd(q, "export XDG_DATA_DIRS=/usr/share GSETTINGS_SCHEMA_DIR=/var/lib/shell", "M16_ENV1", timeout=30)
                 run_cmd(q, "export GSETTINGS_BACKEND=memory LIBGL_ALWAYS_SOFTWARE=1 GTK_A11Y=none", "M16_ENV2", timeout=30)
                 run_cmd(q, "echo '#!/bin/sh' > /var/lib/shell/d.sh", "M16_D1", timeout=30)
-                run_cmd(q, "echo 'exec /bin/dbus-daemon --session --fork --print-address \\' >> /var/lib/shell/d.sh", "M16_D2", timeout=30)
+                run_cmd(q, "echo 'exec /bin/dbus-daemon --session --nofork --nopidfile \\' >> /var/lib/shell/d.sh", "M16_D2", timeout=30)
                 run_cmd(q, "echo '--address=unix:path=/var/lib/shell/dbus.sock' >> /var/lib/shell/d.sh", "M16_D3", timeout=30)
-                dbus_out = run_cmd(q, "export DBUS_SESSION_BUS_ADDRESS=$(sh /var/lib/shell/d.sh)", "M16_DBUS", timeout=60)
-                assert "M16_DBUS" in dbus_out
+                run_cmd(q, "sh /var/lib/shell/d.sh >/var/lib/shell/d.log 2>&1 & DP=$!", "M16_DGO", timeout=30)
+                run_cmd(q, "sleep 1 && export DBUS_SESSION_BUS_ADDRESS=unix:path=/var/lib/shell/dbus.sock", "M16_DBUS", timeout=30)
 
                 run_cmd(q, "export MUTTER_DEBUG_DUMMY_MODE_SPECS=640x480 MESA_SHADER_CACHE_DISABLE=true", "M16_ENV3", timeout=30)
                 run_cmd(q, "echo '#!/bin/sh' > /var/lib/shell/r.sh", "M16_R1", timeout=30)
@@ -425,7 +425,7 @@ def main() -> int:
                     run_cmd(q, "tail -n 60 /var/lib/shell/m.log", "M16_MLOG_GTK", timeout=30)
                     raise AssertionError(out3)
 
-                run_cmd(q, "kill $P 2>/dev/null || true; wait $P 2>/dev/null || true", "M16_STOP", timeout=30)
+                run_cmd(q, "kill $P $DP 2>/dev/null || true; wait $P 2>/dev/null || true", "M16_STOP", timeout=30)
 
                 out1 = run_cmd(q, "/bin/m16-dlopen-probe", "M16_DL", timeout=180)
                 assert "M16_LIBS_DLOPEN: OK" in out1, out1
@@ -447,7 +447,7 @@ def main() -> int:
                     vout = run_cmd(q, f"/bin/pkg verify {pkg_name}", tag, timeout=1200)
                     assert "OK" in vout, vout
 
-                print("[m16] Mutter 48.3 Headless Wayland Compositor + Predeps PASSED")
+                print("[m16] Mutter 51.2 Headless Wayland Compositor + Predeps PASSED")
             except Exception:
                 log_p = td_path / "m16.log"
                 if log_p.exists():

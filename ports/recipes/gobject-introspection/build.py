@@ -87,7 +87,7 @@ def main() -> int:
     gir_dir.mkdir(parents=True, exist_ok=True)
     tl_dir.mkdir(parents=True, exist_ok=True)
 
-    host_girs = ("GLib-2.0.gir", "GObject-2.0.gir", "GModule-2.0.gir", "Gio-2.0.gir", "GioUnix-2.0.gir")
+    host_girs = ("GLib-2.0.gir", "GLibUnix-2.0.gir", "GObject-2.0.gir", "GModule-2.0.gir", "Gio-2.0.gir", "GioUnix-2.0.gir", "GIRepository-3.0.gir")
     for gf in host_girs:
         src_gf = Path("/usr/share/gir-1.0") / gf
         if not src_gf.is_file():
@@ -106,10 +106,12 @@ def main() -> int:
 
     compile_order = [
         "GLib-2.0.gir",
+        "GLibUnix-2.0.gir",
         "GObject-2.0.gir",
         "GModule-2.0.gir",
         "Gio-2.0.gir",
         "GioUnix-2.0.gir",
+        "GIRepository-3.0.gir",
         "cairo-1.0.gir",
         "DBus-1.0.gir",
         "GL-1.0.gir",

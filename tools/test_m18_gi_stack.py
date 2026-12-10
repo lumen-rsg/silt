@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M18: GNOME 48 typelibs + GJS GTK4/Adwaita + GJS Headless Mutter 48.3 on SMP4 QEMU."""
+"""Verify M18: GNOME 51 typelibs + GJS GTK4/Adwaita + GJS Headless Mutter 51.2 on SMP4 QEMU."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ GTK_TEST_JS = [
     '  throw new Error("gdesktopenums");',
     'const sl = Gtk.StringList.new(["silt", "gnome48"]);',
     'if (sl.get_n_items() !== 2) throw new Error("gtk4");',
-    'if (Adw.MAJOR_VERSION !== 1 || Adw.MINOR_VERSION !== 7)',
+    'if (Adw.MAJOR_VERSION !== 1 || Adw.MINOR_VERSION !== 10)',
     '  throw new Error("adw");',
     'void [PangoCairo, HarfBuzz, Atk, Atspi, GnomeDesktop, Gdk, Gsk];',
     'print("M18_GJS_GTK4_ADW: OK");',
@@ -51,12 +51,13 @@ GTK_TEST_JS = [
 MUTTER_TEST_JS = [
     'import System from "system";',
     'import GLib from "gi://GLib";',
-    'import GIRepository from "gi://GIRepository";',
-    'GIRepository.Repository.prepend_search_path("/lib/mutter-16");',
-    'const { default: Mtk } = await import("gi://Mtk?version=16");',
-    'const { default: Cogl } = await import("gi://Cogl?version=16");',
-    'const { default: Clutter } = await import("gi://Clutter?version=16");',
-    'const { default: Meta } = await import("gi://Meta?version=16");',
+    'import GIRepository from "gi://GIRepository?version=3.0";',
+    'const R = GIRepository.Repository.dup_default();',
+    'R.prepend_search_path("/lib/mutter-51");',
+    'const { default: Mtk } = await import("gi://Mtk?version=51");',
+    'const { default: Cogl } = await import("gi://Cogl?version=51");',
+    'const { default: Clutter } = await import("gi://Clutter?version=51");',
+    'const { default: Meta } = await import("gi://Meta?version=51");',
     'void [Cogl, Clutter];',
     'const rect = new Mtk.Rectangle({x: 0, y: 0, width: 640, height: 480});',
     'if (rect.width !== 640) throw new Error("mtk");',
@@ -161,7 +162,7 @@ def main() -> int:
                 out1 = run_cmd(q, "/bin/gjs -m /tmp/m18_gtk.mjs", "M18_GTK", timeout=180)
                 assert "M18_GJS_GTK4_ADW: OK" in out1, out1
 
-                # Test 2: GJS Headless Mutter 48.3
+                # Test 2: GJS Headless Mutter 51.2
                 _write_js(q, "/tmp/m18_mutter.mjs", MUTTER_TEST_JS, "M18_M")
                 run_cmd(q, "/bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell", "M18_SCH", timeout=60)
                 run_cmd(q, "mkdir -p /var/lib/shell/m18r && chmod 700 /var/lib/shell/m18r", "M18_E0", timeout=30)
@@ -197,7 +198,7 @@ def main() -> int:
         finally:
             httpd.shutdown()
 
-    print("[m18] GNOME 48 Introspection Typelibs + GJS GTK4/Adwaita + GJS Headless Mutter 48.3 PASSED")
+    print("[m18] GNOME 51 Introspection Typelibs + GJS GTK4/Adwaita + GJS Headless Mutter 51.2 PASSED")
     return 0
 
 

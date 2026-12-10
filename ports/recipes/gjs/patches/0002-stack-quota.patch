@@ -13,7 +13,7 @@
  #include <js/Initialization.h>  // for JS_Init, JS_ShutDown
  #include <js/Principals.h>
  #include <js/Promise.h>
-@@ -123,16 +125,96 @@
+@@ -125,16 +127,96 @@
  }
  
  #else
@@ -96,7 +96,7 @@
 +}  // namespace
 +
  class GjsInit {
- public:
+  public:
      GjsInit() {
          const char* reason = JS_InitWithFailureDiagnostic();
          if (reason)
@@ -110,31 +110,30 @@
      }
  
      explicit operator bool() const { return true; }
-@@ -186,10 +268,16 @@
+@@ -197,19 +279,23 @@
  
  JSContext* gjs_create_js_context(GjsContextPrivate* uninitialized_gjs) {
      g_assert(gjs_is_inited);
--    JSContext *cx = JS_NewContext(32 * 1024 * 1024 /* max bytes */);
-+    JSContext *cx = JS_NewContext(8 * 1024 * 1024 /* max bytes */);
+-    JSContext* cx = JS_NewContext(/* max bytes = */ 32 * 1024 * 1024);
++    JSContext* cx = JS_NewContext(/* max bytes = */ 8 * 1024 * 1024);
      if (!cx)
          return nullptr;
  
 +    JS_SetGCParameter(cx, JSGC_MAX_BYTES, 8 * 1024 * 1024);
 +    JS_SetGCParameter(cx, JSGC_MAX_NURSERY_BYTES, 256 * 1024);
 +    JS_SetGCParameter(cx, JSGC_MIN_EMPTY_CHUNK_COUNT, 0);
-+    JS_SetGCParameter(cx, JSGC_MAX_EMPTY_CHUNK_COUNT, 0);
 +    JS_SetGCParameter(cx, JSGC_ALLOCATION_THRESHOLD, 1);
 +
      if (!JS::InitSelfHostedCode(cx)) {
          JS_DestroyContext(cx);
          return nullptr;
-@@ -197,8 +285,7 @@
+     }
  
      // For additional context on these options, see
      // https://searchfox.org/mozilla-esr91/rev/c49725508e97c1e2e2bb3bf9ed0ba14b2016abac/js/public/GCAPI.h#53
--    JS_SetNativeStackQuota(cx, 1024 * 1024);
+-    JS_SetNativeStackQuota(cx, 1024UL * 1024UL);
 -    JS_SetGCParameter(cx, JSGC_MAX_BYTES, -1);
 +    JS_SetNativeStackQuota(cx, 384 * 1024);
      JS_SetGCParameter(cx, JSGC_INCREMENTAL_GC_ENABLED, 1);
-     JS_SetGCParameter(cx, JSGC_SLICE_TIME_BUDGET_MS, 10); /* ms */
+     JS_SetGCParameter(cx, JSGC_SLICE_TIME_BUDGET_MS, 10);
  

@@ -43,6 +43,15 @@ def main() -> int:
     )
     subprocess.run(["make", f"-j{jobs}"], cwd=host_bld, env=host_env, check=True)
 
+    # Remove any prior ICU major version in SDK so -L$SDK/lib cannot shadow in-tree libs
+    for old in (sdk / "lib").glob("libicu*.so*"):
+        old.unlink()
+    for old_pc in (sdk / "lib" / "pkgconfig").glob("icu-*.pc"):
+        old_pc.unlink()
+    old_inc = sdk / "usr" / "include" / "unicode"
+    if old_inc.is_dir():
+        shutil.rmtree(old_inc)
+
     # Stage 2: cross-compile target ICU for Silt AArch64
     target_env = os.environ.copy()
     target_env["CC"] = str(sdk / "bin" / "silt-cc")

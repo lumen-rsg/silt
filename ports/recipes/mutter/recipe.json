@@ -1,11 +1,11 @@
 {
   "name": "mutter",
-  "version": "48.3",
-  "release": 2,
+  "version": "51.2",
+  "release": 1,
   "summary": "GNOME Wayland compositor and window manager",
   "license": "GPL-2.0-or-later",
-  "source_url": "https://download.gnome.org/sources/mutter/48/mutter-48.3.tar.xz",
-  "sha256": "afb238b45ec40f8c3fa97ff31b36bf3ea4fa5630624e5b297fb83e2c59825dc1",
+  "source_url": "https://download.gnome.org/sources/mutter/51/mutter-51.2.tar.xz",
+  "sha256": "6dbdcb65e7ee8b7821ca97875347d804ba9207720169eba307a321f025181b3d",
   "build_system": "meson",
   "depends": [
     "glib2",
@@ -30,6 +30,7 @@
     "libgudev",
     "libinput",
     "gnome-desktop",
+    "libxkbregistry",
     "xkeyboard-config"
   ],
   "requires": [
@@ -55,56 +56,54 @@
     "libgudev",
     "libinput",
     "gnome-desktop",
+    "libxkbregistry",
     "xkeyboard-config"
   ],
   "configure_args": [
-    "-Dwayland=true",
-    "-Dx11=false",
     "-Dxwayland=false",
     "-Dopengl=false",
     "-Dgles2=true",
     "-Degl=true",
-    "-Dglx=false",
-    "-Dnative_backend=true",
-    "-Dudev=true",
-    "-Dlogind=false",
     "-Dlibgnome_desktop=true",
     "-Dsound_player=false",
     "-Dlibwacom=false",
     "-Dremote_desktop=false",
+    "-Dstartup_notification=false",
     "-Dprofiler=false",
     "-Dintrospection=false",
     "-Dtests=disabled",
+    "-Dinstalled_tests=false",
+    "-Ddevkit=disabled",
     "-Ddocs=false",
     "-Dbash_completion=false"
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/mutter/48.3/2.fc42/aarch64/mutter-48.3-2.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/mutter/51.2/1.fc45/aarch64/mutter-devel-51.2-1.fc45.aarch64.rpm",
       "girs": [
         {
-          "name": "Mtk-16.gir",
-          "shared_library": "/lib/mutter-16/libmutter-mtk-16.so.0",
-          "gir_dir": "lib/mutter-16",
-          "typelib_dir": "lib/mutter-16"
+          "name": "Mtk-51.gir",
+          "shared_library": "/lib/mutter-51/libmutter-mtk-51.so.0",
+          "gir_dir": "lib/mutter-51",
+          "typelib_dir": "lib/mutter-51"
         },
         {
-          "name": "Cogl-16.gir",
-          "shared_library": "/lib/mutter-16/libmutter-cogl-16.so.0",
-          "gir_dir": "lib/mutter-16",
-          "typelib_dir": "lib/mutter-16"
+          "name": "Cogl-51.gir",
+          "shared_library": "/lib/mutter-51/libmutter-cogl-51.so.0",
+          "gir_dir": "lib/mutter-51",
+          "typelib_dir": "lib/mutter-51"
         },
         {
-          "name": "Clutter-16.gir",
-          "shared_library": "/lib/mutter-16/libmutter-clutter-16.so.0",
-          "gir_dir": "lib/mutter-16",
-          "typelib_dir": "lib/mutter-16"
+          "name": "Clutter-51.gir",
+          "shared_library": "/lib/mutter-51/libmutter-clutter-51.so.0",
+          "gir_dir": "lib/mutter-51",
+          "typelib_dir": "lib/mutter-51"
         },
         {
-          "name": "Meta-16.gir",
-          "shared_library": "libmutter-16.so.0",
-          "gir_dir": "lib/mutter-16",
-          "typelib_dir": "lib/mutter-16"
+          "name": "Meta-51.gir",
+          "shared_library": "libmutter-51.so.0",
+          "gir_dir": "lib/mutter-51",
+          "typelib_dir": "lib/mutter-51"
         }
       ]
     }

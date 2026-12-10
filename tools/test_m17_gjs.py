@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M17: ICU + GObject Introspection + SpiderMonkey 128 + GJS 1.84.2 live in SMP4 QEMU."""
+"""Verify M17: ICU 78.3 + GObject Introspection + SpiderMonkey 140 + GJS 1.90.2 live in SMP4 QEMU."""
 
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def main() -> int:
                     run_cmd(q, "/bin/sync", "M17_SYNC", timeout=30)
                     shutil.copy2(disk_img, args.save_disk)
 
-                # Test 1: Pure JS + SpiderMonkey 128 + ICU Intl
+                # Test 1: Pure JS + SpiderMonkey 140 + ICU Intl
                 out1 = run_cmd(
                     q,
                     "/bin/gjs -c \"print('M17_GJS_INTL:', 6*7, new Intl.NumberFormat('en-US').format(1234567))\"",
@@ -127,13 +127,13 @@ def main() -> int:
                 for pkg_name, tag in (
                     ("icu", "M17_V1"),
                     ("gobject-introspection", "M17_V2"),
-                    ("mozjs128", "M17_V3"),
+                    ("mozjs140", "M17_V3"),
                     ("gjs", "M17_V4"),
                 ):
                     vout = run_cmd(q, f"/bin/pkg verify {pkg_name}", tag, timeout=1200)
                     assert "OK" in vout, vout
 
-                print("[m17] ICU + GObject Introspection + SpiderMonkey 128 + GJS 1.84.2 PASSED")
+                print("[m17] ICU 78.3 + GObject Introspection + SpiderMonkey 140 + GJS 1.90.2 PASSED")
             except Exception:
                 log_p = td_path / "m17.log"
                 if log_p.exists():

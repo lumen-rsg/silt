@@ -1,13 +1,13 @@
 --- a/meson.build
 +++ b/meson.build
-@@ -255,20 +255,24 @@
+@@ -285,20 +285,24 @@
  # Check if a minimal SpiderMonkey program compiles, links, and runs. If not,
  # it's most likely the case that SpiderMonkey was configured incorrectly, for
  # example by building mozglue as a shared library.
 -minimal_program = cxx.run('''
 +minimal_code = '''
  #include <js/Initialization.h>
- int main(void) {
+ int main() {
      if (!JS_Init()) return 1;
      JS_ShutDown();
      return 0;
@@ -30,7 +30,16 @@
      error('''A minimal SpiderMonkey program
  could not be compiled or linked. Most likely you should build it with a
  different configuration.''' + recommended_configuration)
-@@ -547,12 +551,16 @@
+@@ -531,6 +535,8 @@
+ if host_machine.system() == 'windows'
+     # We need these defines to build properly for all Windows builds
+     libgjs_cpp_args += ['-DWIN32', '-DXP_WIN', '-DWIN32_LEAN_AND_MEAN']
++else
++    libgjs_cpp_args += ['-DXP_UNIX']
+ endif
+ 
+ # This dependency should provide everything that is needed to compile gjs except
+@@ -587,12 +593,16 @@
  
  ### Build GjsPrivate introspection library #####################################
  
@@ -53,7 +62,7 @@
  
  ### Build gjs-console interpreter ##############################################
  
-@@ -561,7 +569,9 @@
+@@ -601,7 +611,9 @@
  gjs_console = executable('gjs-console', gjs_console_srcs,
      dependencies: libgjs_dep, install: true)
  
@@ -64,7 +73,7 @@
  
  ### Install data files #########################################################
  
-@@ -642,17 +652,19 @@
+@@ -696,17 +708,19 @@
  
  ### Tests and test setups ######################################################
  

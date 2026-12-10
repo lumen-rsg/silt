@@ -1,26 +1,32 @@
+--- a/config.h.meson
++++ b/config.h.meson
+@@ -42,6 +42,9 @@
+ /* Defined if screen cast and remote desktop support is enabled */
+ #mesondefine HAVE_REMOTE_DESKTOP
+ 
++/* Defined if logind session tracking is enabled */
++#mesondefine HAVE_LOGIND
++
+ /* Defined if the devkit is enabled */
+ #mesondefine HAVE_DEVKIT
+ 
 --- a/meson.build
 +++ b/meson.build
-@@ -255,9 +255,6 @@
+@@ -228,9 +228,10 @@
+   logind_dep = dependency('libelogind', required: false)
+ endif
  
- have_libgudev = get_option('udev')
- if have_libgudev
--  if not have_logind
--    error('The udev support requires logind')
--  endif
+-if not logind_dep.found()
+-  error('No logind provider dependency found: tried libsystemd and libelogind')
+-endif
++have_logind = logind_dep.found()
++if have_logind
++  cdata.set('HAVE_LOGIND', 1)
++endif
  
-   libudev_dep = dependency('libudev', version: udev_req)
-   gudev_dep = dependency('gudev-1.0', version: gudev_req)
-@@ -274,9 +271,6 @@
-   libgbm_dep = dependency('gbm', version: gbm_req)
-   libinput_dep = dependency('libinput', version: libinput_req)
- 
--  if not have_logind
--    error('The native backend requires logind to be enabled')
--  endif
- 
-   if not have_egl
-     error('The native backend requires EGL to be enabled')
-@@ -477,7 +471,6 @@
+ libudev_dep = dependency('libudev', version: udev_req)
+ gudev_dep = dependency('gudev-1.0', version: gudev_req)
+@@ -449,7 +450,6 @@
  
  required_functions = [
    'ffs',
@@ -28,46 +34,65 @@
    'memmem',
  ]
  foreach function : required_functions
-@@ -729,7 +722,7 @@
- subdir('tools')
- subdir('src')
+@@ -703,7 +703,7 @@
+   subdir('mdk')
+ endif
  subdir('po')
 -subdir('doc/man')
 +# subdir('doc/man')
  if have_documentation
    subdir('doc/reference')
  endif
---- a/src/backends/meta-udev.c
-+++ b/src/backends/meta-udev.c
-@@ -21,7 +21,9 @@
- #include "backends/meta-udev.h"
+--- a/src/backends/meta-launcher.c
++++ b/src/backends/meta-launcher.c
+@@ -29,7 +29,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef HAVE_LOGIND
+ #include <systemd/sd-login.h>
++#endif
  
  #include "backends/meta-backend-private.h"
-+#ifdef HAVE_LOGIND
- #include "backends/meta-launcher.h"
-+#endif
- 
- #define DRM_CARD_UDEV_DEVICE_TYPE "drm_minor"
- 
-@@ -147,6 +149,7 @@
-   if (g_strcmp0 (device_type, DRM_CARD_UDEV_DEVICE_TYPE) != 0)
-     return FALSE;
- 
-+#ifdef HAVE_LOGIND
-   /* Skip devices that do not belong to our seat. */
-   if (!meta_backend_is_headless (udev->backend))
-     {
-@@ -167,6 +170,7 @@
-       if (g_strcmp0 (seat_id, device_seat))
-         return FALSE;
-     }
-+#endif
- 
-   return TRUE;
+ #include "backends/meta-dbus-utils.h"
+@@ -122,6 +124,7 @@
+ {
  }
+ 
++#ifdef HAVE_LOGIND
+ static MetaDBusLogin1Session *
+ get_session_proxy_from_id (const char    *session_id,
+                            GCancellable  *cancellable,
+@@ -451,11 +454,18 @@
+   MetaLauncher *self = user_data;
+   sync_active (self);
+ }
++#endif
+ 
+ MetaLauncher *
+ meta_launcher_new (MetaBackend  *backend,
+                    GError      **error)
+ {
++#ifndef HAVE_LOGIND
++  (void) backend;
++  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                       "logind support disabled");
++  return NULL;
++#else
+   g_autoptr (MetaLauncher) launcher = NULL;
+   g_autoptr (MetaDBusLogin1Session) session_proxy = NULL;
+   g_autoptr (MetaDBusLogin1Seat) seat_proxy = NULL;
+@@ -489,6 +500,7 @@
+   sync_active (launcher);
+ 
+   return g_steal_pointer (&launcher);
++#endif
+ }
+ 
+ gboolean
 --- a/src/backends/native/meta-backend-native.c
 +++ b/src/backends/native/meta-backend-native.c
-@@ -134,15 +134,24 @@
+@@ -129,15 +129,24 @@
      meta_backend_native_get_instance_private (backend_native);
    ClutterContext *clutter_context =
      meta_backend_get_clutter_context (backend);
@@ -92,27 +117,31 @@
      case META_BACKEND_NATIVE_MODE_HEADLESS:
      case META_BACKEND_NATIVE_MODE_TEST_HEADLESS:
        seat_id = META_BACKEND_HEADLESS_INPUT_SEAT;
-@@ -753,6 +762,7 @@
-       priv->mode == META_BACKEND_NATIVE_MODE_TEST_HEADLESS)
-     return TRUE;
+@@ -716,6 +725,13 @@
+       return TRUE;
+     }
  
-+#ifdef HAVE_LOGIND
-   launcher = meta_launcher_new (backend, META_LAUNCHER_FLAG_TAKE_CONTROL, error);
-   if (!launcher)
-     return FALSE;
-@@ -771,6 +781,11 @@
++#ifndef HAVE_LOGIND
++  (void) launcher;
++  (void) local_error;
++  priv->mode = META_BACKEND_NATIVE_MODE_HEADLESS;
++  *launcher_out = NULL;
++  return TRUE;
++#else
+   launcher = meta_launcher_new (backend, &local_error);
+ 
+   /* Headless test is allowed to run with and without a launcher */
+@@ -753,6 +769,7 @@
  
    *launcher_out = g_steal_pointer (&launcher);
    return TRUE;
-+#else
-+  (void) launcher;
-+  priv->mode = META_BACKEND_NATIVE_MODE_HEADLESS;
-+  return TRUE;
 +#endif
  }
  
  
-@@ -907,13 +922,21 @@
+--- a/src/backends/native/meta-backend-native.c
++++ b/src/backends/native/meta-backend-native.c
+@@ -898,13 +915,21 @@
  {
    MetaBackendNativePrivate *priv =
      meta_backend_native_get_instance_private (backend_native);
@@ -134,82 +163,23 @@
      case META_BACKEND_NATIVE_MODE_HEADLESS:
      case META_BACKEND_NATIVE_MODE_TEST_HEADLESS:
      case META_BACKEND_NATIVE_MODE_TEST_VKMS:
---- a/src/backends/native/meta-device-pool.c
-+++ b/src/backends/native/meta-device-pool.c
-@@ -25,7 +25,9 @@
- #include <sys/sysmacros.h>
- #include <sys/types.h>
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -163,6 +163,8 @@
+   'backends/meta-color-store.h',
+   'backends/meta-clipboard-session.c',
+   'backends/meta-clipboard-session.h',
++  'core/meta-selection-source-remote.c',
++  'core/meta-selection-source-remote.h',
+   'backends/meta-connector.c',
+   'backends/meta-connector.h',
+   'backends/meta-crtc-mode.c',
+@@ -470,8 +472,6 @@
+     'backends/meta-stream-window.h',
+     'backends/meta-stream.c',
+     'backends/meta-stream.h',
+-    'core/meta-selection-source-remote.c',
+-    'core/meta-selection-source-remote.h',
+   ]
+ endif
  
-+#ifdef HAVE_LOGIND
- #include "backends/meta-launcher.h"
-+#endif
- #include "backends/native/meta-backend-native.h"
- #include "meta/meta-backend.h"
- #include "meta/util.h"
-@@ -362,9 +364,13 @@
- 
-   pool->backend = META_BACKEND (backend_native);
- 
-+#ifdef HAVE_LOGIND
-   launcher = meta_backend_get_launcher (pool->backend);
-   if (launcher)
-     pool->session_proxy = meta_launcher_get_session_proxy (launcher);
-+#else
-+  (void) launcher;
-+#endif
- 
-   return pool;
- }
---- a/src/wayland/meta-wayland-drm-lease.c
-+++ b/src/wayland/meta-wayland-drm-lease.c
-@@ -35,7 +35,9 @@
- #include "backends/native/meta-kms-impl-device.h"
- #include "backends/native/meta-kms.h"
- #include "backends/edid.h"
-+#ifdef HAVE_LOGIND
- #include "backends/meta-launcher.h"
-+#endif
- #include "wayland/meta-wayland-private.h"
- 
- #include "drm-lease-v1-server-protocol.h"
-@@ -671,6 +673,7 @@
-     }
- }
- 
-+#ifdef HAVE_LOGIND
- static void
- on_active_session_changed (MetaLauncher *launcher,
-                            GParamSpec   *pspec,
-@@ -687,6 +690,7 @@
-   while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &lease_device))
-     send_pending_on_device_bind_events (lease_manager, lease_device);
- }
-+#endif
- 
- static void
- on_connector_added (MetaDrmLeaseManager        *drm_lease_manager,
-@@ -758,7 +762,9 @@
- {
-   MetaContext *context = meta_wayland_compositor_get_context (compositor);
-   MetaBackend *backend = meta_context_get_backend (context);
-+#ifdef HAVE_LOGIND
-   MetaLauncher *launcher = meta_backend_get_launcher (backend);
-+#endif
-   MetaBackendNative *backend_native;
-   MetaKms *kms;
-   MetaWaylandDrmLeaseManager *lease_manager;
-@@ -798,12 +804,14 @@
-                     G_CALLBACK (on_connector_removed),
-                     lease_manager);
- 
-+#ifdef HAVE_LOGIND
-   if (launcher)
-     {
-       g_signal_connect (launcher, "notify::session-active",
-                         G_CALLBACK (on_active_session_changed),
-                         lease_manager);
-     }
-+#endif
- 
-   return lease_manager;
- }
