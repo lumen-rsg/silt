@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M13: GTK 4.18.6 + Libadwaita 1.7.4 live on Weston (Wayland + Cairo) in SMP4 QEMU."""
+"""Verify M13: GTK 4.24.2 + Libadwaita 1.10.0 live on Weston (Wayland + Cairo) in SMP4 QEMU."""
 
 from __future__ import annotations
 
@@ -321,7 +321,7 @@ def main() -> int:
                     vout = run_cmd(q, f"/bin/pkg verify {pkg_name}", tag, timeout=300)
                     assert "OK" in vout, vout
 
-                print("[m13] GTK 4.18.6 + Libadwaita 1.7.4 live on Weston PASSED")
+                print("[m13] GTK 4.24.2 + Libadwaita 1.10.0 live on Weston PASSED")
             except Exception:
                 log_p = td_path / "m13.log"
                 if log_p.exists():

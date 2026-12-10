@@ -1,11 +1,11 @@
 {
   "name": "libadwaita",
-  "version": "1.7.4",
-  "release": 2,
+  "version": "1.10.0",
+  "release": 1,
   "summary": "Building blocks for modern GNOME applications",
   "license": "LGPL-2.1-or-later",
-  "source_url": "https://download.gnome.org/sources/libadwaita/1.7/libadwaita-1.7.4.tar.xz",
-  "sha256": "a012bef97ac0d726b969b18099f75fc5eee9e92c012af9672b827350d53ae970",
+  "source_url": "https://download.gnome.org/sources/libadwaita/1.10/libadwaita-1.10.0.tar.xz",
+  "sha256": "b1bf56239269d101a6391ad4553c910eff9cc6170b803916405477ef60a66c84",
   "build_system": "meson",
   "depends": [
     "glib2",
@@ -30,7 +30,7 @@
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/libadwaita/1.7.4/1.fc42/aarch64/libadwaita-devel-1.7.4-1.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/libadwaita/1.10.0/2.fc45/aarch64/libadwaita-devel-1.10.0-2.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Adw-1.gir",

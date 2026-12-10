@@ -1,30 +1,25 @@
 --- a/meson_options.txt
 +++ b/meson_options.txt
-@@ -41,3 +41,5 @@
+@@ -32,3 +32,5 @@
  option('x11-support', type: 'boolean', value: true, description: 'Enable support for x11 sessions.')
- option('xauth-dir', type: 'string', value: '', description: 'XAuth cookie directory.')
- option('xdmcp', type: 'feature', value: 'auto', description: 'Add XDMCP (remote login) support.')
+ option('working-dir', type: 'string', value: '', description: 'Working directory.')
+ option('dyn-home-dir', type: 'string', value: '', description: 'Parent directory for dynamic user home directories')
 +option('libgdm-only', type: 'boolean', value: false, description: 'Only build libgdm client library.')
 +option('introspection', type: 'boolean', value: true, description: 'Enable GObject Introspection.')
 --- a/meson.build
 +++ b/meson.build
-@@ -39,7 +39,8 @@
- gdm_private_dbus_dir = (get_option('private-dbus-dir') != '')? get_option('private-dbus-dir') : gdm_run_dir / 'dbus'
- pam_prefix = (get_option('pam-prefix') != '')? get_option('pam-prefix') : get_option('sysconfdir')
- pam_profiles_dir = pam_prefix / 'pam.d'
+@@ -36,18 +36,23 @@
+ pam_mod_dir = (get_option('pam-mod-dir') != '')? get_option('pam-mod-dir') : pam_prefix / get_option('libdir') / 'security'
+ pam_sys_services_dir = (get_option('pam-services-dir') != '')? get_option('pam-services-dir') : pam_prefix / 'lib' / 'pam.d'
+ pam_config_services_dir = pam_prefix / get_option('sysconfdir') / 'pam.d'
 -have_x11_support = get_option('x11-support')
 +libgdm_only = get_option('libgdm-only')
 +have_x11_support = get_option('x11-support') and not libgdm_only
  # Common variables
  config_h_dir = include_directories('.')
  
-@@ -48,14 +49,18 @@
- endif
- 
  # Dependencies
--udev_dep = dependency('udev')
 -gudev_dep = dependency('gudev-1.0', version: '>= 232')
-+udev_dep = dependency('udev', required: not libgdm_only)
 +gudev_dep = dependency('gudev-1.0', version: '>= 232', required: not libgdm_only)
  
  # PAM
@@ -43,7 +38,7 @@
  
  glib_min_version = '2.68.0'
  
-@@ -66,9 +71,9 @@
+@@ -58,10 +63,10 @@
  dconf_dep = dependency('dconf', required: false)
  json_glib = dependency('json-glib-1.0', version: '>= 1.2.0',
    required: pam_extensions_supported)
@@ -51,50 +46,44 @@
 +accountsservice_dep = dependency('accountsservice', version: '>= 0.6.35', required: not libgdm_only)
  keyutils_dep = dependency('libkeyutils', required: false)
 -libselinux_dep = dependency('libselinux', required: get_option('selinux'))
+-polkit_dep = dependency('polkit-gobject-1')
 +libselinux_dep = libgdm_only ? dependency('', required: false) : dependency('libselinux', required: get_option('selinux'))
++polkit_dep = dependency('polkit-gobject-1', required: not libgdm_only)
  
- # udev
- if udev_dir == ''
-@@ -126,23 +131,27 @@
+ # X11
+ if have_x11_support
+@@ -72,16 +77,16 @@
  logind_provider = get_option('logind-provider')
  systemd_dep = dependency('systemd', required: false)
  if logind_provider == 'systemd'
 -  libsystemd_dep = dependency('libsystemd')
 +  libsystemd_dep = dependency('libsystemd', required: not libgdm_only)
    logind_dep = libsystemd_dep
--  systemd_multiseat_x = find_program('systemd-multi-seat-x',
--    required: false,
--    dirs: [
--      systemd_dep.get_variable(pkgconfig: 'systemdutildir'),
--      '/lib/systemd',
--      '/usr/lib/systemd',
--    ])
--  systemd_x_server = systemd_multiseat_x.found()? systemd_multiseat_x.path() : '/lib/systemd/systemd-multi-seat-x'
-+  if systemd_dep.found()
-+    systemd_multiseat_x = find_program('systemd-multi-seat-x',
-+      required: false,
-+      dirs: [
-+        systemd_dep.get_variable(pkgconfig: 'systemdutildir'),
-+        '/lib/systemd',
-+        '/usr/lib/systemd',
-+      ])
-+    systemd_x_server = systemd_multiseat_x.found()? systemd_multiseat_x.path() : '/lib/systemd/systemd-multi-seat-x'
-+  else
-+    systemd_x_server = '/lib/systemd/systemd-multi-seat-x'
-+  endif
+ 
+-  have_userdb = libsystemd_dep.version().version_compare('>= 257')
++  have_userdb = libsystemd_dep.found() and libsystemd_dep.version().version_compare('>= 257')
+ 
+   # Our range is documented at https://systemd.io/UIDS-GIDS/
+-  greeter_uid_min = systemd_dep.get_variable('greeter_uid_min', default_value: '60578')
+-  greeter_uid_max = systemd_dep.get_variable('greeter_uid_max', default_value: '60705')
++  greeter_uid_min = systemd_dep.found() ? systemd_dep.get_variable('greeter_uid_min', default_value: '60578') : '60578'
++  greeter_uid_max = systemd_dep.found() ? systemd_dep.get_variable('greeter_uid_max', default_value: '60705') : '60705'
  else
 -  elogind_dep = dependency('libelogind')
 +  elogind_dep = dependency('libelogind', required: not libgdm_only)
    logind_dep = elogind_dep
-   systemd_x_server = 'disabled'
- endif
+   have_userdb = false
+   greeter_uid_min = 0
+@@ -92,7 +97,7 @@
+ nologin_path = nologin_program.found()? nologin_program.path() : '/sbin/nologin'
+ 
  # Plymouth
 -plymouth_dep = dependency('ply-boot-client', required: get_option('plymouth'))
 +plymouth_dep = libgdm_only ? dependency('', required: false) : dependency('ply-boot-client', required: get_option('plymouth'))
  # Check for Solaris auditing API (ADT)
  # Note, Solaris auditing not supported for Solaris 9 or earlier and
  # should not be used on these versions of Solaris if auditing is
-@@ -153,13 +162,13 @@
+@@ -103,13 +108,13 @@
    adt_dep = cc.find_library('bsm')
  endif
  # libaudit
@@ -110,15 +99,11 @@
  
  # UTMP
  have_utmpx_header = cc.has_header('utmpx.h')
-@@ -296,6 +305,7 @@
- conf.set_quoted('X_SERVER', x_bin)
- conf.set_quoted('X_PATH', x_path)
- conf.set('HAVE_UDEV', gudev_dep.found())
+@@ -254,26 +259,32 @@
+ conf.set('HAVE_UT_UT_SYSLEN', utmp_has_syslen_field)
+ conf.set('HAVE_SYS_FSUID_H', cc.has_header('sys/fsuid.h'))
+ conf.set('HAVE_SYS_SOCKIO_H', cc.has_header('sys/sockio.h'))
 +conf.set('HAVE_SYSTEMD', logind_dep.found())
- conf.set('HAVE_UT_UT_HOST', utmp_has_host_field)
- conf.set('HAVE_UT_UT_PID', utmp_has_pid_field)
- conf.set('HAVE_UT_UT_ID', utmp_has_id_field)
-@@ -311,27 +321,32 @@
  configure_file(output: 'config.h', configuration: conf)
  
  # Subdirs
@@ -135,10 +120,6 @@
 -if libcheck_dep.found()
 -  subdir('tests')
 -endif
--if have_xdmcp
--  subdir('chooser')
--endif
--subdir('docs')
 -
 -gnome.post_install(
 -  glib_compile_schemas: true,
@@ -160,10 +141,6 @@
 +  if libcheck_dep.found()
 +    subdir('tests')
 +  endif
-+  if have_xdmcp
-+    subdir('chooser')
-+  endif
-+  subdir('docs')
 +
 +  gnome.post_install(
 +    glib_compile_schemas: true,
@@ -174,7 +151,7 @@
      'datadir': gdm_prefix / get_option('datadir'),
 --- a/libgdm/meson.build
 +++ b/libgdm/meson.build
-@@ -86,18 +86,20 @@
+@@ -84,18 +84,20 @@
    sources: libgdm_built_sources,
  )
  

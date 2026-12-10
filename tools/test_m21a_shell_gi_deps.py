@@ -16,11 +16,11 @@ from test_m11ab_ports import build_disk_image, start_http_server
 
 
 M21A_PKGS = [
-    ("accountsservice", "23.13.9"),
-    ("upower", "1.91.0"),
-    ("geoclue2", "2.8.0"),
-    ("gdm", "48.0"),
-    ("ibus", "1.5.32"),
+    ("accountsservice", "26.27.3"),
+    ("upower", "1.91.5"),
+    ("geoclue2", "2.8.2"),
+    ("gdm", "51.2"),
+    ("ibus", "1.5.35"),
 ]
 
 M21A_TYPELIBS_JS = [

@@ -83,7 +83,7 @@ def _collect_exported_symbols(shared_library: str, stg_dir: Path, sdk: Path) -> 
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 3:
-                syms.add(parts[2])
+                syms.add(parts[2].split("@", 1)[0])
     return syms
 
 

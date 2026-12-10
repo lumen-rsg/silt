@@ -13,7 +13,7 @@
 -if icondir == ''
 -	icondir = join_paths(get_option('prefix'), get_option('datadir'), 'icons')
 -endif
-+project('wayland-cursor', 'c', version: '1.23.1', default_options: ['c_std=c99'])
++project('wayland-cursor', 'c', version: '1.26.0', default_options: ['c_std=c99'])
 +pkgconfig = import('pkgconfig')
 +wayland_version = meson.project_version().split('.')
 +wayland_client_dep = dependency('wayland-client')

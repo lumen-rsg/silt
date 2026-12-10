@@ -1,7 +1,7 @@
 #pragma once
 
 #define PACKAGE "wayland"
-#define PACKAGE_VERSION "1.23.1"
+#define PACKAGE_VERSION "1.26.0"
 
 #define HAVE_ACCEPT4 1
 #define HAVE_BROKEN_MSG_CMSG_CLOEXEC 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Verify M14: GNOME 48 session plumbing (D-Bus, dconf, MIME, Adwaita icons, GtkSourceView 5, libspelling)
-and upstream GNOME 48 Core Apps (gnome-font-viewer, gnome-text-editor) live on Weston in SMP4 QEMU."""
+"""Verify M14: GNOME 51 session plumbing (D-Bus, dconf, MIME, Adwaita icons, GtkSourceView 5, libspelling)
+and upstream GNOME 51 Core Apps (gnome-font-viewer, gnome-text-editor) live on Weston in SMP4 QEMU."""
 
 from __future__ import annotations
 
@@ -325,7 +325,7 @@ def main() -> int:
                 "name": "m14-gnome-plumbing",
                 "version": "1.0.0",
                 "release": 1,
-                "summary": "M14 GNOME 48 session plumbing smoke app",
+                "summary": "M14 GNOME 51 session plumbing smoke app",
                 "license": "MIT",
                 "requires": [
                     "libadwaita",
@@ -419,11 +419,11 @@ def main() -> int:
                 ):
                     assert expected in out, f"missing {expected} in:\n{out}"
 
-                # 3. Upstream GNOME 48 Core Apps version + live D-Bus/Wayland launch
+                # 3. Upstream GNOME 51 Core Apps version + live D-Bus/Wayland launch
                 fv = run_cmd(q, "/bin/gnome-font-viewer --version", "M14_FV_VER", timeout=60)
-                assert "48.0" in fv, fv
+                assert "50.0" in fv, fv
                 te = run_cmd(q, "/bin/gnome-text-editor --version", "M14_TE_VER", timeout=60)
-                assert "48.3" in te, te
+                assert "51.0" in te, te
 
                 run_cmd(q, "printf 'int main(void) { return 0; }\\n' > /var/lib/shell/hello.c", "M14_HELLO", timeout=30)
                 run_cmd(q, "/bin/gnome-text-editor --new-window /var/lib/shell/hello.c & TE_PID=$!", "M14_TE_RUN", timeout=30)
@@ -461,7 +461,7 @@ def main() -> int:
                     vout = run_cmd(q, f"/bin/pkg verify {pkg_name}", tag, timeout=1200)
                     assert "OK" in vout, vout
 
-                print("[m14] GNOME 48 Session Plumbing & Core Apps PASSED")
+                print("[m14] GNOME 51 Session Plumbing & Core Apps PASSED")
             except Exception:
                 log_p = td_path / "m14.log"
                 if log_p.exists():

@@ -32,7 +32,7 @@ xdg_shell_protocol_o = custom_target(
     '-fPIC',
     '-Wno-unused-parameter',
     '-I' + source_root / 'ports/wayland/include',
-    '-I' + source_root / 'vendor/wayland-1.23.1/src',
+    '-I' + source_root / 'vendor/wayland-1.26.0/src',
     '-I' + meson.project_build_root() / 'ports/wayland',
     '-I' + meson.current_build_dir(),
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',

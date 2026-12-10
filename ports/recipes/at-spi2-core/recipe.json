@@ -1,11 +1,11 @@
 {
   "name": "at-spi2-core",
-  "version": "2.56.1",
-  "release": 2,
+  "version": "2.62.2",
+  "release": 1,
   "summary": "Assistive Technology Service Provider Interface (ATK + AT-SPI2)",
   "license": "LGPL-2.1-or-later",
-  "source_url": "https://download.gnome.org/sources/at-spi2-core/2.56/at-spi2-core-2.56.1.tar.xz",
-  "sha256": "fd177fecd8c95006ff0a355eafd7066fe110a2e17eb5eb5fe17ff70e49a4eace",
+  "source_url": "https://download.gnome.org/sources/at-spi2-core/2.62/at-spi2-core-2.62.2.tar.xz",
+  "sha256": "7ce81820ddf873b8d930177e0790f730f60d22d8e0acee9ba8f75d8202598de3",
   "build_system": "meson",
   "depends": [
     "glib2",
@@ -29,7 +29,7 @@
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/at-spi2-core/2.56.1/1.fc42/aarch64/atk-devel-2.56.1-1.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/at-spi2-core/2.62.2/1.fc45/aarch64/atk-devel-2.62.2-1.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Atk-1.0.gir",
@@ -38,7 +38,7 @@
       ]
     },
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/at-spi2-core/2.56.1/1.fc42/aarch64/at-spi2-core-devel-2.56.1-1.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/at-spi2-core/2.62.2/1.fc45/aarch64/at-spi2-core-devel-2.62.2-1.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Atspi-2.0.gir",

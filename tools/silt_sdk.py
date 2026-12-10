@@ -840,11 +840,16 @@ typedef uint64_t __le64;
 typedef uint64_t __be64;
 typedef size_t __kernel_size_t;
 typedef ptrdiff_t __kernel_ssize_t;
+typedef long __kernel_long_t;
+typedef unsigned long __kernel_ulong_t;
+typedef long __kernel_time_t;
+#define __kernel_long_t __kernel_long_t
 #endif
 """, encoding="utf-8")
 
     (linux_dir / "futex.h").write_text("""#ifndef _SILT_LINUX_FUTEX_H
 #define _SILT_LINUX_FUTEX_H
+#include <linux/types.h>
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 #define FUTEX_WAIT_BITSET 9
@@ -1064,9 +1069,9 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
     shutil.copy2(silt_source / "ports" / "pixman" / "include" / "pixman-version.h", pixman_inc / "pixman-version.h")
 
     # wayland
-    for hdr in (silt_source / "vendor" / "wayland-1.23.1" / "src").glob("wayland-*.h"):
+    for hdr in (silt_source / "vendor" / "wayland-1.26.0" / "src").glob("wayland-*.h"):
         shutil.copy2(hdr, usr_inc / hdr.name)
-    for hdr in (silt_source / "vendor" / "wayland-1.23.1" / "egl").glob("wayland-egl*.h"):
+    for hdr in (silt_source / "vendor" / "wayland-1.26.0" / "egl").glob("wayland-egl*.h"):
         shutil.copy2(hdr, usr_inc / hdr.name)
     shutil.copy2(silt_source / "ports" / "wayland" / "include" / "wayland-version.h", usr_inc / "wayland-version.h")
     for hdr in (silt_build / "ports" / "wayland").glob("wayland-*-protocol.h"):
@@ -1172,17 +1177,17 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
         ),
         "wayland-client.pc": (
             "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
-            "Name: Wayland Client\nDescription: Wayland client side library\nVersion: 1.23.1\n"
+            "Name: Wayland Client\nDescription: Wayland client side library\nVersion: 1.26.0\n"
             "Requires.private: libffi\nLibs: -L${libdir} -lwayland-client\nCflags: -I${includedir}\n"
         ),
         "wayland-server.pc": (
             "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
-            "Name: Wayland Server\nDescription: Wayland server side library\nVersion: 1.23.1\n"
+            "Name: Wayland Server\nDescription: Wayland server side library\nVersion: 1.26.0\n"
             "Requires.private: libffi\nLibs: -L${libdir} -lwayland-server\nCflags: -I${includedir}\n"
         ),
         "wayland-egl.pc": (
             "prefix=/usr\nexec_prefix=${prefix}\nlibdir=/lib\nincludedir=/usr/include\n\n"
-            "Name: wayland-egl\nDescription: Frontend wayland-egl library\nVersion: 1.23.1\n"
+            "Name: wayland-egl\nDescription: Frontend wayland-egl library\nVersion: 1.26.0\n"
             "Requires: wayland-client\nLibs: -L${libdir} -lwayland-egl\nCflags: -I${includedir}\n"
         ),
         "wayland-egl-backend.pc": (

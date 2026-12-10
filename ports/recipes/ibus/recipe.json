@@ -1,18 +1,25 @@
 {
   "name": "ibus",
-  "version": "1.5.32",
+  "version": "1.5.35",
   "release": 1,
   "summary": "Intelligent Input Bus client library and introspection typelib",
   "license": "LGPL-2.1-or-later",
-  "source_url": "https://github.com/ibus/ibus/releases/download/1.5.32/ibus-1.5.32.tar.gz",
-  "archive_name": "ibus-1.5.32.tar.gz",
-  "sha256": "b24f41ae38b236b254c09f1a8f53c2354b69b0789e89cea888d0494b09d15d67",
+  "source_url": "https://github.com/ibus/ibus/releases/download/1.5.35/ibus-1.5.35.tar.gz",
+  "archive_name": "ibus-1.5.35.tar.gz",
+  "sha256": "a4fe45deae5d751a3587a81deebe59e17962286f71af41675894fa2ab96f59f4",
   "build_system": "script",
-  "depends": ["glib2", "iso-codes", "xkeyboard-config"],
-  "requires": ["silt-musl", "glib2"],
+  "depends": [
+    "glib2",
+    "iso-codes",
+    "xkeyboard-config"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2"
+  ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/ibus/1.5.32~rc2/2.fc42app2/aarch64/ibus-devel-1.5.32~rc2-2.fc42app2.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/ibus/1.5.35~rc1/1.fc45app1/aarch64/ibus-devel-1.5.35~rc1-1.fc45app1.aarch64.rpm",
       "girs": [
         {
           "name": "IBus-1.0.gir",

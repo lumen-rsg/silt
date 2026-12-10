@@ -1,4 +1,4 @@
-wayland_root = source_root / 'vendor/wayland-1.23.1'
+wayland_root = source_root / 'vendor/wayland-1.26.0'
 if not fs.is_file(wayland_root / 'src/wayland-client.c')
   error(
     'wayland sources are not prepared; run tools/prepare_wayland.py before meson setup',
@@ -6,7 +6,7 @@ if not fs.is_file(wayland_root / 'src/wayland-client.c')
 endif
 
 wayland_scanner = find_program('wayland-scanner', native: true)
-wayland_xml = files('../../vendor/wayland-1.23.1/protocol/wayland.xml')
+wayland_xml = files('../../vendor/wayland-1.26.0/protocol/wayland.xml')
 
 wayland_client_protocol_h = custom_target(
   'wayland-client-protocol-h',
@@ -32,7 +32,7 @@ wayland_protocol_c = custom_target(
 wayland_includes = include_directories(
   '.',
   'include',
-  '../../vendor/wayland-1.23.1/src',
+  '../../vendor/wayland-1.26.0/src',
   '../libffi/include',
   '../../vendor/libffi-3.4.6/src/aarch64',
 )
@@ -61,9 +61,9 @@ silt_wayland_private = static_library(
   'silt-wayland-private',
   [
     files(
-      '../../vendor/wayland-1.23.1/src/connection.c',
-      '../../vendor/wayland-1.23.1/src/wayland-os.c',
-      '../../vendor/wayland-1.23.1/src/wayland-util.c',
+      '../../vendor/wayland-1.26.0/src/connection.c',
+      '../../vendor/wayland-1.26.0/src/wayland-os.c',
+      '../../vendor/wayland-1.26.0/src/wayland-util.c',
     ),
     wayland_protocol_c,
     wayland_client_protocol_h,
@@ -78,7 +78,7 @@ silt_wayland_private = static_library(
 silt_wayland_client = static_library(
   'silt-wayland-client',
   [
-    files('../../vendor/wayland-1.23.1/src/wayland-client.c'),
+    files('../../vendor/wayland-1.26.0/src/wayland-client.c'),
     wayland_client_protocol_h,
     musl_gen_headers,
   ],
@@ -91,9 +91,9 @@ silt_wayland_server = static_library(
   'silt-wayland-server',
   [
     files(
-      '../../vendor/wayland-1.23.1/src/wayland-server.c',
-      '../../vendor/wayland-1.23.1/src/wayland-shm.c',
-      '../../vendor/wayland-1.23.1/src/event-loop.c',
+      '../../vendor/wayland-1.26.0/src/wayland-server.c',
+      '../../vendor/wayland-1.26.0/src/wayland-shm.c',
+      '../../vendor/wayland-1.26.0/src/event-loop.c',
     ),
     wayland_server_protocol_h,
     musl_gen_headers,
@@ -152,14 +152,14 @@ silt_wayland_server_so = custom_target(
 wayland_egl_includes = include_directories(
   '.',
   'include',
-  '../../vendor/wayland-1.23.1/src',
-  '../../vendor/wayland-1.23.1/egl',
+  '../../vendor/wayland-1.26.0/src',
+  '../../vendor/wayland-1.26.0/egl',
 )
 
 silt_wayland_egl = static_library(
   'silt-wayland-egl',
   [
-    files('../../vendor/wayland-1.23.1/egl/wayland-egl.c'),
+    files('../../vendor/wayland-1.26.0/egl/wayland-egl.c'),
     musl_gen_headers,
   ],
   include_directories: wayland_egl_includes,
@@ -196,7 +196,7 @@ silt_lib_targets += {
 silt_lib_names += ['libwayland-client.so.0', 'libwayland-server.so.0', 'libwayland-egl.so.1']
 
 wayland_include_dirs = [
-  include_directories('include', '../../vendor/wayland-1.23.1/src'),
+  include_directories('include', '../../vendor/wayland-1.26.0/src'),
   wayland_client_protocol_h,
   wayland_server_protocol_h,
 ]

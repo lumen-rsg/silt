@@ -1,17 +1,25 @@
 {
   "name": "accountsservice",
-  "version": "23.13.9",
+  "version": "26.27.3",
   "release": 1,
   "summary": "D-Bus interface client library for user account query and introspection typelib",
   "license": "GPL-3.0-or-later",
-  "source_url": "https://www.freedesktop.org/software/accountsservice/accountsservice-23.13.9.tar.xz",
-  "archive_name": "accountsservice-23.13.9.tar.xz",
-  "sha256": "adda4cdeae24fa0992e7df3ffff9effa7090be3ac233a3edfdf69d5a9c9b924f",
+  "source_url": "https://gitlab.freedesktop.org/accountsservice/accountsservice/-/archive/26.27.3/accountsservice-26.27.3.tar.bz2",
+  "archive_name": "accountsservice-26.27.3.tar.bz2",
+  "sha256": "77e26080fd644df3e339fef561bb77f901e43557dc73e620afb6c10789b9a9e8",
   "build_system": "meson",
-  "depends": ["glib2"],
-  "requires": ["silt-musl", "glib2"],
+  "depends": [
+    "glib2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2"
+  ],
   "configure_args": [
     "-Dlibs-only=true",
+    "-Dlibxcrypt=false",
+    "-Dwtmpfile=/var/log/utx.log",
+    "-Dtests=false",
     "-Dintrospection=false",
     "-Dvapi=false",
     "-Ddocbook=false",
@@ -20,11 +28,11 @@
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/accountsservice/23.13.9/8.fc42/aarch64/accountsservice-devel-23.13.9-8.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/accountsservice/26.27.3/2.fc45/aarch64/accountsservice-devel-26.27.3-2.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "AccountsService-1.0.gir",
-          "shared_library": "libaccountsservice.so.0"
+          "shared_library": "libaccountsservice.so.1"
         }
       ]
     }

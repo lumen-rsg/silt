@@ -1,6 +1,6 @@
 --- a/meson.build
 +++ b/meson.build
-@@ -73,7 +73,7 @@
+@@ -85,7 +85,7 @@
  supported_os = ['linux']
  unsupported_cpus = ['alpha', 'ia64', 'm68k', 'sh4', 'sparc', 'sparc64']
  if supported_os.contains(host_os) and not unsupported_cpus.contains(host_cpu)
@@ -9,58 +9,3 @@
  else
    seccomp_dep = dependency('', required: false)
  endif
---- a/libgnome-desktop/meson.build
-+++ b/libgnome-desktop/meson.build
-@@ -153,6 +153,10 @@
-     subdirs: 'gnome-desktop-4.0',
-   )
- 
-+  if not get_option('introspection')
-+    libgnome_desktop_base_gir = []
-+  endif
-+
-   libgnome_desktop_base_dep = declare_dependency(
-     sources: [
-       libgnome_desktop_base_gir,
---- a/libgnome-desktop/gnome-bg/meson.build
-+++ b/libgnome-desktop/gnome-bg/meson.build
-@@ -40,6 +40,7 @@
-   ],
- )
- 
-+if get_option('introspection')
- libgnome_bg_gir = gnome.generate_gir(libgnome_bg,
-   sources: [libgnome_bg_headers, libgnome_bg_sources],
-   export_packages: 'gnome-bg-4',
-@@ -52,6 +53,10 @@
-   install: true,
- )
- 
-+else
-+libgnome_bg_gir = []
-+endif
-+
- libgnome_bg_dep = declare_dependency(
-   sources: [
-     libgnome_bg_gir,
---- a/libgnome-desktop/gnome-rr/meson.build
-+++ b/libgnome-desktop/gnome-rr/meson.build
-@@ -44,6 +44,7 @@
-   ],
- )
- 
-+if get_option('introspection')
- libgnome_rr_gir = gnome.generate_gir(libgnome_rr,
-   sources: [libgnome_rr_headers, libgnome_rr_sources],
-   export_packages: 'gnome-rr-4',
-@@ -56,6 +57,10 @@
-   install: true,
- )
- 
-+else
-+libgnome_rr_gir = []
-+endif
-+
- libgnome_rr_dep = declare_dependency(
-   sources: [
-     dbus_xrandr_built_sources,

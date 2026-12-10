@@ -1,11 +1,11 @@
 {
   "name": "pango",
-  "version": "1.58.2",
-  "release": 2,
+  "version": "1.58.3",
+  "release": 1,
   "summary": "Internationalized text layout and rendering library",
   "license": "LGPL-2.1-or-later",
-  "source_url": "https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz",
-  "sha256": "342385b6ca3b7c73455d7c80a13b7dbe4489e00bc3bd4c5bd6ed4dce421e374a",
+  "source_url": "https://download.gnome.org/sources/pango/1.58/pango-1.58.3.tar.xz",
+  "sha256": "bab2411e28bfa926997be9846761ca67f6eb333f57d3bd6ef27fc576f9a38aac",
   "build_system": "meson",
   "configure_args": [
     "-Dfontconfig=enabled",
@@ -20,11 +20,26 @@
     "-Dsysprof=disabled",
     "-Dxft=disabled"
   ],
-  "depends": ["glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"],
-  "requires": ["silt-musl", "glib2", "freetype", "fontconfig", "cairo", "fribidi", "harfbuzz"],
+  "depends": [
+    "glib2",
+    "freetype",
+    "fontconfig",
+    "cairo",
+    "fribidi",
+    "harfbuzz"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "freetype",
+    "fontconfig",
+    "cairo",
+    "fribidi",
+    "harfbuzz"
+  ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/pango/1.56.3/1.fc42/aarch64/pango-devel-1.56.3-1.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/pango/1.58.3/1.fc45/aarch64/pango-devel-1.58.3-1.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Pango-1.0.gir",

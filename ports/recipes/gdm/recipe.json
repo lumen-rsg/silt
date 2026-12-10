@@ -1,20 +1,24 @@
 {
   "name": "gdm",
-  "version": "48.0",
+  "version": "51.2",
   "release": 1,
   "summary": "GNOME Display Manager client library and introspection typelib",
   "license": "GPL-2.0-or-later",
-  "source_url": "https://download.gnome.org/sources/gdm/48/gdm-48.0.tar.xz",
-  "archive_name": "gdm-48.0.tar.xz",
-  "sha256": "1bc06daff093ec7b5e37ecb4f92e5da3474a1b1ba076edb9151ee967d1c30adf",
+  "source_url": "https://download.gnome.org/sources/gdm/51/gdm-51.2.tar.xz",
+  "archive_name": "gdm-51.2.tar.xz",
+  "sha256": "b9e5f940ba8a4a2a488f84f756c1be5b79c520931e054e82db4fe91d37feb03d",
   "build_system": "meson",
-  "depends": ["glib2"],
-  "requires": ["silt-musl", "glib2"],
+  "depends": [
+    "glib2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2"
+  ],
   "configure_args": [
     "-Dlibgdm-only=true",
     "-Dintrospection=false",
     "-Dx11-support=false",
-    "-Dwayland-support=true",
     "-Dselinux=disabled",
     "-Dlibaudit=disabled",
     "-Dplymouth=disabled",
@@ -22,7 +26,7 @@
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gdm/48.0/3.fc42/aarch64/gdm-devel-48.0-3.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gdm/51.2/1.fc45/aarch64/gdm-devel-51.2-1.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Gdm-1.0.gir",

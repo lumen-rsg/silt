@@ -1,14 +1,16 @@
 {
   "name": "adwaita-icon-theme",
-  "version": "48.1",
+  "version": "51.0",
   "release": 1,
   "summary": "Adwaita standard icon theme for GNOME",
   "license": "LGPL-3.0-or-later OR CC-BY-SA-3.0",
-  "source_url": "https://download.gnome.org/sources/adwaita-icon-theme/48/adwaita-icon-theme-48.1.tar.xz",
-  "sha256": "cbfe9b86ebcd14b03ba838c49829f7e86a7b132873803b90ac10be7d318a6e12",
+  "source_url": "https://download.gnome.org/sources/adwaita-icon-theme/51/adwaita-icon-theme-51.0.tar.xz",
+  "sha256": "ba561cf3c96305a47179fa5605856ad695c9238ea07f7093aebd9ba80c4e323b",
   "build_system": "meson",
   "configure_args": [],
   "update_icon_cache": true,
   "depends": [],
-  "requires": ["hicolor-icon-theme"]
+  "requires": [
+    "hicolor-icon-theme"
+  ]
 }

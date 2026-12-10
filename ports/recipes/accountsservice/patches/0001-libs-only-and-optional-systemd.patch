@@ -1,8 +1,8 @@
 --- a/meson_options.txt
 +++ b/meson_options.txt
-@@ -8,6 +8,8 @@
- 
+@@ -10,6 +10,8 @@
  option('elogind', type: 'boolean', value: false, description: 'Use elogind')
+ option('libxcrypt', type: 'boolean', value: true, description: 'Use crypt_gensalt() from libxcrypt if available')
  
 +option('libs-only', type: 'boolean', value: false, description: 'Only build libaccountsservice client library')
 +
@@ -15,69 +15,62 @@
  project(
    'accountsservice', 'c',
 -  version: run_command(['./generate-version.sh'], check: true).stdout().strip(),
-+  version: '23.13.9',
++  version: '26.27.3',
    license: 'GPL3+',
    default_options: 'buildtype=debugoptimized',
-   meson_version: '>= 0.50.0',
-@@ -77,7 +77,11 @@
-   config_h.set('HAVE_' + func.underscorify().to_upper(), cc.has_function(func))
- endforeach
- 
--if cc.has_header_symbol('utmpx.h', 'WTMPX_FILENAME', prefix: '#define _GNU_SOURCE')
-+libs_only = get_option('libs-only')
-+if libs_only
-+  path_wtmp = '/var/log/utx.log'
-+  config_h.set_quoted('PATH_WTMP', path_wtmp)
-+elif cc.has_header_symbol('utmpx.h', 'WTMPX_FILENAME', prefix: '#define _GNU_SOURCE')
-   code = '''#define _GNU_SOURCE
-   #include <stdio.h>
-   #include <utmpx.h>
-@@ -146,7 +150,7 @@
+   meson_version: '>= 0.63.0',
+@@ -158,8 +158,9 @@
  gio_dep = dependency('gio-2.0', version: '>= ' + glib_min_version)
  gio_unix_dep = dependency('gio-unix-2.0')
  glib_dep = dependency('glib-2.0', version: '>= ' + glib_min_version)
 -polkit_gobject_dep = dependency('polkit-gobject-1')
+-json_dep = dependency('json-c', version: '>= 0.15')
++libs_only = get_option('libs-only')
 +polkit_gobject_dep = dependency('polkit-gobject-1', required: not libs_only)
++json_dep = dependency('json-c', version: '>= 0.15', required: not libs_only)
  
  # Using libxcrypt >= 4 we can be sure `crypt_gensalt (NULL, 0, NULL, 0)`
  # always returns a setting that is valid to use with `crypt (pw, setting)`.
-@@ -161,19 +165,21 @@
- crypt_dep = dependency('libxcrypt', required: false, version: '>= 4')
- config_h.set('HAVE_CRYPT_GENSALT', crypt_dep.found())
- if not crypt_dep.found()
+@@ -176,7 +177,7 @@
+   config_h.set('HAVE_LIBXCRYPT', get_option('libxcrypt'))
+   config_h.set('HAVE_CRYPT_R', true)
+ else
 -  crypt_dep = cc.find_library('crypt')
--endif
--
++  crypt_dep = cc.find_library('crypt', required: false)
+   config_h.set('HAVE_LIBXCRYPT', false)
+   # Check for reentrant version (crypt_r) of the crypt function.
+   config_h.set('HAVE_CRYPT_R', (
+@@ -186,16 +187,18 @@
+   )
+ endif
+ 
 -dbus_dep = dependency('dbus-1')
 -if dbus_dep.version().version_compare('>=1.9.18')
--  dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('datadir', define_variable: ['datadir', act_datadir]), 'dbus-1', 'system.d')
+-  dbus_conf_dir = join_paths(dbus_dep.get_variable(pkgconfig: 'datadir', pkgconfig_define: ['datadir', act_datadir]), 'dbus-1', 'system.d')
 -else
--  dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('sysconfdir', define_variable: ['sysconfdir', act_sysconfdir]), 'dbus-1', 'system.d')
+-  dbus_conf_dir = join_paths(dbus_dep.get_variable(pkgconfig: 'sysconfdir', pkgconfig_define: ['sysconfdir', act_sysconfdir]), 'dbus-1', 'system.d')
 -endif
--dbus_ifaces_dir = dbus_dep.get_pkgconfig_variable('interfaces_dir', define_variable: ['datadir', act_datadir])
--dbus_sys_dir = dbus_dep.get_pkgconfig_variable('system_bus_services_dir', define_variable: ['datadir', act_datadir])
+-dbus_ifaces_dir = dbus_dep.get_variable(pkgconfig: 'interfaces_dir', pkgconfig_define: ['datadir', act_datadir])
+-dbus_sys_dir = dbus_dep.get_variable(pkgconfig: 'system_bus_services_dir', pkgconfig_define: ['datadir', act_datadir])
 -
--policy_dir = polkit_gobject_dep.get_pkgconfig_variable('policydir', define_variable: ['prefix', act_prefix])
-+  crypt_dep = cc.find_library('crypt', required: false)
-+endif
-+
+-policy_dir = polkit_gobject_dep.get_variable(pkgconfig: 'policydir', pkgconfig_define: ['prefix', act_prefix])
 +dbus_dep = dependency('dbus-1', required: not libs_only)
 +if dbus_dep.found()
 +  if dbus_dep.version().version_compare('>=1.9.18')
-+    dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('datadir', define_variable: ['datadir', act_datadir]), 'dbus-1', 'system.d')
++    dbus_conf_dir = join_paths(dbus_dep.get_variable(pkgconfig: 'datadir', pkgconfig_define: ['datadir', act_datadir]), 'dbus-1', 'system.d')
 +  else
-+    dbus_conf_dir = join_paths(dbus_dep.get_pkgconfig_variable('sysconfdir', define_variable: ['sysconfdir', act_sysconfdir]), 'dbus-1', 'system.d')
++    dbus_conf_dir = join_paths(dbus_dep.get_variable(pkgconfig: 'sysconfdir', pkgconfig_define: ['sysconfdir', act_sysconfdir]), 'dbus-1', 'system.d')
 +  endif
-+  dbus_ifaces_dir = dbus_dep.get_pkgconfig_variable('interfaces_dir', define_variable: ['datadir', act_datadir])
-+  dbus_sys_dir = dbus_dep.get_pkgconfig_variable('system_bus_services_dir', define_variable: ['datadir', act_datadir])
++  dbus_ifaces_dir = dbus_dep.get_variable(pkgconfig: 'interfaces_dir', pkgconfig_define: ['datadir', act_datadir])
++  dbus_sys_dir = dbus_dep.get_variable(pkgconfig: 'system_bus_services_dir', pkgconfig_define: ['datadir', act_datadir])
 +endif
 +
-+policy_dir = polkit_gobject_dep.found() ? polkit_gobject_dep.get_pkgconfig_variable('policydir', define_variable: ['prefix', act_prefix]) : ''
++policy_dir = polkit_gobject_dep.found() ? polkit_gobject_dep.get_variable(pkgconfig: 'policydir', pkgconfig_define: ['prefix', act_prefix]) : ''
  
  # FIXME: systemd.pc file does not use variables with relative paths, so `define_variable` cannot be used
  systemd_system_unit_dir = get_option('systemdsystemunitdir')
-@@ -214,14 +220,19 @@
- config_h.set_quoted('PATH_LIGHTDM_CONF', lightdm_conf_file)
+@@ -239,14 +242,19 @@
+ config_h.set10('CREATE_HOMED', create_homed)
  
  if get_option('elogind')
 -  logind_dep = dependency('libelogind', version: '>= 229.4')
@@ -102,17 +95,7 @@
  
  enable_docbook = get_option('docbook')
  if enable_docbook
-@@ -232,17 +243,21 @@
-   subdir('doc/libaccountsservice')
- endif
- 
--subdir('tests')
-+if not libs_only
-+  subdir('tests')
-+endif
- 
- configure_file(
-   output: 'config.h',
+@@ -266,10 +274,12 @@
    configuration: config_h,
  )
  
@@ -131,8 +114,8 @@
  output += '** DocBook documentation build: ' + enable_docbook.to_string() + '\n'
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -47,31 +47,33 @@
-   link_with: libaccounts_generated,
+@@ -51,32 +51,34 @@
+   link_with: libaccounts_shared,
  )
  
 -sources = files(
@@ -158,14 +141,16 @@
 -deps = [
 -  gio_unix_dep,
 -  glib_dep,
--  libaccounts_generated_dep,
+-  libaccounts_shared_dep,
 -  polkit_gobject_dep,
+-  json_dep,
 -]
 +  deps = [
 +    gio_unix_dep,
 +    glib_dep,
-+    libaccounts_generated_dep,
++    libaccounts_shared_dep,
 +    polkit_gobject_dep,
++    json_dep,
 +  ]
  
 -daemon = executable(
@@ -191,7 +176,7 @@
  subdir('libaccountsservice')
 --- a/src/libaccountsservice/meson.build
 +++ b/src/libaccountsservice/meson.build
-@@ -73,7 +73,6 @@
+@@ -71,7 +71,6 @@
      'gio-2.0',
      'glib-2.0',
      'gobject-2.0',

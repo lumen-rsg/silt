@@ -1,11 +1,11 @@
 {
   "name": "gtk4",
-  "version": "4.18.6",
-  "release": 2,
+  "version": "4.24.2",
+  "release": 1,
   "summary": "GTK 4 multi-platform GUI toolkit (Wayland + Cairo)",
   "license": "LGPL-2.1-or-later",
-  "source_url": "https://download.gnome.org/sources/gtk/4.18/gtk-4.18.6.tar.xz",
-  "sha256": "e1817c650ddc3261f9a8345b3b22a26a5d80af154630dedc03cc7becefffd0fa",
+  "source_url": "https://download.gnome.org/sources/gtk/4.24/gtk-4.24.2.tar.xz",
+  "sha256": "05561abc25d1b1400136bf79ab68830cb4b053d1922ae97e551b3f19755bf3cb",
   "build_system": "meson",
   "exclude_paths": [
     "bin/gtk4-encode-symbolic-svg"
@@ -67,7 +67,7 @@
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gtk4/4.18.6/1.fc42/aarch64/gtk4-devel-4.18.6-1.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gtk4/4.24.2/2.fc45/aarch64/gtk4-devel-4.24.2-2.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Gdk-4.0.gir",
