@@ -232,6 +232,41 @@ def _sanitize_gir(
     return tree, kept_syms, pruned_syms, len(removed_types)
 
 
+def _decompile_typelib(
+    typelib_path: Path,
+    include_dirs: list[Path],
+    out_gir: Path,
+    gir_generate: Path,
+    host_env: dict[str, str],
+) -> Path:
+    host_decompiler = Path("/usr/bin/gi-decompile-typelib")
+    decompiler = host_decompiler if host_decompiler.is_file() else gir_generate
+    inc_flags = [f"--includedir={d}" for d in include_dirs if d.is_dir()]
+    subprocess.run(
+        [str(decompiler), *inc_flags, str(typelib_path), "-o", str(out_gir)],
+        env=host_env,
+        check=True,
+    )
+
+    tree = ET.parse(out_gir)
+    root = tree.getroot()
+    root.attrib["version"] = "1.2"
+    for el in root.iter(_tag(CORE_NS, "type")):
+        if el.attrib.get("name") == "any":
+            el.attrib["name"] = "gpointer"
+    c_id_attr = _tag(C_NS, "identifier")
+    attr_tag = _tag(CORE_NS, "attribute")
+    for member in root.iter(_tag(CORE_NS, "member")):
+        for sub in list(member):
+            if sub.tag == attr_tag and sub.attrib.get("name") == "c:identifier":
+                member.attrib[c_id_attr] = sub.attrib.get("value", "")
+                member.remove(sub)
+        if c_id_attr not in member.attrib:
+            member.attrib[c_id_attr] = member.attrib.get("name", "").upper()
+    tree.write(out_gir, encoding="utf-8", xml_declaration=True)
+    return out_gir
+
+
 def process_recipe_girs(recipe: dict, silt_build: Path, sdk: Path, stg_dir: Path) -> None:
     gir_sources = recipe.get("gir_sources", [])
     if not gir_sources:
@@ -260,11 +295,37 @@ def process_recipe_girs(recipe: dict, silt_build: Path, sdk: Path, stg_dir: Path
                 check=True,
             )
             extracted_girs = {p.name: p for p in tmp_dir.rglob("*.gir")}
+            extracted_typelibs = {p.name: p for p in tmp_dir.rglob("*.typelib")}
+            decomp_inc_dirs: list[Path] = []
+            for d in [
+                *[p.parent for p in extracted_typelibs.values()],
+                stg_dir / "lib" / "gnome-shell",
+                stg_dir / "lib" / "gnome-shell" / "girepository-1.0",
+                stg_dir / "lib" / "mutter-51",
+                stg_dir / "lib" / "girepository-1.0",
+                sdk / "lib" / "gnome-shell",
+                sdk / "lib" / "mutter-51",
+                sdk / "lib" / "girepository-1.0",
+            ]:
+                if d.is_dir() and d not in decomp_inc_dirs:
+                    decomp_inc_dirs.append(d)
 
             for spec in entry["girs"]:
                 gir_name = spec["name"]
-                if gir_name not in extracted_girs:
-                    raise FileNotFoundError(f"{gir_name} not found inside {rpm_path.name}")
+                if gir_name in extracted_girs:
+                    gir_src = extracted_girs[gir_name]
+                else:
+                    tl_name = f"{gir_name[:-4]}.typelib" if gir_name.endswith(".gir") else ""
+                    if tl_name and tl_name in extracted_typelibs:
+                        gir_src = _decompile_typelib(
+                            extracted_typelibs[tl_name],
+                            decomp_inc_dirs,
+                            tmp_dir / f"_decompiled_{gir_name}",
+                            gir_generate,
+                            host_env,
+                        )
+                    else:
+                        raise FileNotFoundError(f"{gir_name} not found inside {rpm_path.name}")
 
                 shared_library = spec.get("shared_library", "")
                 gir_rel = spec.get("gir_dir", "usr/share/gir-1.0")
@@ -277,7 +338,7 @@ def process_recipe_girs(recipe: dict, silt_build: Path, sdk: Path, stg_dir: Path
                     else set()
                 )
                 tree, kept, pruned, pruned_types = _sanitize_gir(
-                    extracted_girs[gir_name],
+                    gir_src,
                     shared_library,
                     exported_syms,
                     drop_includes,
@@ -297,9 +358,11 @@ def process_recipe_girs(recipe: dict, silt_build: Path, sdk: Path, stg_dir: Path
                     out_gir_dir,
                     stg_dir / "usr" / "share" / "gir-1.0",
                     stg_dir / "usr" / "share" / "gnome-shell",
+                    stg_dir / "usr" / "share" / "gnome-shell" / "gir-1.0",
                     stg_dir / "lib" / "mutter-51",
                     sdk / "usr" / "share" / "gir-1.0",
                     sdk / "usr" / "share" / "gnome-shell",
+                    sdk / "usr" / "share" / "gnome-shell" / "gir-1.0",
                     sdk / "lib" / "mutter-51",
                 ):
                     if d.is_dir() and d not in inc_dirs:

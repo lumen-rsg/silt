@@ -1,0 +1,11 @@
+--- a/libglycin/Cargo.toml
++++ b/libglycin/Cargo.toml
+@@ -18,7 +18,7 @@
+ futures-task.workspace = true
+ gio.workspace = true
+ glib.workspace = true
+-glycin = { workspace = true, features = ["async-io", "gobject"] }
++glycin = { package = "glycin-builtin", version = "4.0.5", default-features = false, features = ["async-io", "gobject"] }
+ tracing-subscriber.workspace = true
+ tracing.workspace = true
+ 

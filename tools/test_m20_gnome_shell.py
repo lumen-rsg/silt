@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M20: GNOME Shell 48.2 (libraries, 4 GI typelibs, headless startup) on SMP4 QEMU."""
+"""Verify M20: GNOME Shell 51.2 (librsvg, glycin, 4 GI typelibs, headless startup) on SMP4 QEMU."""
 
 from __future__ import annotations
 
@@ -16,16 +16,23 @@ from test_m11ab_ports import build_disk_image, start_http_server
 
 
 ALL_TYPELIBS_JS = [
-    'import GI from "gi://GIRepository";',
-    'const R = GI.Repository;',
-    'R.prepend_search_path("/lib/mutter-16");',
+    'import GI from "gi://GIRepository?version=3.0";',
+    'const R = GI.Repository.dup_default();',
+    'R.prepend_search_path("/lib/mutter-51");',
     'R.prepend_search_path("/lib/gnome-shell");',
     'const p = "/lib/gnome-shell/girepository-1.0";',
     'R.prepend_search_path(p);',
+    'const {default: Rsvg} = await import("gi://Rsvg?version=2.0");',
+    'const {default: Gly} = await import("gi://Gly?version=2");',
+    'if (!Rsvg.Handle) throw new Error("rsvg");',
+    'if (!Gly.Loader) throw new Error("gly");',
+    'const mfmt = Gly.MemoryFormat.B8G8R8A8_PREMULTIPLIED;',
+    'if (Gly.memory_format_has_alpha(mfmt) !== true)',
+    '  throw new Error("gly-alpha");',
     'const {default: Shew} = await import("gi://Shew?version=0");',
     'const {default: Gvc} = await import("gi://Gvc?version=1.0");',
-    'const {default: St} = await import("gi://St?version=16");',
-    'const {default: Sh} = await import("gi://Shell?version=16");',
+    'const {default: St} = await import("gi://St?version=51");',
+    'const {default: Sh} = await import("gi://Shell?version=51");',
     'if (!Shew.WindowExporter || !Shew.ExternalWindow)',
     '  throw new Error("shew");',
     'const mc = new Gvc.MixerControl({ name: "silt-m20" });',
@@ -127,9 +134,9 @@ def main() -> int:
 
                 # Test 1: gnome-shell binary version
                 ver_out = run_cmd(q, "/bin/gnome-shell --version", "M20_VER", timeout=60)
-                assert "GNOME Shell 48.2" in ver_out, ver_out
+                assert "GNOME Shell 51.2" in ver_out, ver_out
 
-                # Test 2: All 4 GNOME Shell typelibs in a single GJS process
+                # Test 2: All 4 GNOME Shell typelibs + Rsvg/Gly in a single GJS process
                 _write_lines(q, "/tmp/m.mjs", ALL_TYPELIBS_JS, "M20_JS")
                 gi_out = run_cmd(q, "/bin/gjs -m /tmp/m.mjs", "M20_GJS", timeout=180)
                 assert "M20_GI_ALL: OK" in gi_out, gi_out
@@ -153,9 +160,14 @@ def main() -> int:
                 for bad in ("Segmentation fault", "SIGSEGV", "SIGABRT", "Failed to setup", "Error loading shared library"):
                     assert bad not in gs_log, f"unexpected {bad} in gs_log:\n{gs_log}"
 
-                # Test 4: Verify gnome-shell package integrity
-                vout = run_cmd(q, "/bin/pkg verify gnome-shell", "M20_VERIF", timeout=180)
-                assert "OK gnome-shell-48.2" in vout, vout
+                # Test 4: Verify librsvg, glycin, and gnome-shell package integrity
+                for idx, (pkg_name, prefix) in enumerate((
+                    ("librsvg", "OK librsvg-2.63.4"),
+                    ("glycin", "OK glycin-2.2.6"),
+                    ("gnome-shell", "OK gnome-shell-51.2"),
+                )):
+                    vout = run_cmd(q, f"/bin/pkg verify {pkg_name}", f"M20_V{idx}", timeout=180)
+                    assert prefix in vout, vout
             except Exception:
                 log_p = td_path / "m20.log"
                 if log_p.exists():
@@ -168,7 +180,7 @@ def main() -> int:
         finally:
             httpd.shutdown()
 
-    print("[m20] GNOME Shell 48.2 (libraries, 4 GI typelibs, headless init) PASSED")
+    print("[m20] GNOME Shell 51.2 (libraries, 4 GI typelibs, headless init) PASSED")
     return 0
 
 

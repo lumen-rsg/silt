@@ -1,0 +1,54 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -224,6 +224,7 @@
+ 
+   gi_repository_prepend_search_path (repo, MUTTER_TYPELIB_DIR);
+   gi_repository_prepend_search_path (repo, SHELL_TYPELIB_DIR);
++  gi_repository_prepend_search_path (repo, SHELL_TYPELIB_DIR "/girepository-1.0");
+ 
+   /* We need to explicitly add the directories where the private libraries are
+    * installed to the GIR's library path, so that they can be found at runtime
+--- a/src/shell-app.c
++++ b/src/shell-app.c
+@@ -8,7 +8,9 @@
+ 
+ #include <glib/gi18n-lib.h>
+ #include <glib/gstdio.h>
++#ifdef HAVE_SYSTEMD
+ #include <systemd/sd-journal.h>
++#endif
+ 
+ #include <meta/display.h>
+ #include <meta/meta-context.h>
+@@ -1431,7 +1433,9 @@
+   {
+     g_autofd int journalfd = -1;
+ 
++#ifdef HAVE_SYSTEMD
+     journalfd = sd_journal_stream_fd (shell_app_get_id (app), LOG_INFO, FALSE);
++#endif
+ 
+     ret = g_desktop_app_info_launch_uris_as_manager_with_fds (app->info, NULL,
+                                                               context,
+--- a/src/shell-util.c
++++ b/src/shell-util.c
+@@ -36,7 +36,9 @@
+ #include <systemd/sd-login.h>
+ #endif /* HAVE_SYSTEMD */
+ 
++#ifdef HAVE_SYSTEMD
+ #include <systemd/sd-daemon.h>
++#endif
+ 
+ static void
+ stop_pick (ClutterActor *actor)
+@@ -798,7 +800,9 @@
+ {
+   /* We only use NOTIFY_SOCKET exactly once; unset it so it doesn't remain in
+    * our environment. */
++#ifdef HAVE_SYSTEMD
+   sd_notify (1, "READY=1");
++#endif
+ }
+ 
+ /**

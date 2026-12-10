@@ -1,11 +1,11 @@
 {
   "name": "gnome-shell",
-  "version": "48.2",
+  "version": "51.2",
   "release": 1,
   "summary": "GNOME desktop shell",
   "license": "GPL-2.0-or-later",
-  "source_url": "https://download.gnome.org/sources/gnome-shell/48/gnome-shell-48.2.tar.xz",
-  "sha256": "5d26cc7efca63485b7ddb6c7a3932ca1af9fa8fcbe38b8c99ea3f4ab2173a6a9",
+  "source_url": "https://download.gnome.org/sources/gnome-shell/51/gnome-shell-51.2.tar.xz",
+  "sha256": "70c9439d8f1956acafa92e301c3d95f4f113757db2c1273561d046d2eb5f5399",
   "build_system": "meson",
   "depends": [
     "glib2",
@@ -21,6 +21,9 @@
     "pango",
     "cairo",
     "graphene",
+    "json-glib",
+    "librsvg",
+    "glycin",
     "libxml2",
     "gcr4",
     "polkit",
@@ -44,6 +47,9 @@
     "pango",
     "cairo",
     "graphene",
+    "json-glib",
+    "librsvg",
+    "glycin",
     "libxml2",
     "gcr4",
     "polkit",
@@ -59,7 +65,6 @@
     "-Dcamera_monitor=false",
     "-Dman=false",
     "-Dtests=false",
-    "-Dextensions_app=false",
     "-Dextensions_tool=false",
     "-Dgtk_doc=false",
     "-Dintrospection=false",
@@ -67,7 +72,7 @@
   ],
   "gir_sources": [
     {
-      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gnome-shell/48.2/1.fc42/aarch64/gnome-shell-48.2-1.fc42.aarch64.rpm",
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gnome-shell/51.2/1.fc45/aarch64/gnome-shell-51.2-1.fc45.aarch64.rpm",
       "girs": [
         {
           "name": "Gvc-1.0.gir",
@@ -82,14 +87,14 @@
           "typelib_dir": "lib/gnome-shell/girepository-1.0"
         },
         {
-          "name": "St-16.gir",
-          "shared_library": "/lib/gnome-shell/libst-16.so",
+          "name": "St-51.gir",
+          "shared_library": "/lib/gnome-shell/libst-51.so",
           "gir_dir": "usr/share/gnome-shell",
           "typelib_dir": "lib/gnome-shell"
         },
         {
-          "name": "Shell-16.gir",
-          "shared_library": "/lib/gnome-shell/libshell-16.so",
+          "name": "Shell-51.gir",
+          "shared_library": "/lib/gnome-shell/libshell-51.so",
           "gir_dir": "usr/share/gnome-shell",
           "typelib_dir": "lib/gnome-shell",
           "drop_includes": ["NM"]

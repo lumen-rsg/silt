@@ -1,6 +1,111 @@
---- a/meson.options	2026-12-10 01:50:19.534043169 +0400
-+++ b/meson.options	2026-12-10 01:50:19.534255461 +0400
-@@ -51,3 +51,15 @@
+diff -ruN a/js/dbusServices/meson.build b/js/dbusServices/meson.build
+--- a/js/dbusServices/meson.build	2026-12-10 22:28:12.951873090 +0400
++++ b/js/dbusServices/meson.build	2026-12-10 22:28:12.988920031 +0400
+@@ -22,7 +22,7 @@
+ 
+   serviceconf = configuration_data()
+   serviceconf.set('service', service)
+-  serviceconf.set('gjs', gjs.full_path())
++  serviceconf.set('gjs', gjs_bin)
+   serviceconf.set('pkgdatadir', pkgdatadir)
+ 
+   configure_file(
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build	2026-12-10 22:28:12.959485879 +0400
++++ b/meson.build	2026-12-10 22:28:12.988907939 +0400
+@@ -72,8 +72,10 @@
+ 
+ atk_bridge_dep = dependency('atk-bridge-2.0')
+ cairo_dep = dependency('cairo')
+-ecal_dep = dependency('libecal-2.0', version: ecal_req)
+-eds_dep = dependency('libedataserver-1.2', version: eds_req)
++if get_option('calendar_server')
++  ecal_dep = dependency('libecal-2.0', version: ecal_req)
++  eds_dep = dependency('libedataserver-1.2', version: eds_req)
++endif
+ gcr_dep = dependency('gcr-4', version: gcr_req)
+ gdk_pixbuf_dep = dependency('gdk-pixbuf-2.0')
+ gi_dep = dependency('girepository-2.0', version: gio_req)
+@@ -130,17 +132,17 @@
+   have_pipewire = false
+ endif
+ 
+-libsystemd_dep = dependency('libsystemd', version: systemd_req, required: false)
++if get_option('systemd')
++  libsystemd_dep = dependency('libsystemd', version: systemd_req, required: false)
+ 
+-if not libsystemd_dep.found()
+-  libsystemd_dep = dependency('libelogind', required: false)
+-endif
++  if not libsystemd_dep.found()
++    libsystemd_dep = dependency('libelogind', required: false)
++  endif
+ 
+-if not libsystemd_dep.found()
+-  error('No libsystemd provider found: tried libsystemd and libelogind')
+-endif
++  if not libsystemd_dep.found()
++    error('No libsystemd provider found: tried libsystemd and libelogind')
++  endif
+ 
+-if get_option('systemd')
+   if libsystemd_dep.name() == 'libelogind'
+     error('systemd option conflicts with elogind libsystemd provider')
+   endif
+@@ -150,6 +152,7 @@
+     pkgconfig_define: ['prefix', prefix])
+   have_systemd = true
+ else
++  libsystemd_dep = []
+   have_systemd = false
+ endif
+ 
+@@ -160,10 +163,17 @@
+ 
+ have_asan_tests = get_option('b_sanitize') == 'address'
+ 
+-mutter_typelibdir = mutter_dep.get_variable('typelibdir')
+-mutter_pkglibdir = mutter_dep.get_variable('pkglibdir')
++mutter_typelibdir = mutter_dep.get_variable('typelibdir',
++  pkgconfig_define: ['libdir', libdir])
++mutter_pkglibdir = mutter_dep.get_variable('pkglibdir',
++  pkgconfig_define: ['libdir', libdir])
+ python = find_program('python3')
+-gjs = find_program('gjs')
++gjs = find_program('gjs', required: false)
++if not meson.is_cross_build() and gjs.found()
++  gjs_bin = gjs.full_path()
++else
++  gjs_bin = '/bin/gjs'
++endif
+ generate_app_list = find_program('build-aux/generate-app-list.py')
+ 
+ cc = meson.get_compiler('c')
+@@ -279,15 +289,18 @@
+     'pkgdatadir=' + pkgdatadir,
+     'pkglibdir=' + pkglibdir,
+     'static=false',
+-    'introspection=true',
++    'introspection=@0@'.format(get_option('introspection')),
+     'alsa=false'
+   ]
+ )
+-libgvc_gir = libgvc.get_variable('libgvc_gir')
++if get_option('introspection')
++  libgvc_gir = libgvc.get_variable('libgvc_gir')
++endif
+ 
+ libshew = dependency('libshew',
+   default_options: [
+     'package_name=@0@'.format(meson.project_name()),
++    'introspection=@0@'.format(get_option('introspection')),
+   ]
+ )
+ 
+diff -ruN a/meson.options b/meson.options
+--- a/meson.options	2026-12-10 22:28:12.959522598 +0400
++++ b/meson.options	2026-12-10 22:28:12.988837475 +0400
+@@ -45,3 +45,15 @@
    value: true,
    description: 'Enable systemd integration'
  )
@@ -16,69 +121,9 @@
 +  value: true,
 +  description: 'Build Evolution Data Server calendar server'
 +)
---- a/meson.build	2026-12-10 01:50:19.534095889 +0400
-+++ b/meson.build	2026-12-10 01:50:19.534288453 +0400
-@@ -69,8 +69,10 @@
- endif
- 
- atk_bridge_dep = dependency('atk-bridge-2.0')
--ecal_dep = dependency('libecal-2.0', version: ecal_req)
--eds_dep = dependency('libedataserver-1.2', version: eds_req)
-+if get_option('calendar_server')
-+  ecal_dep = dependency('libecal-2.0', version: ecal_req)
-+  eds_dep = dependency('libedataserver-1.2', version: eds_req)
-+endif
- gcr_dep = dependency('gcr-4', version: gcr_req)
- gdk_pixbuf_dep = dependency('gdk-pixbuf-2.0')
- gi_dep = dependency('gobject-introspection-1.0', version: gi_req)
-@@ -141,7 +143,12 @@
- 
- mutter_typelibdir = mutter_dep.get_variable('typelibdir')
- python = find_program('python3')
--gjs = find_program('gjs')
-+gjs = find_program('gjs', required: false)
-+if not meson.is_cross_build() and gjs.found()
-+  gjs_bin = gjs.full_path()
-+else
-+  gjs_bin = '/bin/gjs'
-+endif
- generate_app_list = find_program('meson/generate-app-list.py')
- 
- cc = meson.get_compiler('c')
-@@ -255,15 +258,18 @@
-     'pkgdatadir=' + pkgdatadir,
-     'pkglibdir=' + pkglibdir,
-     'static=false',
--    'introspection=true',
-+    'introspection=@0@'.format(get_option('introspection')),
-     'alsa=false'
-   ]
- )
--libgvc_gir = libgvc.get_variable('libgvc_gir')
-+if get_option('introspection')
-+  libgvc_gir = libgvc.get_variable('libgvc_gir')
-+endif
- 
- libshew = subproject('shew',
-   default_options: [
-     'package_name=@0@'.format(meson.project_name()),
-+    'introspection=@0@'.format(get_option('introspection')),
-   ]
- )
- 
---- a/js/dbusServices/meson.build	2026-12-10 01:50:19.534143579 +0400
-+++ b/js/dbusServices/meson.build	2026-12-10 01:50:19.534302630 +0400
-@@ -22,7 +22,7 @@
- 
-   serviceconf = configuration_data()
-   serviceconf.set('service', service)
--  serviceconf.set('gjs', gjs.full_path())
-+  serviceconf.set('gjs', gjs_bin)
-   serviceconf.set('pkgdatadir', pkgdatadir)
- 
-   configure_file(
---- a/src/meson.build	2026-12-10 01:50:19.534164078 +0400
-+++ b/src/meson.build	2026-12-10 01:50:19.534323910 +0400
+diff -ruN a/src/meson.build b/src/meson.build
+--- a/src/meson.build	2026-12-10 22:28:12.980216930 +0400
++++ b/src/meson.build	2026-12-10 22:28:12.988946542 +0400
 @@ -10,7 +10,9 @@
    'fatal_warnings': get_option('werror'),
  }
@@ -89,8 +134,8 @@
 +endif
  subdir('hotplug-sniffer')
  subdir('st')
- if have_x11_client
-@@ -253,31 +255,33 @@
+ if have_xwayland
+@@ -252,32 +254,34 @@
    include_directories: [include_directories('tray')],
  )
  
@@ -98,6 +143,7 @@
 -  'Clutter-@0@'.format(mutter_api_version),
 -  'Meta-@0@'.format(mutter_api_version),
 -  'Gcr-4',
+-  'GioUnix-2.0',
 -  'PolkitAgent-1.0',
 -  'GdkPixbuf-2.0'
 -]
@@ -110,6 +156,7 @@
 +    'Clutter-@0@'.format(mutter_api_version),
 +    'Meta-@0@'.format(mutter_api_version),
 +    'Gcr-4',
++    'GioUnix-2.0',
 +    'PolkitAgent-1.0',
 +    'GdkPixbuf-2.0'
 +  ]
@@ -145,11 +192,12 @@
 +  )
 +endif
  
- executable('gnome-shell', 'main.c',
+ gnome_shell_binary = executable('gnome-shell', 'main.c',
    c_args: gnome_shell_cflags + typelib_cflags,
---- a/src/st/meson.build	2026-12-10 01:50:19.534183374 +0400
-+++ b/src/st/meson.build	2026-12-10 01:50:19.534342035 +0400
-@@ -227,16 +227,18 @@
+diff -ruN a/src/st/meson.build b/src/st/meson.build
+--- a/src/st/meson.build	2026-12-10 22:28:12.983069866 +0400
++++ b/src/st/meson.build	2026-12-10 22:28:12.988959626 +0400
+@@ -220,16 +220,18 @@
    )
  endif
  
@@ -181,11 +229,12 @@
 +    kwargs: introspection_common,
 +  )
 +endif
---- a/subprojects/shew/meson_options.txt	2026-12-10 01:50:19.534209945 +0400
-+++ b/subprojects/shew/meson_options.txt	2026-12-10 01:50:19.534352534 +0400
-@@ -2,3 +2,9 @@
-   type: 'string',
-   description: 'Parent package the library is built into'
+diff -ruN a/subprojects/libshew/meson.options b/subprojects/libshew/meson.options
+--- a/subprojects/libshew/meson.options	2026-12-10 22:28:12.988748697 +0400
++++ b/subprojects/libshew/meson.options	2026-12-10 22:28:12.988971268 +0400
+@@ -10,3 +10,9 @@
+   value: false,
+   description: 'Build tests',
  )
 +
 +option('introspection',
@@ -193,11 +242,12 @@
 +  value: true,
 +  description: 'Build GObject Introspection bindings'
 +)
---- a/subprojects/shew/src/meson.build	2026-12-10 01:50:19.534228309 +0400
-+++ b/subprojects/shew/src/meson.build	2026-12-10 01:50:19.534365509 +0400
-@@ -17,14 +17,16 @@
-   install: true,
- )
+diff -ruN a/subprojects/libshew/src/meson.build b/subprojects/libshew/src/meson.build
+--- a/subprojects/libshew/src/meson.build	2026-12-10 22:28:12.988781549 +0400
++++ b/subprojects/libshew/src/meson.build	2026-12-10 22:28:12.988982510 +0400
+@@ -27,14 +27,16 @@
+ 
+ meson.override_dependency('libshew', libshew_dep)
  
 -libshew_gir = gnome.generate_gir(libshew,
 -  sources: shew_sources + shew_public_headers,
@@ -206,9 +256,9 @@
 -  includes: ['Gdk-4.0', 'Gtk-4.0'],
 -  extra_args: ['--quiet'],
 -  fatal_warnings: get_option('werror'),
--  install_dir_gir: girdir,
+-  install_gir: false,
+-  install_typelib: true,
 -  install_dir_typelib: typelibdir,
--  install: true,
 -)
 +if get_option('introspection')
 +  libshew_gir = gnome.generate_gir(libshew,
@@ -218,8 +268,8 @@
 +    includes: ['Gdk-4.0', 'Gtk-4.0'],
 +    extra_args: ['--quiet'],
 +    fatal_warnings: get_option('werror'),
-+    install_dir_gir: girdir,
++    install_gir: false,
++    install_typelib: true,
 +    install_dir_typelib: typelibdir,
-+    install: true,
 +  )
 +endif

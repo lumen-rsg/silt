@@ -1,0 +1,45 @@
+{
+  "name": "librsvg",
+  "version": "2.63.4",
+  "release": 1,
+  "summary": "SVG rendering library using Cairo",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/librsvg/2.63/librsvg-2.63.4.tar.xz",
+  "sha256": "31f07d9350dad3f8964fd613c31309ac160fdef13dfac59df6fd082de78d6e8f",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "cairo",
+    "pango",
+    "freetype",
+    "harfbuzz",
+    "libxml2",
+    "gdk-pixbuf",
+    "fontconfig",
+    "libpng"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "cairo",
+    "pango",
+    "freetype",
+    "harfbuzz",
+    "libxml2",
+    "gdk-pixbuf",
+    "fontconfig",
+    "libpng"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/librsvg2/2.63.4/1.fc45/aarch64/librsvg2-devel-2.63.4-1.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Rsvg-2.0.gir",
+          "shared_library": "librsvg-2.so.2"
+        }
+      ]
+    }
+  ]
+}

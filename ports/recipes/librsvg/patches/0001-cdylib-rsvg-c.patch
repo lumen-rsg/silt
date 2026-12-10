@@ -1,0 +1,10 @@
+--- a/librsvg-c/Cargo.toml
++++ b/librsvg-c/Cargo.toml
+@@ -37,3 +37,7 @@
+ 
+ [package.metadata.capi.header]
+ enabled = false
++
++[lib]
++name = "rsvg_2"
++crate-type = ["cdylib"]
