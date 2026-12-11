@@ -11,6 +11,22 @@ static uintptr_t page_up(uintptr_t v) {
     return (v + LDSO_PAGE_SIZE - 1U) & ~(uintptr_t)(LDSO_PAGE_SIZE - 1U);
 }
 
+static NevaServiceResult ldso_service_call(
+        uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+        uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
+    for (uint32_t attempt = 0; attempt < 128U; attempt++) {
+        NevaServiceResult res = sys_service_call(
+            remote, method, arg0, arg1, transfer_handle,
+            payload_length, deadline);
+        if (res.status != NEVA_STATUS_LIMIT_REACHED) return res;
+        if (attempt < 16U) sys_yield();
+        else sys_sleep(1);
+    }
+    return sys_service_call(
+        remote, method, arg0, arg1, transfer_handle,
+        payload_length, deadline);
+}
+
 int ldso_open_vmo(LdsoState* state, const char* path, uint32_t* vmo_out) {
     if (!state || !state->fs_root || !path || !vmo_out) return -1;
     *vmo_out = NEVA_INVALID_HANDLE;
@@ -33,19 +49,19 @@ int ldso_open_vmo(LdsoState* state, const char* path, uint32_t* vmo_out) {
     };
     ld_memcpy(payload + sizeof(*req), path, length);
 
-    NevaServiceResult file = sys_service_call(
+    NevaServiceResult file = ldso_service_call(
         state->fs_root, NAMESPACE_RPC_RESOLVE,
         (uint64_t)(uintptr_t)payload, 0, 0,
         sizeof(*req) + (uint32_t)length, NEVA_DEADLINE_INFINITE);
     if (file.status != NEVA_STATUS_OK || !file.handle) return -1;
 
-    NevaServiceResult pager = sys_service_call(
+    NevaServiceResult pager = ldso_service_call(
         file.handle, REMOTE_FILE_RPC_OPEN_PAGER,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(file.handle);
     if (pager.status != NEVA_STATUS_OK || !pager.handle) return -1;
 
-    NevaServiceResult vmo = sys_service_call(
+    NevaServiceResult vmo = ldso_service_call(
         pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(pager.handle);

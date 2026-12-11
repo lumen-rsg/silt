@@ -1,7 +1,7 @@
 {
   "name": "mutter",
   "version": "51.2",
-  "release": 1,
+  "release": 3,
   "summary": "GNOME Wayland compositor and window manager",
   "license": "GPL-2.0-or-later",
   "source_url": "https://download.gnome.org/sources/mutter/51/mutter-51.2.tar.xz",
@@ -35,6 +35,7 @@
   ],
   "requires": [
     "silt-musl",
+    "silt-wayland",
     "glib2",
     "cairo",
     "pango",

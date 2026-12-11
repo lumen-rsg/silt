@@ -98,13 +98,13 @@ NevaServiceResult silt_sys_resolve_path(const char* path, uint32_t flags,
         .expected_namespace_generation = 1,
     };
     memcpy(payload + sizeof(*req), path, len);
-    return sys_service_call(
+    return silt_sys_service_call(
         root, NAMESPACE_RPC_RESOLVE, (uint64_t)(uintptr_t)payload, 0, 0,
         sizeof(*req) + (uint32_t)len, NEVA_DEADLINE_INFINITE);
 }
 
 int silt_sys_query_file(uint32_t handle, NevaRemoteFileInfoV1* info) {
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         handle, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)info, 0, 0,
         sizeof(*info), NEVA_DEADLINE_INFINITE);
     if (res.status != NEVA_STATUS_OK) return -silt_sys_status_errno(res.status);
@@ -117,7 +117,7 @@ int silt_sys_query_file(uint32_t handle, NevaRemoteFileInfoV1* info) {
 }
 
 static int query_dir(uint32_t handle, NevaDirectoryInfoV1* info) {
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         handle, DIRECTORY_RPC_QUERY, (uint64_t)(uintptr_t)info, 0, 0,
         sizeof(*info), NEVA_DEADLINE_INFINITE);
     if (res.status != NEVA_STATUS_OK) return -silt_sys_status_errno(res.status);
@@ -152,7 +152,7 @@ static int resize_file(uint32_t handle, uint64_t size) {
         .byte_size = size,
         .expected_change_generation = info.change_generation,
     };
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         handle, REMOTE_FILE_RPC_RESIZE, (uint64_t)(uintptr_t)&req, 0, 0,
         sizeof(req), NEVA_DEADLINE_INFINITE);
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
@@ -216,7 +216,7 @@ static NevaServiceResult mutate_path(const char* norm, uint32_t rights,
         .expected_directory_generation = dinfo.directory_generation,
     };
     memcpy(payload + sizeof(*req), leaf, llen);
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         dir.handle, method, (uint64_t)(uintptr_t)payload, 0, 0,
         sizeof(*req) + llen, NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(dir.handle);
@@ -412,7 +412,7 @@ long silt_sys_fstat(int fd, struct stat* st) {
     if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE
         || d->kind == SILT_SYS_PTY_MASTER) {
         NevaTtyMetadataV1 meta = { 0 };
-        NevaServiceResult res = sys_service_call(
+        NevaServiceResult res = silt_sys_service_call(
             d->handle,
             d->kind == SILT_SYS_PTY_MASTER ? PTY_MASTER_RPC_GET_METADATA
                 : PTY_SLAVE_RPC_GET_METADATA,
@@ -663,7 +663,7 @@ long silt_sys_renameat2(int olddirfd, const char* oldpath,
     };
     memcpy(payload + sizeof(*req), old_leaf, olen);
     memcpy(payload + sizeof(*req) + olen, new_leaf, nlen);
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         src_dir.handle, DIRECTORY_RPC_RENAME, (uint64_t)(uintptr_t)payload,
         0, transfer, sizeof(*req) + olen + nlen, NEVA_DEADLINE_INFINITE);
     if (transfer) (void)sys_handle_close(transfer);
@@ -732,7 +732,7 @@ long silt_sys_linkat(int olddirfd, const char* oldpath,
     };
     memcpy(payload + sizeof(*req), old_leaf, olen);
     memcpy(payload + sizeof(*req) + olen, new_leaf, nlen);
-    NevaServiceResult res = transfer ? sys_service_call(
+    NevaServiceResult res = transfer ? silt_sys_service_call(
         src_dir.handle, DIRECTORY_RPC_LINK, (uint64_t)(uintptr_t)payload,
         0, transfer, sizeof(*req) + olen + nlen, NEVA_DEADLINE_INFINITE)
         : (NevaServiceResult){ .status = NEVA_STATUS_NO_MEMORY };
@@ -768,7 +768,7 @@ long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) 
             uint64_t tid = d->aux_value;
             if (tid == 0) {
                 NevaTtyMetadataV1 meta = { 0 };
-                if (sys_service_call(
+                if (silt_sys_service_call(
                         d->handle, PTY_SLAVE_RPC_GET_METADATA,
                         (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
                         NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
@@ -819,7 +819,7 @@ static long set_file_mode(uint32_t handle, mode_t mode) {
         .mode = (uint32_t)(mode & 07777U),
         .expected_change_generation = info.change_generation,
     };
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         handle, REMOTE_FILE_RPC_SET_METADATA, (uint64_t)(uintptr_t)&req,
         0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
@@ -859,7 +859,7 @@ long silt_sys_fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
             .mode = (uint32_t)(mode & 0777U),
             .expected_change_generation = dinfo.directory_generation,
         };
-        NevaServiceResult set = sys_service_call(
+        NevaServiceResult set = silt_sys_service_call(
             dres.handle, DIRECTORY_RPC_SET_METADATA,
             (uint64_t)(uintptr_t)&req, 0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(dres.handle);
@@ -945,7 +945,7 @@ long silt_sys_fsync(int fd) {
         return query_dir(d->handle, &dinfo);
     }
     if (d->kind != SILT_SYS_FILE) return -EINVAL;
-    NevaServiceResult res = sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         d->handle, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
 }
@@ -964,7 +964,7 @@ long silt_sys_fstatfs(int fd, struct statfs* buf) {
     uint32_t root = silt_sys_fs_root();
     if (root) {
         NevaNamespaceInfoV1 ns = { 0 };
-        NevaServiceResult qres = sys_service_call(
+        NevaServiceResult qres = silt_sys_service_call(
             root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&ns, 0, 0,
             sizeof(ns), NEVA_DEADLINE_INFINITE);
         if (qres.status == NEVA_STATUS_OK
@@ -998,7 +998,7 @@ long silt_sys_statfs(const char* path, struct statfs* buf) {
     uint32_t root = silt_sys_fs_root();
     if (root) {
         NevaNamespaceInfoV1 ns = { 0 };
-        NevaServiceResult qres = sys_service_call(
+        NevaServiceResult qres = silt_sys_service_call(
             root, NAMESPACE_RPC_QUERY, (uint64_t)(uintptr_t)&ns, 0, 0,
             sizeof(ns), NEVA_DEADLINE_INFINITE);
         if (qres.status == NEVA_STATUS_OK
@@ -1102,7 +1102,7 @@ long silt_sys_utimensat(int dirfd, const char* path,
                 .expected_change_generation = info.change_generation,
                 .mtime_sec = target_sec,
             };
-            NevaServiceResult mres = sys_service_call(
+            NevaServiceResult mres = silt_sys_service_call(
                 res.handle, REMOTE_FILE_RPC_SET_METADATA,
                 (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE);
             (void)sys_handle_close(res.handle);
@@ -1133,7 +1133,7 @@ long silt_sys_utimensat(int dirfd, const char* path,
         .expected_change_generation = dinfo.directory_generation,
         .mtime_sec = target_sec,
     };
-    NevaServiceResult mres = sys_service_call(
+    NevaServiceResult mres = silt_sys_service_call(
         dres.handle, DIRECTORY_RPC_SET_METADATA,
         (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(dres.handle);

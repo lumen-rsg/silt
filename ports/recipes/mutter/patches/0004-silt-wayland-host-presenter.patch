@@ -1,0 +1,835 @@
+--- /dev/null
++++ b/src/backends/native/meta-silt-presenter.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include "backends/meta-backend-private.h"
++#include "clutter/clutter.h"
++
++void meta_silt_presenter_present_view (MetaBackend      *backend,
++                                       ClutterStageView *view);
+--- /dev/null
++++ b/src/backends/native/meta-silt-presenter.c
+@@ -0,0 +1,775 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "config.h"
++
++#include "backends/native/meta-silt-presenter.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <glib-unix.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <wayland-client.h>
++
++#include "backends/meta-backend-private.h"
++#include "cogl/cogl.h"
++#include "xdg-shell-client-protocol.h"
++
++typedef struct
++{
++  struct wl_buffer *wl_buf;
++  void             *data;
++  int               stride;
++  gboolean          busy;
++} SiltShmBuffer;
++
++typedef struct
++{
++  MetaBackend                 *backend;
++  struct wl_display           *display;
++  struct wl_registry          *registry;
++  struct wl_compositor        *compositor;
++  struct wl_shm               *shm;
++  struct xdg_wm_base          *wm_base;
++  struct wl_seat              *seat;
++  struct wl_pointer           *pointer;
++  struct wl_keyboard          *keyboard;
++  struct wl_surface           *surface;
++  struct xdg_surface          *xdg_surface;
++  struct xdg_toplevel         *xdg_toplevel;
++  ClutterVirtualInputDevice   *vptr;
++  ClutterVirtualInputDevice   *vkbd;
++  guint                        fd_source;
++  gboolean                     configured;
++  gboolean                     logged_present;
++  gboolean                     logged_key;
++
++  void                        *pool_map;
++  size_t                       pool_size;
++  struct wl_shm_pool          *shm_pool;
++  int                          buf_w;
++  int                          buf_h;
++  SiltShmBuffer                bufs[2];
++} MetaSiltPresenter;
++
++static MetaSiltPresenter *g_presenter = NULL;
++static gboolean g_presenter_disabled = FALSE;
++
++static void
++on_buffer_release (void             *data,
++                   struct wl_buffer *wl_buffer)
++{
++  SiltShmBuffer *buf = data;
++  (void) wl_buffer;
++  buf->busy = FALSE;
++}
++
++static const struct wl_buffer_listener buffer_listener = {
++  .release = on_buffer_release,
++};
++
++static void
++destroy_buffers (MetaSiltPresenter *p)
++{
++  for (int i = 0; i < 2; i++)
++    {
++      if (p->bufs[i].wl_buf)
++        {
++          wl_buffer_destroy (p->bufs[i].wl_buf);
++          p->bufs[i].wl_buf = NULL;
++        }
++      p->bufs[i].data = NULL;
++      p->bufs[i].busy = FALSE;
++    }
++  if (p->shm_pool)
++    {
++      wl_shm_pool_destroy (p->shm_pool);
++      p->shm_pool = NULL;
++    }
++  if (p->pool_map && p->pool_map != MAP_FAILED)
++    {
++      munmap (p->pool_map, p->pool_size);
++      p->pool_map = NULL;
++    }
++  p->pool_size = 0;
++  p->buf_w = 0;
++  p->buf_h = 0;
++}
++
++static gboolean
++ensure_buffers (MetaSiltPresenter *p,
++                int                w,
++                int                h)
++{
++  if (w <= 0 || h <= 0)
++    return FALSE;
++  if (p->shm_pool && p->buf_w == w && p->buf_h == h)
++    return TRUE;
++
++  destroy_buffers (p);
++
++  int stride = w * 4;
++  size_t one_size = (size_t) stride * (size_t) h;
++  size_t total_size = one_size * 2U;
++
++  int fd = memfd_create ("mutter-silt-fb", MFD_CLOEXEC);
++  if (fd < 0)
++    return FALSE;
++  if (ftruncate (fd, (off_t) total_size) < 0)
++    {
++      close (fd);
++      return FALSE;
++    }
++  void *map = mmap (NULL, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  if (map == MAP_FAILED)
++    {
++      close (fd);
++      return FALSE;
++    }
++
++  struct wl_shm_pool *pool = wl_shm_create_pool (p->shm, fd, (int32_t) total_size);
++  close (fd);
++  if (!pool)
++    {
++      munmap (map, total_size);
++      return FALSE;
++    }
++
++  p->pool_map = map;
++  p->pool_size = total_size;
++  p->shm_pool = pool;
++  p->buf_w = w;
++  p->buf_h = h;
++
++  for (int i = 0; i < 2; i++)
++    {
++      int offset = (int) ((size_t) i * one_size);
++      p->bufs[i].data = (uint8_t *) map + offset;
++      p->bufs[i].stride = stride;
++      p->bufs[i].busy = FALSE;
++      p->bufs[i].wl_buf = wl_shm_pool_create_buffer (pool, offset, w, h, stride,
++                                                     WL_SHM_FORMAT_XRGB8888);
++      if (!p->bufs[i].wl_buf)
++        {
++          destroy_buffers (p);
++          return FALSE;
++        }
++      wl_buffer_add_listener (p->bufs[i].wl_buf, &buffer_listener, &p->bufs[i]);
++    }
++  return TRUE;
++}
++
++static void
++on_xdg_wm_base_ping (void               *data,
++                     struct xdg_wm_base *wm_base,
++                     uint32_t            serial)
++{
++  (void) data;
++  xdg_wm_base_pong (wm_base, serial);
++}
++
++static const struct xdg_wm_base_listener wm_base_listener = {
++  .ping = on_xdg_wm_base_ping,
++};
++
++static void
++on_xdg_surface_configure (void               *data,
++                          struct xdg_surface *xdg_surface,
++                          uint32_t            serial)
++{
++  MetaSiltPresenter *p = data;
++  xdg_surface_ack_configure (xdg_surface, serial);
++  p->configured = TRUE;
++}
++
++static const struct xdg_surface_listener xdg_surface_listener = {
++  .configure = on_xdg_surface_configure,
++};
++
++static void
++on_xdg_toplevel_configure (void                *data,
++                           struct xdg_toplevel *toplevel,
++                           int32_t              width,
++                           int32_t              height,
++                           struct wl_array     *states)
++{
++  (void) data;
++  (void) toplevel;
++  (void) width;
++  (void) height;
++  (void) states;
++}
++
++static void
++on_xdg_toplevel_close (void                *data,
++                       struct xdg_toplevel *toplevel)
++{
++  (void) data;
++  (void) toplevel;
++}
++
++static const struct xdg_toplevel_listener toplevel_listener = {
++  .configure = on_xdg_toplevel_configure,
++  .close = on_xdg_toplevel_close,
++};
++
++static void
++on_ptr_enter (void              *data,
++              struct wl_pointer *pointer,
++              uint32_t           serial,
++              struct wl_surface *surface,
++              wl_fixed_t         sx,
++              wl_fixed_t         sy)
++{
++  MetaSiltPresenter *p = data;
++  (void) pointer;
++  (void) serial;
++  (void) surface;
++  if (p->vptr)
++    clutter_virtual_input_device_notify_absolute_motion (p->vptr,
++                                                         g_get_monotonic_time (),
++                                                         wl_fixed_to_double (sx),
++                                                         wl_fixed_to_double (sy));
++}
++
++static void
++on_ptr_leave (void              *data,
++              struct wl_pointer *pointer,
++              uint32_t           serial,
++              struct wl_surface *surface)
++{
++  (void) data;
++  (void) pointer;
++  (void) serial;
++  (void) surface;
++}
++
++static void
++on_ptr_motion (void              *data,
++               struct wl_pointer *pointer,
++               uint32_t           time,
++               wl_fixed_t         sx,
++               wl_fixed_t         sy)
++{
++  MetaSiltPresenter *p = data;
++  (void) pointer;
++  (void) time;
++  if (p->vptr)
++    clutter_virtual_input_device_notify_absolute_motion (p->vptr,
++                                                         g_get_monotonic_time (),
++                                                         wl_fixed_to_double (sx),
++                                                         wl_fixed_to_double (sy));
++}
++
++static void
++on_ptr_button (void              *data,
++               struct wl_pointer *pointer,
++               uint32_t           serial,
++               uint32_t           time,
++               uint32_t           button,
++               uint32_t           state)
++{
++  MetaSiltPresenter *p = data;
++  (void) pointer;
++  (void) serial;
++  (void) time;
++  if (p->vptr)
++    {
++      uint32_t clutter_btn = meta_evdev_button_to_clutter (button);
++      clutter_virtual_input_device_notify_button (p->vptr,
++                                                  g_get_monotonic_time (),
++                                                  clutter_btn,
++                                                  state == WL_POINTER_BUTTON_STATE_PRESSED
++                                                    ? CLUTTER_BUTTON_STATE_PRESSED
++                                                    : CLUTTER_BUTTON_STATE_RELEASED);
++    }
++}
++
++static void
++on_ptr_axis (void              *data,
++             struct wl_pointer *pointer,
++             uint32_t           time,
++             uint32_t           axis,
++             wl_fixed_t         value)
++{
++  MetaSiltPresenter *p = data;
++  (void) pointer;
++  (void) time;
++  if (p->vptr)
++    {
++      double v = wl_fixed_to_double (value);
++      double dx = (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? v : 0.0;
++      double dy = (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ? v : 0.0;
++      clutter_virtual_input_device_notify_scroll_continuous (p->vptr,
++                                                             g_get_monotonic_time (),
++                                                             dx, dy,
++                                                             CLUTTER_SCROLL_SOURCE_WHEEL,
++                                                             CLUTTER_SCROLL_FINISHED_NONE);
++    }
++}
++
++static void
++on_ptr_frame (void              *data,
++              struct wl_pointer *pointer)
++{
++  (void) data;
++  (void) pointer;
++}
++
++static void
++on_ptr_axis_source (void              *data,
++                    struct wl_pointer *pointer,
++                    uint32_t           axis_source)
++{
++  (void) data;
++  (void) pointer;
++  (void) axis_source;
++}
++
++static void
++on_ptr_axis_stop (void              *data,
++                  struct wl_pointer *pointer,
++                  uint32_t           time,
++                  uint32_t           axis)
++{
++  (void) data;
++  (void) pointer;
++  (void) time;
++  (void) axis;
++}
++
++static void
++on_ptr_axis_discrete (void              *data,
++                      struct wl_pointer *pointer,
++                      uint32_t           axis,
++                      int32_t            discrete)
++{
++  (void) data;
++  (void) pointer;
++  (void) axis;
++  (void) discrete;
++}
++
++static const struct wl_pointer_listener pointer_listener = {
++  .enter = on_ptr_enter,
++  .leave = on_ptr_leave,
++  .motion = on_ptr_motion,
++  .button = on_ptr_button,
++  .axis = on_ptr_axis,
++  .frame = on_ptr_frame,
++  .axis_source = on_ptr_axis_source,
++  .axis_stop = on_ptr_axis_stop,
++  .axis_discrete = on_ptr_axis_discrete,
++};
++
++static void
++on_kbd_keymap (void               *data,
++               struct wl_keyboard *keyboard,
++               uint32_t            format,
++               int32_t             fd,
++               uint32_t            size)
++{
++  (void) data;
++  (void) keyboard;
++  (void) format;
++  (void) size;
++  if (fd >= 0)
++    close (fd);
++}
++
++static void
++on_kbd_enter (void               *data,
++              struct wl_keyboard *keyboard,
++              uint32_t            serial,
++              struct wl_surface  *surface,
++              struct wl_array    *keys)
++{
++  (void) data;
++  (void) keyboard;
++  (void) serial;
++  (void) surface;
++  (void) keys;
++}
++
++static void
++on_kbd_leave (void               *data,
++              struct wl_keyboard *keyboard,
++              uint32_t            serial,
++              struct wl_surface  *surface)
++{
++  (void) data;
++  (void) keyboard;
++  (void) serial;
++  (void) surface;
++}
++
++static void
++on_kbd_key (void               *data,
++            struct wl_keyboard *keyboard,
++            uint32_t            serial,
++            uint32_t            time,
++            uint32_t            key,
++            uint32_t            state)
++{
++  MetaSiltPresenter *p = data;
++  (void) keyboard;
++  (void) serial;
++  (void) time;
++
++  if (!p->logged_key)
++    {
++      p->logged_key = TRUE;
++      g_message ("SILT_MUTTER_KEY: key=%u state=%u", key, state);
++    }
++
++  if (p->vkbd)
++    clutter_virtual_input_device_notify_key (p->vkbd,
++                                             g_get_monotonic_time (),
++                                             key,
++                                             state == WL_KEYBOARD_KEY_STATE_PRESSED
++                                               ? CLUTTER_KEY_STATE_PRESSED
++                                               : CLUTTER_KEY_STATE_RELEASED);
++}
++
++static void
++on_kbd_modifiers (void               *data,
++                  struct wl_keyboard *keyboard,
++                  uint32_t            serial,
++                  uint32_t            mods_depressed,
++                  uint32_t            mods_latched,
++                  uint32_t            mods_locked,
++                  uint32_t            group)
++{
++  (void) data;
++  (void) keyboard;
++  (void) serial;
++  (void) mods_depressed;
++  (void) mods_latched;
++  (void) mods_locked;
++  (void) group;
++}
++
++static void
++on_kbd_repeat_info (void               *data,
++                    struct wl_keyboard *keyboard,
++                    int32_t             rate,
++                    int32_t             delay)
++{
++  (void) data;
++  (void) keyboard;
++  (void) rate;
++  (void) delay;
++}
++
++static const struct wl_keyboard_listener keyboard_listener = {
++  .keymap = on_kbd_keymap,
++  .enter = on_kbd_enter,
++  .leave = on_kbd_leave,
++  .key = on_kbd_key,
++  .modifiers = on_kbd_modifiers,
++  .repeat_info = on_kbd_repeat_info,
++};
++
++static void
++on_seat_capabilities (void            *data,
++                      struct wl_seat  *seat,
++                      uint32_t         caps)
++{
++  MetaSiltPresenter *p = data;
++  ClutterSeat *clutter_seat = meta_backend_get_default_seat (p->backend);
++  (void) seat;
++
++  if ((caps & WL_SEAT_CAPABILITY_POINTER) && !p->pointer)
++    {
++      p->pointer = wl_seat_get_pointer (p->seat);
++      wl_pointer_add_listener (p->pointer, &pointer_listener, p);
++      if (clutter_seat && !p->vptr)
++        p->vptr = clutter_seat_create_virtual_device (clutter_seat,
++                                                      CLUTTER_POINTER_DEVICE);
++    }
++
++  if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !p->keyboard)
++    {
++      p->keyboard = wl_seat_get_keyboard (p->seat);
++      wl_keyboard_add_listener (p->keyboard, &keyboard_listener, p);
++      if (clutter_seat && !p->vkbd)
++        p->vkbd = clutter_seat_create_virtual_device (clutter_seat,
++                                                      CLUTTER_KEYBOARD_DEVICE);
++    }
++}
++
++static void
++on_seat_name (void           *data,
++              struct wl_seat *seat,
++              const char     *name)
++{
++  (void) data;
++  (void) seat;
++  (void) name;
++}
++
++static const struct wl_seat_listener seat_listener = {
++  .capabilities = on_seat_capabilities,
++  .name = on_seat_name,
++};
++
++static void
++on_registry_global (void               *data,
++                    struct wl_registry *registry,
++                    uint32_t            id,
++                    const char         *iface,
++                    uint32_t            version)
++{
++  MetaSiltPresenter *p = data;
++  if (strcmp (iface, wl_compositor_interface.name) == 0)
++    {
++      uint32_t v = version < 4U ? version : 4U;
++      p->compositor = wl_registry_bind (registry, id, &wl_compositor_interface, v);
++    }
++  else if (strcmp (iface, wl_shm_interface.name) == 0)
++    {
++      p->shm = wl_registry_bind (registry, id, &wl_shm_interface, 1);
++    }
++  else if (strcmp (iface, xdg_wm_base_interface.name) == 0)
++    {
++      p->wm_base = wl_registry_bind (registry, id, &xdg_wm_base_interface, 1);
++      xdg_wm_base_add_listener (p->wm_base, &wm_base_listener, p);
++    }
++  else if (strcmp (iface, wl_seat_interface.name) == 0)
++    {
++      uint32_t v = version < 5U ? version : 5U;
++      p->seat = wl_registry_bind (registry, id, &wl_seat_interface, v);
++      wl_seat_add_listener (p->seat, &seat_listener, p);
++    }
++}
++
++static void
++on_registry_remove (void               *data,
++                    struct wl_registry *registry,
++                    uint32_t            id)
++{
++  (void) data;
++  (void) registry;
++  (void) id;
++}
++
++static const struct wl_registry_listener registry_listener = {
++  .global = on_registry_global,
++  .global_remove = on_registry_remove,
++};
++
++static gboolean
++on_host_wl_fd (int          fd,
++               GIOCondition condition,
++               gpointer     user_data)
++{
++  MetaSiltPresenter *p = user_data;
++  (void) fd;
++
++  if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL))
++    {
++      p->fd_source = 0;
++      return G_SOURCE_REMOVE;
++    }
++
++  while (wl_display_prepare_read (p->display) != 0)
++    {
++      if (wl_display_dispatch_pending (p->display) < 0)
++        {
++          p->fd_source = 0;
++          return G_SOURCE_REMOVE;
++        }
++    }
++  if (wl_display_read_events (p->display) < 0)
++    {
++      p->fd_source = 0;
++      return G_SOURCE_REMOVE;
++    }
++  if (wl_display_dispatch_pending (p->display) < 0)
++    {
++      p->fd_source = 0;
++      return G_SOURCE_REMOVE;
++    }
++
++  return G_SOURCE_CONTINUE;
++}
++
++static int
++connect_unix_socket (const char *sock_path)
++{
++  struct sockaddr_un addr;
++  if (!sock_path || strlen (sock_path) >= sizeof (addr.sun_path))
++    return -1;
++
++  int fd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (fd < 0)
++    return -1;
++
++  memset (&addr, 0, sizeof (addr));
++  addr.sun_family = AF_UNIX;
++  snprintf (addr.sun_path, sizeof (addr.sun_path), "%s", sock_path);
++
++  if (connect (fd, (const struct sockaddr *) &addr, sizeof (addr)) < 0)
++    {
++      close (fd);
++      return -1;
++    }
++  return fd;
++}
++
++static MetaSiltPresenter *
++ensure_presenter (MetaBackend *backend)
++{
++  if (g_presenter)
++    return g_presenter;
++  if (g_presenter_disabled)
++    return NULL;
++
++  const char *sock_path = g_getenv ("SILT_PRESENT_WAYLAND");
++  if (!sock_path || !*sock_path)
++    {
++      g_presenter_disabled = TRUE;
++      return NULL;
++    }
++
++  int fd = connect_unix_socket (sock_path);
++  if (fd < 0)
++    {
++      g_warning ("Silt presenter failed to connect to %s: %s", sock_path, g_strerror (errno));
++      g_presenter_disabled = TRUE;
++      return NULL;
++    }
++
++  MetaSiltPresenter *p = g_new0 (MetaSiltPresenter, 1);
++  p->backend = backend;
++  p->display = wl_display_connect_to_fd (fd);
++  if (!p->display)
++    {
++      close (fd);
++      g_free (p);
++      g_presenter_disabled = TRUE;
++      return NULL;
++    }
++
++  p->registry = wl_display_get_registry (p->display);
++  wl_registry_add_listener (p->registry, &registry_listener, p);
++  wl_display_roundtrip (p->display);
++
++  if (!p->compositor || !p->shm || !p->wm_base)
++    {
++      g_warning ("Silt presenter missing required host Wayland globals");
++      wl_display_disconnect (p->display);
++      g_free (p);
++      g_presenter_disabled = TRUE;
++      return NULL;
++    }
++
++  p->surface = wl_compositor_create_surface (p->compositor);
++  p->xdg_surface = xdg_wm_base_get_xdg_surface (p->wm_base, p->surface);
++  xdg_surface_add_listener (p->xdg_surface, &xdg_surface_listener, p);
++  p->xdg_toplevel = xdg_surface_get_toplevel (p->xdg_surface);
++  xdg_toplevel_add_listener (p->xdg_toplevel, &toplevel_listener, p);
++  xdg_toplevel_set_title (p->xdg_toplevel, "GNOME Shell");
++  xdg_toplevel_set_app_id (p->xdg_toplevel, "org.gnome.Shell");
++  xdg_toplevel_set_fullscreen (p->xdg_toplevel, NULL);
++  wl_surface_commit (p->surface);
++  wl_display_roundtrip (p->display);
++
++  int wl_fd = wl_display_get_fd (p->display);
++  p->fd_source = g_unix_fd_add (wl_fd, G_IO_IN | G_IO_ERR | G_IO_HUP, on_host_wl_fd, p);
++  g_presenter = p;
++  return p;
++}
++
++void
++meta_silt_presenter_present_view (MetaBackend      *backend,
++                                  ClutterStageView *view)
++{
++  MetaSiltPresenter *p = ensure_presenter (backend);
++  if (!p || !p->configured || !view)
++    return;
++
++  CoglFramebuffer *fb = clutter_stage_view_get_framebuffer (view);
++  if (!fb)
++    return;
++
++  int w = cogl_framebuffer_get_width (fb);
++  int h = cogl_framebuffer_get_height (fb);
++  if (!ensure_buffers (p, w, h))
++    return;
++
++  wl_display_dispatch_pending (p->display);
++
++  SiltShmBuffer *buf = NULL;
++  for (int i = 0; i < 2; i++)
++    {
++      if (!p->bufs[i].busy)
++        {
++          buf = &p->bufs[i];
++          break;
++        }
++    }
++  if (!buf)
++    {
++      wl_display_dispatch_pending (p->display);
++      for (int i = 0; i < 2; i++)
++        {
++          if (!p->bufs[i].busy)
++            {
++              buf = &p->bufs[i];
++              break;
++            }
++        }
++    }
++  if (!buf)
++    return;
++
++  if (!cogl_framebuffer_read_pixels (fb, 0, 0, w, h,
++                                     COGL_PIXEL_FORMAT_RGBA_8888_PRE,
++                                     (uint8_t *) buf->data))
++    return;
++
++  uint8_t *px = (uint8_t *) buf->data;
++  uint64_t npix = (uint64_t) w * (uint64_t) h;
++  uint32_t non_black = 0;
++  for (uint64_t i = 0; i < npix; i++)
++    {
++      uint8_t r = px[0];
++      uint8_t g = px[1];
++      uint8_t b = px[2];
++      if ((r | g | b) != 0)
++        non_black++;
++      px[0] = b;
++      px[1] = g;
++      px[2] = r;
++      px[3] = 0xFFU;
++      px += 4;
++    }
++
++  if (non_black > 0 && !p->logged_present)
++    {
++      int open_fds = 0;
++      for (int f = 0; f < 32; f++)
++        {
++          if (fcntl (f, F_GETFD) >= 0)
++            open_fds++;
++        }
++      p->logged_present = TRUE;
++      g_message ("SILT_MUTTER_PRESENT: %dx%d non_black=%u", w, h, non_black);
++      g_message ("SILT_MUTTER_FDS: open=%d/32", open_fds);
++    }
++
++  buf->busy = TRUE;
++  wl_surface_attach (p->surface, buf->wl_buf, 0, 0);
++  wl_surface_damage_buffer (p->surface, 0, 0, w, h);
++  wl_surface_commit (p->surface);
++  wl_display_flush (p->display);
++}
+--- a/src/backends/native/meta-stage-native.c
++++ b/src/backends/native/meta-stage-native.c
+@@ -29,6 +29,7 @@
+ #include "backends/native/meta-cursor-renderer-native.h"
+ #include "backends/native/meta-renderer-native.h"
+ #include "backends/native/meta-seat-native.h"
++#include "backends/native/meta-silt-presenter.h"
+ #include "meta/meta-backend.h"
+ #include "meta/meta-monitor-manager.h"
+ #include "meta/util.h"
+@@ -134,6 +135,9 @@
+ 
+   crtc = meta_renderer_view_get_crtc (META_RENDERER_VIEW (view));
+ 
++  if (!META_IS_CRTC_KMS (crtc))
++    meta_silt_presenter_present_view (backend, view);
++
+   if (!clutter_frame_has_result (frame))
+     {
+       g_warn_if_fail (!META_IS_CRTC_KMS (crtc));
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -29,6 +29,7 @@
+   libeis_dep,
+   libdisplay_info_dep,
+   libdrm_dep,
++  wayland_client_dep,
+ ]
+ 
+ if have_gnome_desktop
+@@ -774,6 +775,8 @@
+   'backends/native/meta-sprite-native.h',
+   'backends/native/meta-stage-native.c',
+   'backends/native/meta-stage-native.h',
++  'backends/native/meta-silt-presenter.c',
++  'backends/native/meta-silt-presenter.h',
+   'backends/native/meta-thread-impl.c',
+   'backends/native/meta-thread-impl.h',
+   'backends/native/meta-thread-private.h',
+@@ -1096,6 +1099,7 @@
+ message('Generated code for @0@ wayland protocols'.format(wayland_protocol_sources.length()))
+ 
+ mutter_built_sources += wayland_protocol_server_headers
++mutter_built_sources += wayland_protocol_client_headers
+ mutter_built_sources += wayland_protocol_sources
+ 
+ subdir('meta')

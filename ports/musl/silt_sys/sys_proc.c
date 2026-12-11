@@ -378,7 +378,7 @@ static uint32_t resolve_exec_vmo(const char* path, char hdr[128], int* err_out) 
                 .expected_change_generation = finfo.change_generation,
                 .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
             };
-            rd = sys_service_call(
+            rd = silt_sys_service_call(
                 file.handle, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&req,
                 0, transfer, sizeof(req), NEVA_DEADLINE_INFINITE);
             if (rd.status == NEVA_STATUS_OK) {
@@ -402,7 +402,7 @@ static uint32_t resolve_exec_vmo(const char* path, char hdr[128], int* err_out) 
         }
     }
 
-    NevaServiceResult pager = sys_service_call(
+    NevaServiceResult pager = silt_sys_service_call(
         file.handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(file.handle);
@@ -411,7 +411,7 @@ static uint32_t resolve_exec_vmo(const char* path, char hdr[128], int* err_out) 
         return NEVA_INVALID_HANDLE;
     }
 
-    NevaServiceResult vmo = sys_service_call(
+    NevaServiceResult vmo = silt_sys_service_call(
         pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
     (void)sys_handle_close(pager.handle);

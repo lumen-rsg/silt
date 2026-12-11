@@ -59,10 +59,26 @@ enum {
 #include <termios.h>
 #include <time.h>
 
-#define SILT_SYS_FD_MAX   32
-#define SILT_SYS_DESC_MAX 32
+#define SILT_SYS_FD_MAX   128
+#define SILT_SYS_DESC_MAX 128
 #define SILT_SYS_IO_BYTES 4096U
 #define SILT_SYS_SHM_MAX  16U
+
+static inline NevaServiceResult silt_sys_service_call(
+        uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+        uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
+    for (uint32_t attempt = 0; attempt < 128U; attempt++) {
+        NevaServiceResult res = sys_service_call(
+            remote, method, arg0, arg1, transfer_handle,
+            payload_length, deadline);
+        if (res.status != NEVA_STATUS_LIMIT_REACHED) return res;
+        if (attempt < 16U) sys_yield();
+        else sys_sleep(1);
+    }
+    return sys_service_call(
+        remote, method, arg0, arg1, transfer_handle,
+        payload_length, deadline);
+}
 
 typedef enum {
     SILT_SYS_FREE = 0,

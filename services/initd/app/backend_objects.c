@@ -305,7 +305,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                 : NEVA_ACTIVATION_INTERFACE_BASE + unit + 1U;
             context->activation_port[unit] = create_port(
                 context->factory, interface_id,
-                NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
+                NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 32);
             context->activation_remote[unit] =
                 (is_fsd || is_vfsd || is_ttyd)
                 ? initd_mint_remote_v2(

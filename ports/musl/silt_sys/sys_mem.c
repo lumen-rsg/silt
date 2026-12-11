@@ -384,11 +384,11 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
             }
         }
         if ((vprot & VM_PROT_WRITE) == 0) {
-            NevaServiceResult pager = sys_service_call(
+            NevaServiceResult pager = silt_sys_service_call(
                 d->handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
                 NEVA_DEADLINE_INFINITE);
             if (pager.status == NEVA_STATUS_OK && pager.handle) {
-                NevaServiceResult vmo = sys_service_call(
+                NevaServiceResult vmo = silt_sys_service_call(
                     pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT, 0, 0, 0, 0,
                     NEVA_DEADLINE_INFINITE);
                 (void)sys_handle_close(pager.handle);

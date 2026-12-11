@@ -5,8 +5,8 @@
 #include <sys/select.h>
 #include <sys/timerfd.h>
 
-#define SILT_EPOLL_MAX 16U
-#define SILT_TIMER_MAX 16U
+#define SILT_EPOLL_MAX 32U
+#define SILT_TIMER_MAX 32U
 #define SILT_SFD_MAX   8U
 
 typedef struct {
@@ -763,15 +763,20 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
         uint64_t now = silt_sys_now_ns();
         if (deadline != UINT64_MAX && now >= deadline) { ret = 0; break; }
 
-        uint32_t events[SILT_SYS_FD_MAX];
+        uint32_t events[32];
         size_t ev_count = 0;
         int has_untracked = 0;
-        for (nfds_t i = 0; i < nfds && ev_count < SILT_SYS_FD_MAX; i++) {
+        for (nfds_t i = 0; i < nfds; i++) {
             if (fds[i].fd < 0) continue;
+            if (ev_count >= 32U) {
+                has_untracked = 1;
+                break;
+            }
             collect_wait_events_depth(fds[i].fd, fds[i].events, events,
-                                      &ev_count, SILT_SYS_FD_MAX,
+                                      &ev_count, 32U,
                                       &has_untracked, 0);
         }
+        if (ev_count >= 32U) has_untracked = 1;
 
         // Re-scan after snapshotting one-shot wait events to avoid lost wakeups.
         ready = 0;

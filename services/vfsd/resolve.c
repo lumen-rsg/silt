@@ -1,5 +1,21 @@
 #include "vfsd_internal.h"
 
+static NevaServiceResult vfsd_service_call(
+        uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+        uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
+    for (uint32_t attempt = 0; attempt < 128U; attempt++) {
+        NevaServiceResult res = sys_service_call(
+            remote, method, arg0, arg1, transfer_handle,
+            payload_length, deadline);
+        if (res.status != NEVA_STATUS_LIMIT_REACHED) return res;
+        if (attempt < 16U) sys_yield();
+        else sys_sleep(1);
+    }
+    return sys_service_call(
+        remote, method, arg0, arg1, transfer_handle,
+        payload_length, deadline);
+}
+
 int vfsd_provider_probe(VfsMount* mount) {
     NevaRemoteObjectInfoV2 remote;
     NevaMountProviderInfoV1 info;
@@ -152,7 +168,7 @@ static NevaStatus provider_lookup(uint32_t directory,
         .requested_rights = requested_rights,
     };
     memcpy(payload + sizeof(*lookup), component->bytes, component->length);
-    NevaServiceResult result = sys_service_call(
+    NevaServiceResult result = vfsd_service_call(
         directory, DIRECTORY_RPC_LOOKUP, (uint64_t)(uintptr_t)payload,
         0, 0, sizeof(*lookup) + component->length, NEVA_DEADLINE_INFINITE);
     if (result.status != NEVA_STATUS_OK) return result.status;
@@ -224,7 +240,7 @@ static NevaStatus resolve_provider_path(
         VfsMount* mount, const VfsComponent components[VFSD_COMPONENT_MAX],
         uint32_t first, uint32_t count, uint32_t requested_rights,
         uint32_t resolve_flags, uint32_t* reply_handle) {
-    NevaServiceResult opened = sys_service_call(
+    NevaServiceResult opened = vfsd_service_call(
         mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     if (opened.status != NEVA_STATUS_OK) return opened.status;

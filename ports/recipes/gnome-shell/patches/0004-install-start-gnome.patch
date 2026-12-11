@@ -1,0 +1,53 @@
+--- /dev/null
++++ b/src/start-gnome
+@@ -0,0 +1,39 @@
++#!/bin/sh
++mkdir -p /var/lib/shell/run
++chmod 700 /var/lib/shell/run
++
++export HOME=/var/lib/shell
++export XDG_RUNTIME_DIR=/var/lib/shell/run
++export XDG_DATA_DIRS=/usr/share
++export GSETTINGS_SCHEMA_DIR=/var/lib/shell
++export GSETTINGS_BACKEND=memory
++export LIBGL_ALWAYS_SOFTWARE=1
++export GTK_A11Y=none
++export MESA_SHADER_CACHE_DISABLE=true
++export SILT_PRESENT_WAYLAND="${SILT_PRESENT_WAYLAND:-/var/lib/wayland/wayland-0}"
++GNOME_RES="${GNOME_RES:-800x600}"
++export MUTTER_DEBUG_DUMMY_MODE_SPECS="$GNOME_RES"
++
++if [ ! -f /var/lib/shell/gschemas.compiled ]; then
++  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
++fi
++
++need_wait=0
++if [ ! -e /var/lib/shell/dbus.sock ]; then
++  /bin/dbus-daemon --session --nofork --nopidfile \
++    --address=unix:path=/var/lib/shell/dbus.sock >/var/lib/shell/d.log 2>&1 &
++  need_wait=1
++fi
++if [ ! -e /var/lib/shell/sysdbus.sock ]; then
++  /bin/dbus-daemon --session --nofork --nopidfile \
++    --address=unix:path=/var/lib/shell/sysdbus.sock >/var/lib/shell/sd.log 2>&1 &
++  need_wait=1
++fi
++if [ "$need_wait" = 1 ]; then
++  sleep 1
++fi
++
++export DBUS_SESSION_BUS_ADDRESS=unix:path=/var/lib/shell/dbus.sock
++export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/lib/shell/sysdbus.sock
++
++exec /bin/gnome-shell --wayland --headless --virtual-monitor "$GNOME_RES" "$@"
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -316,3 +316,8 @@
+   include_directories: [conf_inc],
+   build_rpath: mutter_typelibdir,
+ )
++
++install_data('start-gnome',
++  install_dir: bindir,
++  install_mode: 'rwxr-xr-x',
++)

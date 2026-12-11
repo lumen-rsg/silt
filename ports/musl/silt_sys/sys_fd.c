@@ -236,22 +236,33 @@ void silt_sys_fd_after_fork_parent(void) {
 }
 
 void silt_sys_fd_exit(void) {
-    SiltSysDesc closed[SILT_SYS_FD_MAX];
-    int count = 0;
-    silt_sys_lock(&g_silt_fd_lock);
-    if (g_silt_sys_fd_ready) {
-        for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
-            if (g_silt_sys_fds[fd].desc_idx) {
-                int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
-                g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
-                SiltSysDesc c = desc_release_locked(idx);
-                if (c.kind != SILT_SYS_FREE) closed[count++] = c;
+    for (;;) {
+        SiltSysDesc closed = { 0 };
+        silt_sys_lock(&g_silt_fd_lock);
+        if (g_silt_sys_fd_ready) {
+            for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+                if (g_silt_sys_fds[fd].desc_idx) {
+                    int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
+                    g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
+                    closed = desc_release_locked(idx);
+                    break;
+                }
             }
         }
-    }
-    silt_sys_unlock(&g_silt_fd_lock);
-    for (int i = 0; i < count; i++) {
-        desc_close_detached(&closed[i]);
+        int done = 1;
+        if (g_silt_sys_fd_ready) {
+            for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+                if (g_silt_sys_fds[fd].desc_idx) {
+                    done = 0;
+                    break;
+                }
+            }
+        }
+        silt_sys_unlock(&g_silt_fd_lock);
+        if (closed.kind != SILT_SYS_FREE) {
+            desc_close_detached(&closed);
+        }
+        if (done) break;
     }
 }
 
@@ -616,7 +627,7 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
             .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
         };
         uint32_t method = writing ? REMOTE_FILE_RPC_WRITE_AT : REMOTE_FILE_RPC_READ_AT;
-        NevaServiceResult res = sys_service_call(
+        NevaServiceResult res = silt_sys_service_call(
             d->handle, method, (uint64_t)(uintptr_t)&req, 0, transfer,
             sizeof(req), NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(transfer);
@@ -822,7 +833,7 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
             .flags = initial ? NEVA_ENUM_FLAG_RESTART : 0,
             .cookie = initial ? 0 : d->dir_cookie,
         };
-        NevaServiceResult res = sys_service_call(
+        NevaServiceResult res = silt_sys_service_call(
             d->handle, DIRECTORY_RPC_ENUMERATE, (uint64_t)(uintptr_t)&req,
             0, transfer, sizeof(req), NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(transfer);
