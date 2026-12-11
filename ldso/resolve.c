@@ -17,35 +17,51 @@ LdsoObject* ldso_find_loaded(LdsoState* state, const char* name) {
     return NULL;
 }
 
-static int is_in_requester_closure(LdsoState* state, const LdsoObject* requester,
-                                   const LdsoObject* target) {
-    if (!state || !requester || !target) return 0;
-    if (requester == target) return 1;
+void ldso_invalidate_resolve_cache(LdsoState* state) {
+    if (!state) return;
+    state->resolve_generation++;
+    if (state->resolve_generation == 0U) {
+        ld_memset(state->sym_cache, 0, sizeof(state->sym_cache));
+        state->resolve_generation = 1U;
+    }
+    state->closure_requester = NULL;
+    state->closure_generation = 0U;
+}
+
+static void ensure_requester_closure(LdsoState* state,
+                                     const LdsoObject* requester) {
+    if (!state || !requester) return;
+    if (state->resolve_generation == 0U) state->resolve_generation = 1U;
+    if (state->closure_requester == requester
+        && state->closure_generation == state->resolve_generation) {
+        return;
+    }
+
+    ld_memset(state->closure_mask, 0, sizeof(state->closure_mask));
     size_t req_idx = (size_t)(requester - state->objects);
-    if (req_idx >= state->object_count) return 0;
+    if (req_idx < state->object_count) {
+        size_t queue[LDSO_MAX_OBJECTS];
+        size_t head = 0;
+        size_t tail = 0;
+        state->closure_mask[req_idx] = 1U;
+        queue[tail++] = req_idx;
 
-    uint8_t visited[LDSO_MAX_OBJECTS];
-    size_t queue[LDSO_MAX_OBJECTS];
-    ld_memset(visited, 0, sizeof(visited));
-    size_t head = 0;
-    size_t tail = 0;
-    visited[req_idx] = 1;
-    queue[tail++] = req_idx;
-
-    while (head < tail) {
-        const LdsoObject* cur = &state->objects[queue[head++]];
-        for (size_t i = 0; i < cur->needed_count; i++) {
-            LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
-            if (!dep) continue;
-            if (dep == target) return 1;
-            size_t dep_idx = (size_t)(dep - state->objects);
-            if (dep_idx < state->object_count && !visited[dep_idx]) {
-                visited[dep_idx] = 1;
-                queue[tail++] = dep_idx;
+        while (head < tail) {
+            const LdsoObject* cur = &state->objects[queue[head++]];
+            for (size_t i = 0; i < cur->needed_count; i++) {
+                LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
+                if (!dep) continue;
+                size_t dep_idx = (size_t)(dep - state->objects);
+                if (dep_idx < state->object_count
+                    && !state->closure_mask[dep_idx]) {
+                    state->closure_mask[dep_idx] = 1U;
+                    queue[tail++] = dep_idx;
+                }
             }
         }
     }
-    return 0;
+    state->closure_requester = requester;
+    state->closure_generation = state->resolve_generation;
 }
 
 int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
@@ -53,6 +69,28 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                         uint64_t* addr_out, const LdsoElf64Sym** sym_out,
                         const LdsoObject** def_obj_out) {
     if (!state || !name || !addr_out) return -1;
+    if (state->resolve_generation == 0U) state->resolve_generation = 1U;
+
+    uint32_t gnu_hash = ldso_gnu_hash(name);
+    int use_global_cache = (!skip_copy_main && (!requester || requester->global));
+    if (use_global_cache) {
+        const LdsoSymCacheEntry* cached =
+            &state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SIZE - 1U)];
+        if (cached->generation == state->resolve_generation
+            && cached->hash == gnu_hash
+            && cached->name
+            && (cached->name == name || ld_strcmp(cached->name, name) == 0)) {
+            *addr_out = cached->addr;
+            if (sym_out) *sym_out = cached->sym;
+            if (def_obj_out) *def_obj_out = cached->def_obj;
+            return 0;
+        }
+    }
+
+    if (requester) ensure_requester_closure(state, requester);
+
+    int sysv_ready = 0;
+    uint32_t sysv_hash = 0;
     int found_weak = 0;
     uint64_t weak_addr = 0;
     const LdsoElf64Sym* weak_sym = NULL;
@@ -63,13 +101,15 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
         if (!obj->used) continue;
         if (skip_copy_main && obj->is_main) continue;
         if (!obj->global && obj != requester
-            && !is_in_requester_closure(state, requester, obj)) {
+            && (!requester || !state->closure_mask[i])) {
             continue;
         }
 
         uint64_t addr = 0;
         const LdsoElf64Sym* sym = NULL;
-        if (ldso_lookup_in_object(obj, name, &addr, &sym) == 0) {
+        if (ldso_lookup_in_object_hashed(obj, name, gnu_hash,
+                                         &sysv_ready, &sysv_hash,
+                                         &addr, &sym) == 0) {
             if (ELF64_ST_BIND(sym->st_info) == STB_WEAK) {
                 if (!found_weak) {
                     found_weak = 1;
@@ -81,6 +121,17 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                 *addr_out = addr;
                 if (sym_out) *sym_out = sym;
                 if (def_obj_out) *def_obj_out = obj;
+                if (use_global_cache && obj->global && obj->strtab) {
+                    state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SIZE - 1U)] =
+                        (LdsoSymCacheEntry){
+                            .generation = state->resolve_generation,
+                            .hash = gnu_hash,
+                            .name = obj->strtab + sym->st_name,
+                            .addr = addr,
+                            .sym = sym,
+                            .def_obj = obj,
+                        };
+                }
                 return 0;
             }
         }
@@ -89,6 +140,18 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
         *addr_out = weak_addr;
         if (sym_out) *sym_out = weak_sym;
         if (def_obj_out) *def_obj_out = weak_obj;
+        if (use_global_cache && weak_obj && weak_obj->global
+            && weak_obj->strtab && weak_sym) {
+            state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SIZE - 1U)] =
+                (LdsoSymCacheEntry){
+                    .generation = state->resolve_generation,
+                    .hash = gnu_hash,
+                    .name = weak_obj->strtab + weak_sym->st_name,
+                    .addr = weak_addr,
+                    .sym = weak_sym,
+                    .def_obj = weak_obj,
+                };
+        }
         return 0;
     }
     return -1;
@@ -152,7 +215,10 @@ int ldso_load_library(LdsoState* state, const char* name,
     LdsoObject* existing = ldso_find_loaded(state, name);
     if (existing) {
         existing->ref_count++;
-        if (global) existing->global = 1;
+        if (global && !existing->global) {
+            existing->global = 1;
+            ldso_invalidate_resolve_cache(state);
+        }
         if (out) *out = existing;
         return 0;
     }
@@ -181,6 +247,7 @@ int ldso_load_library(LdsoState* state, const char* name,
     (void)sys_handle_close(vmo);
     state->objects[root_slot].ref_count = 1;
     state->objects[root_slot].global = global ? 1 : 0;
+    ldso_invalidate_resolve_cache(state);
 
     // BFS over newly queued objects so DT_NEEDED dependencies are loaded in
     // breadth-first symbol resolution order without recursion.
@@ -196,7 +263,10 @@ int ldso_load_library(LdsoState* state, const char* name,
             LdsoObject* dep = ldso_find_loaded(state, dep_name);
             if (dep) {
                 dep->ref_count++;
-                if (global) dep->global = 1;
+                if (global && !dep->global) {
+                    dep->global = 1;
+                    ldso_invalidate_resolve_cache(state);
+                }
                 continue;
             }
             char dep_path[LDSO_PATH_MAX];
@@ -222,6 +292,7 @@ int ldso_load_library(LdsoState* state, const char* name,
             (void)sys_handle_close(dep_vmo);
             state->objects[dep_slot].ref_count = 1;
             state->objects[dep_slot].global = global ? 1 : 0;
+            ldso_invalidate_resolve_cache(state);
             bfs_queue[q_tail++] = dep_slot;
         }
     }

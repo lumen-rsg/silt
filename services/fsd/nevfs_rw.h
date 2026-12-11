@@ -121,6 +121,8 @@ int nevfs_mount(NevfsFs* fs, NevfsIo io, uint64_t total_sectors);
 int nevfs_read_inode(NevfsFs* fs, uint32_t ino, NevfsInode* out);
 int nevfs_validate_inode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                          int expected_kind, NevfsInode* out);
+int nevfs_read_at_inode(NevfsFs* fs, const NevfsInode* inode,
+                        uint64_t offset, uint8_t* out, uint32_t len);
 int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                   uint64_t offset, uint8_t* out, uint32_t len);
 int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,

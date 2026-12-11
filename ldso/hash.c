@@ -28,6 +28,7 @@ static int sym_matches(const LdsoObject* obj, const LdsoElf64Sym* sym,
 }
 
 static int lookup_gnu_hash(const LdsoObject* obj, const char* name,
+                           uint32_t hash,
                            uint64_t* addr_out, const LdsoElf64Sym** sym_out) {
     const uint32_t* h = obj->gnu_hash;
     uint32_t nbuckets = h[0];
@@ -40,7 +41,6 @@ static int lookup_gnu_hash(const LdsoObject* obj, const char* name,
     const uint32_t* buckets = (const uint32_t*)(const void*)(bloom + bloom_size);
     const uint32_t* chains = buckets + nbuckets;
 
-    uint32_t hash = ldso_gnu_hash(name);
     uint64_t word = bloom[(hash / 64U) % bloom_size];
     uint64_t mask = (1ULL << (hash % 64U))
         | (1ULL << ((hash >> bloom_shift) % 64U));
@@ -64,6 +64,7 @@ static int lookup_gnu_hash(const LdsoObject* obj, const char* name,
 }
 
 static int lookup_sysv_hash(const LdsoObject* obj, const char* name,
+                            uint32_t hash,
                             uint64_t* addr_out, const LdsoElf64Sym** sym_out) {
     const uint32_t* h = obj->sysv_hash;
     uint32_t nbuckets = h[0];
@@ -72,7 +73,6 @@ static int lookup_sysv_hash(const LdsoObject* obj, const char* name,
 
     const uint32_t* buckets = h + 2;
     const uint32_t* chains = buckets + nbuckets;
-    uint32_t hash = ldso_sysv_hash(name);
     for (uint32_t idx = buckets[hash % nbuckets];
          idx != 0 && idx < nchains; idx = chains[idx]) {
         const LdsoElf64Sym* sym = &obj->symtab[idx];
@@ -85,10 +85,35 @@ static int lookup_sysv_hash(const LdsoObject* obj, const char* name,
     return -1;
 }
 
+int ldso_lookup_in_object_hashed(const LdsoObject* obj, const char* name,
+                                 uint32_t gnu_hash,
+                                 int* sysv_ready, uint32_t* sysv_hash,
+                                 uint64_t* addr_out,
+                                 const LdsoElf64Sym** sym_out) {
+    if (!obj || !obj->symtab || !obj->strtab || !name) return -1;
+    if (obj->gnu_hash) {
+        return lookup_gnu_hash(obj, name, gnu_hash, addr_out, sym_out);
+    }
+    if (obj->sysv_hash) {
+        if (!*sysv_ready) {
+            *sysv_hash = ldso_sysv_hash(name);
+            *sysv_ready = 1;
+        }
+        return lookup_sysv_hash(obj, name, *sysv_hash, addr_out, sym_out);
+    }
+    return -1;
+}
+
 int ldso_lookup_in_object(const LdsoObject* obj, const char* name,
                           uint64_t* addr_out, const LdsoElf64Sym** sym_out) {
     if (!obj || !obj->symtab || !obj->strtab || !name) return -1;
-    if (obj->gnu_hash) return lookup_gnu_hash(obj, name, addr_out, sym_out);
-    if (obj->sysv_hash) return lookup_sysv_hash(obj, name, addr_out, sym_out);
+    if (obj->gnu_hash) {
+        return lookup_gnu_hash(
+            obj, name, ldso_gnu_hash(name), addr_out, sym_out);
+    }
+    if (obj->sysv_hash) {
+        return lookup_sysv_hash(
+            obj, name, ldso_sysv_hash(name), addr_out, sym_out);
+    }
     return -1;
 }

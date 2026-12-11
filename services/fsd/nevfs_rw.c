@@ -909,12 +909,10 @@ int nevfs_validate_inode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
     return NEVFS_OK;
 }
 
-int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
-                  uint64_t offset, uint8_t* out, uint32_t len) {
-    NevfsInode inode;
-    int rc = nevfs_validate_inode(fs, ino, expected_gen, NEVFS_KIND_FILE, &inode);
-    if (rc != NEVFS_OK) return rc;
-    if (offset > inode.size || len > inode.size - offset) return NEVFS_ERR_INVAL;
+int nevfs_read_at_inode(NevfsFs* fs, const NevfsInode* inode,
+                        uint64_t offset, uint8_t* out, uint32_t len) {
+    if (!fs || !fs->mounted || !inode) return NEVFS_ERR_INVAL;
+    if (offset > inode->size || len > inode->size - offset) return NEVFS_ERR_INVAL;
     if (len == 0) return NEVFS_OK;
     if (!out) return NEVFS_ERR_INVAL;
 
@@ -930,7 +928,7 @@ int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
         if (chunk > len - done) chunk = len - done;
 
         uint32_t phys = 0;
-        rc = get_file_block(fs, &inode, lbn, &phys);
+        int rc = get_file_block(fs, inode, lbn, &phys);
         if (rc != NEVFS_OK) return rc;
         if (phys != 0 && blk_off == 0 && chunk == NEVFS_BLOCK_SIZE
             && fs->tx_count == 0 && fs->io.read_blocks != NULL) {
@@ -969,6 +967,14 @@ int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
         return NEVFS_ERR_IO;
     }
     return NEVFS_OK;
+}
+
+int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
+                  uint64_t offset, uint8_t* out, uint32_t len) {
+    NevfsInode inode;
+    int rc = nevfs_validate_inode(fs, ino, expected_gen, NEVFS_KIND_FILE, &inode);
+    if (rc != NEVFS_OK) return rc;
+    return nevfs_read_at_inode(fs, &inode, offset, out, len);
 }
 
 int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,

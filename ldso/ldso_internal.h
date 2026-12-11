@@ -9,6 +9,7 @@
 #define LDSO_MAX_SEGMENTS 8U
 #define LDSO_NAME_MAX 256U
 #define LDSO_PATH_MAX 256U
+#define LDSO_SYM_CACHE_SIZE 1024U
 
 #define ELFMAG0 0x7FU
 #define ELFMAG1 'E'
@@ -191,6 +192,15 @@ typedef struct {
 } LdsoObject;
 
 typedef struct {
+    uint32_t generation;
+    uint32_t hash;
+    const char* name;
+    uint64_t addr;
+    const LdsoElf64Sym* sym;
+    const LdsoObject* def_obj;
+} LdsoSymCacheEntry;
+
+typedef struct {
     LdsoObject objects[LDSO_MAX_OBJECTS];
     size_t object_count;
     uint32_t fs_root;
@@ -204,6 +214,11 @@ typedef struct {
     size_t tls_used_above_tp;
     size_t tls_cap_above_tp;
     uint64_t tls_next_modid;
+    uint32_t resolve_generation;
+    const LdsoObject* closure_requester;
+    uint32_t closure_generation;
+    uint8_t closure_mask[LDSO_MAX_OBJECTS];
+    LdsoSymCacheEntry sym_cache[LDSO_SYM_CACHE_SIZE];
 } LdsoState;
 
 typedef int (*LdsoResolveFn)(LdsoState* state, const LdsoObject* requester,
@@ -229,6 +244,12 @@ uint32_t ldso_sysv_hash(const char* name);
 int ldso_lookup_in_object(const LdsoObject* obj, const char* name,
                           uint64_t* addr_out,
                           const LdsoElf64Sym** sym_out);
+int ldso_lookup_in_object_hashed(const LdsoObject* obj, const char* name,
+                                 uint32_t gnu_hash,
+                                 int* sysv_ready, uint32_t* sysv_hash,
+                                 uint64_t* addr_out,
+                                 const LdsoElf64Sym** sym_out);
+void ldso_invalidate_resolve_cache(LdsoState* state);
 
 int ldso_parse_dynamic(LdsoObject* obj, uintptr_t base,
                        const LdsoElf64Dyn* dyn);

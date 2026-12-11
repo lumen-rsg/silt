@@ -4,7 +4,7 @@
 
 #define FSD_NEVFS_CACHE_SETS 512U
 #define FSD_NEVFS_CACHE_WAYS 4U
-#define FSD_NEVFS_READAHEAD_BLOCKS 8U
+#define FSD_NEVFS_READAHEAD_BLOCKS 16U
 
 typedef struct {
     uint64_t lru_tick;
@@ -156,6 +156,9 @@ static int nevfs_io_write_block(void* ctx, uint32_t block,
 
 static int nevfs_io_read_blocks(void* ctx, uint32_t start_block,
                                 uint32_t count, uint8_t* out) {
+    if (count == 1U) {
+        return nevfs_io_read_block(ctx, start_block, out);
+    }
     FsdState* state = ctx;
     uint32_t cached = 0;
     while (cached < count) {
@@ -171,6 +174,10 @@ static int nevfs_io_read_blocks(void* ctx, uint32_t start_block,
         ? (state->max_request_sectors / NEVFS_SECTORS_PER_BLOCK) : 1U;
     uint32_t done = cached;
     while (done < count) {
+        if ((count - done) == 1U) {
+            return nevfs_io_read_block(
+                ctx, start_block + done, out + (size_t)done * NEVFS_BLOCK_SIZE);
+        }
         uint32_t chunk = count - done;
         if (chunk > max_blocks) chunk = max_blocks;
         if (fsd_block_submit(state,

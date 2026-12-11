@@ -283,10 +283,68 @@ static int test_tls_phdr_and_relocs(void) {
     return 0;
 }
 
+static int test_hashed_lookup_reuse(void) {
+    static const char strtab[] = "\0gamma\0delta";
+    static const LdsoElf64Sym syms[] = {
+        { 0 },
+        { .st_name = 1, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x100 },
+        { .st_name = 7, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x200 },
+    };
+
+    uint32_t gnu_hash_tab[8] = { 1, 1, 1, 6, 0, 0, 1, 0 };
+    *(uint64_t*)(void*)&gnu_hash_tab[4] = ~0ULL;
+    gnu_hash_tab[7] = ldso_gnu_hash("gamma") | 1U;
+
+    uint32_t sysv_hash_tab[2 + 1 + 3] = {
+        1, 3,
+        1,
+        0, 2, 0,
+    };
+
+    LdsoObject gnu_obj;
+    memset(&gnu_obj, 0, sizeof(gnu_obj));
+    gnu_obj.load_bias = 0x10000ULL;
+    gnu_obj.strtab = strtab;
+    gnu_obj.symtab = syms;
+    gnu_obj.gnu_hash = gnu_hash_tab;
+
+    LdsoObject sysv_obj;
+    memset(&sysv_obj, 0, sizeof(sysv_obj));
+    sysv_obj.load_bias = 0x20000ULL;
+    sysv_obj.strtab = strtab;
+    sysv_obj.symtab = syms;
+    sysv_obj.sysv_hash = sysv_hash_tab;
+
+    uint32_t gh = ldso_gnu_hash("delta");
+    int sysv_ready = 0;
+    uint32_t sh = 0;
+    uint64_t addr = 0;
+    const LdsoElf64Sym* sym = NULL;
+
+    if (ldso_lookup_in_object_hashed(&gnu_obj, "delta", gh, &sysv_ready, &sh,
+                                     &addr, &sym) == 0) {
+        return fail("hashed lookup delta miss in gnu_obj");
+    }
+    if (sysv_ready != 0) return fail("gnu lookup should not precompute sysv");
+    if (ldso_lookup_in_object_hashed(&sysv_obj, "delta", gh, &sysv_ready, &sh,
+                                     &addr, &sym) != 0
+        || addr != 0x20200ULL || sysv_ready != 1
+        || sh != ldso_sysv_hash("delta")) {
+        return fail("hashed lookup delta hit in sysv_obj");
+    }
+    if (ldso_lookup_in_object_hashed(&gnu_obj, "gamma", ldso_gnu_hash("gamma"),
+                                     &sysv_ready, &sh, &addr, &sym) != 0
+        || addr != 0x10100ULL) {
+        return fail("hashed lookup gamma hit in gnu_obj");
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_hashes_and_lookup() != 0) return 1;
     if (test_relocations_and_dynamic() != 0) return 1;
     if (test_tls_phdr_and_relocs() != 0) return 1;
+    if (test_hashed_lookup_reuse() != 0) return 1;
     puts("ldso_core_test: PASS");
     return 0;
 }

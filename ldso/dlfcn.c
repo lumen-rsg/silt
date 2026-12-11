@@ -78,6 +78,7 @@ static void rollback_dlopen_objects(LdsoState* state,
            && !state->objects[state->object_count - 1U].used) {
         state->object_count--;
     }
+    ldso_invalidate_resolve_cache(state);
 }
 
 __attribute__((visibility("default")))
@@ -90,7 +91,10 @@ void* dlopen(const char* filename, int flags) {
         LdsoObject* existing = ldso_find_loaded(state, filename);
         if (!existing) return NULL;
         existing->ref_count++;
-        if ((flags & RTLD_GLOBAL) != 0) existing->global = 1;
+        if ((flags & RTLD_GLOBAL) != 0 && !existing->global) {
+            existing->global = 1;
+            ldso_invalidate_resolve_cache(state);
+        }
         return existing;
     }
 
@@ -138,13 +142,18 @@ void* dlsym(void* handle, const char* symbol) {
                 break;
             }
         }
+        uint32_t gnu_hash = ldso_gnu_hash(symbol);
+        int sysv_ready = 0;
+        uint32_t sysv_hash = 0;
         int found_weak = 0;
         uint64_t weak_addr = 0;
         for (size_t i = start_idx; i < state->object_count; i++) {
             const LdsoObject* cand = &state->objects[i];
             if (!cand->used || !cand->global) continue;
             const LdsoElf64Sym* sym = NULL;
-            if (ldso_lookup_in_object(cand, symbol, &addr, &sym) == 0) {
+            if (ldso_lookup_in_object_hashed(cand, symbol, gnu_hash,
+                                             &sysv_ready, &sysv_hash,
+                                             &addr, &sym) == 0) {
                 if (sym && ELF64_ST_BIND(sym->st_info) == STB_WEAK) {
                     if (!found_weak) {
                         found_weak = 1;
@@ -165,7 +174,12 @@ void* dlsym(void* handle, const char* symbol) {
         ld_set_error(state, "invalid dlopen handle", "");
         return NULL;
     }
-    if (ldso_lookup_in_object(obj, symbol, &addr, NULL) == 0) {
+    uint32_t gnu_hash = ldso_gnu_hash(symbol);
+    int sysv_ready = 0;
+    uint32_t sysv_hash = 0;
+    if (ldso_lookup_in_object_hashed(obj, symbol, gnu_hash,
+                                     &sysv_ready, &sysv_hash,
+                                     &addr, NULL) == 0) {
         return (void*)(uintptr_t)addr;
     }
     uint8_t visited[LDSO_MAX_OBJECTS];
@@ -181,7 +195,9 @@ void* dlsym(void* handle, const char* symbol) {
         for (size_t i = 0; i < cur->needed_count; i++) {
             LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
             if (!dep) continue;
-            if (ldso_lookup_in_object(dep, symbol, &addr, NULL) == 0) {
+            if (ldso_lookup_in_object_hashed(dep, symbol, gnu_hash,
+                                             &sysv_ready, &sysv_hash,
+                                             &addr, NULL) == 0) {
                 return (void*)(uintptr_t)addr;
             }
             size_t dep_idx = (size_t)(dep - state->objects);
@@ -210,6 +226,7 @@ int dlclose(void* handle) {
         ldso_run_fini_array(obj);
         ldso_unmap_object(obj);
         ld_memset(obj, 0, sizeof(*obj));
+        ldso_invalidate_resolve_cache(state);
     }
     return 0;
 }
