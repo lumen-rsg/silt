@@ -236,51 +236,237 @@ static NevaStatus resolve_synthetic(const VfsMount* mount,
     return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
 }
 
+#define VFSD_DIR_CACHE_MAX 16U
+#define VFSD_DIR_CACHE_PATH_MAX 128U
+
+typedef struct {
+    const VfsMount* mount;
+    uint32_t handle;
+    uint64_t lru_tick;
+    uint16_t path_len;
+    char path[VFSD_DIR_CACHE_PATH_MAX];
+} VfsDirCacheEntry;
+
+static VfsDirCacheEntry g_dir_cache[VFSD_DIR_CACHE_MAX];
+static uint64_t g_dir_cache_tick;
+
+static int vfsd_is_stale_handle_status(NevaStatus status) {
+    return status == NEVA_STATUS_STALE
+        || status == NEVA_STATUS_PEER_RESTARTED
+        || status == NEVA_STATUS_PEER_CLOSED
+        || status == NEVA_STATUS_BAD_HANDLE;
+}
+
+static void vfsd_invalidate_mount_cache(VfsMount* mount) {
+    if (!mount) return;
+    if (mount->cached_root) {
+        (void)sys_handle_close(mount->cached_root);
+        mount->cached_root = 0U;
+    }
+    for (uint32_t i = 0; i < VFSD_DIR_CACHE_MAX; i++) {
+        if (g_dir_cache[i].mount == mount) {
+            if (g_dir_cache[i].handle) {
+                (void)sys_handle_close(g_dir_cache[i].handle);
+            }
+            g_dir_cache[i] = (VfsDirCacheEntry){ 0 };
+        }
+    }
+}
+
+static uint32_t vfsd_mount_root_handle(VfsMount* mount, NevaStatus* status_out) {
+    if (mount->cached_root) return mount->cached_root;
+    NevaServiceResult opened = vfsd_service_call(
+        mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (opened.status != NEVA_STATUS_OK) {
+        *status_out = opened.status;
+        return 0U;
+    }
+    if (!opened.handle) {
+        *status_out = NEVA_STATUS_BAD_STATE;
+        return 0U;
+    }
+    mount->cached_root = opened.handle;
+    return mount->cached_root;
+}
+
+static int vfsd_is_cacheable_system_root(const VfsComponent* first_comp) {
+    if (!first_comp || first_comp->length != 3U) return 0;
+    return bytes_equal(first_comp->bytes, "lib", 3U)
+        || bytes_equal(first_comp->bytes, "usr", 3U)
+        || bytes_equal(first_comp->bytes, "bin", 3U);
+}
+
+static int vfsd_format_prefix(const VfsComponent components[VFSD_COMPONENT_MAX],
+                              uint32_t first, uint32_t end_inclusive,
+                              char out_buf[VFSD_DIR_CACHE_PATH_MAX],
+                              uint16_t* len_out) {
+    uint32_t pos = 0U;
+    for (uint32_t i = first; i <= end_inclusive; i++) {
+        if (i > first) {
+            if (pos + 1U >= VFSD_DIR_CACHE_PATH_MAX) return -1;
+            out_buf[pos++] = '/';
+        }
+        if (pos + components[i].length >= VFSD_DIR_CACHE_PATH_MAX) return -1;
+        memcpy(out_buf + pos, components[i].bytes, components[i].length);
+        pos += components[i].length;
+    }
+    out_buf[pos] = '\0';
+    *len_out = (uint16_t)pos;
+    return 0;
+}
+
+static int vfsd_dir_cache_find(const VfsMount* mount, const char* path,
+                               uint16_t path_len) {
+    for (uint32_t i = 0; i < VFSD_DIR_CACHE_MAX; i++) {
+        VfsDirCacheEntry* e = &g_dir_cache[i];
+        if (e->mount == mount && e->handle != 0U && e->path_len == path_len
+            && memcmp(e->path, path, path_len) == 0) {
+            e->lru_tick = ++g_dir_cache_tick;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void vfsd_dir_cache_put(const VfsMount* mount, const char* path,
+                               uint16_t path_len, uint32_t handle) {
+    uint32_t slot = VFSD_DIR_CACHE_MAX;
+    uint64_t oldest_tick = UINT64_MAX;
+    uint32_t lru_slot = 0U;
+    for (uint32_t i = 0; i < VFSD_DIR_CACHE_MAX; i++) {
+        VfsDirCacheEntry* e = &g_dir_cache[i];
+        if (e->mount == mount && e->handle != 0U && e->path_len == path_len
+            && memcmp(e->path, path, path_len) == 0) {
+            if (e->handle != handle) (void)sys_handle_close(e->handle);
+            slot = i;
+            break;
+        }
+        if (e->handle == 0U) {
+            slot = i;
+            break;
+        }
+        if (e->lru_tick < oldest_tick) {
+            oldest_tick = e->lru_tick;
+            lru_slot = i;
+        }
+    }
+    if (slot == VFSD_DIR_CACHE_MAX) {
+        slot = lru_slot;
+        if (g_dir_cache[slot].handle) {
+            (void)sys_handle_close(g_dir_cache[slot].handle);
+        }
+    }
+    VfsDirCacheEntry* dst = &g_dir_cache[slot];
+    dst->mount = mount;
+    dst->handle = handle;
+    dst->lru_tick = ++g_dir_cache_tick;
+    dst->path_len = path_len;
+    memcpy(dst->path, path, path_len);
+}
+
 static NevaStatus resolve_provider_path(
         VfsMount* mount, const VfsComponent components[VFSD_COMPONENT_MAX],
         uint32_t first, uint32_t count, uint32_t requested_rights,
         uint32_t resolve_flags, uint32_t* reply_handle) {
-    NevaServiceResult opened = vfsd_service_call(
-        mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
-        0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    if (opened.status != NEVA_STATUS_OK) return opened.status;
-    if (!opened.handle) return NEVA_STATUS_BAD_STATE;
-    uint32_t current = opened.handle;
-    for (uint32_t i = first; i < count; i++) {
-        uint32_t next = 0;
-        uint32_t rights = i + 1U < count
-            ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
-                | HANDLE_RIGHT_METADATA_READ
-            : requested_rights;
-        NevaStatus status = provider_lookup(
-            current, &components[i], rights, &next);
-        (void)sys_handle_close(current);
-        if (status != NEVA_STATUS_OK) return status;
-        current = next;
-        if (i + 1U < count) {
+    if (first >= count) {
+        NevaServiceResult opened = vfsd_service_call(
+            mount->provider, MOUNT_PROVIDER_RPC_OPEN_ROOT,
+            0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        if (opened.status != NEVA_STATUS_OK) return opened.status;
+        if (!opened.handle) return NEVA_STATUS_BAD_STATE;
+        *reply_handle = opened.handle;
+        return NEVA_STATUS_OK;
+    }
+
+    int cacheable_root = vfsd_is_cacheable_system_root(&components[first]);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint32_t start_idx = first;
+        uint32_t current = 0U;
+        int current_cached = 0;
+
+        if (cacheable_root && count > first + 1U) {
+            for (uint32_t k = count - 1U; k > first;) {
+                k--;
+                char prefix[VFSD_DIR_CACHE_PATH_MAX];
+                uint16_t prefix_len = 0U;
+                if (vfsd_format_prefix(components, first, k,
+                                       prefix, &prefix_len) == 0) {
+                    int slot = vfsd_dir_cache_find(mount, prefix, prefix_len);
+                    if (slot >= 0) {
+                        start_idx = k + 1U;
+                        current = g_dir_cache[slot].handle;
+                        current_cached = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!current) {
+            NevaStatus open_status = NEVA_STATUS_OK;
+            current = vfsd_mount_root_handle(mount, &open_status);
+            if (!current) return open_status;
+            current_cached = 1;
+        }
+
+        int retry = 0;
+        for (uint32_t i = start_idx; i < count; i++) {
+            uint32_t next = 0U;
+            uint32_t rights = i + 1U < count
+                ? HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
+                    | HANDLE_RIGHT_METADATA_READ
+                : requested_rights;
+            NevaStatus status = provider_lookup(
+                current, &components[i], rights, &next);
+            if (!current_cached) (void)sys_handle_close(current);
+            if (status != NEVA_STATUS_OK) {
+                if (current_cached && attempt == 0
+                    && vfsd_is_stale_handle_status(status)) {
+                    vfsd_invalidate_mount_cache(mount);
+                    retry = 1;
+                    break;
+                }
+                return status;
+            }
+            current = next;
+            current_cached = 0;
+            if (i + 1U < count) {
+                NevaRemoteObjectInfoV2 remote;
+                if ((NevaStatus)(int64_t)sys_rpc(
+                        current, REMOTE_OBJECT_RPC_QUERY,
+                        (uint64_t)(uintptr_t)&remote, sizeof(remote))
+                        != NEVA_STATUS_OK
+                    || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+                    (void)sys_handle_close(current);
+                    return NEVA_STATUS_NOT_FOUND;
+                }
+                if (cacheable_root) {
+                    char prefix[VFSD_DIR_CACHE_PATH_MAX];
+                    uint16_t prefix_len = 0U;
+                    if (vfsd_format_prefix(components, first, i,
+                                           prefix, &prefix_len) == 0) {
+                        vfsd_dir_cache_put(mount, prefix, prefix_len, current);
+                        current_cached = 1;
+                    }
+                }
+            }
+        }
+        if (retry) continue;
+
+        if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
             NevaRemoteObjectInfoV2 remote;
             if ((NevaStatus)(int64_t)sys_rpc(
                     current, REMOTE_OBJECT_RPC_QUERY,
-                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
-                    != NEVA_STATUS_OK
+                    (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
                 || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
                 (void)sys_handle_close(current);
                 return NEVA_STATUS_NOT_FOUND;
             }
         }
+        *reply_handle = current;
+        return NEVA_STATUS_OK;
     }
-    if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
-        NevaRemoteObjectInfoV2 remote;
-        if ((NevaStatus)(int64_t)sys_rpc(
-                current, REMOTE_OBJECT_RPC_QUERY,
-                (uint64_t)(uintptr_t)&remote, sizeof(remote)) != NEVA_STATUS_OK
-            || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
-            (void)sys_handle_close(current);
-            return NEVA_STATUS_NOT_FOUND;
-        }
-    }
-    *reply_handle = current;
-    return NEVA_STATUS_OK;
+    return NEVA_STATUS_STALE;
 }
 
 NevaStatus vfsd_resolve_path(const NevaFsResolveV1* request,

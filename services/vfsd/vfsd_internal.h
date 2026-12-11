@@ -49,6 +49,7 @@ typedef struct {
     uint32_t provider;
     uint64_t provider_id;
     uint64_t root_object_id;
+    uint32_t cached_root;
     uint8_t synthetic;
 } VfsMount;
 

@@ -366,9 +366,64 @@ static void test_timestamps(void) {
     free(md.disk);
 }
 
+static void test_inode_and_dentry_cache(void) {
+    MemDisk md;
+    format_nevfs(&md, 4, 8);
+    NevfsIo io = {
+        .ctx = &md,
+        .read_block = mem_read,
+        .write_block = mem_write,
+        .flush = mem_flush,
+    };
+    NevfsFs* fs = calloc(1, sizeof(*fs));
+    assert(fs != NULL);
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+
+    // Negative miss cached, then invalidated by create.
+    uint32_t f_ino = 0;
+    NevfsInode f_inode;
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            &f_ino, &f_inode) == NEVFS_ERR_NOENT);
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            &f_ino, &f_inode) == NEVFS_ERR_NOENT);
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            NEVFS_KIND_FILE, 0644, &f_ino, &f_inode) == NEVFS_OK);
+
+    // Positive hit cached, and inode cache reflects write & chmod immediately.
+    uint32_t resolved = 0;
+    NevfsInode meta = { 0 };
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            &resolved, &meta) == NEVFS_OK);
+    assert(resolved == f_ino && meta.size == 0);
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            &resolved, &meta) == NEVFS_OK);
+    assert(resolved == f_ino && meta.size == 0);
+
+    assert(nevfs_write_at(fs, f_ino, f_inode.generation, 0, 0,
+                          (const uint8_t*)"HELLO", 5, NULL) == NEVFS_OK);
+    assert(nevfs_set_mode(fs, f_ino, f_inode.generation, 0, 0755) == NEVFS_OK);
+    assert(nevfs_validate_inode(fs, f_ino, f_inode.generation,
+                                NEVFS_KIND_FILE, &meta) == NEVFS_OK);
+    assert(meta.size == 5 && (meta.mode & 0777U) == 0755U);
+
+    // Positive hit invalidated by remove -> returns NEVFS_ERR_NOENT again.
+    uint32_t freed = 0;
+    assert(nevfs_dir_remove(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            NEVFS_KIND_FILE, &freed) == NEVFS_OK);
+    assert(freed == f_ino);
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"cached.bin", 10,
+                            &resolved, &meta) == NEVFS_ERR_NOENT);
+    assert(nevfs_validate_inode(fs, f_ino, f_inode.generation,
+                                NEVFS_KIND_FILE, &meta) == NEVFS_ERR_STALE);
+
+    free(fs);
+    free(md.disk);
+}
+
 int main(void) {
     test_single_and_multigroup();
     test_timestamps();
-    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps PASS");
+    test_inode_and_dentry_cache();
+    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps, cache PASS");
     return 0;
 }

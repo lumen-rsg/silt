@@ -4,6 +4,122 @@
 
 #define NEVFS_SB_BLOCK 1U
 #define NEVFS_GDT_BLOCK 2U
+#define NEVFS_ICACHE_SLOTS 256U
+#define NEVFS_DCACHE_SLOTS 512U
+#define NEVFS_DCACHE_NAME_MAX 64U
+
+typedef struct {
+    const NevfsFs* owner;
+    uint64_t mount_seq;
+    uint32_t ino;
+    NevfsInode inode;
+} NevfsInodeCacheEntry;
+
+typedef struct {
+    const NevfsFs* owner;
+    uint64_t mount_seq;
+    uint32_t dir_ino;
+    uint32_t dir_change_gen;
+    uint32_t name_hash;
+    uint32_t child_ino;
+    uint16_t name_len;
+    uint8_t name[NEVFS_DCACHE_NAME_MAX];
+} NevfsDentryCacheEntry;
+
+static uint64_t g_nevfs_next_mount_seq = 1ULL;
+static NevfsInodeCacheEntry g_nevfs_icache[NEVFS_ICACHE_SLOTS];
+static NevfsDentryCacheEntry g_nevfs_dcache[NEVFS_DCACHE_SLOTS];
+
+static void nevfs_cache_bump_mount(NevfsFs* fs) {
+    if (!fs) return;
+    uint64_t seq = ++g_nevfs_next_mount_seq;
+    if (seq == 0ULL) {
+        memset(g_nevfs_icache, 0, sizeof(g_nevfs_icache));
+        memset(g_nevfs_dcache, 0, sizeof(g_nevfs_dcache));
+        seq = ++g_nevfs_next_mount_seq;
+    }
+    fs->mount_seq = seq;
+}
+
+static void icache_invalidate_ino(const NevfsFs* fs, uint32_t ino) {
+    if (!fs || fs->mount_seq == 0ULL) return;
+    NevfsInodeCacheEntry* e = &g_nevfs_icache[ino & (NEVFS_ICACHE_SLOTS - 1U)];
+    if (e->owner == fs && e->mount_seq == fs->mount_seq && e->ino == ino) {
+        e->mount_seq = 0ULL;
+    }
+}
+
+static int icache_lookup(const NevfsFs* fs, uint32_t ino, NevfsInode* out) {
+    if (!fs || fs->mount_seq == 0ULL || fs->tx_count != 0U) return 0;
+    const NevfsInodeCacheEntry* e =
+        &g_nevfs_icache[ino & (NEVFS_ICACHE_SLOTS - 1U)];
+    if (e->owner == fs && e->mount_seq == fs->mount_seq && e->ino == ino) {
+        *out = e->inode;
+        return 1;
+    }
+    return 0;
+}
+
+static void icache_put(const NevfsFs* fs, uint32_t ino, const NevfsInode* in) {
+    if (!fs || fs->mount_seq == 0ULL || fs->tx_count != 0U) return;
+    NevfsInodeCacheEntry* e = &g_nevfs_icache[ino & (NEVFS_ICACHE_SLOTS - 1U)];
+    *e = (NevfsInodeCacheEntry){
+        .owner = fs,
+        .mount_seq = fs->mount_seq,
+        .ino = ino,
+        .inode = *in,
+    };
+}
+
+static uint32_t dcache_hash(uint32_t dir_ino, const uint8_t* name,
+                            uint16_t name_len) {
+    uint32_t h = 2166136261U ^ dir_ino;
+    h *= 16777619U;
+    for (uint16_t i = 0; i < name_len; i++) {
+        h ^= name[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static int dcache_lookup(const NevfsFs* fs, uint32_t dir_ino,
+                         uint32_t dir_change_gen, const uint8_t* name,
+                         uint16_t name_len, uint32_t* child_ino_out) {
+    if (!fs || fs->mount_seq == 0ULL || fs->tx_count != 0U
+        || name_len == 0U || name_len > NEVFS_DCACHE_NAME_MAX) {
+        return 0;
+    }
+    uint32_t h = dcache_hash(dir_ino, name, name_len);
+    const NevfsDentryCacheEntry* e =
+        &g_nevfs_dcache[h & (NEVFS_DCACHE_SLOTS - 1U)];
+    if (e->owner == fs && e->mount_seq == fs->mount_seq
+        && e->dir_ino == dir_ino && e->dir_change_gen == dir_change_gen
+        && e->name_hash == h && e->name_len == name_len
+        && memcmp(e->name, name, name_len) == 0) {
+        *child_ino_out = e->child_ino;
+        return 1;
+    }
+    return 0;
+}
+
+static void dcache_put(const NevfsFs* fs, uint32_t dir_ino,
+                       uint32_t dir_change_gen, const uint8_t* name,
+                       uint16_t name_len, uint32_t child_ino) {
+    if (!fs || fs->mount_seq == 0ULL || fs->tx_count != 0U
+        || name_len == 0U || name_len > NEVFS_DCACHE_NAME_MAX) {
+        return;
+    }
+    uint32_t h = dcache_hash(dir_ino, name, name_len);
+    NevfsDentryCacheEntry* e = &g_nevfs_dcache[h & (NEVFS_DCACHE_SLOTS - 1U)];
+    e->owner = fs;
+    e->mount_seq = fs->mount_seq;
+    e->dir_ino = dir_ino;
+    e->dir_change_gen = dir_change_gen;
+    e->name_hash = h;
+    e->child_ino = child_ino;
+    e->name_len = name_len;
+    memcpy(e->name, name, name_len);
+}
 
 typedef struct {
     uint32_t magic;
@@ -80,6 +196,7 @@ static void tx_begin(NevfsFs* fs) {
 static void tx_abort(NevfsFs* fs) {
     fs->tx_count = 0;
     fs->tx_data_dirty = 0;
+    nevfs_cache_bump_mount(fs);
 }
 
 static int tx_read(NevfsFs* fs, uint32_t block, uint8_t out[NEVFS_BLOCK_SIZE]) {
@@ -357,6 +474,7 @@ static int tx_write_inode(NevfsFs* fs, uint32_t ino, const NevfsInode* in) {
     uint8_t* page = tx_edit(fs, blk, &rc);
     if (!page) return rc;
     encode_inode(in, page + off);
+    icache_invalidate_ino(fs, ino);
     return NEVFS_OK;
 }
 
@@ -462,6 +580,7 @@ static int tx_free_inode_bitmap(NevfsFs* fs, uint32_t ino) {
         rc = tx_sync_sb_gdt(fs, g);
         if (rc != NEVFS_OK) return rc;
     }
+    icache_invalidate_ino(fs, ino);
     return NEVFS_OK;
 }
 
@@ -800,6 +919,7 @@ static int replay_journal(NevfsFs* fs) {
 int nevfs_mount(NevfsFs* fs, NevfsIo io, uint64_t total_sectors) {
     if (!fs || !io.read_block || !io.write_block || !io.flush) return NEVFS_ERR_INVAL;
     memset(fs, 0, sizeof(*fs));
+    nevfs_cache_bump_mount(fs);
     fs->io = io;
 
     uint64_t total_blocks = total_sectors / NEVFS_SECTORS_PER_BLOCK;
@@ -891,9 +1011,28 @@ int nevfs_mount(NevfsFs* fs, NevfsIo io, uint64_t total_sectors) {
     return NEVFS_OK;
 }
 
+static int check_inode_fields(const NevfsInode* in, uint32_t expected_gen,
+                              int expected_kind) {
+    if (expected_gen != 0 && in->generation != expected_gen) {
+        return NEVFS_ERR_STALE;
+    }
+    uint16_t fmt = in->mode & NEVFS_S_IFMT;
+    if (expected_kind == NEVFS_KIND_FILE && fmt != NEVFS_S_IFREG) {
+        return NEVFS_ERR_STALE;
+    }
+    if (expected_kind == NEVFS_KIND_DIRECTORY && fmt != NEVFS_S_IFDIR) {
+        return NEVFS_ERR_STALE;
+    }
+    if (fmt != NEVFS_S_IFREG && fmt != NEVFS_S_IFDIR) return NEVFS_ERR_STALE;
+    return NEVFS_OK;
+}
+
 int nevfs_validate_inode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                          int expected_kind, NevfsInode* out) {
     if (!fs || !fs->mounted || !out) return NEVFS_ERR_INVAL;
+    if (icache_lookup(fs, ino, out)) {
+        return check_inode_fields(out, expected_gen, expected_kind);
+    }
     int allocated = 0;
     int rc = is_inode_allocated(fs, ino, &allocated);
     if (rc != NEVFS_OK) return rc;
@@ -901,12 +1040,11 @@ int nevfs_validate_inode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
 
     rc = nevfs_read_inode(fs, ino, out);
     if (rc != NEVFS_OK) return rc;
-    if (expected_gen != 0 && out->generation != expected_gen) return NEVFS_ERR_STALE;
     uint16_t fmt = out->mode & NEVFS_S_IFMT;
-    if (expected_kind == NEVFS_KIND_FILE && fmt != NEVFS_S_IFREG) return NEVFS_ERR_STALE;
-    if (expected_kind == NEVFS_KIND_DIRECTORY && fmt != NEVFS_S_IFDIR) return NEVFS_ERR_STALE;
-    if (fmt != NEVFS_S_IFREG && fmt != NEVFS_S_IFDIR) return NEVFS_ERR_STALE;
-    return NEVFS_OK;
+    if (fmt == NEVFS_S_IFREG || fmt == NEVFS_S_IFDIR) {
+        icache_put(fs, ino, out);
+    }
+    return check_inode_fields(out, expected_gen, expected_kind);
 }
 
 int nevfs_read_at_inode(NevfsFs* fs, const NevfsInode* inode,
@@ -1435,9 +1573,21 @@ int nevfs_dir_lookup(NevfsFs* fs, uint32_t dir_ino, uint32_t expected_dir_gen,
                                   NEVFS_KIND_DIRECTORY, &dir_inode);
     if (rc != NEVFS_OK) return rc;
     uint32_t child_ino = 0;
-    rc = dir_find_entry(fs, &dir_inode, name, name_len, NULL, NULL, NULL,
-                        &child_ino, NULL);
-    if (rc != NEVFS_OK) return rc;
+    if (!dcache_lookup(fs, dir_ino, dir_inode.change_gen,
+                       name, name_len, &child_ino)) {
+        rc = dir_find_entry(fs, &dir_inode, name, name_len, NULL, NULL, NULL,
+                            &child_ino, NULL);
+        if (rc == NEVFS_OK) {
+            dcache_put(fs, dir_ino, dir_inode.change_gen,
+                       name, name_len, child_ino);
+        } else if (rc == NEVFS_ERR_NOENT) {
+            dcache_put(fs, dir_ino, dir_inode.change_gen,
+                       name, name_len, 0U);
+        }
+        if (rc != NEVFS_OK) return rc;
+    } else if (child_ino == 0U) {
+        return NEVFS_ERR_NOENT;
+    }
     if (child_ino_out) *child_ino_out = child_ino;
     if (child_inode_out) {
         rc = nevfs_validate_inode(fs, child_ino, 0, 0, child_inode_out);

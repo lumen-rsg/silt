@@ -108,6 +108,7 @@ typedef struct {
     uint32_t tx_count;
     uint32_t tx_blocks[NEVFS_TX_MAX_BLOCKS];
     uint8_t tx_data[NEVFS_TX_MAX_BLOCKS][NEVFS_BLOCK_SIZE];
+    uint64_t mount_seq;
 
     /* Persistent scratch buffers inside .bss so no 4 KiB stack arrays exist. */
     uint8_t scratch[NEVFS_BLOCK_SIZE];
