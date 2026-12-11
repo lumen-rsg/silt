@@ -64,6 +64,29 @@ static void ensure_requester_closure(LdsoState* state,
     state->closure_generation = state->resolve_generation;
 }
 
+static void sym_cache_store(LdsoState* state, uint32_t hash,
+                            const char* name, uint64_t addr,
+                            const LdsoElf64Sym* sym, const LdsoObject* def_obj) {
+    LdsoSymCacheEntry* ways = state->sym_cache[hash & (LDSO_SYM_CACHE_SETS - 1U)];
+    uint32_t slot = 0U;
+    if (ways[0].generation == state->resolve_generation) {
+        if (ways[1].generation != state->resolve_generation) {
+            slot = 1U;
+        } else {
+            ways[1] = ways[0];
+            slot = 0U;
+        }
+    }
+    ways[slot] = (LdsoSymCacheEntry){
+        .generation = state->resolve_generation,
+        .hash = hash,
+        .name = name,
+        .addr = addr,
+        .sym = sym,
+        .def_obj = def_obj,
+    };
+}
+
 int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                         const char* name, int skip_copy_main,
                         uint64_t* addr_out, const LdsoElf64Sym** sym_out,
@@ -74,16 +97,24 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
     uint32_t gnu_hash = ldso_gnu_hash(name);
     int use_global_cache = (!skip_copy_main && (!requester || requester->global));
     if (use_global_cache) {
-        const LdsoSymCacheEntry* cached =
-            &state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SIZE - 1U)];
-        if (cached->generation == state->resolve_generation
-            && cached->hash == gnu_hash
-            && cached->name
-            && (cached->name == name || ld_strcmp(cached->name, name) == 0)) {
-            *addr_out = cached->addr;
-            if (sym_out) *sym_out = cached->sym;
-            if (def_obj_out) *def_obj_out = cached->def_obj;
-            return 0;
+        LdsoSymCacheEntry* ways =
+            state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SETS - 1U)];
+        for (uint32_t w = 0U; w < LDSO_SYM_CACHE_WAYS; w++) {
+            const LdsoSymCacheEntry* cached = &ways[w];
+            if (cached->generation == state->resolve_generation
+                && cached->hash == gnu_hash
+                && cached->name
+                && (cached->name == name || ld_strcmp(cached->name, name) == 0)) {
+                *addr_out = cached->addr;
+                if (sym_out) *sym_out = cached->sym;
+                if (def_obj_out) *def_obj_out = cached->def_obj;
+                if (w == 1U) {
+                    LdsoSymCacheEntry tmp = ways[1];
+                    ways[1] = ways[0];
+                    ways[0] = tmp;
+                }
+                return 0;
+            }
         }
     }
 
@@ -122,15 +153,8 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                 if (sym_out) *sym_out = sym;
                 if (def_obj_out) *def_obj_out = obj;
                 if (use_global_cache && obj->global && obj->strtab) {
-                    state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SIZE - 1U)] =
-                        (LdsoSymCacheEntry){
-                            .generation = state->resolve_generation,
-                            .hash = gnu_hash,
-                            .name = obj->strtab + sym->st_name,
-                            .addr = addr,
-                            .sym = sym,
-                            .def_obj = obj,
-                        };
+                    sym_cache_store(state, gnu_hash, obj->strtab + sym->st_name,
+                                    addr, sym, obj);
                 }
                 return 0;
             }
@@ -142,15 +166,8 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
         if (def_obj_out) *def_obj_out = weak_obj;
         if (use_global_cache && weak_obj && weak_obj->global
             && weak_obj->strtab && weak_sym) {
-            state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SIZE - 1U)] =
-                (LdsoSymCacheEntry){
-                    .generation = state->resolve_generation,
-                    .hash = gnu_hash,
-                    .name = weak_obj->strtab + weak_sym->st_name,
-                    .addr = weak_addr,
-                    .sym = weak_sym,
-                    .def_obj = weak_obj,
-                };
+            sym_cache_store(state, gnu_hash, weak_obj->strtab + weak_sym->st_name,
+                            weak_addr, weak_sym, weak_obj);
         }
         return 0;
     }

@@ -139,15 +139,15 @@ static int copy_segment_data(uint32_t vmo, uintptr_t dst_vaddr,
     return 0;
 }
 
-static int64_t reserve_vmo_window(uint32_t vmo, uint64_t vmo_page_size,
-                                  size_t span) {
+static int64_t reserve_vmo_window_from_top(uint32_t vmo, uint64_t vmo_page_size,
+                                           size_t span, int64_t top,
+                                           size_t ro_len) {
     if (span == 0 || vmo_page_size < LDSO_PAGE_SIZE) {
+        if (top >= (int64_t)USER_MMAP_BASE && ro_len > 0U) {
+            (void)sys_munmap((void*)(uintptr_t)top, ro_len);
+        }
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    size_t ro_len = (span <= vmo_page_size) ? span : (size_t)vmo_page_size;
-    int64_t top = sys_mmap_raw(
-        NULL, ro_len, VM_PROT_READ,
-        VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
     if (top >= (int64_t)USER_MMAP_BASE) {
         if (span <= ro_len) {
             (void)sys_munmap((void*)(uintptr_t)top, ro_len);
@@ -192,6 +192,18 @@ static int64_t reserve_vmo_window(uint32_t vmo, uint64_t vmo_page_size,
     return anon;
 }
 
+static int64_t reserve_vmo_window(uint32_t vmo, uint64_t vmo_page_size,
+                                  size_t span) {
+    if (span == 0 || vmo_page_size < LDSO_PAGE_SIZE) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    size_t ro_len = (span <= vmo_page_size) ? span : (size_t)vmo_page_size;
+    int64_t top = sys_mmap_raw(
+        NULL, ro_len, VM_PROT_READ,
+        VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
+    return reserve_vmo_window_from_top(vmo, vmo_page_size, span, top, ro_len);
+}
+
 int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                  LdsoObject* out) {
     if (!state || !vmo || !out) return -1;
@@ -206,14 +218,27 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
         return -1;
     }
 
-    int64_t page0_raw = sys_mmap_raw(
-        NULL, LDSO_PAGE_SIZE, VM_PROT_READ,
+    uint64_t vmo_page_size = (info.size_bytes + LDSO_PAGE_SIZE - 1U)
+        & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+    size_t probe_len = vmo_page_size <= (uint64_t)SIZE_MAX
+        ? (size_t)vmo_page_size : LDSO_PAGE_SIZE;
+    int full_vmo_mapped = (probe_len == (size_t)vmo_page_size
+                           && (uint64_t)probe_len == vmo_page_size);
+    int64_t top = sys_mmap_raw(
+        NULL, probe_len, VM_PROT_READ,
         VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
-    if (page0_raw < (int64_t)USER_MMAP_BASE) return -1;
+    if (top < (int64_t)USER_MMAP_BASE && probe_len > LDSO_PAGE_SIZE) {
+        probe_len = LDSO_PAGE_SIZE;
+        full_vmo_mapped = 0;
+        top = sys_mmap_raw(
+            NULL, probe_len, VM_PROT_READ,
+            VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
+    }
+    if (top < (int64_t)USER_MMAP_BASE) return -1;
 
     LdsoElf64Ehdr hdr;
     LdsoElf64Phdr phdrs[64];
-    ld_memcpy(&hdr, (const void*)(uintptr_t)page0_raw, sizeof(hdr));
+    ld_memcpy(&hdr, (const void*)(uintptr_t)top, sizeof(hdr));
     int hdr_ok = hdr.e_ident[0] == ELFMAG0 && hdr.e_ident[1] == ELFMAG1
         && hdr.e_ident[2] == ELFMAG2 && hdr.e_ident[3] == ELFMAG3
         && hdr.e_ident[4] == ELFCLASS64 && hdr.e_ident[5] == ELFDATA2LSB
@@ -225,22 +250,26 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                <= LDSO_PAGE_SIZE - hdr.e_phoff;
     if (hdr_ok) {
         ld_memcpy(phdrs,
-                  (const uint8_t*)(uintptr_t)page0_raw + hdr.e_phoff,
+                  (const uint8_t*)(uintptr_t)top + hdr.e_phoff,
                   (size_t)hdr.e_phnum * sizeof(LdsoElf64Phdr));
     }
-    (void)sys_munmap((void*)(uintptr_t)page0_raw, LDSO_PAGE_SIZE);
-    if (!hdr_ok) return -1;
-
     uintptr_t min_va = 0;
     uintptr_t max_va = 0;
-    if (validate_and_span(&hdr, phdrs, info.size_bytes,
-                          &min_va, &max_va) < 0) {
+    if (!hdr_ok
+        || validate_and_span(&hdr, phdrs, info.size_bytes,
+                             &min_va, &max_va) < 0) {
+        (void)sys_munmap((void*)(uintptr_t)top, probe_len);
         return -1;
     }
-    uint64_t vmo_page_size = (info.size_bytes + LDSO_PAGE_SIZE - 1U)
-        & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
     size_t span = max_va - min_va;
-    int64_t window = reserve_vmo_window(vmo, vmo_page_size, span);
+    int64_t window;
+    if (full_vmo_mapped) {
+        window = reserve_vmo_window_from_top(
+            vmo, vmo_page_size, span, top, probe_len);
+    } else {
+        (void)sys_munmap((void*)(uintptr_t)top, probe_len);
+        window = reserve_vmo_window(vmo, vmo_page_size, span);
+    }
     if (window < (int64_t)USER_MMAP_BASE) return -1;
 
     uintptr_t load_bias = (uintptr_t)window - min_va;

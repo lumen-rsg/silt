@@ -135,6 +135,7 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
 int silt_sys_fd_export(SiltExecInfoV3* info);
 void silt_sys_fd_exit(void);
 void silt_sys_fd_after_fork_parent(void);
+void silt_sys_fd_after_fork_child(void);
 
 // FD table helpers (sys_fd.c)
 void silt_sys_fd_init(void);

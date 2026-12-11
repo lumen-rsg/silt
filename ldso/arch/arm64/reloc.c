@@ -27,17 +27,23 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
                             size_t ent_size, LdsoResolveFn resolve) {
     if (!table || !size_bytes) return 0;
     if (ent_size < sizeof(LdsoElf64Rela)) ent_size = sizeof(LdsoElf64Rela);
+    uintptr_t load_bias = obj->load_bias;
     for (size_t off = 0; off + sizeof(LdsoElf64Rela) <= size_bytes;
          off += ent_size) {
         const LdsoElf64Rela* r =
             (const LdsoElf64Rela*)((const uint8_t*)table + off);
+        if (r->r_info == R_AARCH64_RELATIVE) {
+            *(uint64_t*)(load_bias + (uintptr_t)r->r_offset) =
+                (uint64_t)((int64_t)load_bias + r->r_addend);
+            continue;
+        }
         uint32_t type = ELF64_R_TYPE(r->r_info);
         uint32_t sym_idx = ELF64_R_SYM(r->r_info);
-        uint64_t* target = (uint64_t*)(obj->load_bias + (uintptr_t)r->r_offset);
+        uint64_t* target = (uint64_t*)(load_bias + (uintptr_t)r->r_offset);
 
         if (type == R_AARCH64_NONE) continue;
         if (type == R_AARCH64_RELATIVE) {
-            *target = (uint64_t)((int64_t)obj->load_bias + r->r_addend);
+            *target = (uint64_t)((int64_t)load_bias + r->r_addend);
             continue;
         }
 

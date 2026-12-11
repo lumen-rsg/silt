@@ -4,11 +4,18 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#define SILT_SYS_FILE_IO_BYTES 65536U
+
 SiltSysFd g_silt_sys_fds[SILT_SYS_FD_MAX];
 SiltSysDesc g_silt_sys_descs[SILT_SYS_DESC_MAX];
 int g_silt_sys_fd_ready;
 char g_silt_sys_cwd[NEVA_FS_PATH_MAX + 1U] = "/";
 mode_t g_silt_sys_umask = 022;
+
+static SiltSysLock g_file_io_shm_lock;
+static uint32_t g_file_io_shm_handle;
+static void* g_file_io_shm_map;
+static int g_file_io_shm_in_use;
 
 int silt_sys_status_errno(NevaStatus status) {
     switch (status) {
@@ -235,6 +242,16 @@ void silt_sys_fd_after_fork_parent(void) {
     }
 }
 
+void silt_sys_fd_after_fork_child(void) {
+    silt_sys_lock_reset(&g_file_io_shm_lock);
+    if (g_file_io_shm_handle) {
+        (void)sys_handle_close(g_file_io_shm_handle);
+    }
+    g_file_io_shm_handle = 0;
+    g_file_io_shm_map = NULL;
+    g_file_io_shm_in_use = 0;
+}
+
 void silt_sys_fd_exit(void) {
     for (;;) {
         SiltSysDesc closed = { 0 };
@@ -264,6 +281,13 @@ void silt_sys_fd_exit(void) {
         }
         if (done) break;
     }
+    silt_sys_lock(&g_file_io_shm_lock);
+    uint32_t cached = g_file_io_shm_handle;
+    g_file_io_shm_handle = 0;
+    g_file_io_shm_map = NULL;
+    g_file_io_shm_in_use = 0;
+    silt_sys_unlock(&g_file_io_shm_lock);
+    if (cached) (void)sys_shm_unmap(cached);
 }
 
 long silt_sys_close(int fd) {
@@ -589,17 +613,51 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         offset = info.byte_size;
     }
 
-#define SILT_SYS_FILE_IO_BYTES 65536U
+    int using_cached = 0;
+    uint32_t shm = 0;
+    void* mapping = (void*)-1;
+    size_t shm_bytes = SILT_SYS_FILE_IO_BYTES;
 
-    size_t shm_bytes = count <= 4096U ? 4096U
-        : (count >= SILT_SYS_FILE_IO_BYTES ? SILT_SYS_FILE_IO_BYTES
-                                            : ((count + 4095U) & ~4095U));
-    uint32_t shm = sys_shm_create(shm_bytes);
-    void* mapping = shm ? sys_shm_map(shm) : (void*)-1;
-    if (!shm || mapping == (void*)-1) {
-        if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
-        else if (shm) (void)sys_handle_close(shm);
-        return -ENOMEM;
+    silt_sys_lock(&g_file_io_shm_lock);
+    if (!g_file_io_shm_in_use) {
+        g_file_io_shm_in_use = 1;
+        using_cached = 1;
+        shm = g_file_io_shm_handle;
+        mapping = g_file_io_shm_map ? g_file_io_shm_map : (void*)-1;
+    }
+    silt_sys_unlock(&g_file_io_shm_lock);
+
+    if (using_cached && (!shm || mapping == (void*)-1)) {
+        uint32_t fresh = sys_shm_create(SILT_SYS_FILE_IO_BYTES);
+        void* fresh_map = fresh ? sys_shm_map(fresh) : (void*)-1;
+        if (fresh && fresh_map != (void*)-1) {
+            (void)sys_handle_set_flags(fresh, HANDLE_FLAG_CLOEXEC);
+            silt_sys_lock(&g_file_io_shm_lock);
+            g_file_io_shm_handle = fresh;
+            g_file_io_shm_map = fresh_map;
+            silt_sys_unlock(&g_file_io_shm_lock);
+            shm = fresh;
+            mapping = fresh_map;
+        } else {
+            if (fresh_map != (void*)-1) (void)sys_shm_unmap(fresh);
+            else if (fresh) (void)sys_handle_close(fresh);
+            silt_sys_lock(&g_file_io_shm_lock);
+            g_file_io_shm_in_use = 0;
+            silt_sys_unlock(&g_file_io_shm_lock);
+            using_cached = 0;
+        }
+    }
+    if (!using_cached) {
+        shm_bytes = count <= 4096U ? 4096U
+            : (count >= SILT_SYS_FILE_IO_BYTES ? SILT_SYS_FILE_IO_BYTES
+                                                : ((count + 4095U) & ~4095U));
+        shm = sys_shm_create(shm_bytes);
+        mapping = shm ? sys_shm_map(shm) : (void*)-1;
+        if (!shm || mapping == (void*)-1) {
+            if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
+            else if (shm) (void)sys_handle_close(shm);
+            return -ENOMEM;
+        }
     }
 
     size_t done = 0;
@@ -646,7 +704,13 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         done += moved;
         if (moved < chunk) break;
     }
-    (void)sys_shm_unmap(shm);
+    if (using_cached) {
+        silt_sys_lock(&g_file_io_shm_lock);
+        g_file_io_shm_in_use = 0;
+        silt_sys_unlock(&g_file_io_shm_lock);
+    } else {
+        (void)sys_shm_unmap(shm);
+    }
     if (err < 0) return err;
     if (!offset_override) d->offset = offset + done;
     return (long)done;

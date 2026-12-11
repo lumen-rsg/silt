@@ -87,6 +87,7 @@ void silt_sys_children_clear_in_child(void) {
     silt_sys_lock_reset(&g_silt_fd_lock);
     silt_sys_event_reset_locks_in_child();
     silt_sys_mem_reset_locks_in_child();
+    silt_sys_fd_after_fork_child();
     memset(g_thread_names, 0, sizeof(g_thread_names));
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
         if (g_children[i].in_use) {

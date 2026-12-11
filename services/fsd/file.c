@@ -170,8 +170,9 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
                             io->data_length, NULL);
         if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
     } else {
-        rc = nevfs_read_at(&state->nevfs, ino, gen, io->offset,
-                           (uint8_t*)mapping + io->data_offset, io->data_length);
+        rc = nevfs_read_at_inode(&state->nevfs, &inode, io->offset,
+                                 (uint8_t*)mapping + io->data_offset,
+                                 io->data_length);
     }
     if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
     return fsd_nevfs_status(rc);

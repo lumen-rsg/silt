@@ -9,7 +9,8 @@
 #define LDSO_MAX_SEGMENTS 8U
 #define LDSO_NAME_MAX 256U
 #define LDSO_PATH_MAX 256U
-#define LDSO_SYM_CACHE_SIZE 1024U
+#define LDSO_SYM_CACHE_SETS 2048U
+#define LDSO_SYM_CACHE_WAYS 2U
 
 #define ELFMAG0 0x7FU
 #define ELFMAG1 'E'
@@ -218,7 +219,7 @@ typedef struct {
     const LdsoObject* closure_requester;
     uint32_t closure_generation;
     uint8_t closure_mask[LDSO_MAX_OBJECTS];
-    LdsoSymCacheEntry sym_cache[LDSO_SYM_CACHE_SIZE];
+    LdsoSymCacheEntry sym_cache[LDSO_SYM_CACHE_SETS][LDSO_SYM_CACHE_WAYS];
 } LdsoState;
 
 typedef int (*LdsoResolveFn)(LdsoState* state, const LdsoObject* requester,
