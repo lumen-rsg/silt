@@ -1,5 +1,9 @@
 #include "fsd_internal.h"
 
+#define FSD_PAGER_PREFILL_PAGES 15U
+
+static uint8_t g_pager_prefill_buf[FSD_PAGER_PREFILL_PAGES * USER_PAGE_SIZE];
+
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port) {
     if (sys_pager_create(port, 0, 0) != NEVA_STATUS_INVALID_ARGUMENT
         || sys_pager_create(port, NEVA_PAGER_MAX_CACHE_PAGES + 1U, 0)
@@ -770,6 +774,32 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
                 binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
             (void)sys_handle_close(call->handle);
             return NEVA_STATUS_IO;
+        }
+        if (binding->pager == state->exec_pager && binding->vmo_control != 0
+            && file_offset + USER_PAGE_SIZE < file_size) {
+            uint64_t next_off = file_offset + USER_PAGE_SIZE;
+            uint64_t rem = file_size - next_off;
+            uint64_t max_prefill = (uint64_t)FSD_PAGER_PREFILL_PAGES
+                * USER_PAGE_SIZE;
+            if (rem > max_prefill) rem = max_prefill;
+            if (nevfs_read_at_inode(&state->nevfs, &finode, next_off,
+                                    g_pager_prefill_buf,
+                                    (uint32_t)rem) == NEVFS_OK) {
+                NevaVmObjectPrefillV1 prefill = {
+                    .magic = NEVA_VM_OBJECT_PREFILL_MAGIC,
+                    .version = NEVA_PAGER_ABI_VERSION,
+                    .size = sizeof(prefill),
+                    .pager_handle = binding->pager,
+                    .flags = 0U,
+                    .expected_generation = fault->object_generation,
+                    .start_page_index = fault->page_index + 1U,
+                    .user_buffer = (uint64_t)(uintptr_t)g_pager_prefill_buf,
+                    .byte_length = rem,
+                };
+                (void)sys_rpc(
+                    binding->vmo_control, VM_OBJECT_RPC_PREFILL,
+                    (uint64_t)(uintptr_t)&prefill, sizeof(prefill));
+            }
         }
     } else {
         const void* src_buf = NULL;
