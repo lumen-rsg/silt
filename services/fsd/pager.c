@@ -2,7 +2,7 @@
 
 #define FSD_PAGER_PREFILL_PAGES 15U
 
-static uint8_t g_pager_prefill_buf[FSD_PAGER_PREFILL_PAGES * USER_PAGE_SIZE];
+static _Alignas(64) uint8_t g_pager_prefill_buf[FSD_PAGER_PREFILL_PAGES * USER_PAGE_SIZE];
 
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port) {
     if (sys_pager_create(port, 0, 0) != NEVA_STATUS_INVALID_ARGUMENT

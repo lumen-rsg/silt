@@ -26,16 +26,63 @@ int ld_strncmp(const char* a, const char* b, size_t n) {
     return 0;
 }
 
+typedef uint64_t __attribute__((__may_alias__)) U64Alias;
+
 void* ld_memcpy(void* dst, const void* src, size_t n) {
     uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
+    if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        U64Alias* dw = (U64Alias*)(uintptr_t)d;
+        const U64Alias* sw = (const U64Alias*)(uintptr_t)s;
+        while (n >= 32U) {
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            dw += 4;
+            sw += 4;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *dw++ = *sw++;
+            n -= 8U;
+        }
+        d = (uint8_t*)dw;
+        s = (const uint8_t*)sw;
+    }
     for (size_t i = 0; i < n; i++) d[i] = s[i];
     return dst;
 }
 
 void* ld_memset(void* dst, int c, size_t n) {
     uint8_t* d = (uint8_t*)dst;
-    for (size_t i = 0; i < n; i++) d[i] = (uint8_t)c;
+    uint8_t byte = (uint8_t)c;
+    if (n >= 16U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = byte;
+            n--;
+        }
+        uint64_t word = (uint64_t)byte * 0x0101010101010101ULL;
+        U64Alias* w = (U64Alias*)(uintptr_t)d;
+        while (n >= 32U) {
+            w[0] = word;
+            w[1] = word;
+            w[2] = word;
+            w[3] = word;
+            w += 4;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *w++ = word;
+            n -= 8U;
+        }
+        d = (uint8_t*)w;
+    }
+    for (size_t i = 0; i < n; i++) d[i] = byte;
     return dst;
 }
 
