@@ -2,7 +2,7 @@
 
 #define FSD_PAGER_PREFILL_PAGES 15U
 
-static _Alignas(64) uint8_t g_pager_prefill_buf[FSD_PAGER_PREFILL_PAGES * USER_PAGE_SIZE];
+static _Alignas(USER_PAGE_SIZE) uint8_t g_pager_prefill_buf[(1U + FSD_PAGER_PREFILL_PAGES) * USER_PAGE_SIZE];
 
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port) {
     if (sys_pager_create(port, 0, 0) != NEVA_STATUS_INVALID_ARGUMENT
@@ -766,25 +766,23 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
         return NEVA_STATUS_IO;
     }
     if (state->nevfs_native) {
-        if (nevfs_read_at_inode(&state->nevfs, &finode, file_offset,
-                                (uint8_t*)(uintptr_t)mapping,
-                                (uint32_t)valid_bytes) != NEVFS_OK) {
-            (void)sys_rpc(call->handle, FRAME_GRANT_RPC_UNMAP, 0, 0);
-            (void)sys_pager_fail(
-                binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
-            (void)sys_handle_close(call->handle);
-            return NEVA_STATUS_IO;
-        }
         if (binding->pager == state->exec_pager && binding->vmo_control != 0
             && file_offset + USER_PAGE_SIZE < file_size) {
-            uint64_t next_off = file_offset + USER_PAGE_SIZE;
-            uint64_t rem = file_size - next_off;
-            uint64_t max_prefill = (uint64_t)FSD_PAGER_PREFILL_PAGES
+            uint64_t batch_bytes = file_size - file_offset;
+            uint64_t max_batch = (uint64_t)(1U + FSD_PAGER_PREFILL_PAGES)
                 * USER_PAGE_SIZE;
-            if (rem > max_prefill) rem = max_prefill;
-            if (nevfs_read_at_inode(&state->nevfs, &finode, next_off,
+            if (batch_bytes > max_batch) batch_bytes = max_batch;
+            if (nevfs_read_at_inode(&state->nevfs, &finode, file_offset,
                                     g_pager_prefill_buf,
-                                    (uint32_t)rem) == NEVFS_OK) {
+                                    (uint32_t)batch_bytes) != NEVFS_OK) {
+                (void)sys_rpc(call->handle, FRAME_GRANT_RPC_UNMAP, 0, 0);
+                (void)sys_pager_fail(
+                    binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
+                (void)sys_handle_close(call->handle);
+                return NEVA_STATUS_IO;
+            }
+            memcpy((void*)(uintptr_t)mapping, g_pager_prefill_buf, valid_bytes);
+            if (batch_bytes > USER_PAGE_SIZE) {
                 NevaVmObjectPrefillV1 prefill = {
                     .magic = NEVA_VM_OBJECT_PREFILL_MAGIC,
                     .version = NEVA_PAGER_ABI_VERSION,
@@ -793,13 +791,22 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
                     .flags = 0U,
                     .expected_generation = fault->object_generation,
                     .start_page_index = fault->page_index + 1U,
-                    .user_buffer = (uint64_t)(uintptr_t)g_pager_prefill_buf,
-                    .byte_length = rem,
+                    .user_buffer = (uint64_t)(uintptr_t)(
+                        g_pager_prefill_buf + USER_PAGE_SIZE),
+                    .byte_length = batch_bytes - USER_PAGE_SIZE,
                 };
                 (void)sys_rpc(
                     binding->vmo_control, VM_OBJECT_RPC_PREFILL,
                     (uint64_t)(uintptr_t)&prefill, sizeof(prefill));
             }
+        } else if (nevfs_read_at_inode(&state->nevfs, &finode, file_offset,
+                                       (uint8_t*)(uintptr_t)mapping,
+                                       (uint32_t)valid_bytes) != NEVFS_OK) {
+            (void)sys_rpc(call->handle, FRAME_GRANT_RPC_UNMAP, 0, 0);
+            (void)sys_pager_fail(
+                binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
+            (void)sys_handle_close(call->handle);
+            return NEVA_STATUS_IO;
         }
     } else {
         const void* src_buf = NULL;
