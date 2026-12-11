@@ -4,7 +4,7 @@ ldso_c_args = [
   '-nostdlib',
   '-fPIC',
   '-fno-stack-protector',
-  '-Os',
+  '-O2',
   '-Wall',
   '-Wextra',
   '-Wpedantic',
