@@ -32,9 +32,9 @@ uint32_t initd_create_domain(uint32_t factory, uint32_t flags,
         .size = sizeof(limits),
         .flags = flags,
         .max_processes = max_processes,
-        // Slot zero is invalid; the process table exposes 63 usable tokens.
+        // Slot zero is invalid; the process table exposes 127 usable tokens.
         // Driver domains need room for one typed resource set per device.
-        .max_handles = 63,
+        .max_handles = 127,
         .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
         .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
         .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
