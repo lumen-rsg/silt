@@ -1,7 +1,7 @@
 {
   "name": "mesa",
   "version": "24.3.4",
-  "release": 8,
+  "release": 9,
   "summary": "Mesa 3D Graphics Library (softpipe software EGL, GLES2, and GBM)",
   "license": "MIT",
   "source_url": "https://archive.mesa3d.org/mesa-24.3.4.tar.xz",

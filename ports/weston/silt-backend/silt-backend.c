@@ -403,6 +403,8 @@ silt_output_repaint(struct weston_output *output_base)
     struct silt_backend *b = output->backend;
     struct weston_compositor *ec = output->base.compositor;
     pixman_region32_t damage;
+    struct timespec t0 = { 0 }, t1 = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &t0);
 
     pixman_region32_init(&damage);
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
@@ -426,7 +428,12 @@ silt_output_repaint(struct weston_output *output_base)
     }
 
     pixman_region32_fini(&damage);
-    wl_event_source_timer_update(output->finish_frame_timer, 16);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000
+        + (int64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000;
+    int delay_ms = (elapsed_ms >= 15) ? 1
+        : (elapsed_ms <= 0 ? 16 : (int)(16 - elapsed_ms));
+    wl_event_source_timer_update(output->finish_frame_timer, delay_ms);
     return 0;
 }
 

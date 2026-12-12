@@ -15,7 +15,34 @@ static uint32_t system_handle(void) {
     return g_sys_handle;
 }
 
+#if defined(__aarch64__)
+static inline uint64_t read_cntfrq(void) {
+    static uint64_t g_cntfrq;
+    uint64_t freq = __atomic_load_n(&g_cntfrq, __ATOMIC_RELAXED);
+    if (__builtin_expect(freq == 0, 0)) {
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq != 0) __atomic_store_n(&g_cntfrq, freq, __ATOMIC_RELAXED);
+    }
+    return freq;
+}
+
+static inline uint64_t read_cntvct(void) {
+    uint64_t ticks;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+#endif
+
 uint64_t silt_sys_now_ns(void) {
+#if defined(__aarch64__)
+    uint64_t freq = read_cntfrq();
+    if (__builtin_expect(freq != 0, 1)) {
+        uint64_t ticks = read_cntvct();
+        uint64_t sec = ticks / freq;
+        uint64_t rem = ticks % freq;
+        return sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
+    }
+#endif
     uint32_t sys_h = system_handle();
     if (!sys_h) return 0;
     uint64_t ms = sys_rpc(sys_h, SYSTEM_RPC_UPTIME, 0, 0);
@@ -30,20 +57,40 @@ long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp) {
         && clk_id != CLOCK_PROCESS_CPUTIME_ID && clk_id != CLOCK_THREAD_CPUTIME_ID) {
         return -EINVAL;
     }
-    uint64_t ns = 0;
+    uint64_t mono = silt_sys_now_ns();
+    uint64_t ns = mono;
     if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
-        uint32_t sys_h = system_handle();
-        if (sys_h) {
-            uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
-            if ((int64_t)rt > 0) {
-                ns = rt;
+        static int g_rt_init;
+        static uint64_t g_rt_base_ns;
+        static uint64_t g_rt_base_mono_ns;
+        if (__builtin_expect(__atomic_load_n(&g_rt_init, __ATOMIC_ACQUIRE) != 2, 0)) {
+            uint64_t base_rt = 0;
+            uint64_t base_mono = 0;
+            uint32_t sys_h = system_handle();
+            if (sys_h) {
+                uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
+                if ((int64_t)rt > 0) {
+                    base_rt = rt;
+                    base_mono = mono;
+                }
+            }
+            if (base_rt == 0) {
+                base_rt = 1796601600ULL * 1000000000ULL;
+                base_mono = 0;
+            }
+            int expected = 0;
+            if (__atomic_compare_exchange_n(&g_rt_init, &expected, 1, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                g_rt_base_ns = base_rt;
+                g_rt_base_mono_ns = base_mono;
+                __atomic_store_n(&g_rt_init, 2, __ATOMIC_RELEASE);
+            } else {
+                while (__atomic_load_n(&g_rt_init, __ATOMIC_ACQUIRE) != 2) {
+                }
             }
         }
-        if (ns == 0) {
-            ns = silt_sys_now_ns() + 1796601600ULL * 1000000000ULL;
-        }
-    } else {
-        ns = silt_sys_now_ns();
+        uint64_t delta = mono >= g_rt_base_mono_ns ? (mono - g_rt_base_mono_ns) : 0;
+        ns = g_rt_base_ns + delta;
     }
     tp->tv_sec = (time_t)(ns / 1000000000ULL);
     tp->tv_nsec = (long)(ns % 1000000000ULL);
@@ -58,7 +105,11 @@ long silt_sys_clock_getres(clockid_t clk_id, struct timespec* res) {
     }
     if (res) {
         res->tv_sec = 0;
+#if defined(__aarch64__)
+        res->tv_nsec = 1000L;
+#else
         res->tv_nsec = 1000000L; // 1 ms tick
+#endif
     }
     return 0;
 }

@@ -1,0 +1,40 @@
+--- a/js/ui/panel.js
++++ b/js/ui/panel.js
+@@ -463,7 +463,7 @@
+             reactive: true,
+         });
+ 
+-        this.set_offscreen_redirect(Clutter.OffscreenRedirect.ALWAYS);
++        this.set_offscreen_redirect(Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY);
+ 
+         this._sessionStyle = null;
+ 
+--- a/js/ui/boxpointer.js
++++ b/js/ui/boxpointer.js
+@@ -34,7 +34,7 @@
+     _init(arrowSide, binProperties) {
+         super._init();
+ 
+-        this.set_offscreen_redirect(Clutter.OffscreenRedirect.ALWAYS);
++        this.set_offscreen_redirect(Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY);
+ 
+         this._arrowSide = arrowSide;
+         this._userArrowSide = arrowSide;
+--- a/src/st/st-theme-node.c
++++ b/src/st/st-theme-node.c
+@@ -3800,10 +3800,15 @@
+             {
+               if (is_none)
+                 return FALSE;
+ 
++              if (!inset && blur > 0. &&
++                  g_getenv ("LIBGL_ALWAYS_SOFTWARE") != NULL &&
++                  g_getenv ("SILT_ENABLE_SHADOWS") == NULL)
++                return FALSE;
++
+               *shadow = st_shadow_new (&color,
+                                        xoffset, yoffset,
+                                        blur, spread,
+                                        inset);
+               return TRUE;
+             }

@@ -17,5 +17,6 @@
 #define HAVE_UNISTD_H 1
 
 #define TLS __thread
+#define USE_ARM_A64_NEON 1
 
 #endif

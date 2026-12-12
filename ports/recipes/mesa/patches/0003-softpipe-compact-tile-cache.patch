@@ -5,7 +5,7 @@
  };
  
 -#define NUM_ENTRIES 50
-+#define NUM_ENTRIES 4
++#define NUM_ENTRIES 256
  
  
  struct softpipe_tile_cache
@@ -16,7 +16,7 @@
   * the cache is direct mapped, see tex_cache_pos() function).
   */
 -#define NUM_TEX_TILE_ENTRIES 16
-+#define NUM_TEX_TILE_ENTRIES 4
++#define NUM_TEX_TILE_ENTRIES 64
  
  struct softpipe_tex_tile_cache
  {
@@ -78,7 +78,7 @@
  };
  
 -#define TGSI_EXEC_NUM_TEMPS       4096
-+#define TGSI_EXEC_NUM_TEMPS       512
++#define TGSI_EXEC_NUM_TEMPS       1024
  
  #define TGSI_EXEC_MAX_NESTING  32
  #define TGSI_EXEC_MAX_COND_NESTING  TGSI_EXEC_MAX_NESTING

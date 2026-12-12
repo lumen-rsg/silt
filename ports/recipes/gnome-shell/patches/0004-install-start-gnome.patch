@@ -7,7 +7,7 @@
 +++ b/src/start-gnome
 @@ -0,0 +1,51 @@
 +#!/bin/sh
-+mkdir -p /var/lib/shell/run
++mkdir -p /var/lib/shell/run /var/lib/shell/.cache
 +chmod 700 /var/lib/shell/run
 +
 +export HOME=/var/lib/shell
@@ -17,7 +17,7 @@
 +export GSETTINGS_BACKEND=memory
 +export LIBGL_ALWAYS_SOFTWARE=1
 +export GTK_A11Y=none
-+export MESA_SHADER_CACHE_DISABLE=true
++export MESA_SHADER_CACHE_DIR=/var/lib/shell/.cache
 +export SILT_PRESENT_WAYLAND="${SILT_PRESENT_WAYLAND:-/var/lib/wayland/wayland-0}"
 +GNOME_RES="${GNOME_RES:-1280x800}"
 +export MUTTER_DEBUG_DUMMY_MODE_SPECS="$GNOME_RES"

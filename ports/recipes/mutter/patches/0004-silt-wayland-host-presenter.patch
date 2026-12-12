@@ -1,16 +1,20 @@
 --- /dev/null
 +++ b/src/backends/native/meta-silt-presenter.h
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,11 @@
 +#pragma once
 +
 +#include "backends/meta-backend-private.h"
 +#include "clutter/clutter.h"
++#include "mtk/mtk.h"
++
++void meta_silt_presenter_note_swap_region (ClutterStageView *view,
++                                           const MtkRegion  *swap_region);
 +
 +void meta_silt_presenter_present_view (MetaBackend      *backend,
 +                                       ClutterStageView *view);
 --- /dev/null
 +++ b/src/backends/native/meta-silt-presenter.c
-@@ -0,0 +1,932 @@
+@@ -0,0 +1,1039 @@
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
 +#endif
@@ -43,6 +47,7 @@
 +  void             *data;
 +  int               stride;
 +  gboolean          busy;
++  uint64_t          seq;
 +} SiltShmBuffer;
 +
 +typedef struct
@@ -75,10 +80,14 @@
 +  void                        *pool_map;
 +  size_t                       pool_size;
 +  struct wl_shm_pool          *shm_pool;
++  uint8_t                     *read_scratch;
 +  int                          buf_w;
 +  int                          buf_h;
 +  int                          last_buf_idx;
-+  SiltShmBuffer                bufs[2];
++  gboolean                     has_xbgr8888;
++  uint64_t                     present_seq;
++  MtkRectangle                 dmg_hist[4];
++  SiltShmBuffer                bufs[3];
 +} MetaSiltPresenter;
 +
 +static MetaSiltPresenter *g_presenter = NULL;
@@ -100,7 +109,7 @@
 +static void
 +destroy_buffers (MetaSiltPresenter *p)
 +{
-+  for (int i = 0; i < 2; i++)
++  for (int i = 0; i < 3; i++)
 +    {
 +      if (p->bufs[i].wl_buf)
 +        {
@@ -109,7 +118,9 @@
 +        }
 +      p->bufs[i].data = NULL;
 +      p->bufs[i].busy = FALSE;
++      p->bufs[i].seq = 0;
 +    }
++  g_clear_pointer (&p->read_scratch, g_free);
 +  if (p->shm_pool)
 +    {
 +      wl_shm_pool_destroy (p->shm_pool);
@@ -124,6 +135,8 @@
 +  p->buf_w = 0;
 +  p->buf_h = 0;
 +  p->last_buf_idx = -1;
++  p->present_seq = 0;
++  memset (p->dmg_hist, 0, sizeof (p->dmg_hist));
 +}
 +
 +static gboolean
@@ -140,20 +153,28 @@
 +
 +  int stride = w * 4;
 +  size_t one_size = (size_t) stride * (size_t) h;
-+  size_t total_size = one_size * 2U;
++  size_t total_size = one_size * 3U;
++  uint32_t shm_fmt = p->has_xbgr8888 ? WL_SHM_FORMAT_XBGR8888 : WL_SHM_FORMAT_XRGB8888;
++
++  p->read_scratch = g_malloc (one_size);
 +
 +  int fd = memfd_create ("mutter-silt-fb", MFD_CLOEXEC);
 +  if (fd < 0)
-+    return FALSE;
++    {
++      g_clear_pointer (&p->read_scratch, g_free);
++      return FALSE;
++    }
 +  if (ftruncate (fd, (off_t) total_size) < 0)
 +    {
 +      close (fd);
++      g_clear_pointer (&p->read_scratch, g_free);
 +      return FALSE;
 +    }
 +  void *map = mmap (NULL, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 +  if (map == MAP_FAILED)
 +    {
 +      close (fd);
++      g_clear_pointer (&p->read_scratch, g_free);
 +      return FALSE;
 +    }
 +
@@ -162,6 +183,7 @@
 +  if (!pool)
 +    {
 +      munmap (map, total_size);
++      g_clear_pointer (&p->read_scratch, g_free);
 +      return FALSE;
 +    }
 +
@@ -171,14 +193,14 @@
 +  p->buf_w = w;
 +  p->buf_h = h;
 +
-+  for (int i = 0; i < 2; i++)
++  for (int i = 0; i < 3; i++)
 +    {
 +      int offset = (int) ((size_t) i * one_size);
 +      p->bufs[i].data = (uint8_t *) map + offset;
 +      p->bufs[i].stride = stride;
 +      p->bufs[i].busy = FALSE;
-+      p->bufs[i].wl_buf = wl_shm_pool_create_buffer (pool, offset, w, h, stride,
-+                                                     WL_SHM_FORMAT_XRGB8888);
++      p->bufs[i].seq = 0;
++      p->bufs[i].wl_buf = wl_shm_pool_create_buffer (pool, offset, w, h, stride, shm_fmt);
 +      if (!p->bufs[i].wl_buf)
 +        {
 +          destroy_buffers (p);
@@ -186,6 +208,7 @@
 +        }
 +      wl_buffer_add_listener (p->bufs[i].wl_buf, &buffer_listener, &p->bufs[i]);
 +    }
++  g_message ("SILT_MUTTER_SHM_FMT: xbgr8888=%d bufs=3", p->has_xbgr8888 ? 1 : 0);
 +  return TRUE;
 +}
 +
@@ -561,6 +584,21 @@
 +};
 +
 +static void
++on_shm_format (void          *data,
++               struct wl_shm *wl_shm,
++               uint32_t       format)
++{
++  MetaSiltPresenter *p = data;
++  (void) wl_shm;
++  if (format == WL_SHM_FORMAT_XBGR8888)
++    p->has_xbgr8888 = TRUE;
++}
++
++static const struct wl_shm_listener shm_listener = {
++  .format = on_shm_format,
++};
++
++static void
 +on_registry_global (void               *data,
 +                    struct wl_registry *registry,
 +                    uint32_t            id,
@@ -576,6 +614,7 @@
 +  else if (strcmp (iface, wl_shm_interface.name) == 0)
 +    {
 +      p->shm = wl_registry_bind (registry, id, &wl_shm_interface, 1);
++      wl_shm_add_listener (p->shm, &shm_listener, p);
 +    }
 +  else if (strcmp (iface, xdg_wm_base_interface.name) == 0)
 +    {
@@ -790,53 +829,118 @@
 +  return p;
 +}
 +
++static ClutterStageView *g_pending_view = NULL;
++static MtkRectangle g_pending_dmg = { 0, 0, 0, 0 };
++static gboolean g_has_pending_dmg = FALSE;
++
++void
++meta_silt_presenter_note_swap_region (ClutterStageView *view,
++                                      const MtkRegion  *swap_region)
++{
++  if (!view || !swap_region || mtk_region_is_empty (swap_region))
++    return;
++
++  MtkRectangle ext = mtk_region_get_extents (swap_region);
++  if (ext.width <= 0 || ext.height <= 0)
++    return;
++
++  if (g_has_pending_dmg && g_pending_view == view)
++    mtk_rectangle_union (&g_pending_dmg, &ext, &g_pending_dmg);
++  else
++    g_pending_dmg = ext;
++
++  g_pending_view = view;
++  g_has_pending_dmg = TRUE;
++}
++
++static void
++copy_rect_rows (uint8_t       *dst_base,
++                const uint8_t *src_base,
++                int            stride,
++                MtkRectangle   r)
++{
++  size_t row_bytes = (size_t) r.width * 4U;
++  size_t row_off = (size_t) r.x * 4U;
++  for (int row = 0; row < r.height; row++)
++    {
++      size_t y_off = (size_t) (r.y + row) * (size_t) stride + row_off;
++      memcpy (dst_base + y_off, src_base + y_off, row_bytes);
++    }
++}
++
++static void
++swizzle_rb_pixels (uint32_t *px,
++                   size_t    count)
++{
++  for (size_t i = 0; i < count; i++)
++    {
++      uint32_t v = px[i];
++      px[i] = (v & 0xFF00FF00U) | ((v & 0x00FF0000U) >> 16) | ((v & 0x000000FFU) << 16);
++    }
++}
++
++static int
++pick_free_buf (MetaSiltPresenter *p)
++{
++  int best_idx = -1;
++  for (int i = 0; i < 3; i++)
++    {
++      if (p->bufs[i].busy)
++        continue;
++      if (best_idx < 0 || p->bufs[i].seq > p->bufs[best_idx].seq)
++        best_idx = i;
++    }
++  return best_idx;
++}
++
 +void
 +meta_silt_presenter_present_view (MetaBackend      *backend,
 +                                  ClutterStageView *view)
 +{
 +  MetaSiltPresenter *p = ensure_presenter (backend);
 +  if (!p || !p->configured || !view)
-+    return;
++    {
++      g_has_pending_dmg = FALSE;
++      return;
++    }
 +
 +  CoglFramebuffer *fb = clutter_stage_view_get_framebuffer (view);
 +  if (!fb)
-+    return;
++    {
++      g_has_pending_dmg = FALSE;
++      return;
++    }
 +
 +  int w = cogl_framebuffer_get_width (fb);
 +  int h = cogl_framebuffer_get_height (fb);
 +  if (!ensure_buffers (p, w, h))
++    {
++      g_has_pending_dmg = FALSE;
++      return;
++    }
++
++  MtkRectangle cur_dmg = { 0, 0, w, h };
++  if (p->present_seq > 0 && g_has_pending_dmg && g_pending_view == view)
++    {
++      int x1 = MAX (0, g_pending_dmg.x);
++      int y1 = MAX (0, g_pending_dmg.y);
++      int x2 = MIN (w, g_pending_dmg.x + g_pending_dmg.width);
++      int y2 = MIN (h, g_pending_dmg.y + g_pending_dmg.height);
++      cur_dmg = (MtkRectangle) { x1, y1, x2 - x1, y2 - y1 };
++    }
++  g_has_pending_dmg = FALSE;
++  if (cur_dmg.width <= 0 || cur_dmg.height <= 0)
 +    return;
 +
 +  wl_display_dispatch_pending (p->display);
 +
-+  int first = (p->last_buf_idx == 0) ? 1 : 0;
-+  int buf_idx = -1;
-+  SiltShmBuffer *buf = NULL;
-+  for (int i = 0; i < 2; i++)
-+    {
-+      int idx = (i == 0) ? first : (first ^ 1);
-+      if (!p->bufs[idx].busy)
-+        {
-+          buf = &p->bufs[idx];
-+          buf_idx = idx;
-+          break;
-+        }
-+    }
-+  if (!buf)
++  int buf_idx = pick_free_buf (p);
++  if (buf_idx < 0)
 +    {
 +      drain_host_wl_nonblock (p);
-+      for (int i = 0; i < 2; i++)
-+        {
-+          int idx = (i == 0) ? first : (first ^ 1);
-+          if (!p->bufs[idx].busy)
-+            {
-+              buf = &p->bufs[idx];
-+              buf_idx = idx;
-+              break;
-+            }
-+        }
++      buf_idx = pick_free_buf (p);
 +    }
-+  if (!buf)
++  if (buf_idx < 0)
 +    {
 +      wl_display_flush (p->display);
 +      if (p->busy_drop_count < 5U)
@@ -847,56 +951,60 @@
 +        }
 +      return;
 +    }
++  SiltShmBuffer *buf = &p->bufs[buf_idx];
 +
-+  if (!cogl_framebuffer_read_pixels (fb, 0, 0, w, h,
-+                                     COGL_PIXEL_FORMAT_BGRA_8888_PRE,
-+                                     (uint8_t *) buf->data))
-+    return;
++  uint64_t next_seq = p->present_seq + 1U;
++  gboolean full_read = (buf->seq == 0 ||
++                        (next_seq - buf->seq) > 3U ||
++                        p->last_buf_idx < 0 ||
++                        p->bufs[p->last_buf_idx].seq != p->present_seq ||
++                        (cur_dmg.x == 0 && cur_dmg.y == 0 &&
++                         cur_dmg.width == w && cur_dmg.height == h));
 +
-+  int dx = 0;
-+  int dy = 0;
-+  int dw = w;
-+  int dh = h;
-+  if (p->last_buf_idx >= 0 && p->last_buf_idx != buf_idx &&
-+      p->bufs[p->last_buf_idx].data != NULL)
++  if (full_read)
 +    {
-+      const uint8_t *cur = (const uint8_t *) buf->data;
-+      const uint8_t *prev = (const uint8_t *) p->bufs[p->last_buf_idx].data;
-+      size_t row_bytes = (size_t) buf->stride;
-+      int min_y = h;
-+      int max_y = -1;
-+      int min_x = w;
-+      int max_x = -1;
-+      for (int y = 0; y < h; y++)
++      if (!cogl_framebuffer_read_pixels (fb, 0, 0, w, h,
++                                         COGL_PIXEL_FORMAT_RGBA_8888_PRE,
++                                         (uint8_t *) buf->data))
++        return;
++      if (!p->has_xbgr8888)
++        swizzle_rb_pixels ((uint32_t *) buf->data, (size_t) w * (size_t) h);
++    }
++  else
++    {
++      const uint8_t *last_data = (const uint8_t *) p->bufs[p->last_buf_idx].data;
++      for (uint64_t s = buf->seq + 1U; s < next_seq; s++)
++        copy_rect_rows ((uint8_t *) buf->data, last_data, buf->stride, p->dmg_hist[s & 3U]);
++
++      if (cur_dmg.x == 0 && cur_dmg.width == w)
 +        {
-+          const uint8_t *cr = cur + (size_t) y * row_bytes;
-+          const uint8_t *pr = prev + (size_t) y * row_bytes;
-+          if (memcmp (cr, pr, row_bytes) != 0)
++          uint8_t *dst = (uint8_t *) buf->data + (size_t) cur_dmg.y * (size_t) buf->stride;
++          if (!cogl_framebuffer_read_pixels (fb, 0, cur_dmg.y, w, cur_dmg.height,
++                                             COGL_PIXEL_FORMAT_RGBA_8888_PRE, dst))
++            return;
++          if (!p->has_xbgr8888)
++            swizzle_rb_pixels ((uint32_t *) dst, (size_t) w * (size_t) cur_dmg.height);
++        }
++      else
++        {
++          if (!cogl_framebuffer_read_pixels (fb, cur_dmg.x, cur_dmg.y,
++                                             cur_dmg.width, cur_dmg.height,
++                                             COGL_PIXEL_FORMAT_RGBA_8888_PRE,
++                                             p->read_scratch))
++            return;
++          if (!p->has_xbgr8888)
++            swizzle_rb_pixels ((uint32_t *) p->read_scratch,
++                               (size_t) cur_dmg.width * (size_t) cur_dmg.height);
++          size_t row_bytes = (size_t) cur_dmg.width * 4U;
++          size_t dst_x_off = (size_t) cur_dmg.x * 4U;
++          for (int row = 0; row < cur_dmg.height; row++)
 +            {
-+              if (y < min_y)
-+                min_y = y;
-+              if (y > max_y)
-+                max_y = y;
-+              const uint32_t *cp = (const uint32_t *) cr;
-+              const uint32_t *pp = (const uint32_t *) pr;
-+              int first_diff = 0;
-+              while (first_diff < min_x && cp[first_diff] == pp[first_diff])
-+                first_diff++;
-+              if (first_diff < min_x)
-+                min_x = first_diff;
-+              int last_diff = w - 1;
-+              while (last_diff > max_x && cp[last_diff] == pp[last_diff])
-+                last_diff--;
-+              if (last_diff > max_x)
-+                max_x = last_diff;
++              uint8_t *dst = (uint8_t *) buf->data +
++                             (size_t) (cur_dmg.y + row) * (size_t) buf->stride + dst_x_off;
++              const uint8_t *src = p->read_scratch + (size_t) row * row_bytes;
++              memcpy (dst, src, row_bytes);
 +            }
 +        }
-+      if (max_y < min_y)
-+        return;
-+      dx = min_x;
-+      dy = min_y;
-+      dw = max_x - min_x + 1;
-+      dh = max_y - min_y + 1;
 +    }
 +
 +  if (!p->logged_present)
@@ -923,10 +1031,13 @@
 +        }
 +    }
 +
++  p->present_seq = next_seq;
++  p->dmg_hist[next_seq & 3U] = cur_dmg;
++  buf->seq = next_seq;
 +  buf->busy = TRUE;
 +  p->last_buf_idx = buf_idx;
 +  wl_surface_attach (p->surface, buf->wl_buf, 0, 0);
-+  wl_surface_damage_buffer (p->surface, dx, dy, dw, dh);
++  wl_surface_damage_buffer (p->surface, cur_dmg.x, cur_dmg.y, cur_dmg.width, cur_dmg.height);
 +  wl_surface_commit (p->surface);
 +  if (wl_display_flush (p->display) < 0 &&
 +      errno != EAGAIN && errno != EINTR &&
@@ -936,13 +1047,31 @@
 +      g_warning ("SILT_MUTTER_FLUSH_ERR: errno=%d (%s)", errno, g_strerror (errno));
 +    }
 +  p->frame_count++;
-+  if (p->frame_count <= 10U || p->frame_count == 25U ||
++  if (p->frame_count <= 15U || p->frame_count == 25U ||
 +      p->frame_count == 50U || (p->frame_count % 100U) == 0U)
 +    {
 +      g_message ("SILT_MUTTER_FRAME: count=%u dmg=%d,%d+%dx%d",
-+                 p->frame_count, dx, dy, dw, dh);
++                 p->frame_count, cur_dmg.x, cur_dmg.y, cur_dmg.width, cur_dmg.height);
 +    }
 +}
+--- a/src/backends/meta-stage-impl.c
++++ b/src/backends/meta-stage-impl.c
+@@ -35,6 +35,7 @@
+ #include <math.h>
+ 
+ #include "backends/meta-renderer.h"
++#include "backends/native/meta-silt-presenter.h"
+ #include "backends/meta-stage-private.h"
+ #include "backends/meta-stage-view-private.h"
+ #include "clutter/clutter-mutter.h"
+@@ -314,6 +315,7 @@
+                   framebuffer);
+ 
+       cogl_framebuffer_flush (framebuffer);
++      meta_silt_presenter_note_swap_region (stage_view, swap_region);
+       meta_stage_view_perform_fake_swap (view, priv->global_frame_counter,
+                                          frame->frame_count);
+       priv->global_frame_counter++;
 --- a/src/backends/native/meta-stage-native.c
 +++ b/src/backends/native/meta-stage-native.c
 @@ -29,6 +29,7 @@
