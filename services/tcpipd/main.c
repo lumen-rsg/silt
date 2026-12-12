@@ -89,7 +89,7 @@ static void timer_wake_thread(uint64_t arg) {
     (void)arg;
     while (1) {
         int active = __atomic_load_n(&g_timers_active, __ATOMIC_ACQUIRE);
-        sys_sleep(active ? 50U : 250U);
+        sys_sleep(active ? 50U : 1000U);
         if (__atomic_load_n(&g_timers_active, __ATOMIC_ACQUIRE)) {
             (void)sys_ipc_call(g_endpoint, TCPIP_INTERNAL_TIMER_WAKE, 0, 0, 0);
         }

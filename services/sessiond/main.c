@@ -69,9 +69,13 @@ void main(int argc, char* argv[]) {
     NevaServiceResult client_tty = sys_service_call(tty_control, TTY_CONTROLLER_RPC_OPEN_UART,
         NEVA_TTY_OPEN_CLIENT, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     if (client_tty.status != NEVA_STATUS_OK || !client_tty.handle) sys_exit(1);
+    SessionExitWatcher watcher;
+    if (sessiond_watcher_init(&watcher) < 0) sys_exit(1);
     uint32_t domain = (uint32_t)domain_result;
     uint32_t port = sessiond_create_catalog(factory);
-    uint32_t binding = port ? sessiond_bind_catalog(port, manager_domain, 1) : 0;
+    uint32_t binding = port
+        ? sessiond_bind_catalog(port, manager_domain, 1, watcher.wake_event)
+        : 0;
     uint32_t catalog = port ? sessiond_mint_catalog(port) : 0;
     int64_t empty_result = domain ? (int64_t)sys_rpc(
         domain, SERVICE_DOMAIN_RPC_DUP_EMPTY_EVENT, 0, 0) : 0;
@@ -337,18 +341,27 @@ void main(int argc, char* argv[]) {
         neva_println("C8_SESSION_TTY: FAIL state event");
         sys_exit(1);
     }
+    _Alignas(16) static uint8_t watcher_stack[8192];
+    if (sessiond_watcher_start(&watcher, exit_event, watcher_stack,
+                               sizeof(watcher_stack)) < 0) {
+        neva_println("C8_SESSION_TTY: FAIL exit watcher");
+        sys_exit(1);
+    }
     int restart_manager = 0;
     while (!restart_manager
-           && sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
-                  == NEVA_STATUS_WOULD_BLOCK) {
+           && !__atomic_load_n(&watcher.exited, __ATOMIC_ACQUIRE)) {
         if (sessiond_restore_tty_after_restart(
                 tty, &tty_state_event) < 0) {
+            sessiond_watcher_stop(&watcher);
             neva_println("C8_SESSION_TTY: FAIL restart recovery");
             sys_exit(1);
         }
+        uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
         restart_manager = sessiond_serve_catalog(
-            binding, catalog, system, group, job_control, tty, &info, &group_info);
+            binding, catalog, system, group, job_control, tty, &info,
+            &group_info, (now + 500U) * 1000000ULL);
     }
+    sessiond_watcher_stop(&watcher);
     if (restart_manager) sys_exit(77);
     (void)sys_handle_close(tty_state_event);
 

@@ -370,12 +370,38 @@ static void serve_activation(uint32_t binding, uint32_t endpoint,
     if (status != NEVA_STATUS_OK) (void)sys_handle_close(token);
 }
 
+typedef struct {
+    uint32_t endpoint;
+    uint32_t authority;
+    uint32_t filesystem_root;
+    volatile uint32_t ready;
+} AuthActivationArgs;
+
+static AuthActivationArgs g_act_args;
+_Alignas(16) static uint8_t g_act_stack[16384];
+static char g_act_passwd[2048];
+
+static void activation_thread(uint64_t arg) {
+    (void)arg;
+    uint32_t activation = neva_activation_bind();
+    if (activation == 0) {
+        neva_println("authd: activation binding failed");
+        sys_exit(1);
+    }
+    __atomic_store_n(&g_act_args.ready, 1U, __ATOMIC_RELEASE);
+    for (;;) {
+        serve_activation(
+            activation, g_act_args.endpoint, g_act_args.authority,
+            g_act_args.filesystem_root, g_act_passwd, sizeof(g_act_passwd),
+            NEVA_DEADLINE_INFINITE);
+    }
+}
+
 void main(void) {
     uint32_t authority = startup_handle("authority", 0);
     uint32_t system = startup_handle("system", 0);
     uint32_t endpoint = sys_ipc_endpoint_create();
-    uint32_t activation = neva_activation_bind();
-    if (endpoint == 0 || activation == 0 || system == 0) {
+    if (endpoint == 0 || system == 0) {
         neva_println("authd: activation binding failed");
         sys_exit(1);
     }
@@ -397,19 +423,32 @@ void main(void) {
     neva_secure_clear(passwd_data, sizeof(passwd_data));
     neva_secure_clear(shadow_data, sizeof(shadow_data));
     neva_println("B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS");
+
+    g_act_args.endpoint = endpoint;
+    g_act_args.authority = authority;
+    g_act_args.filesystem_root = filesystem_root;
+    NevaThreadCreateV1 req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(req),
+        .entry = (uint64_t)(uintptr_t)activation_thread,
+        .stack = (uint64_t)(uintptr_t)(g_act_stack + sizeof(g_act_stack)),
+    };
+    if (sys_thread_create(&req) <= 0) {
+        neva_println("authd: activation thread failed");
+        sys_exit(1);
+    }
+    while (!__atomic_load_n(&g_act_args.ready, __ATOMIC_ACQUIRE)) {
+        sys_yield();
+    }
+
     neva_println("authd: ready");
     notify_ready();
 
     while (1) {
-        uint64_t now_ms = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
-        serve_activation(
-            activation, endpoint, authority, filesystem_root,
-            passwd_data, sizeof(passwd_data), (now_ms + 1U) * 1000000ULL);
         IpcMessage message;
-        if (sys_ipc_poll(&message) == (uint64_t)-1) {
-            sys_sleep(1);
-            continue;
-        }
+        uint32_t from = sys_ipc_recv(&message);
+        if ((int32_t)from <= 0) continue;
         // Password authentication never accepts delegated handles. Closing
         // unexpected transfers prevents an untrusted client from filling the
         // service's table.

@@ -126,8 +126,9 @@ void main(void) {
     neva_println("C8_TTYD: EL0 line discipline ready");
 
     for (;;) {
-        uint64_t deadline = (uptime_ms() + 100U) * 1000000ULL;
-        NevaServiceInvocation call = sys_service_recv(g_binding, deadline);
+        uint64_t deadline = (uptime_ms() + 250U) * 1000000ULL;
+        NevaServiceInvocation call = sys_service_recv_or_wake(
+            g_binding, deadline);
         drain_uart();
         expire_master_leases();
         if (call.status != NEVA_STATUS_OK) continue;

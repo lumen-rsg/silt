@@ -356,11 +356,21 @@ def main() -> int:
                 mon.cmd("sendkey a")
                 time.sleep(0.2)
                 mon.cmd("sendkey ret")
-                time.sleep(2.0)
+                time.sleep(0.5)
+                mon.cmd("mouse_move 40 40")
+                time.sleep(0.2)
+                mon.cmd("mouse_move 20 20")
+                time.sleep(0.2)
+                mon.cmd("mouse_button 1")
+                time.sleep(0.1)
+                mon.cmd("mouse_button 0")
+                time.sleep(1.5)
 
                 run_cmd(q, "kill $AP 2>/dev/null || true", "M23_APPSTOP", timeout=30)
                 gs_log2 = run_cmd(q, "cat /var/lib/shell/gs.log", "M23_GSLOG2", timeout=30)
                 assert "SILT_MUTTER_KEY:" in gs_log2, f"VirtIO-Keyboard event missing in gs.log:\n{gs_log2}"
+                assert "SILT_MUTTER_PTR:" in gs_log2, f"VirtIO-Mouse pointer event missing in gs.log:\n{gs_log2}"
+                assert "SILT_MUTTER_BTN:" in gs_log2, f"VirtIO-Mouse button event missing in gs.log:\n{gs_log2}"
 
                 run_cmd(q, "kill $GP 2>/dev/null || true; wait $GP 2>/dev/null || true", "M23_STOP", timeout=30)
                 run_cmd(q, "cd /", "M23_CDR", timeout=30)

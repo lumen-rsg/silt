@@ -15,8 +15,8 @@ NevaDomainLimitsV1 sessiond_limits(uint32_t flags) {
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(NevaDomainLimitsV1),
         .flags = flags,
-        .max_processes = 16,
-        .max_handles = 256,
+        .max_processes = 48,
+        .max_handles = 1024,
         .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
         .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
         .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
@@ -53,13 +53,15 @@ uint32_t sessiond_create_catalog(uint32_t factory) {
 }
 
 uint32_t sessiond_bind_catalog(uint32_t port, uint32_t manager_domain,
-                             uint32_t expected_generation) {
+                             uint32_t expected_generation,
+                             uint32_t receive_event) {
     NevaServicePortBindV1 bind = {
         .magic = NEVA_SERVICE_BIND_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(bind),
         .expected_generation = expected_generation,
         .domain_handle = manager_domain,
+        .receive_event_handle = receive_event,
     };
     int64_t binding = (int64_t)sys_rpc(
         port, SERVICE_PORT_RPC_BIND, (uint64_t)(uintptr_t)&bind, sizeof(bind));

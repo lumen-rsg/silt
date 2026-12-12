@@ -26,6 +26,7 @@ typedef struct {
     uint64_t deadline_ns;
     uint64_t interval_ns;
     int armed;
+    int clockid;
 } SiltTimerInst;
 
 typedef struct {
@@ -217,15 +218,35 @@ long silt_sys_eventfd_io(SiltSysDesc* d, void* buf, size_t len, int writing) {
     }
 }
 
+static uint64_t ts_to_ns(const struct timespec* ts) {
+    return (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+}
+
+static uint64_t timerfd_now_ns(int clockid) {
+    if (clockid == CLOCK_REALTIME) {
+        struct timespec ts = { 0 };
+        if (silt_sys_clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            return ts_to_ns(&ts);
+        }
+    }
+    return silt_sys_now_ns();
+}
+
 long silt_sys_timerfd_create(int clockid, int flags) {
-    if (clockid != CLOCK_MONOTONIC && clockid != CLOCK_REALTIME) return -EINVAL;
+    if (clockid != CLOCK_MONOTONIC && clockid != CLOCK_REALTIME
+        && clockid != CLOCK_BOOTTIME) {
+        return -EINVAL;
+    }
     if ((flags & ~(TFD_CLOEXEC | TFD_NONBLOCK)) != 0) return -EINVAL;
     if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
     silt_sys_lock(&g_event_lock);
     int slot = -1;
     for (uint32_t i = 0; i < SILT_TIMER_MAX; i++) {
         if (!g_timers[i].active) {
-            g_timers[i] = (SiltTimerInst){ .active = 1 };
+            g_timers[i] = (SiltTimerInst){
+                .active = 1,
+                .clockid = (clockid == CLOCK_REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC),
+            };
             slot = (int)i;
             break;
         }
@@ -246,10 +267,6 @@ long silt_sys_timerfd_create(int clockid, int flags) {
     return fd;
 }
 
-static uint64_t ts_to_ns(const struct timespec* ts) {
-    return (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
-}
-
 long silt_sys_timerfd_settime(int fd, int flags, const struct itimerspec* new_v,
                               struct itimerspec* old_v) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
@@ -261,8 +278,12 @@ long silt_sys_timerfd_settime(int fd, int flags, const struct itimerspec* new_v,
     if (old_v) (void)silt_sys_timerfd_gettime(fd, old_v);
     uint64_t val = ts_to_ns(&new_v->it_value);
     uint64_t interval = ts_to_ns(&new_v->it_interval);
+    silt_sys_lock(&g_event_lock);
+    int clk = g_timers[d->handle - 1U].clockid;
+    silt_sys_unlock(&g_event_lock);
+    uint64_t now = timerfd_now_ns(clk);
     uint64_t deadline = (val == 0) ? 0
-        : ((flags & TFD_TIMER_ABSTIME) ? val : silt_sys_now_ns() + val);
+        : ((flags & TFD_TIMER_ABSTIME) ? val : now + val);
     silt_sys_lock(&g_event_lock);
     SiltTimerInst* t = &g_timers[d->handle - 1U];
     t->interval_ns = interval;
@@ -284,7 +305,7 @@ long silt_sys_timerfd_gettime(int fd, struct itimerspec* curr_v) {
     silt_sys_unlock(&g_event_lock);
     memset(curr_v, 0, sizeof(*curr_v));
     if (snap.armed) {
-        uint64_t now = silt_sys_now_ns();
+        uint64_t now = timerfd_now_ns(snap.clockid);
         uint64_t rem = snap.deadline_ns > now ? snap.deadline_ns - now : 1ULL;
         curr_v->it_value.tv_sec = (time_t)(rem / 1000000000ULL);
         curr_v->it_value.tv_nsec = (long)(rem % 1000000000ULL);
@@ -306,14 +327,15 @@ long silt_sys_timerfd_read(SiltSysDesc* d, void* buf, size_t len) {
         return -EAGAIN;
     }
     uint64_t deadline = t->deadline_ns;
+    int clk = t->clockid;
     silt_sys_unlock(&g_event_lock);
 
-    uint64_t now = silt_sys_now_ns();
+    uint64_t now = timerfd_now_ns(clk);
     if (now < deadline) {
         if (d->status_flags & O_NONBLOCK) return -EAGAIN;
         uint64_t wait_ms = (deadline - now + 999999ULL) / 1000000ULL;
         sys_sleep((uint32_t)(wait_ms > UINT32_MAX ? UINT32_MAX : wait_ms));
-        now = silt_sys_now_ns();
+        now = timerfd_now_ns(clk);
     }
     uint64_t exp = 1;
     silt_sys_lock(&g_event_lock);
@@ -575,8 +597,11 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
         }
         case SILT_SYS_TIMERFD:
             if (d->handle >= 1U && d->handle <= SILT_TIMER_MAX) {
-                SiltTimerInst* t = &g_timers[d->handle - 1U];
-                if ((events & POLLIN) && t->armed && silt_sys_now_ns() >= t->deadline_ns) {
+                silt_sys_lock(&g_event_lock);
+                SiltTimerInst snap = g_timers[d->handle - 1U];
+                silt_sys_unlock(&g_event_lock);
+                if ((events & POLLIN) && snap.armed
+                    && timerfd_now_ns(snap.clockid) >= snap.deadline_ns) {
                     rev |= POLLIN;
                 }
             }
@@ -671,10 +696,20 @@ uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
     return NEVA_INVALID_HANDLE;
 }
 
+static void close_wait_events(const uint32_t* events, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (events[i]) (void)sys_handle_close(events[i]);
+    }
+}
+
 static void collect_wait_events_depth(int fd, short events, uint32_t* out,
                                       size_t* count, size_t cap,
                                       int* has_untracked, int depth) {
-    if (fd < 0 || *count >= cap) return;
+    if (fd < 0) return;
+    if (*count >= cap) {
+        *has_untracked = 1;
+        return;
+    }
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return;
     if (d->kind == SILT_SYS_EPOLL) {
@@ -688,7 +723,11 @@ static void collect_wait_events_depth(int fd, short events, uint32_t* out,
             *has_untracked = 1;
             return;
         }
-        for (size_t i = 0; i < n && *count < cap; i++) {
+        for (size_t i = 0; i < n; i++) {
+            if (*count >= cap || *has_untracked) {
+                *has_untracked = 1;
+                break;
+            }
             collect_wait_events_depth(children[i].fd, children[i].events,
                                       out, count, cap, has_untracked, depth + 1);
         }
@@ -711,11 +750,17 @@ static void collect_timerfd_deadline_depth(int fd, short events,
     if (!td) return;
     if (td->kind == SILT_SYS_TIMERFD
         && td->handle >= 1U && td->handle <= SILT_TIMER_MAX) {
-        SiltTimerInst* t = &g_timers[td->handle - 1U];
-        if (t->armed && t->deadline_ns != 0
-            && (*effective_deadline == UINT64_MAX
-                || t->deadline_ns < *effective_deadline)) {
-            *effective_deadline = t->deadline_ns;
+        silt_sys_lock(&g_event_lock);
+        SiltTimerInst snap = g_timers[td->handle - 1U];
+        silt_sys_unlock(&g_event_lock);
+        if (snap.armed && snap.deadline_ns != 0) {
+            uint64_t clk_now = timerfd_now_ns(snap.clockid);
+            uint64_t rem = snap.deadline_ns > clk_now ? snap.deadline_ns - clk_now : 0;
+            uint64_t mono_now = silt_sys_now_ns();
+            uint64_t mono_dl = (UINT64_MAX - mono_now < rem) ? UINT64_MAX : mono_now + rem;
+            if (*effective_deadline == UINT64_MAX || mono_dl < *effective_deadline) {
+                *effective_deadline = mono_dl;
+            }
         }
     } else if (td->kind == SILT_SYS_EPOLL && depth < 2
                && td->handle >= 1U && td->handle <= SILT_EPOLL_MAX) {
@@ -747,6 +792,7 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
     }
 
     long ret = 0;
+    uint32_t idle_iters = 0;
     for (;;) {
         int ready = 0;
         for (nfds_t i = 0; i < nfds; i++) {
@@ -763,40 +809,18 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
         uint64_t now = silt_sys_now_ns();
         if (deadline != UINT64_MAX && now >= deadline) { ret = 0; break; }
 
-        uint32_t events[32];
+        uint32_t events[NEVA_EVENT_WAIT_ANY_MAX];
         size_t ev_count = 0;
         int has_untracked = 0;
         for (nfds_t i = 0; i < nfds; i++) {
             if (fds[i].fd < 0) continue;
-            if (ev_count >= 32U) {
+            if (ev_count >= NEVA_EVENT_WAIT_ANY_MAX || has_untracked) {
                 has_untracked = 1;
                 break;
             }
             collect_wait_events_depth(fds[i].fd, fds[i].events, events,
-                                      &ev_count, 32U,
+                                      &ev_count, NEVA_EVENT_WAIT_ANY_MAX,
                                       &has_untracked, 0);
-        }
-        if (ev_count >= 32U) has_untracked = 1;
-
-        // Re-scan after snapshotting one-shot wait events to avoid lost wakeups.
-        ready = 0;
-        for (nfds_t i = 0; i < nfds; i++) {
-            fds[i].revents = 0;
-            if (fds[i].fd < 0) continue;
-            short rev = 0;
-            (void)silt_sys_desc_poll_ready(fds[i].fd, fds[i].events, &rev, NULL);
-            fds[i].revents = rev;
-            if (rev != 0) ready++;
-        }
-        if (ready > 0) {
-            for (size_t i = 0; i < ev_count; i++) (void)sys_handle_close(events[i]);
-            ret = ready;
-            break;
-        }
-        if (sys_signal_epoch() != epoch) {
-            for (size_t i = 0; i < ev_count; i++) (void)sys_handle_close(events[i]);
-            ret = -EINTR;
-            break;
         }
 
         uint64_t effective_deadline = deadline;
@@ -805,29 +829,62 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
                                            &effective_deadline, 0);
         }
 
-        uint64_t step_ns = 5000000ULL;
+        if (ev_count >= 1U && !has_untracked) {
+            // Re-scan after snapshotting wait events to avoid lost wakeups.
+            ready = 0;
+            for (nfds_t i = 0; i < nfds; i++) {
+                fds[i].revents = 0;
+                if (fds[i].fd < 0) continue;
+                short rev = 0;
+                (void)silt_sys_desc_poll_ready(fds[i].fd, fds[i].events, &rev, NULL);
+                fds[i].revents = rev;
+                if (rev != 0) ready++;
+            }
+            if (ready > 0) {
+                close_wait_events(events, ev_count);
+                ret = ready;
+                break;
+            }
+            if (sys_signal_epoch() != epoch) {
+                close_wait_events(events, ev_count);
+                ret = -EINTR;
+                break;
+            }
+            NevaStatus st = (ev_count == 1U)
+                ? sys_event_wait_epoch(events[0], effective_deadline, epoch)
+                : sys_event_wait_any_epoch(events, (uint32_t)ev_count,
+                                           effective_deadline, epoch);
+            close_wait_events(events, ev_count);
+            if (st == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+                ret = -EINTR;
+                break;
+            }
+            idle_iters = 0;
+            continue;
+        }
+
+        if (ev_count == 0U && !has_untracked && effective_deadline != UINT64_MAX) {
+            uint64_t rem = effective_deadline > now ? effective_deadline - now : 0;
+            uint64_t ms64 = (rem + 999999ULL) / 1000000ULL;
+            uint32_t ms = ms64 > 60000ULL ? 60000U : (uint32_t)ms64;
+            sys_sleep(ms > 0 ? ms : 1U);
+            if (sys_signal_epoch() != epoch) { ret = -EINTR; break; }
+            idle_iters = 0;
+            continue;
+        }
+
+        uint64_t step_ns = (idle_iters < 4U) ? 4000000ULL
+            : ((idle_iters < 16U) ? 10000000ULL : 25000000ULL);
         if (effective_deadline != UINT64_MAX) {
             uint64_t rem = effective_deadline > now ? effective_deadline - now : 0;
             if (rem < step_ns) step_ns = rem;
         }
-        if (ev_count > 0) {
-            NevaStatus st = NEVA_STATUS_WOULD_BLOCK;
-            if (ev_count == 1 && !has_untracked) {
-                st = sys_event_wait_epoch(events[0], effective_deadline, epoch);
-            } else {
-                for (size_t i = 1; i < ev_count; i++) {
-                    NevaStatus peek = sys_event_wait(
-                        events[i], 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK);
-                    if (peek != NEVA_STATUS_WOULD_BLOCK) {
-                        st = peek;
-                        break;
-                    }
-                }
-                if (st == NEVA_STATUS_WOULD_BLOCK) {
-                    st = sys_event_wait_epoch(events[0], now + step_ns, epoch);
-                }
-            }
-            for (size_t i = 0; i < ev_count; i++) (void)sys_handle_close(events[i]);
+        if (ev_count >= 1U) {
+            NevaStatus st = (ev_count == 1U)
+                ? sys_event_wait_epoch(events[0], now + step_ns, epoch)
+                : sys_event_wait_any_epoch(events, (uint32_t)ev_count,
+                                           now + step_ns, epoch);
+            close_wait_events(events, ev_count);
             if (st == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
                 ret = -EINTR;
                 break;
@@ -837,6 +894,7 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
             sys_sleep(ms > 0 ? ms : 1U);
             if (sys_signal_epoch() != epoch) { ret = -EINTR; break; }
         }
+        idle_iters++;
     }
 
     if (sigmask) {

@@ -401,16 +401,17 @@ InitBackend initd_capability_backend(InitCapabilityBackend* context) {
     return (InitBackend){ .vtable = &capability_vtable, .context = context };
 }
 
-void initd_capability_poll_controls(InitCapabilityBackend* context,
-                                    InitSupervisor* supervisor,
-                                    uint64_t now_ms) {
+void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
+                                            InitSupervisor* supervisor,
+                                            uint64_t now_ms,
+                                            uint64_t timeout_ms) {
     if (!context || !supervisor) return;
     uint32_t binding = context->control_binding;
     if (!binding) return;
     uint64_t receive_now = sys_rpc(
         context->system, SYSTEM_RPC_UPTIME, 0, 0);
     NevaServiceInvocation invocation = sys_service_recv(
-        binding, (receive_now + 1U) * 1000000ULL);
+        binding, (receive_now + timeout_ms) * 1000000ULL);
     if (invocation.status != NEVA_STATUS_OK) return;
     InitStatus status = INIT_STATUS_STALE;
     if (invocation.arg0 > 0
@@ -435,6 +436,12 @@ void initd_capability_poll_controls(InitCapabilityBackend* context,
     }
     (void)sys_service_reply(binding, invocation.invocation,
                             (uint64_t)(int64_t)status, 0);
+}
+
+void initd_capability_poll_controls(InitCapabilityBackend* context,
+                                    InitSupervisor* supervisor,
+                                    uint64_t now_ms) {
+    initd_capability_poll_controls_timeout(context, supervisor, now_ms, 1U);
 }
 
 void initd_capability_poll_processes(InitCapabilityBackend* context,

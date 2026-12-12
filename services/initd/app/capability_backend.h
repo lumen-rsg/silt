@@ -41,6 +41,10 @@ typedef struct {
 InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                          const InitManifest* manifest);
 InitBackend initd_capability_backend(InitCapabilityBackend* context);
+void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
+                                            InitSupervisor* supervisor,
+                                            uint64_t now_ms,
+                                            uint64_t timeout_ms);
 void initd_capability_poll_controls(InitCapabilityBackend* context,
                                     InitSupervisor* supervisor,
                                     uint64_t now_ms);

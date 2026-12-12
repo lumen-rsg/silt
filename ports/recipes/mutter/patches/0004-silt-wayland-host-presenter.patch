@@ -10,7 +10,7 @@
 +                                       ClutterStageView *view);
 --- /dev/null
 +++ b/src/backends/native/meta-silt-presenter.c
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,932 @@
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
 +#endif
@@ -22,6 +22,7 @@
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <glib-unix.h>
++#include <poll.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -63,13 +64,20 @@
 +  guint                        fd_source;
 +  gboolean                     configured;
 +  gboolean                     logged_present;
-+  gboolean                     logged_key;
++  gboolean                     logged_ptr_enter;
++  gboolean                     logged_ptr;
++  uint32_t                     btn_log_count;
++  uint32_t                     key_log_count;
++  uint32_t                     frame_count;
++  uint32_t                     busy_drop_count;
++  uint32_t                     flush_err_count;
 +
 +  void                        *pool_map;
 +  size_t                       pool_size;
 +  struct wl_shm_pool          *shm_pool;
 +  int                          buf_w;
 +  int                          buf_h;
++  int                          last_buf_idx;
 +  SiltShmBuffer                bufs[2];
 +} MetaSiltPresenter;
 +
@@ -115,6 +123,7 @@
 +  p->pool_size = 0;
 +  p->buf_w = 0;
 +  p->buf_h = 0;
++  p->last_buf_idx = -1;
 +}
 +
 +static gboolean
@@ -243,9 +252,14 @@
 +              wl_fixed_t         sy)
 +{
 +  MetaSiltPresenter *p = data;
-+  (void) pointer;
-+  (void) serial;
 +  (void) surface;
++  wl_pointer_set_cursor (pointer, serial, NULL, 0, 0);
++  if (!p->logged_ptr_enter)
++    {
++      p->logged_ptr_enter = TRUE;
++      g_message ("SILT_MUTTER_PTR_ENTER: x=%.1f y=%.1f",
++                 wl_fixed_to_double (sx), wl_fixed_to_double (sy));
++    }
 +  if (p->vptr)
 +    clutter_virtual_input_device_notify_absolute_motion (p->vptr,
 +                                                         g_get_monotonic_time (),
@@ -273,13 +287,20 @@
 +               wl_fixed_t         sy)
 +{
 +  MetaSiltPresenter *p = data;
++  double x = wl_fixed_to_double (sx);
++  double y = wl_fixed_to_double (sy);
 +  (void) pointer;
 +  (void) time;
++  if (!p->logged_ptr)
++    {
++      p->logged_ptr = TRUE;
++      g_message ("SILT_MUTTER_PTR: x=%.1f y=%.1f", x, y);
++    }
 +  if (p->vptr)
 +    clutter_virtual_input_device_notify_absolute_motion (p->vptr,
 +                                                         g_get_monotonic_time (),
-+                                                         wl_fixed_to_double (sx),
-+                                                         wl_fixed_to_double (sy));
++                                                         x,
++                                                         y);
 +}
 +
 +static void
@@ -294,6 +315,11 @@
 +  (void) pointer;
 +  (void) serial;
 +  (void) time;
++  if (p->btn_log_count < 8U)
++    {
++      p->btn_log_count++;
++      g_message ("SILT_MUTTER_BTN: btn=%u state=%u", button, state);
++    }
 +  if (p->vptr)
 +    {
 +      uint32_t clutter_btn = meta_evdev_button_to_clutter (button);
@@ -437,9 +463,9 @@
 +  (void) serial;
 +  (void) time;
 +
-+  if (!p->logged_key)
++  if (p->key_log_count < 6U)
 +    {
-+      p->logged_key = TRUE;
++      p->key_log_count++;
 +      g_message ("SILT_MUTTER_KEY: key=%u state=%u", key, state);
 +    }
 +
@@ -579,6 +605,44 @@
 +  .global_remove = on_registry_remove,
 +};
 +
++static void
++drain_host_wl_nonblock (MetaSiltPresenter *p)
++{
++  if (!p || !p->display)
++    return;
++
++  if (wl_display_flush (p->display) < 0 &&
++      errno != EAGAIN && errno != EINTR &&
++      p->flush_err_count < 5U)
++    {
++      p->flush_err_count++;
++      g_warning ("SILT_MUTTER_FLUSH_ERR: errno=%d (%s)", errno, g_strerror (errno));
++    }
++
++  while (wl_display_prepare_read (p->display) != 0)
++    {
++      if (wl_display_dispatch_pending (p->display) < 0)
++        return;
++    }
++
++  struct pollfd pfd = {
++    .fd = wl_display_get_fd (p->display),
++    .events = POLLIN,
++  };
++  if (poll (&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
++    {
++      if (wl_display_read_events (p->display) < 0 &&
++          errno != EAGAIN && errno != EINTR)
++        return;
++    }
++  else
++    {
++      wl_display_cancel_read (p->display);
++    }
++  wl_display_dispatch_pending (p->display);
++  wl_display_flush (p->display);
++}
++
 +static gboolean
 +on_host_wl_fd (int          fd,
 +               GIOCondition condition,
@@ -589,6 +653,7 @@
 +
 +  if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL))
 +    {
++      g_warning ("SILT_MUTTER_WL_DISCONNECT: cond=0x%x", condition);
 +      p->fd_source = 0;
 +      return G_SOURCE_REMOVE;
 +    }
@@ -597,19 +662,41 @@
 +    {
 +      if (wl_display_dispatch_pending (p->display) < 0)
 +        {
++          g_warning ("SILT_MUTTER_WL_DISPATCH_ERR: err=%d", wl_display_get_error (p->display));
 +          p->fd_source = 0;
 +          return G_SOURCE_REMOVE;
 +        }
 +    }
 +  if (wl_display_read_events (p->display) < 0)
 +    {
++      if (errno == EAGAIN || errno == EINTR)
++        {
++          wl_display_dispatch_pending (p->display);
++          if (wl_display_flush (p->display) < 0 &&
++              errno != EAGAIN && errno != EINTR &&
++              p->flush_err_count < 5U)
++            {
++              p->flush_err_count++;
++              g_warning ("SILT_MUTTER_FLUSH_ERR: errno=%d (%s)", errno, g_strerror (errno));
++            }
++          return G_SOURCE_CONTINUE;
++        }
++      g_warning ("SILT_MUTTER_WL_READ_ERR: %s", g_strerror (errno));
 +      p->fd_source = 0;
 +      return G_SOURCE_REMOVE;
 +    }
 +  if (wl_display_dispatch_pending (p->display) < 0)
 +    {
++      g_warning ("SILT_MUTTER_WL_DISPATCH_ERR: err=%d", wl_display_get_error (p->display));
 +      p->fd_source = 0;
 +      return G_SOURCE_REMOVE;
++    }
++  if (wl_display_flush (p->display) < 0 &&
++      errno != EAGAIN && errno != EINTR &&
++      p->flush_err_count < 5U)
++    {
++      p->flush_err_count++;
++      g_warning ("SILT_MUTTER_FLUSH_ERR: errno=%d (%s)", errno, g_strerror (errno));
 +    }
 +
 +  return G_SOURCE_CONTINUE;
@@ -663,6 +750,7 @@
 +
 +  MetaSiltPresenter *p = g_new0 (MetaSiltPresenter, 1);
 +  p->backend = backend;
++  p->last_buf_idx = -1;
 +  p->display = wl_display_connect_to_fd (fd);
 +  if (!p->display)
 +    {
@@ -721,70 +809,139 @@
 +
 +  wl_display_dispatch_pending (p->display);
 +
++  int first = (p->last_buf_idx == 0) ? 1 : 0;
++  int buf_idx = -1;
 +  SiltShmBuffer *buf = NULL;
 +  for (int i = 0; i < 2; i++)
 +    {
-+      if (!p->bufs[i].busy)
++      int idx = (i == 0) ? first : (first ^ 1);
++      if (!p->bufs[idx].busy)
 +        {
-+          buf = &p->bufs[i];
++          buf = &p->bufs[idx];
++          buf_idx = idx;
 +          break;
 +        }
 +    }
 +  if (!buf)
 +    {
-+      wl_display_dispatch_pending (p->display);
++      drain_host_wl_nonblock (p);
 +      for (int i = 0; i < 2; i++)
 +        {
-+          if (!p->bufs[i].busy)
++          int idx = (i == 0) ? first : (first ^ 1);
++          if (!p->bufs[idx].busy)
 +            {
-+              buf = &p->bufs[i];
++              buf = &p->bufs[idx];
++              buf_idx = idx;
 +              break;
 +            }
 +        }
 +    }
 +  if (!buf)
-+    return;
++    {
++      wl_display_flush (p->display);
++      if (p->busy_drop_count < 5U)
++        {
++          p->busy_drop_count++;
++          g_warning ("SILT_MUTTER_BUSY_DROP: count=%u frames=%u",
++                     p->busy_drop_count, p->frame_count);
++        }
++      return;
++    }
 +
 +  if (!cogl_framebuffer_read_pixels (fb, 0, 0, w, h,
-+                                     COGL_PIXEL_FORMAT_RGBA_8888_PRE,
++                                     COGL_PIXEL_FORMAT_BGRA_8888_PRE,
 +                                     (uint8_t *) buf->data))
 +    return;
 +
-+  uint8_t *px = (uint8_t *) buf->data;
-+  uint64_t npix = (uint64_t) w * (uint64_t) h;
-+  uint32_t non_black = 0;
-+  for (uint64_t i = 0; i < npix; i++)
++  int dx = 0;
++  int dy = 0;
++  int dw = w;
++  int dh = h;
++  if (p->last_buf_idx >= 0 && p->last_buf_idx != buf_idx &&
++      p->bufs[p->last_buf_idx].data != NULL)
 +    {
-+      uint8_t r = px[0];
-+      uint8_t g = px[1];
-+      uint8_t b = px[2];
-+      if ((r | g | b) != 0)
-+        non_black++;
-+      px[0] = b;
-+      px[1] = g;
-+      px[2] = r;
-+      px[3] = 0xFFU;
-+      px += 4;
++      const uint8_t *cur = (const uint8_t *) buf->data;
++      const uint8_t *prev = (const uint8_t *) p->bufs[p->last_buf_idx].data;
++      size_t row_bytes = (size_t) buf->stride;
++      int min_y = h;
++      int max_y = -1;
++      int min_x = w;
++      int max_x = -1;
++      for (int y = 0; y < h; y++)
++        {
++          const uint8_t *cr = cur + (size_t) y * row_bytes;
++          const uint8_t *pr = prev + (size_t) y * row_bytes;
++          if (memcmp (cr, pr, row_bytes) != 0)
++            {
++              if (y < min_y)
++                min_y = y;
++              if (y > max_y)
++                max_y = y;
++              const uint32_t *cp = (const uint32_t *) cr;
++              const uint32_t *pp = (const uint32_t *) pr;
++              int first_diff = 0;
++              while (first_diff < min_x && cp[first_diff] == pp[first_diff])
++                first_diff++;
++              if (first_diff < min_x)
++                min_x = first_diff;
++              int last_diff = w - 1;
++              while (last_diff > max_x && cp[last_diff] == pp[last_diff])
++                last_diff--;
++              if (last_diff > max_x)
++                max_x = last_diff;
++            }
++        }
++      if (max_y < min_y)
++        return;
++      dx = min_x;
++      dy = min_y;
++      dw = max_x - min_x + 1;
++      dh = max_y - min_y + 1;
 +    }
 +
-+  if (non_black > 0 && !p->logged_present)
++  if (!p->logged_present)
 +    {
-+      int open_fds = 0;
-+      for (int f = 0; f < 32; f++)
++      const uint32_t *px = (const uint32_t *) buf->data;
++      uint64_t npix = (uint64_t) w * (uint64_t) h;
++      uint32_t non_black = 0;
++      for (uint64_t i = 0; i < npix; i++)
 +        {
-+          if (fcntl (f, F_GETFD) >= 0)
-+            open_fds++;
++          if ((px[i] & 0x00FFFFFFU) != 0)
++            non_black++;
 +        }
-+      p->logged_present = TRUE;
-+      g_message ("SILT_MUTTER_PRESENT: %dx%d non_black=%u", w, h, non_black);
-+      g_message ("SILT_MUTTER_FDS: open=%d/32", open_fds);
++      if (non_black > 0)
++        {
++          int open_fds = 0;
++          for (int f = 0; f < 32; f++)
++            {
++              if (fcntl (f, F_GETFD) >= 0)
++                open_fds++;
++            }
++          p->logged_present = TRUE;
++          g_message ("SILT_MUTTER_PRESENT: %dx%d non_black=%u", w, h, non_black);
++          g_message ("SILT_MUTTER_FDS: open=%d/32", open_fds);
++        }
 +    }
 +
 +  buf->busy = TRUE;
++  p->last_buf_idx = buf_idx;
 +  wl_surface_attach (p->surface, buf->wl_buf, 0, 0);
-+  wl_surface_damage_buffer (p->surface, 0, 0, w, h);
++  wl_surface_damage_buffer (p->surface, dx, dy, dw, dh);
 +  wl_surface_commit (p->surface);
-+  wl_display_flush (p->display);
++  if (wl_display_flush (p->display) < 0 &&
++      errno != EAGAIN && errno != EINTR &&
++      p->flush_err_count < 5U)
++    {
++      p->flush_err_count++;
++      g_warning ("SILT_MUTTER_FLUSH_ERR: errno=%d (%s)", errno, g_strerror (errno));
++    }
++  p->frame_count++;
++  if (p->frame_count <= 10U || p->frame_count == 25U ||
++      p->frame_count == 50U || (p->frame_count % 100U) == 0U)
++    {
++      g_message ("SILT_MUTTER_FRAME: count=%u dmg=%d,%d+%dx%d",
++                 p->frame_count, dx, dy, dw, dh);
++    }
 +}
 --- a/src/backends/native/meta-stage-native.c
 +++ b/src/backends/native/meta-stage-native.c

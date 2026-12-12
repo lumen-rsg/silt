@@ -54,7 +54,7 @@ pixman_c_args = [
   '-nostdlib',
   '-fno-builtin',
   '-fPIC',
-  '-Os',
+  '-O2',
   '-D_GNU_SOURCE',
   '-DHAVE_CONFIG_H',
   '-fstack-protector-strong',

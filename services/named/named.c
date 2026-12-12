@@ -13,7 +13,22 @@ typedef struct {
 
 static NamedEntry g_entries[NEVA_NAMED_MAX_ENTRIES];
 static uint32_t g_entry_count;
-static uint32_t g_system;
+static volatile uint32_t g_sys_ready;
+static volatile uint32_t g_admin_ready;
+_Alignas(16) static uint8_t g_sys_stack[8192];
+_Alignas(16) static uint8_t g_admin_stack[8192];
+
+static int spawn_view_thread(void (*entry)(uint64_t), uint8_t* stack,
+                             size_t stack_size) {
+    NevaThreadCreateV1 req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(req),
+        .entry = (uint64_t)(uintptr_t)entry,
+        .stack = (uint64_t)(uintptr_t)(stack + stack_size),
+    };
+    return sys_thread_create(&req) > 0 ? 0 : -1;
+}
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -84,9 +99,8 @@ static void notify_ready(void) {
 }
 
 static void serve(uint32_t binding, NevaNamedView view) {
-    uint64_t now = sys_rpc(g_system, SYSTEM_RPC_UPTIME, 0, 0);
     NevaServiceInvocation invocation = sys_service_recv(
-        binding, (now + 1U) * 1000000ULL);
+        binding, NEVA_DEADLINE_INFINITE);
     if (invocation.status != NEVA_STATUS_OK) return;
 
     if (invocation.method == NAMED_RPC_COUNT) {
@@ -128,12 +142,36 @@ static void serve(uint32_t binding, NevaNamedView view) {
         (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND, 0);
 }
 
+static void system_view_thread(uint64_t arg) {
+    (void)arg;
+    uint32_t binding = bind_view("system.port");
+    if (!binding) {
+        neva_println("named: system binding failed");
+        sys_exit(1);
+    }
+    __atomic_store_n(&g_sys_ready, 1U, __ATOMIC_RELEASE);
+    for (;;) {
+        serve(binding, NEVA_NAMED_VIEW_SYSTEM);
+    }
+}
+
+static void admin_view_thread(uint64_t arg) {
+    (void)arg;
+    uint32_t binding = bind_view("admin.port");
+    if (!binding) {
+        neva_println("named: admin binding failed");
+        sys_exit(1);
+    }
+    __atomic_store_n(&g_admin_ready, 1U, __ATOMIC_RELEASE);
+    for (;;) {
+        serve(binding, NEVA_NAMED_VIEW_ADMIN);
+    }
+}
+
 void main(void) {
-    g_system = startup_handle("system", 0);
+    uint32_t system_handle = startup_handle("system", 0);
     uint32_t public_binding = bind_view("public.port");
-    uint32_t system_binding = bind_view("system.port");
-    uint32_t admin_binding = bind_view("admin.port");
-    if (!g_system || !public_binding || !system_binding || !admin_binding) {
+    if (!system_handle || !public_binding) {
         neva_println("named: bootstrap binding failed");
         sys_exit(1);
     }
@@ -142,11 +180,20 @@ void main(void) {
     add_entry("auth", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("tcpip", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
 
+    if (spawn_view_thread(system_view_thread, g_sys_stack, sizeof(g_sys_stack)) < 0
+        || spawn_view_thread(admin_view_thread, g_admin_stack,
+                             sizeof(g_admin_stack)) < 0) {
+        neva_println("named: view thread spawn failed");
+        sys_exit(1);
+    }
+    while (!__atomic_load_n(&g_sys_ready, __ATOMIC_ACQUIRE)
+           || !__atomic_load_n(&g_admin_ready, __ATOMIC_ACQUIRE)) {
+        sys_yield();
+    }
+
     neva_println("B3_NAMED_READY: PASS");
     notify_ready();
     while (1) {
         serve(public_binding, NEVA_NAMED_VIEW_PUBLIC);
-        serve(system_binding, NEVA_NAMED_VIEW_SYSTEM);
-        serve(admin_binding, NEVA_NAMED_VIEW_ADMIN);
     }
 }

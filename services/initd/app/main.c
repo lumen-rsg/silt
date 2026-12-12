@@ -138,7 +138,10 @@ void main(void) {
     }
     if (sys_event_signal(g_backend.boot_ready, 1) != NEVA_STATUS_OK) sys_exit(1);
     while (1) {
-        initd_poll_runtime(initd_now_ms());
-        sys_sleep(1);
+        uint64_t current = initd_now_ms();
+        initd_capability_poll_controls_timeout(
+            &g_backend, &g_supervisor, current, 250U);
+        initd_capability_poll_processes(&g_backend, &g_supervisor, current);
+        (void)init_supervisor_step(&g_supervisor, initd_now_ms());
     }
 }

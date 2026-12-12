@@ -2,13 +2,16 @@
 
 #include <assert.h>
 #include <drm_fourcc.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <libweston/libweston.h>
 #include <libweston/backend-silt.h>
@@ -32,9 +35,16 @@
 #define SILT_EV_SYN 0U
 #define SILT_EV_KEY 1U
 #define SILT_EV_REL 2U
+#define SILT_EV_ABS 3U
 #define SILT_REL_X 0U
 #define SILT_REL_Y 1U
+#define SILT_REL_HWHEEL 6U
+#define SILT_REL_WHEEL 8U
+#define SILT_ABS_X 0U
+#define SILT_ABS_Y 1U
+#define SILT_ABS_MAX 32767.0
 #define SILT_BTN_MOUSE 0x110U
+#define SILT_BTN_MOUSE_MAX 0x117U
 
 struct silt_head {
     struct weston_head base;
@@ -54,7 +64,14 @@ struct silt_backend {
     struct weston_compositor *compositor;
     struct weston_seat seat;
     struct wl_event_source *input_timer;
+    struct wl_event_source *input_fd_source;
     struct wl_event_source *ready_idle;
+
+    int input_efd;
+    uint32_t input_stop_event;
+    pthread_t input_thread;
+    bool input_thread_started;
+    volatile uint32_t input_stop;
 
     uint32_t display_handle;
     uint32_t display_generation;
@@ -68,6 +85,9 @@ struct silt_backend {
     uint32_t input_handles[SILT_MAX_INPUTS];
     uint32_t input_events[SILT_MAX_INPUTS];
     uint32_t input_count;
+
+    double abs_x;
+    double abs_y;
 };
 
 static uint32_t
@@ -168,16 +188,49 @@ silt_flush_display(struct silt_backend *b, uint32_t x, uint32_t y,
                            NEVA_DEADLINE_INFINITE);
 }
 
-static int
-silt_input_timer_handler(void *data)
+static void
+silt_flush_pointer_motion(struct silt_backend *b, const struct timespec *ts,
+                          double *dx, double *dy, bool *abs_dirty)
 {
-    struct silt_backend *b = data;
+    if (*abs_dirty) {
+        double max_x = b->width > 0 ? (double)(b->width - 1U) : 0.0;
+        double max_y = b->height > 0 ? (double)(b->height - 1U) : 0.0;
+        if (b->abs_x < 0.0)
+            b->abs_x = 0.0;
+        else if (b->abs_x > max_x)
+            b->abs_x = max_x;
+        if (b->abs_y < 0.0)
+            b->abs_y = 0.0;
+        else if (b->abs_y > max_y)
+            b->abs_y = max_y;
+
+        struct weston_coord_global pos = {
+            .c = weston_coord(b->abs_x, b->abs_y),
+        };
+        notify_motion_absolute(&b->seat, ts, pos);
+        *abs_dirty = false;
+    }
+    if (*dx != 0.0 || *dy != 0.0) {
+        struct weston_pointer_motion_event ev = {
+            .mask = WESTON_POINTER_MOTION_REL,
+            .rel = { .x = *dx, .y = *dy },
+        };
+        notify_motion(&b->seat, ts, &ev);
+        *dx = 0.0;
+        *dy = 0.0;
+    }
+}
+
+static bool
+silt_drain_inputs(struct silt_backend *b, bool skip_event_check)
+{
     struct timespec ts;
+    bool had_events = false;
 
     weston_compositor_read_presentation_clock(b->compositor, &ts);
 
     for (uint32_t i = 0; i < b->input_count; i++) {
-        if (b->input_events[i]) {
+        if (!skip_event_check && b->input_events[i]) {
             if (sys_event_wait(b->input_events[i], 0, EVENT_WAIT_NONBLOCK) !=
                 NEVA_STATUS_OK) {
                 continue;
@@ -185,6 +238,7 @@ silt_input_timer_handler(void *data)
         }
         double dx = 0.0;
         double dy = 0.0;
+        bool abs_dirty = false;
         bool ptr_dirty = false;
 
         for (;;) {
@@ -197,6 +251,8 @@ silt_input_timer_handler(void *data)
                 batch.magic != NEVA_INPUT_BATCH_MAGIC) {
                 break;
             }
+            if (batch.count > 0)
+                had_events = true;
             for (uint32_t j = 0; j < batch.count; j++) {
                 uint16_t type = batch.events[j].type;
                 uint16_t code = batch.events[j].code;
@@ -205,7 +261,8 @@ silt_input_timer_handler(void *data)
                 if (type == SILT_EV_KEY) {
                     if (value == 2)
                         continue;
-                    if (code >= SILT_BTN_MOUSE) {
+                    if (code >= SILT_BTN_MOUSE && code <= SILT_BTN_MOUSE_MAX) {
+                        silt_flush_pointer_motion(b, &ts, &dx, &dy, &abs_dirty);
                         enum wl_pointer_button_state st = value ?
                             WL_POINTER_BUTTON_STATE_PRESSED :
                             WL_POINTER_BUTTON_STATE_RELEASED;
@@ -225,17 +282,36 @@ silt_input_timer_handler(void *data)
                     } else if (code == SILT_REL_Y) {
                         dy += (double)value;
                         ptr_dirty = true;
+                    } else if (code == SILT_REL_WHEEL ||
+                               code == SILT_REL_HWHEEL) {
+                        silt_flush_pointer_motion(b, &ts, &dx, &dy, &abs_dirty);
+                        notify_axis_source(&b->seat,
+                                           WL_POINTER_AXIS_SOURCE_WHEEL);
+                        struct weston_pointer_axis_event axis_ev = {
+                            .axis = (code == SILT_REL_WHEEL) ?
+                                WL_POINTER_AXIS_VERTICAL_SCROLL :
+                                WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                            .value = (double)(-value) * 15.0,
+                            .has_discrete = true,
+                            .discrete = -value,
+                        };
+                        notify_axis(&b->seat, &ts, &axis_ev);
+                        ptr_dirty = true;
+                    }
+                } else if (type == SILT_EV_ABS) {
+                    if (code == SILT_ABS_X) {
+                        b->abs_x = ((double)value * (double)b->width) /
+                                   SILT_ABS_MAX;
+                        abs_dirty = true;
+                        ptr_dirty = true;
+                    } else if (code == SILT_ABS_Y) {
+                        b->abs_y = ((double)value * (double)b->height) /
+                                   SILT_ABS_MAX;
+                        abs_dirty = true;
+                        ptr_dirty = true;
                     }
                 } else if (type == SILT_EV_SYN) {
-                    if (dx != 0.0 || dy != 0.0) {
-                        struct weston_pointer_motion_event ev = {
-                            .mask = WESTON_POINTER_MOTION_REL,
-                            .rel = { .x = dx, .y = dy },
-                        };
-                        notify_motion(&b->seat, &ts, &ev);
-                        dx = 0.0;
-                        dy = 0.0;
-                    }
+                    silt_flush_pointer_motion(b, &ts, &dx, &dy, &abs_dirty);
                     if (ptr_dirty) {
                         notify_pointer_frame(&b->seat);
                         ptr_dirty = false;
@@ -245,19 +321,62 @@ silt_input_timer_handler(void *data)
             if (!batch.has_more || batch.count == 0)
                 break;
         }
-        if (dx != 0.0 || dy != 0.0) {
-            struct weston_pointer_motion_event ev = {
-                .mask = WESTON_POINTER_MOTION_REL,
-                .rel = { .x = dx, .y = dy },
-            };
-            notify_motion(&b->seat, &ts, &ev);
-        }
+        silt_flush_pointer_motion(b, &ts, &dx, &dy, &abs_dirty);
         if (ptr_dirty)
             notify_pointer_frame(&b->seat);
     }
 
-    wl_event_source_timer_update(b->input_timer, 8);
+    return had_events;
+}
+
+static int
+silt_input_timer_handler(void *data)
+{
+    struct silt_backend *b = data;
+    bool had_events = silt_drain_inputs(b, false);
+
+    wl_event_source_timer_update(b->input_timer, had_events ? 8 : 16);
     return 1;
+}
+
+static void *
+silt_input_thread_main(void *arg)
+{
+    struct silt_backend *b = arg;
+    uint32_t handles[SILT_MAX_INPUTS + 1];
+    uint32_t n = 0;
+
+    handles[n++] = b->input_stop_event;
+    for (uint32_t i = 0; i < b->input_count && i < SILT_MAX_INPUTS; i++) {
+        if (b->input_events[i])
+            handles[n++] = b->input_events[i];
+    }
+
+    while (!__atomic_load_n(&b->input_stop, __ATOMIC_ACQUIRE)) {
+        NevaStatus st = sys_event_wait_any(handles, n, NEVA_DEADLINE_INFINITE, 0);
+        if (__atomic_load_n(&b->input_stop, __ATOMIC_ACQUIRE))
+            break;
+        if (st == NEVA_STATUS_OK) {
+            uint64_t one = 1;
+            (void)write(b->input_efd, &one, sizeof(one));
+        } else if (st != NEVA_STATUS_INTERRUPTED &&
+                   st != NEVA_STATUS_WOULD_BLOCK) {
+            break;
+        }
+    }
+
+    return NULL;
+}
+
+static int
+silt_input_fd_handler(int fd, uint32_t mask, void *data)
+{
+    uint64_t val = 0;
+    (void)mask;
+
+    while (read(fd, &val, sizeof(val)) > 0) {}
+    (void)silt_drain_inputs((struct silt_backend *)data, true);
+    return 0;
 }
 
 static int
@@ -434,6 +553,24 @@ silt_destroy(struct weston_backend *backend)
     struct silt_backend *b = container_of(backend, struct silt_backend, base);
     struct weston_head *base, *next;
 
+    if (b->input_thread_started) {
+        __atomic_store_n(&b->input_stop, 1U, __ATOMIC_RELEASE);
+        if (b->input_stop_event)
+            (void)sys_event_signal(b->input_stop_event, 1);
+        pthread_join(b->input_thread, NULL);
+        b->input_thread_started = false;
+    }
+    if (b->input_fd_source)
+        wl_event_source_remove(b->input_fd_source);
+    if (b->input_efd >= 0) {
+        close(b->input_efd);
+        b->input_efd = -1;
+    }
+    if (b->input_stop_event) {
+        (void)sys_handle_close(b->input_stop_event);
+        b->input_stop_event = 0;
+    }
+
     if (b->ready_idle)
         wl_event_source_remove(b->ready_idle);
     if (b->input_timer)
@@ -476,6 +613,7 @@ silt_backend_create(struct weston_compositor *compositor)
     if (!b)
         return NULL;
 
+    b->input_efd = -1;
     b->compositor = compositor;
     wl_list_insert(&compositor->backend_list, &b->base.link);
     b->base.supported_presentation_clocks = WESTON_PRESENTATION_CLOCKS_SOFTWARE;
@@ -518,6 +656,9 @@ silt_backend_create(struct weston_compositor *compositor)
         b->fb_pixels = NULL;
     }
 
+    b->abs_x = (double)b->width * 0.5;
+    b->abs_y = (double)b->height * 0.5;
+
     static const char *const input_names[SILT_MAX_INPUTS] = {
         "input0", "input1", "input2", "input3",
     };
@@ -531,6 +672,12 @@ silt_backend_create(struct weston_compositor *compositor)
                              NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
             continue;
         }
+        char ibuf[128];
+        snprintf(ibuf, sizeof(ibuf),
+                 "WESTON_SILT_INPUT[%u]: name=%.31s caps=0x%llx",
+                 b->input_count, info.device_name,
+                 (unsigned long long)info.capabilities);
+        silt_console_log(ibuf);
         NevaServiceResult ev = sys_service_call(
             h, INPUT_DRIVER_RPC_DUP_EVENT, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
         b->input_handles[b->input_count] = h;
@@ -558,13 +705,50 @@ silt_backend_create(struct weston_compositor *compositor)
     weston_seat_init_pointer(&b->seat);
 
     loop = wl_display_get_event_loop(compositor->wl_display);
-    b->input_timer =
-        wl_event_loop_add_timer(loop, silt_input_timer_handler, b);
-    if (!b->input_timer) {
-        silt_console_log("WESTON_SILT_ERR: input_timer");
-        goto err;
+    uint32_t valid_events = 0;
+    for (uint32_t i = 0; i < b->input_count; i++) {
+        if (b->input_events[i])
+            valid_events++;
     }
-    wl_event_source_timer_update(b->input_timer, 8);
+    if (b->input_count > 0 && valid_events == b->input_count) {
+        b->input_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        b->input_stop_event = sys_event_create(0, UINT64_MAX);
+        if (b->input_efd >= 0 && b->input_stop_event) {
+            b->input_fd_source = wl_event_loop_add_fd(
+                loop, b->input_efd, WL_EVENT_READABLE,
+                silt_input_fd_handler, b);
+            if (b->input_fd_source &&
+                pthread_create(&b->input_thread, NULL,
+                               silt_input_thread_main, b) == 0) {
+                uint64_t one = 1;
+                b->input_thread_started = true;
+                (void)write(b->input_efd, &one, sizeof(one));
+            }
+        }
+        if (!b->input_thread_started) {
+            if (b->input_fd_source) {
+                wl_event_source_remove(b->input_fd_source);
+                b->input_fd_source = NULL;
+            }
+            if (b->input_efd >= 0) {
+                close(b->input_efd);
+                b->input_efd = -1;
+            }
+            if (b->input_stop_event) {
+                (void)sys_handle_close(b->input_stop_event);
+                b->input_stop_event = 0;
+            }
+        }
+    }
+    if (!b->input_thread_started) {
+        b->input_timer =
+            wl_event_loop_add_timer(loop, silt_input_timer_handler, b);
+        if (!b->input_timer) {
+            silt_console_log("WESTON_SILT_ERR: input_timer");
+            goto err;
+        }
+        wl_event_source_timer_update(b->input_timer, 8);
+    }
 
     head = zalloc(sizeof *head);
     if (!head) {

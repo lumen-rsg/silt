@@ -106,7 +106,7 @@ weston_c_args = [
   '-nostdlib',
   '-fno-builtin',
   '-fPIC',
-  '-Os',
+  '-O2',
   '-D_GNU_SOURCE',
   '-fvisibility=hidden',
   '-fstack-protector-strong',

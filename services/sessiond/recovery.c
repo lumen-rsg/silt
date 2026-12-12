@@ -76,8 +76,10 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
             sizeof(port_info)) != NEVA_STATUS_OK) {
         return -1;
     }
+    SessionExitWatcher watcher;
+    if (sessiond_watcher_init(&watcher) < 0) return -1;
     uint32_t binding = sessiond_bind_catalog(
-        port, manager_domain, port_info.generation);
+        port, manager_domain, port_info.generation, watcher.wake_event);
     uint32_t catalog = binding ? sessiond_mint_catalog(port) : 0;
     if (!binding || !catalog
         || (NevaStatus)(int64_t)sys_rpc(
@@ -117,16 +119,26 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
     }
     neva_println(
         "C7_MANAGER_RESTART: retained generation/query-only recovery PASS");
-    NevaStatus exit_status;
-    while ((exit_status = sys_event_wait(
-                exit_event, 0, EVENT_WAIT_NONBLOCK))
-           == NEVA_STATUS_WOULD_BLOCK) {
+    _Alignas(16) static uint8_t watcher_stack[8192];
+    if (sessiond_watcher_start(&watcher, exit_event, watcher_stack,
+                               sizeof(watcher_stack)) < 0) {
+        sessiond_watcher_stop(&watcher);
+        return -1;
+    }
+    while (!__atomic_load_n(&watcher.exited, __ATOMIC_ACQUIRE)) {
         if (sessiond_restore_tty_after_restart(
-                tty, &tty_state_event) < 0) return -1;
+                tty, &tty_state_event) < 0) {
+            sessiond_watcher_stop(&watcher);
+            return -1;
+        }
+        uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
         (void)sessiond_serve_catalog(
             binding, catalog, system, group, job_control, tty,
-            &process_info, &group_info);
+            &process_info, &group_info, (now + 500U) * 1000000ULL);
     }
+    sessiond_watcher_stop(&watcher);
+    NevaStatus exit_status = (NevaStatus)__atomic_load_n(
+        &watcher.exit_status, __ATOMIC_ACQUIRE);
     (void)sys_handle_close(exit_event);
     (void)sys_handle_close(tty_state_event);
     if (exit_status != NEVA_STATUS_OK) return -1;
@@ -172,9 +184,16 @@ void sessiond_run_sshd_service(void) {
         neva_println("sshd.service: FAIL domain create");
         sys_exit(1);
     }
+    SessionExitWatcher watcher;
+    if (sessiond_watcher_init(&watcher) < 0) {
+        neva_println("sshd.service: FAIL watcher init");
+        sys_exit(1);
+    }
     uint32_t domain = (uint32_t)domain_result;
     uint32_t port = sessiond_create_catalog(factory);
-    uint32_t binding = port ? sessiond_bind_catalog(port, manager_domain, 1) : 0;
+    uint32_t binding = port
+        ? sessiond_bind_catalog(port, manager_domain, 1, watcher.wake_event)
+        : 0;
     uint32_t catalog = port ? sessiond_mint_catalog(port) : 0;
     int64_t empty_result = (int64_t)sys_rpc(
         domain, SERVICE_DOMAIN_RPC_DUP_EMPTY_EVENT, 0, 0);
@@ -245,11 +264,18 @@ void sessiond_run_sshd_service(void) {
     }
 
     uint32_t exit_event = (uint32_t)exit_result;
-    while (sys_event_wait(exit_event, 0, EVENT_WAIT_NONBLOCK)
-           == NEVA_STATUS_WOULD_BLOCK) {
-        (void)sessiond_serve_catalog(
-            binding, catalog, system, group, job_control, 0, &info, &group_info);
+    _Alignas(16) static uint8_t sshd_watcher_stack[8192];
+    if (sessiond_watcher_start(&watcher, exit_event, sshd_watcher_stack,
+                               sizeof(sshd_watcher_stack)) < 0) {
+        neva_println("sshd.service: FAIL exit watcher");
+        sys_exit(1);
     }
+    while (!__atomic_load_n(&watcher.exited, __ATOMIC_ACQUIRE)) {
+        (void)sessiond_serve_catalog(
+            binding, catalog, system, group, job_control, 0, &info,
+            &group_info, NEVA_DEADLINE_INFINITE);
+    }
+    sessiond_watcher_stop(&watcher);
     (void)sys_wait_capability(
         process, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
     (void)sys_rpc(domain, SERVICE_DOMAIN_RPC_TERMINATE, 0, 0);

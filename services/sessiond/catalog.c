@@ -94,13 +94,81 @@ static NevaStatus foreground_change_access(uint32_t job_control, uint64_t sessio
         : status == NEVA_STATUS_OK ? NEVA_STATUS_INTERRUPTED : status;
 }
 
+static void sessiond_watcher_thread(uint64_t arg) {
+    SessionExitWatcher* watcher = (SessionExitWatcher*)(uintptr_t)arg;
+    uint32_t handles[2] = { watcher->exit_event, watcher->stop_event };
+    NevaStatus status = sys_event_wait_any(
+        handles, 2U, NEVA_DEADLINE_INFINITE, 0);
+    if (!__atomic_load_n(&watcher->stopping, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&watcher->exit_status, (int32_t)status, __ATOMIC_RELEASE);
+        __atomic_store_n(&watcher->exited, 1U, __ATOMIC_RELEASE);
+        if (watcher->wake_event) {
+            (void)sys_event_signal(watcher->wake_event, 1);
+        }
+    }
+    __atomic_store_n(&watcher->done, 1U, __ATOMIC_RELEASE);
+    sys_thread_exit(0, 0, 0);
+}
+
+int sessiond_watcher_init(SessionExitWatcher* watcher) {
+    if (!watcher) return -1;
+    *watcher = (SessionExitWatcher){ 0 };
+    watcher->wake_event = sys_event_create(0, UINT64_MAX);
+    watcher->stop_event = sys_event_create(0, UINT64_MAX);
+    if (!watcher->wake_event || !watcher->stop_event) {
+        sessiond_watcher_stop(watcher);
+        return -1;
+    }
+    return 0;
+}
+
+int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t exit_event,
+                           uint8_t* stack, size_t stack_size) {
+    if (!watcher || !exit_event || !stack || stack_size < 4096U) return -1;
+    watcher->exit_event = exit_event;
+    watcher->started = 1U;
+    NevaThreadCreateV1 req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(req),
+        .entry = (uint64_t)(uintptr_t)sessiond_watcher_thread,
+        .stack = (uint64_t)(uintptr_t)(stack + stack_size),
+        .arg = (uint64_t)(uintptr_t)watcher,
+    };
+    if (sys_thread_create(&req) <= 0) {
+        watcher->started = 0U;
+        return -1;
+    }
+    return 0;
+}
+
+void sessiond_watcher_stop(SessionExitWatcher* watcher) {
+    if (!watcher) return;
+    if (watcher->started) {
+        __atomic_store_n(&watcher->stopping, 1U, __ATOMIC_RELEASE);
+        if (watcher->stop_event) (void)sys_event_signal(watcher->stop_event, 1);
+        while (!__atomic_load_n(&watcher->done, __ATOMIC_ACQUIRE)) {
+            sys_yield();
+        }
+        watcher->started = 0U;
+    }
+    if (watcher->stop_event) {
+        (void)sys_handle_close(watcher->stop_event);
+        watcher->stop_event = 0;
+    }
+    if (watcher->wake_event) {
+        (void)sys_handle_close(watcher->wake_event);
+        watcher->wake_event = 0;
+    }
+}
+
 int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
                          uint32_t group, uint32_t job_control, uint32_t tty,
                          const NevaProcessInfoV1* process_info,
-                         const NevaProcessGroupInfoV1* group_info) {
-    uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
-    NevaServiceInvocation call = sys_service_recv(
-        binding, (now + 1U) * 1000000ULL);
+                         const NevaProcessGroupInfoV1* group_info,
+                         uint64_t deadline) {
+    (void)system;
+    NevaServiceInvocation call = sys_service_recv_or_wake(binding, deadline);
     if (call.status != NEVA_STATUS_OK) return 0;
     if (call.method == SESSION_CONTROL_RPC_DUP_TTY_CONTROLLER) {
         NevaProcessGroupInfoV1 own;

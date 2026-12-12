@@ -116,7 +116,7 @@ long silt_sys_socket_read_id(int sock_id, int status_flags, void* buf, size_t le
             }
             if (!ev) ev = silt_sys_socket_dup_wait_event();
             if (ev) {
-                (void)sys_event_wait(ev, silt_sys_now_ns() + 50000000ULL, 0);
+                (void)sys_event_wait(ev, silt_sys_now_ns() + 500000000ULL, 0);
             } else {
                 sys_sleep(5);
             }
@@ -797,7 +797,7 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
             }
             if (rc == NEVA_STATUS_WOULD_BLOCK && !nonblock) {
                 if (ev) {
-                    (void)sys_event_wait(ev, silt_sys_now_ns() + 50000000ULL, 0);
+                    (void)sys_event_wait(ev, silt_sys_now_ns() + 500000000ULL, 0);
                 } else {
                     sys_sleep(5);
                 }
@@ -831,7 +831,7 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
                 return -EAGAIN;
             }
             if (!ev) ev = silt_sys_socket_dup_wait_event();
-            if (ev) (void)sys_event_wait(ev, silt_sys_now_ns() + 50000000ULL, 0);
+            if (ev) (void)sys_event_wait(ev, silt_sys_now_ns() + 500000000ULL, 0);
             else sys_sleep(5);
             continue;
         }

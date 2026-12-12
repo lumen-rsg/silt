@@ -1,6 +1,11 @@
 --- /dev/null
++++ b/src/10_silt-perf.gschema.override
+@@ -0,0 +1,2 @@
++[org.gnome.desktop.interface]
++enable-animations=false
+--- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,51 @@
 +#!/bin/sh
 +mkdir -p /var/lib/shell/run
 +chmod 700 /var/lib/shell/run
@@ -14,22 +19,34 @@
 +export GTK_A11Y=none
 +export MESA_SHADER_CACHE_DISABLE=true
 +export SILT_PRESENT_WAYLAND="${SILT_PRESENT_WAYLAND:-/var/lib/wayland/wayland-0}"
-+GNOME_RES="${GNOME_RES:-800x600}"
++GNOME_RES="${GNOME_RES:-1280x800}"
 +export MUTTER_DEBUG_DUMMY_MODE_SPECS="$GNOME_RES"
 +
-+if [ ! -f /var/lib/shell/gschemas.compiled ]; then
++PERF_OV="/usr/share/glib-2.0/schemas/10_silt-perf.gschema.override"
++if [ ! -f /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ]; then
 +  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
 +fi
 +
++dbus_probe() {
++  [ -e "$1" ] || return 1
++  DBUS_SESSION_BUS_ADDRESS="unix:path=$1" /bin/dbus-send --session \
++    --dest=org.freedesktop.DBus --type=method_call --print-reply \
++    /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1
++}
++
 +need_wait=0
-+if [ ! -e /var/lib/shell/dbus.sock ]; then
++if ! dbus_probe /var/lib/shell/dbus.sock; then
++  rm -f /var/lib/shell/dbus.sock /var/lib/shell/dbus.pid
 +  /bin/dbus-daemon --session --nofork --nopidfile \
 +    --address=unix:path=/var/lib/shell/dbus.sock >/var/lib/shell/d.log 2>&1 &
++  echo "$!" > /var/lib/shell/dbus.pid
 +  need_wait=1
 +fi
-+if [ ! -e /var/lib/shell/sysdbus.sock ]; then
++if ! dbus_probe /var/lib/shell/sysdbus.sock; then
++  rm -f /var/lib/shell/sysdbus.sock /var/lib/shell/sysdbus.pid
 +  /bin/dbus-daemon --session --nofork --nopidfile \
 +    --address=unix:path=/var/lib/shell/sysdbus.sock >/var/lib/shell/sd.log 2>&1 &
++  echo "$!" > /var/lib/shell/sysdbus.pid
 +  need_wait=1
 +fi
 +if [ "$need_wait" = 1 ]; then
@@ -42,7 +59,7 @@
 +exec /bin/gnome-shell --wayland --headless --virtual-monitor "$GNOME_RES" "$@"
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -316,3 +316,8 @@
+@@ -316,3 +316,12 @@
    include_directories: [conf_inc],
    build_rpath: mutter_typelibdir,
  )
@@ -50,4 +67,8 @@
 +install_data('start-gnome',
 +  install_dir: bindir,
 +  install_mode: 'rwxr-xr-x',
++)
++
++install_data('10_silt-perf.gschema.override',
++  install_dir: join_paths(datadir, 'glib-2.0', 'schemas'),
 +)
