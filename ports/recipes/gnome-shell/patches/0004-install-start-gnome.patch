@@ -1,11 +1,13 @@
 --- /dev/null
 +++ b/src/10_silt-perf.gschema.override
-@@ -0,0 +1,5 @@
+@@ -0,0 +1,7 @@
 +[org.gnome.desktop.interface]
 +enable-animations=false
++font-name='Adwaita Sans 11'
++monospace-font-name='Adwaita Mono 11'
 +
 +[org.gnome.shell]
-+favorite-apps=['org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
++favorite-apps=['org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
 --- /dev/null
 +++ b/src/start-gnome
 @@ -0,0 +1,67 @@

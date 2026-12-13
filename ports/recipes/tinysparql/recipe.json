@@ -1,0 +1,40 @@
+{
+  "name": "tinysparql",
+  "version": "3.12.0",
+  "release": 1,
+  "summary": "Low-footprint RDF triple store and SPARQL 1.1 engine",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/tinysparql/3.12/tinysparql-3.12.0.tar.xz",
+  "sha256": "40e3e3ae9811ae07a94ac7dfe8259f218679ebb1c9bc98d7ab345b2405926b57",
+  "build_system": "meson",
+  "configure_args": [
+    "-Ddocs=false",
+    "-Dman=false",
+    "-Dintrospection=disabled",
+    "-Dvapi=disabled",
+    "-Dsystemd_user_services=false",
+    "-Dbash_completion=false",
+    "-Dtests=false",
+    "-Davahi=disabled",
+    "-Dunicode_support=icu",
+    "-Dbuiltin_modules=true",
+    "-Ddbus_services_dir=/usr/share/dbus-1/services"
+  ],
+  "depends": [
+    "glib2",
+    "libxml2",
+    "icu",
+    "json-glib",
+    "libsoup3",
+    "dbus"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "libxml2",
+    "icu",
+    "json-glib",
+    "libsoup3",
+    "dbus"
+  ]
+}

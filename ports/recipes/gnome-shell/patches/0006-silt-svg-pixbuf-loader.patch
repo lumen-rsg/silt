@@ -1,0 +1,408 @@
+--- a/src/st/st-icon-theme.c
++++ b/src/st/st-icon-theme.c
+@@ -30,6 +30,159 @@
+ #include "st-icon-theme.h"
+ #include "st-icon-cache.h"
+ #include "st-settings.h"
++
++#include <cairo.h>
++#include <librsvg/rsvg.h>
++
++static GdkPixbuf *
++silt_rsvg_render_bytes (const guint8  *data,
++                        gsize          len,
++                        int            target_w,
++                        int            target_h,
++                        double         scale,
++                        GError       **error)
++{
++  RsvgHandle *handle;
++  double iw = 0.0, ih = 0.0;
++  gboolean has_dim;
++  int pw, ph;
++  cairo_surface_t *surface;
++  cairo_t *cr;
++  RsvgRectangle viewport;
++  GdkPixbuf *pixbuf;
++  int src_stride, dst_stride, y, x;
++  const guchar *src_data;
++  guchar *dst_data;
++
++  handle = rsvg_handle_new_from_data (data, len, error);
++  if (!handle)
++    return NULL;
++
++  has_dim = rsvg_handle_get_intrinsic_size_in_pixels (handle, &iw, &ih);
++  if (!has_dim || iw <= 0.0 || ih <= 0.0)
++    {
++      iw = target_w > 0 ? (double) target_w : 64.0;
++      ih = target_h > 0 ? (double) target_h : 64.0;
++    }
++
++  if (target_w > 0 && target_h > 0)
++    {
++      double s = MIN ((double) target_w / iw, (double) target_h / ih);
++      pw = MAX (1, (int) round (iw * s));
++      ph = MAX (1, (int) round (ih * s));
++    }
++  else if (target_w > 0)
++    {
++      pw = target_w;
++      ph = MAX (1, (int) round (ih * ((double) target_w / iw)));
++    }
++  else if (target_h > 0)
++    {
++      ph = target_h;
++      pw = MAX (1, (int) round (iw * ((double) target_h / ih)));
++    }
++  else
++    {
++      double sc = scale > 0.0 ? scale : 1.0;
++      pw = MAX (1, (int) round (iw * sc));
++      ph = MAX (1, (int) round (ih * sc));
++    }
++
++  surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, pw, ph);
++  cr = cairo_create (surface);
++  viewport.x = 0.0;
++  viewport.y = 0.0;
++  viewport.width = (double) pw;
++  viewport.height = (double) ph;
++  if (!rsvg_handle_render_document (handle, cr, &viewport, error))
++    {
++      cairo_destroy (cr);
++      cairo_surface_destroy (surface);
++      g_object_unref (handle);
++      return NULL;
++    }
++  cairo_destroy (cr);
++  g_object_unref (handle);
++  cairo_surface_flush (surface);
++
++  pixbuf = gdk_pixbuf_new (GDK_COLORSPACE_RGB, TRUE, 8, pw, ph);
++  src_stride = cairo_image_surface_get_stride (surface);
++  dst_stride = gdk_pixbuf_get_rowstride (pixbuf);
++  src_data = cairo_image_surface_get_data (surface);
++  dst_data = gdk_pixbuf_get_pixels (pixbuf);
++
++  for (y = 0; y < ph; y++)
++    {
++      const guint32 *sp = (const guint32 *) (src_data + (gsize) y * src_stride);
++      guchar *dp = dst_data + (gsize) y * dst_stride;
++      for (x = 0; x < pw; x++)
++        {
++          guint32 p = sp[x];
++          guint8 a = (p >> 24) & 0xff;
++          guint8 r = (p >> 16) & 0xff;
++          guint8 g = (p >> 8) & 0xff;
++          guint8 b = p & 0xff;
++          if (a > 0 && a < 255)
++            {
++              r = (guint8) MIN (255, ((guint) r * 255U + a / 2U) / a);
++              g = (guint8) MIN (255, ((guint) g * 255U + a / 2U) / a);
++              b = (guint8) MIN (255, ((guint) b * 255U + a / 2U) / a);
++            }
++          dp[0] = r;
++          dp[1] = g;
++          dp[2] = b;
++          dp[3] = a;
++          dp += 4;
++        }
++    }
++
++  cairo_surface_destroy (surface);
++  return pixbuf;
++}
++
++static GdkPixbuf *
++silt_rsvg_render_stream (GInputStream  *stream,
++                         int            target_w,
++                         int            target_h,
++                         double         scale,
++                         GError       **error)
++{
++  GByteArray *arr = g_byte_array_new ();
++  guint8 buf[8192];
++  gssize n;
++  GdkPixbuf *pixbuf;
++
++  while ((n = g_input_stream_read (stream, buf, sizeof (buf), NULL, error)) > 0)
++    g_byte_array_append (arr, buf, (guint) n);
++
++  if (n < 0)
++    {
++      g_byte_array_unref (arr);
++      return NULL;
++    }
++
++  pixbuf = silt_rsvg_render_bytes (arr->data, arr->len, target_w, target_h, scale, error);
++  g_byte_array_unref (arr);
++  return pixbuf;
++}
++
++static GdkPixbuf *
++silt_rsvg_render_resource (const char  *resource_path,
++                           int          target_w,
++                           int          target_h,
++                           double       scale,
++                           GError     **error)
++{
++  g_autoptr (GBytes) bytes = g_resources_lookup_data (resource_path, 0, error);
++  gconstpointer data;
++  gsize len;
++
++  if (!bytes)
++    return NULL;
++
++  data = g_bytes_get_data (bytes, &len);
++  return silt_rsvg_render_bytes ((const guint8 *) data, len, target_w, target_h, scale, error);
++}
+ 
+ #define DEFAULT_ICON_THEME "Adwaita"
+ 
+@@ -394,33 +547,7 @@
+ static gboolean
+ pixbuf_supports_svg (void)
+ {
+-  GSList *formats;
+-  GSList *tmp_list;
+-  static int found_svg = -1;
+-
+-  if (found_svg != -1)
+-    return found_svg;
+-
+-  formats = gdk_pixbuf_get_formats ();
+-
+-  found_svg = FALSE;
+-  for (tmp_list = formats; tmp_list && !found_svg; tmp_list = tmp_list->next)
+-    {
+-      char **mime_types = gdk_pixbuf_format_get_mime_types (tmp_list->data);
+-      char **mime_type;
+-
+-      for (mime_type = mime_types; *mime_type && !found_svg; mime_type++)
+-        {
+-          if (strcmp (*mime_type, "image/svg") == 0)
+-            found_svg = TRUE;
+-        }
+-
+-      g_strfreev (mime_types);
+-    }
+-
+-  g_slist_free (formats);
+-
+-  return found_svg;
++  return TRUE;
+ }
+ 
+ /* The icon info was removed from the icon_info_hash hash table */
+@@ -3273,13 +3400,14 @@
+             size = icon_info->dir_size * dir_scale * icon_info->scale;
+ 
+           if (size == 0)
+-            source_pixbuf = _gdk_pixbuf_new_from_resource_scaled (icon_info->filename,
+-                                                                  icon_info->desired_scale,
+-                                                                  &icon_info->load_error);
++            source_pixbuf = silt_rsvg_render_resource (icon_info->filename,
++                                                       0, 0,
++                                                       icon_info->desired_scale,
++                                                       &icon_info->load_error);
+           else
+-            source_pixbuf = gdk_pixbuf_new_from_resource_at_scale (icon_info->filename,
+-                                                                   size, size, TRUE,
+-                                                                   &icon_info->load_error);
++            source_pixbuf = silt_rsvg_render_resource (icon_info->filename,
++                                                       size, size, 0.0,
++                                                       &icon_info->load_error);
+         }
+       else
+         source_pixbuf = gdk_pixbuf_new_from_resource (icon_info->filename,
+@@ -3308,15 +3436,14 @@
+               else
+                 size = icon_info->dir_size * dir_scale * icon_info->scale;
+               if (size == 0)
+-                source_pixbuf = _gdk_pixbuf_new_from_stream_scaled (stream,
+-                                                                    icon_info->desired_scale,
+-                                                                    NULL,
+-                                                                    &icon_info->load_error);
++                source_pixbuf = silt_rsvg_render_stream (stream,
++                                                         0, 0,
++                                                         icon_info->desired_scale,
++                                                         &icon_info->load_error);
+               else
+-                source_pixbuf = gdk_pixbuf_new_from_stream_at_scale (stream,
+-                                                                     size, size,
+-                                                                     TRUE, NULL,
+-                                                                     &icon_info->load_error);
++                source_pixbuf = silt_rsvg_render_stream (stream,
++                                                         size, size, 0.0,
++                                                         &icon_info->load_error);
+             }
+           else
+             source_pixbuf = gdk_pixbuf_new_from_stream (stream,
+@@ -3803,9 +3930,8 @@
+       icon_info->symbolic_height == 0)
+     {
+       /* Fetch size from the original icon */
+-      stream = g_memory_input_stream_new_from_data (file_data, file_len, NULL);
+-      pixbuf = gdk_pixbuf_new_from_stream (stream, NULL, error);
+-      g_object_unref (stream);
++      pixbuf = silt_rsvg_render_bytes ((const guint8 *) file_data, file_len,
++                                       0, 0, 1.0, error);
+ 
+       if (!pixbuf)
+         return NULL;
+@@ -3857,14 +3983,12 @@
+                       "</svg>",
+                       NULL);
+ 
+-  stream = g_memory_input_stream_new_from_data (data, -1, g_free);
+-  pixbuf = gdk_pixbuf_new_from_stream_at_scale (stream,
+-                                                gdk_pixbuf_get_width (icon_info->pixbuf),
+-                                                gdk_pixbuf_get_height (icon_info->pixbuf),
+-                                                TRUE,
+-                                                NULL,
+-                                                error);
+-  g_object_unref (stream);
++  pixbuf = silt_rsvg_render_bytes ((const guint8 *) data, strlen (data),
++                                   gdk_pixbuf_get_width (icon_info->pixbuf),
++                                   gdk_pixbuf_get_height (icon_info->pixbuf),
++                                   0.0,
++                                   error);
++  g_free (data);
+ 
+   return pixbuf;
+ }
+--- a/src/st/st-texture-cache.c
++++ b/src/st/st-texture-cache.c
+@@ -29,6 +29,121 @@
+ #include <math.h>
+ #include <string.h>
+ #include <glib.h>
++#include <cairo.h>
++#include <librsvg/rsvg.h>
++
++static gboolean
++silt_data_is_svg (const guchar *data,
++                  gsize         size)
++{
++  g_autofree char *head = NULL;
++  gsize scan_len;
++
++  if (!data || size == 0)
++    return FALSE;
++
++  scan_len = MIN (size, (gsize) 512);
++  head = g_strndup ((const char *) data, scan_len);
++  return strstr (head, "<svg") != NULL;
++}
++
++static GdkPixbuf *
++impl_load_svg_pixbuf_data (const guchar  *data,
++                           gsize          size,
++                           int            available_width,
++                           int            available_height,
++                           int            scale,
++                           GError       **error)
++{
++  RsvgHandle *handle;
++  double iw = 0.0, ih = 0.0;
++  gboolean has_dim;
++  int sw, sh, pw, ph;
++  cairo_surface_t *surface;
++  cairo_t *cr;
++  RsvgRectangle viewport;
++  GdkPixbuf *pixbuf;
++  int src_stride, dst_stride, y, x;
++  const guchar *src_data;
++  guchar *dst_data;
++
++  handle = rsvg_handle_new_from_data (data, size, error);
++  if (!handle)
++    return NULL;
++
++  has_dim = rsvg_handle_get_intrinsic_size_in_pixels (handle, &iw, &ih);
++  if (!has_dim || iw <= 0.0 || ih <= 0.0)
++    {
++      iw = available_width > 0 ? (double) available_width : 64.0;
++      ih = available_height > 0 ? (double) available_height : 64.0;
++    }
++
++  if (available_width > 0 && available_height > 0)
++    {
++      double s = MIN ((double) available_width / iw, (double) available_height / ih);
++      sw = MAX (1, (int) round (iw * s));
++      sh = MAX (1, (int) round (ih * s));
++    }
++  else
++    {
++      sw = MAX (1, (int) ceil (iw));
++      sh = MAX (1, (int) ceil (ih));
++    }
++
++  pw = MAX (1, sw * MAX (1, scale));
++  ph = MAX (1, sh * MAX (1, scale));
++
++  surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, pw, ph);
++  cr = cairo_create (surface);
++  viewport.x = 0.0;
++  viewport.y = 0.0;
++  viewport.width = (double) pw;
++  viewport.height = (double) ph;
++  if (!rsvg_handle_render_document (handle, cr, &viewport, error))
++    {
++      cairo_destroy (cr);
++      cairo_surface_destroy (surface);
++      g_object_unref (handle);
++      return NULL;
++    }
++  cairo_destroy (cr);
++  g_object_unref (handle);
++  cairo_surface_flush (surface);
++
++  pixbuf = gdk_pixbuf_new (GDK_COLORSPACE_RGB, TRUE, 8, pw, ph);
++  src_stride = cairo_image_surface_get_stride (surface);
++  dst_stride = gdk_pixbuf_get_rowstride (pixbuf);
++  src_data = cairo_image_surface_get_data (surface);
++  dst_data = gdk_pixbuf_get_pixels (pixbuf);
++
++  for (y = 0; y < ph; y++)
++    {
++      const guint32 *sp = (const guint32 *) (src_data + (gsize) y * src_stride);
++      guchar *dp = dst_data + (gsize) y * dst_stride;
++      for (x = 0; x < pw; x++)
++        {
++          guint32 p = sp[x];
++          guint8 a = (p >> 24) & 0xff;
++          guint8 r = (p >> 16) & 0xff;
++          guint8 g = (p >> 8) & 0xff;
++          guint8 b = p & 0xff;
++          if (a > 0 && a < 255)
++            {
++              r = (guint8) MIN (255, ((guint) r * 255U + a / 2U) / a);
++              g = (guint8) MIN (255, ((guint) g * 255U + a / 2U) / a);
++              b = (guint8) MIN (255, ((guint) b * 255U + a / 2U) / a);
++            }
++          dp[0] = r;
++          dp[1] = g;
++          dp[2] = b;
++          dp[3] = a;
++          dp += 4;
++        }
++    }
++
++  cairo_surface_destroy (surface);
++  return pixbuf;
++}
+ 
+ #define CACHE_PREFIX_ICON "icon:"
+ #define CACHE_PREFIX_FILE "file:"
+@@ -381,6 +496,9 @@
+   gboolean success;
+   Dimensions available_dimensions;
+   int width_before_rotation, width_after_rotation;
++
++  if (silt_data_is_svg (data, size))
++    return impl_load_svg_pixbuf_data (data, size, available_width, available_height, scale, error);
+ 
+   pixbuf_loader = gdk_pixbuf_loader_new ();
+ 

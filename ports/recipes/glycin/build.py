@@ -87,6 +87,50 @@ Cflags: -I${includedir}/glycin-2
         encoding="utf-8",
     )
 
+    env_gtk4 = env.copy()
+    env_gtk4["RUSTFLAGS"] = (
+        f"-C target-feature=-crt-static -C link-arg=-Wl,-soname,libglycin-gtk4-2.so.0 "
+        f"-L native={lib_dir} -L native={sdk / 'lib'}"
+    )
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "-p",
+            "libglycin-gtk4",
+        ],
+        cwd=src_dir,
+        env=env_gtk4,
+        check=True,
+    )
+
+    gtk4_so_src = cargo_target_dir / "aarch64-unknown-linux-musl" / "release" / "libglycin_gtk4.so"
+    shutil.copy2(gtk4_so_src, lib_dir / "libglycin-gtk4-2.so.0")
+    (lib_dir / "libglycin-gtk4-2.so").symlink_to("libglycin-gtk4-2.so.0")
+
+    inc_gtk4 = stg_dir / "usr" / "include" / "glycin-gtk4-2"
+    inc_gtk4.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_dir / "libglycin" / "include" / "glycin-gtk4.h", inc_gtk4 / "glycin-gtk4.h")
+
+    (pc_dir / "glycin-gtk4-2.pc").write_text(
+        """prefix=/usr
+exec_prefix=${prefix}
+libdir=/lib
+includedir=${prefix}/include
+
+Name: glycin-gtk4-2
+Description: Glycin: Extendable image decoding (GTK4 integration)
+Version: 2.2.6
+Requires: glycin-2 >= 2.2.6, gtk4
+Libs: -L${libdir} -lglycin-gtk4-2
+Cflags: -I${includedir}/glycin-gtk4-2
+""",
+        encoding="utf-8",
+    )
+
     return 0
 
 

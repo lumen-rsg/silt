@@ -1,0 +1,13 @@
+{
+  "name": "adwaita-fonts",
+  "version": "51.0",
+  "release": 1,
+  "summary": "Adwaita Sans and Adwaita Mono font families for GNOME",
+  "license": "OFL-1.1",
+  "source_url": "https://download.gnome.org/sources/adwaita-fonts/51/adwaita-fonts-51.0.tar.xz",
+  "sha256": "fa104ae2c1b96580d322f563ffe8b2dfca5296b0eca4971efd2d8011405123d2",
+  "build_system": "meson",
+  "configure_args": [],
+  "depends": [],
+  "requires": []
+}

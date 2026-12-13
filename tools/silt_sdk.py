@@ -1768,6 +1768,7 @@ growing_stack = false
 have_c99_vsnprintf = true
 have_c99_snprintf = true
 have_unix98_printf = true
+sqlite3_has_fts5 = 'true'
 """
     (sdk / "meson-cross.ini").write_text(meson_cross, encoding="utf-8")
 

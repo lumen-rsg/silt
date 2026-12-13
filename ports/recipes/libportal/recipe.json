@@ -1,0 +1,30 @@
+{
+  "name": "libportal",
+  "version": "0.11.0",
+  "release": 1,
+  "summary": "Flatpak/XDG desktop portal client library (with GTK4 backend)",
+  "license": "LGPL-3.0-only",
+  "source_url": "https://github.com/flatpak/libportal/releases/download/0.11.0/libportal-0.11.0.tar.xz",
+  "sha256": "abb9e452a1c372133bd3eb8f0bb30d07b2d0a8fb02001c4155cf287555db4040",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dbackend-gtk3=disabled",
+    "-Dbackend-gtk4=enabled",
+    "-Dbackend-qt5=disabled",
+    "-Dbackend-qt6=disabled",
+    "-Dintrospection=false",
+    "-Dvapi=false",
+    "-Ddocs=false",
+    "-Dtests=false",
+    "-Dportal-tests=false"
+  ],
+  "depends": [
+    "glib2",
+    "gtk4"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4"
+  ]
+}

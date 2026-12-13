@@ -1,19 +1,21 @@
 {
   "name": "glycin",
   "version": "2.2.6",
-  "release": 1,
-  "summary": "Extendable image decoding library (in-process builtin backend)",
+  "release": 2,
+  "summary": "Extendable image decoding library (in-process builtin backend + GTK4)",
   "license": "MPL-2.0 OR LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/glycin/2.2/glycin-2.2.6.tar.xz",
   "sha256": "6a114aa1117ec2d7bd578c8cefd235d993304dedfd1a62575dc31be9a146b791",
   "build_system": "script",
   "build_script": "build.py",
   "depends": [
-    "glib2"
+    "glib2",
+    "gtk4"
   ],
   "requires": [
     "silt-musl",
-    "glib2"
+    "glib2",
+    "gtk4"
   ],
   "gir_sources": [
     {

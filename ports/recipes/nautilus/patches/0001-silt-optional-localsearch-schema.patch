@@ -1,0 +1,37 @@
+--- a/src/nautilus-global-preferences.c
++++ b/src/nautilus-global-preferences.c
+@@ -37,7 +37,7 @@
+ GSettings *gnome_interface_preferences;
+ GSettings *gnome_privacy_preferences;
+ GSettings *gnome_user_share_preferences = NULL;
+-GSettings *localsearch_preferences;
++GSettings *localsearch_preferences = NULL;
+ 
+ #define FILE_SHARING_SCHEMA_ID "org.gnome.desktop.file-sharing"
+ #define FILE_SHARING_SERVICE_PATH "/org/gnome/settings-daemon/plugins/sharing/gnome-user-share-webdav/"
+@@ -109,7 +109,10 @@
+     gnome_lockdown_preferences = g_settings_new ("org.gnome.desktop.lockdown");
+     gnome_interface_preferences = g_settings_new ("org.gnome.desktop.interface");
+     gnome_privacy_preferences = g_settings_new ("org.gnome.desktop.privacy");
+-    localsearch_preferences = g_settings_new ("org.freedesktop.Tracker3.Miner.Files");
++    if (check_schema_available ("org.freedesktop.Tracker3.Miner.Files"))
++    {
++        localsearch_preferences = g_settings_new ("org.freedesktop.Tracker3.Miner.Files");
++    }
+ 
+     if (check_schema_available (FILE_SHARING_SCHEMA_ID) &&
+         check_schema_available (FILE_SHARING_SERVICE_SCHEMA_ID))
+--- a/src/nautilus-localsearch-utilities.c
++++ b/src/nautilus-localsearch-utilities.c
+@@ -225,6 +225,11 @@
+     gint idx;
+     GFile *location;
+ 
++    if (localsearch_preferences == NULL)
++    {
++        return NULL;
++    }
++
+     locations = g_settings_get_strv (localsearch_preferences, key);
+ 
+     for (idx = 0; locations[idx] != NULL; idx++)
