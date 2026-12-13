@@ -1,0 +1,82 @@
+--- a/meson.build
++++ b/meson.build
+@@ -166,7 +166,8 @@
+ gtk_dep = dependency('gtk4', version: '>= @0@'.format(gtk_min_ver))
+ adw_dep = dependency('libadwaita-1', version: '>= @0@'.format(adw_min_ver))
+ pango_dep = dependency('pango', version: '>= 1.51.2')
+-gtop_dep = dependency('libgtop-2.0')
++gtop_dep = dependency('libgtop-2.0', required: false)
++conf.set('HAVE_GTOP', gtop_dep.found())
+ pcre_dep = dependency('libpcre2-8', version: '>= 10.32')
+ schemas_dep = dependency('gsettings-desktop-schemas')
+ 
+--- a/src/pids/kgx-gtop.c
++++ b/src/pids/kgx-gtop.c
+@@ -19,9 +19,11 @@
+ #include "kgx-config.h"
+ 
+ #include <glib.h>
++#ifdef HAVE_GTOP
+ #include <glibtop/proclist.h>
+ #include <glibtop/procuid.h>
+ #include <glibtop/procargs.h>
++#endif
+ 
+ #include "kgx-gtop.h"
+ 
+@@ -29,6 +31,7 @@
+ KgxPidsResult
+ kgx_gtop_get_pid_status (GPid pid, GPid *parent, uid_t *euid)
+ {
++#ifdef HAVE_GTOP
+   glibtop_proc_uid info;
+ 
+   glibtop_get_proc_uid (&info, pid);
+@@ -37,23 +40,36 @@
+   *euid = info.euid;
+ 
+   return KGX_PIDS_OK;
++#else
++  (void) pid;
++  (void) parent;
++  (void) euid;
++  return KGX_PIDS_ERR;
++#endif
+ }
+ 
+ 
+ KgxPidsResult
+ kgx_gtop_get_cmdline (GPid pid, GStrv *args)
+ {
++#ifdef HAVE_GTOP
+   glibtop_proc_args args_size;
+ 
+   *args = glibtop_get_proc_argv (&args_size, pid, 0);
+ 
+   return KGX_PIDS_OK;
++#else
++  (void) pid;
++  (void) args;
++  return KGX_PIDS_ERR;
++#endif
+ }
+ 
+ 
+ KgxPidsResult
+ kgx_gtop_get_list (GPid **pids, size_t *n_pids)
+ {
++#ifdef HAVE_GTOP
+   glibtop_proclist pid_list;
+   GPid *res = glibtop_get_proclist (&pid_list, GLIBTOP_KERN_PROC_ALL, 0);
+ 
+@@ -68,4 +84,10 @@
+   *n_pids = pid_list.number;
+ 
+   return KGX_PIDS_OK;
++#else
++  *pids = NULL;
++  *n_pids = 0;
++
++  return KGX_PIDS_ERR;
++#endif
+ }

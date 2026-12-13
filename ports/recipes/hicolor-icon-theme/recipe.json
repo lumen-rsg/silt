@@ -1,17 +1,14 @@
 {
   "name": "hicolor-icon-theme",
   "version": "0.18",
-  "release": 2,
+  "release": 3,
   "summary": "Fallback theme for the Freedesktop icon theme specification",
   "license": "GPL-2.0-or-later",
   "source_url": "https://icon-theme.freedesktop.org/releases/hicolor-icon-theme-0.18.tar.xz",
   "sha256": "db0e50a80aa3bf64bb45cbca5cf9f75efd9348cf2ac690b907435238c3cf81d7",
   "build_system": "meson",
   "configure_args": [],
-  "extra_files": {
-    "usr/share/icons/hicolor/16x16/actions/silt-hicolor-placeholder.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"/>\n"
-  },
-  "update_icon_cache": true,
+  "update_icon_cache": false,
   "depends": [],
   "requires": []
 }

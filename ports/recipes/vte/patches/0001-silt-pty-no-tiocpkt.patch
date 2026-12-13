@@ -1,0 +1,76 @@
+--- a/src/pty.cc
++++ b/src/pty.cc
+@@ -37,6 +37,7 @@
+ #include <assert.h>
+ #include <sys/types.h>
+ #include <sys/ioctl.h>
++#undef TIOCPKT
+ #include <sys/socket.h>
+ #include <errno.h>
+ #include <fcntl.h>
+--- a/src/vte.cc
++++ b/src/vte.cc
+@@ -23,6 +23,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#undef TIOCPKT
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <termios.h>
+@@ -8404,7 +8405,7 @@
+         }
+ #endif
+ 
+-#if !WITH_GNUTLS
++#if 0 /* !WITH_GNUTLS */
+         std::string str{"\e[1m\e[31m"};
+         str.append(_("WARNING"));
+         str.append(":\e[39m ");
+--- a/src/vteutils.cc
++++ b/src/vteutils.cc
+@@ -26,12 +26,12 @@
+ #include <glib.h>
+ 
+ /* Temporary define until glibc release catches up */
+-#ifdef __linux__
++#if defined(__linux__) && __has_include(<linux/fs.h>)
+ 
+ #include <sys/ioctl.h>
+ #include <linux/fs.h>
+ 
+-#endif /* __linux__ */
++#endif /* __linux__ && <linux/fs.h> */
+ 
+ #include "missing.hh"
+ 
+@@ -66,7 +66,7 @@
+  done:
+ #endif
+ 
+-#ifdef __linux__
++#if defined(__linux__) && __has_include(<linux/fs.h>)
+ {
+         /* Mark the tmpfile as no-cow on file systems that support it.
+          *
+@@ -82,7 +82,7 @@
+                 ioctl (fd, FS_IOC_SETFLAGS, &flags);
+         }
+ }
+-#endif /* __linux__ */
++#endif /* __linux__ && <linux/fs.h> */
+ 
+         return fd;
+ }
+--- a/src/widget.cc
++++ b/src/widget.cc
+@@ -21,6 +21,9 @@
+ #include "widget.hh"
+ 
+ #include <sys/wait.h> // for W_EXITCODE
++#ifndef W_EXITCODE
++#define W_EXITCODE(ret, sig) (((ret) << 8) | (sig))
++#endif
+ 
+ #include <exception>
+ #include <new>

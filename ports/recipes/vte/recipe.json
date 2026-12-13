@@ -1,0 +1,47 @@
+{
+  "name": "vte",
+  "version": "0.84.3",
+  "release": 2,
+  "summary": "Virtual Terminal Emulator GTK4 widget library",
+  "license": "LGPL-3.0-or-later",
+  "source_url": "https://download.gnome.org/sources/vte/0.84/vte-0.84.3.tar.xz",
+  "sha256": "eb3cfccf16d394956ab3f339115aa20b0c736ffbd279daf980a660deb70f985d",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dgtk3=false",
+    "-Dgtk4=true",
+    "-Dgir=false",
+    "-Dvapi=false",
+    "-Dglade=false",
+    "-Ddocs=false",
+    "-Dgnutls=false",
+    "-D_systemd=false",
+    "-Dapp=false",
+    "-Dfribidi=true",
+    "-Dicu=true",
+    "-D_b_symbolic_functions=false"
+  ],
+  "depends": [
+    "libcxx",
+    "glib2",
+    "gtk4",
+    "cairo",
+    "pango",
+    "pcre2",
+    "fribidi",
+    "icu",
+    "lz4"
+  ],
+  "requires": [
+    "silt-musl",
+    "libcxx",
+    "glib2",
+    "gtk4",
+    "cairo",
+    "pango",
+    "pcre2",
+    "fribidi",
+    "icu",
+    "lz4"
+  ]
+}

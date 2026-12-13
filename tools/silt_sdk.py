@@ -1363,7 +1363,6 @@ use_libcxx = has_libcxx and not no_stdincxx and not no_stdlibxx
 
 if use_libcxx:
     cxx_flags = [
-        "-fno-exceptions",
         "-nostdinc",
         "-nostdinc++",
         "-isystem", f"{{SDK}}/usr/include/c++/v1",
@@ -1372,7 +1371,7 @@ if use_libcxx:
     ]
 elif no_stdincxx or no_stdlibxx:
     cxx_flags = [
-        "-fno-exceptions",
+        *([] if "-fexceptions" in scan_args else ["-fno-exceptions"]),
         "-nostdinc",
         "-nostdinc++",
         "-isystem", f"{{SDK}}/usr/include",

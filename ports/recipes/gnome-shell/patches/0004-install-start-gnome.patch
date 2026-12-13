@@ -1,13 +1,18 @@
 --- /dev/null
 +++ b/src/10_silt-perf.gschema.override
-@@ -0,0 +1,2 @@
+@@ -0,0 +1,5 @@
 +[org.gnome.desktop.interface]
 +enable-animations=false
++
++[org.gnome.shell]
++favorite-apps=['org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
++export SHELL="${SHELL:-/bin/sh}"
++export TMPDIR=/var/lib/shell/tmp
 +export XDG_RUNTIME_DIR=/var/lib/shell/run
 +export XDG_DATA_DIRS=/usr/share
 +export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"
@@ -32,7 +37,7 @@
 +if ! dbus_probe /var/lib/shell/dbus.sock; then
 +  rm -rf /var/lib/shell/run
 +fi
-+mkdir -p /var/lib/shell/run /var/lib/shell/.cache
++mkdir -p /var/lib/shell/run /var/lib/shell/.cache /var/lib/shell/tmp
 +chmod 700 /var/lib/shell/run
 +rm -f /var/lib/shell/run/gnome-shell-disable-extensions \
 +  /var/lib/shell/run/wayland-0 /var/lib/shell/run/wayland-0.lock
@@ -43,10 +48,13 @@
 +  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
 +fi
 +
++export DBUS_SESSION_BUS_ADDRESS=unix:path=/var/lib/shell/dbus.sock
++export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/lib/shell/sysdbus.sock
++
 +need_wait=0
 +if ! dbus_probe /var/lib/shell/dbus.sock; then
 +  rm -f /var/lib/shell/dbus.sock /var/lib/shell/dbus.pid
-+  /bin/dbus-daemon --session --nofork --nopidfile \
++  WAYLAND_DISPLAY=wayland-0 /bin/dbus-daemon --session --nofork --nopidfile \
 +    --address=unix:path=/var/lib/shell/dbus.sock >/var/lib/shell/d.log 2>&1 &
 +  echo "$!" > /var/lib/shell/dbus.pid
 +  need_wait=1
@@ -66,9 +74,6 @@
 +  done
 +  dbus_probe /var/lib/shell/dbus.sock && dbus_probe /var/lib/shell/sysdbus.sock || sleep 1
 +fi
-+
-+export DBUS_SESSION_BUS_ADDRESS=unix:path=/var/lib/shell/dbus.sock
-+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/lib/shell/sysdbus.sock
 +
 +exec /bin/gnome-shell --wayland --headless --virtual-monitor "$GNOME_RES" "$@"
 --- a/src/meson.build
