@@ -1,7 +1,7 @@
 {
   "name": "libshumate",
   "version": "1.7.1",
-  "release": 1,
+  "release": 2,
   "summary": "GTK4 map rendering widget library",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/libshumate/1.7/libshumate-1.7.1.tar.xz",

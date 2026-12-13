@@ -1,0 +1,27 @@
+{
+  "name": "glib-networking",
+  "version": "2.90.1",
+  "release": 1,
+  "summary": "TLS and proxy GIO modules for GLib (LibreSSL OpenSSL backend)",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/glib-networking/2.90/glib-networking-2.90.1.tar.xz",
+  "sha256": "ea95636590098355a05e3027579dba1a9a950b05e456b2488ea03d82e4b6c18a",
+  "build_system": "meson",
+  "depends": [
+    "glib2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "silt-libressl"
+  ],
+  "configure_args": [
+    "-Dgnutls=disabled",
+    "-Dopenssl=enabled",
+    "-Dlibproxy=disabled",
+    "-Dgnome_proxy=disabled",
+    "-Denvironment_proxy=enabled",
+    "-Dtests=false",
+    "-Dinstalled_tests=false"
+  ]
+}

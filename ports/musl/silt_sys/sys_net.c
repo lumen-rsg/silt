@@ -891,6 +891,45 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
     if (!msg) return -EFAULT;
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
+    if (d->kind == SILT_SYS_SOCKET) {
+        if (msg->msg_iovlen == 0) {
+            return silt_sys_sendto(fd, "", 0, flags,
+                                   (const struct sockaddr*)msg->msg_name,
+                                   msg->msg_namelen);
+        }
+        if (msg->msg_iovlen == 1) {
+            return silt_sys_sendto(fd, msg->msg_iov[0].iov_base,
+                                   msg->msg_iov[0].iov_len, flags,
+                                   (const struct sockaddr*)msg->msg_name,
+                                   msg->msg_namelen);
+        }
+        if (msg->msg_name) {
+            uint8_t bounce[TCPIP_IPC_CHUNK];
+            size_t total = 0;
+            for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
+                size_t l = msg->msg_iov[i].iov_len;
+                if (l == 0) continue;
+                if (total >= TCPIP_IPC_CHUNK) break;
+                size_t copy = l;
+                if (copy > TCPIP_IPC_CHUNK - total) copy = TCPIP_IPC_CHUNK - total;
+                memcpy(bounce + total, msg->msg_iov[i].iov_base, copy);
+                total += copy;
+            }
+            return silt_sys_sendto(fd, bounce, total, flags,
+                                   (const struct sockaddr*)msg->msg_name,
+                                   msg->msg_namelen);
+        }
+        long total = 0;
+        for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
+            if (msg->msg_iov[i].iov_len == 0) continue;
+            long n = silt_sys_sendto(fd, msg->msg_iov[i].iov_base,
+                                     msg->msg_iov[i].iov_len, flags, NULL, 0);
+            if (n < 0) return total > 0 ? total : n;
+            total += n;
+            if ((size_t)n < msg->msg_iov[i].iov_len) break;
+        }
+        return total;
+    }
     if (d->kind != SILT_SYS_SOCKETPAIR || !d->aux_handle) return -EPIPE;
 
     int pass_fds[SILT_SCM_RIGHTS_MAX];
@@ -946,6 +985,48 @@ long silt_sys_recvmsg(int fd, struct msghdr* msg, int flags) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
     msg->msg_flags = 0;
+    if (d->kind == SILT_SYS_SOCKET) {
+        if (msg->msg_control) msg->msg_controllen = 0;
+        struct sockaddr* name = (struct sockaddr*)msg->msg_name;
+        socklen_t namelen = name ? msg->msg_namelen : 0;
+        socklen_t* plen = name ? &namelen : NULL;
+        if (msg->msg_iovlen == 0) {
+            long rc = silt_sys_recvfrom(fd, "", 0, flags, name, plen);
+            if (rc >= 0 && name) msg->msg_namelen = namelen;
+            return rc;
+        }
+        if (msg->msg_iovlen == 1) {
+            long rc = silt_sys_recvfrom(fd, msg->msg_iov[0].iov_base,
+                                        msg->msg_iov[0].iov_len, flags,
+                                        name, plen);
+            if (rc >= 0 && name) msg->msg_namelen = namelen;
+            return rc;
+        }
+        size_t cap = 0;
+        for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
+            size_t l = msg->msg_iov[i].iov_len;
+            if (l > TCPIP_IPC_CHUNK - cap) {
+                cap = TCPIP_IPC_CHUNK;
+                break;
+            }
+            cap += l;
+        }
+        uint8_t bounce[TCPIP_IPC_CHUNK];
+        long rc = silt_sys_recvfrom(fd, bounce, cap, flags, name, plen);
+        if (rc < 0) return rc;
+        if (name) msg->msg_namelen = namelen;
+        size_t left = (size_t)rc;
+        size_t off = 0;
+        for (size_t i = 0; i < (size_t)msg->msg_iovlen && left > 0; i++) {
+            size_t l = msg->msg_iov[i].iov_len;
+            if (l == 0) continue;
+            size_t copy = left < l ? left : l;
+            memcpy(msg->msg_iov[i].iov_base, bounce + off, copy);
+            off += copy;
+            left -= copy;
+        }
+        return rc;
+    }
     if (d->kind != SILT_SYS_SOCKETPAIR || !d->handle) return -ENOTCONN;
 
     long total = 0;

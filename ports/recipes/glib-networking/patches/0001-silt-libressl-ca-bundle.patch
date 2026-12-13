@@ -1,0 +1,25 @@
+--- a/tls/openssl/gtlsdatabase-openssl.c
++++ b/tls/openssl/gtlsdatabase-openssl.c
+@@ -390,8 +390,21 @@
+ populate_store (X509_STORE  *store,
+                 GError     **error)
+ {
++  gboolean loaded = FALSE;
++
+   ERR_clear_error ();
+-  if (!X509_STORE_set_default_paths (store))
++  if (X509_STORE_set_default_paths (store))
++    loaded = TRUE;
++  else
++    ERR_clear_error ();
++
++  if (g_file_test ("/etc/ssl/certs/ca-certificates.crt", G_FILE_TEST_IS_REGULAR))
++    {
++      if (X509_STORE_load_locations (store, "/etc/ssl/certs/ca-certificates.crt", NULL))
++        loaded = TRUE;
++    }
++
++  if (!loaded)
+     {
+       char error_buffer[256];
+       ERR_error_string_n (ERR_get_error (), error_buffer, sizeof (error_buffer));

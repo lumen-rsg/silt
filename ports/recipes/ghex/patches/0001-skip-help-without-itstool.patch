@@ -1,0 +1,11 @@
+--- a/meson.build
++++ b/meson.build
+@@ -169,7 +169,7 @@
+ subdir('docs')
+ subdir('icons')
+ subdir('po')
+-subdir('help')
++# help skipped without itstool
+ 
+ gnome.post_install(
+   glib_compile_schemas: true,

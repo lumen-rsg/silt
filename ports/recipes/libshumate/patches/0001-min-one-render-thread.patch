@@ -1,0 +1,11 @@
+--- a/shumate/shumate-vector-renderer.c
++++ b/shumate/shumate-vector-renderer.c
+@@ -1159,7 +1159,7 @@
+         (GFunc)thread_func,
+         NULL,
+         (GDestroyNotify)render_job_unref,
+-        g_get_num_processors () - 1,
++        MAX (1, (int) g_get_num_processors () - 1),
+         FALSE,
+         &error
+       );

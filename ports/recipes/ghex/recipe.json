@@ -1,0 +1,28 @@
+{
+  "name": "ghex",
+  "version": "50.4",
+  "release": 1,
+  "summary": "GNOME hexadecimal binary file editor",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/ghex/50/ghex-50.4.tar.xz",
+  "sha256": "e2bcf62438edaf04ca961aef8dafd35a2d208aa45f00ee557000b37214c0972e",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita"
+  ],
+  "configure_args": [
+    "-Dintrospection=disabled",
+    "-Dgtk_doc=false",
+    "-Dvapi=false",
+    "-Dmmap-buffer-backend=false",
+    "-Ddirect-buffer-backend=false"
+  ]
+}
