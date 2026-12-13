@@ -223,6 +223,16 @@ def _stage_runtime_pkg(
                 if not item.is_dir():
                     copy_item(item, pkg_root / "lib" / "gweather-locations" / item.name, None)
 
+    # 2e. Papers document backends (/lib/papers/<abi>/backends/*.so + *.papers-backend)
+    for base_lib in (staging / "lib", staging / "usr" / "lib"):
+        pps_dir = base_lib / "papers"
+        if pps_dir.is_dir():
+            for item in sorted(pps_dir.rglob("*")):
+                if item.is_file() or item.is_symlink():
+                    rel = item.relative_to(base_lib)
+                    strip_flag = "--strip-unneeded" if (item.name.endswith(".so") or ".so." in item.name) else None
+                    copy_item(item, pkg_root / "lib" / rel, strip_flag)
+
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
     skip_share_top = {

@@ -1,0 +1,10 @@
+--- a/meson.build
++++ b/meson.build
+@@ -60,6 +60,6 @@
+     dataonly: true,
+     variables: [
+         'prefix=' + get_option('prefix'),
+-        'app=${prefix}' / get_option('bindir') / 'tecla',
++        'app=' + (get_option('prefix') / get_option('bindir') / 'tecla'),
+     ]
+ )

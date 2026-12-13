@@ -1,0 +1,33 @@
+{
+  "name": "papers",
+  "version": "51.1",
+  "release": 1,
+  "summary": "GNOME document viewer",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/papers/51/papers-51.1.tar.xz",
+  "sha256": "ac0db229883b3d2aacbbda1700dc12aa69716664df201120926096f066e4796b",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "cairo",
+    "gdk-pixbuf",
+    "gtk4",
+    "libadwaita",
+    "libtiff",
+    "exempi",
+    "poppler"
+  ],
+  "requires": [
+    "silt-musl",
+    "silt-zlib",
+    "glib2",
+    "cairo",
+    "gdk-pixbuf",
+    "gtk4",
+    "libadwaita",
+    "libtiff",
+    "exempi",
+    "poppler"
+  ]
+}

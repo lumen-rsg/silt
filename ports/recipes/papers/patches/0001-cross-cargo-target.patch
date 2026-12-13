@@ -1,0 +1,39 @@
+--- a/rust/meson.build
++++ b/rust/meson.build
+@@ -21,8 +21,6 @@
+ 
+ # Common environment variables for all rust build targets
+ cargo_common_env = environment()
+-# it seems that flatpak can't access network during install stage.
+-cargo_common_env.set('CARGO_HOME', build_root / 'cargo-home')
+ cargo_common_env.set('CODEGEN_BUILD_DIR', meson.current_build_dir())
+ # override library lookup, we should not use the system library.
+ cargo_common_env.set('SYSTEM_DEPS_PAPERS_VIEW_4_0_NO_PKG_CONFIG', '1')
+--- a/shell/src/meson.build
++++ b/shell/src/meson.build
+@@ -2,6 +2,7 @@
+ 
+ cargo_options = [ '--manifest-path', shell_rs_root / 'Cargo.toml' ]
+ cargo_options += [ '--target-dir', meson.current_build_dir() ]
++cargo_options += [ '--target', 'aarch64-unknown-linux-musl' ]
+ 
+ if rust_target == 'release'
+   cargo_options += [ '--release' ]
+@@ -27,7 +28,7 @@
+   build_always_stale: true,
+   output: 'src',
+   console: true,
+-  depends: [papers_resources],
++  depends: [papers_resources, libppsdocument, libppsview],
+   env: cargo_env,
+   command: [
+     cargo, 'build',
+@@ -43,7 +44,7 @@
+   output: meson.project_name(),
+   command: [
+     'cp',
+-    meson.current_build_dir() / rust_target / meson.project_name(),
++    meson.current_build_dir() / 'aarch64-unknown-linux-musl' / rust_target / meson.project_name(),
+     '@OUTPUT@',
+   ],
+ )
