@@ -1,0 +1,9 @@
+--- a/meson.build
++++ b/meson.build
+@@ -37,6 +37,5 @@
+ )
+ 
+ subdir('data')
+-subdir('help')
+ subdir('po')
+ subdir('src')

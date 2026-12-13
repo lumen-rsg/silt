@@ -1,0 +1,33 @@
+{
+  "name": "gnome-clocks",
+  "version": "51.0",
+  "release": 1,
+  "summary": "GNOME world clocks, alarms, stopwatch, and timer",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-clocks/51/gnome-clocks-51.0.tar.xz",
+  "sha256": "4bdf9c0481a83037da1d0fa26d2c2c6a80cb736458fd18fde14acaf7924874c6",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "libgweather",
+    "geocode-glib",
+    "gnome-desktop",
+    "icu",
+    "geoclue2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "libgweather",
+    "gweather-locations",
+    "geocode-glib",
+    "gnome-desktop",
+    "icu",
+    "geoclue2"
+  ]
+}

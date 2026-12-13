@@ -17,10 +17,10 @@ NevaDomainLimitsV1 sessiond_limits(uint32_t flags) {
         .flags = flags,
         .max_processes = 48,
         .max_handles = 1024,
-        .max_reserved_pages = VM_LIMIT_RESERVED_PAGES,
-        .max_committed_private_pages = VM_LIMIT_COMMITTED_PRIVATE_PAGES,
-        .max_resident_pages = VM_LIMIT_RESIDENT_PAGES,
-        .max_shared_mapped_pages = VM_LIMIT_SHARED_MAPPED_PAGES,
+        .max_reserved_pages = VM_DOMAIN_LIMIT_RESERVED_PAGES,
+        .max_committed_private_pages = VM_DOMAIN_LIMIT_COMMITTED_PRIVATE_PAGES,
+        .max_resident_pages = VM_DOMAIN_LIMIT_RESIDENT_PAGES,
+        .max_shared_mapped_pages = VM_DOMAIN_LIMIT_SHARED_MAPPED_PAGES,
         .max_pinned_pages = 128,
     };
 }

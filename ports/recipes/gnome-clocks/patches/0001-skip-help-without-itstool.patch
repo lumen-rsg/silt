@@ -1,0 +1,10 @@
+--- a/meson.build
++++ b/meson.build
+@@ -77,7 +77,6 @@
+ config_h_dir = include_directories('.')
+ 
+ subdir('data')
+-subdir('help')
+ subdir('po')
+ subdir('src')
+ 

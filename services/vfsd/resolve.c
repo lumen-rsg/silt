@@ -242,7 +242,9 @@ static NevaStatus resolve_synthetic(const VfsMount* mount,
     return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
 }
 
-#define VFSD_DIR_CACHE_MAX 256U
+// Keep below Neva's PROCESS_MAX_HANDLES (128) so cached dir handles leave room
+// for mount roots, providers, service ports, and in-flight IPC handles.
+#define VFSD_DIR_CACHE_MAX 64U
 #define VFSD_DIR_CACHE_PATH_MAX 128U
 
 typedef struct {
@@ -339,6 +341,7 @@ static int vfsd_dir_cache_find(const VfsMount* mount, const char* path,
 static void vfsd_dir_cache_put(const VfsMount* mount, const char* path,
                                uint16_t path_len, uint32_t handle) {
     uint32_t slot = VFSD_DIR_CACHE_MAX;
+    uint32_t empty_slot = VFSD_DIR_CACHE_MAX;
     uint64_t oldest_tick = UINT64_MAX;
     uint32_t lru_slot = 0U;
     for (uint32_t i = 0; i < VFSD_DIR_CACHE_MAX; i++) {
@@ -348,20 +351,23 @@ static void vfsd_dir_cache_put(const VfsMount* mount, const char* path,
             if (e->handle != handle) (void)sys_handle_close(e->handle);
             slot = i;
             break;
-        }
-        if (e->handle == 0U) {
-            slot = i;
-            break;
-        }
-        if (e->lru_tick < oldest_tick) {
+        } else if (e->handle == 0U) {
+            if (empty_slot == VFSD_DIR_CACHE_MAX) {
+                empty_slot = i;
+            }
+        } else if (e->lru_tick < oldest_tick) {
             oldest_tick = e->lru_tick;
             lru_slot = i;
         }
     }
     if (slot == VFSD_DIR_CACHE_MAX) {
-        slot = lru_slot;
-        if (g_dir_cache[slot].handle) {
-            (void)sys_handle_close(g_dir_cache[slot].handle);
+        if (empty_slot != VFSD_DIR_CACHE_MAX) {
+            slot = empty_slot;
+        } else {
+            slot = lru_slot;
+            if (g_dir_cache[slot].handle) {
+                (void)sys_handle_close(g_dir_cache[slot].handle);
+            }
         }
     }
     VfsDirCacheEntry* dst = &g_dir_cache[slot];

@@ -42,16 +42,17 @@
 +application/x-font-ttf=org.gnome.font-viewer.desktop
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +export SHELL="${SHELL:-/bin/sh}"
 +export TMPDIR=/var/lib/shell/tmp
++export XDG_CONFIG_HOME=/var/lib/shell/.config
 +export XDG_RUNTIME_DIR=/var/lib/shell/run
 +export XDG_DATA_DIRS=/usr/share
 +export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"
 +export GSETTINGS_SCHEMA_DIR=/var/lib/shell
-+export GSETTINGS_BACKEND=memory
++export GSETTINGS_BACKEND="${GSETTINGS_BACKEND:-dconf}"
 +export LIBGL_ALWAYS_SOFTWARE=1
 +export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 +export GTK_A11Y=none
@@ -73,7 +74,7 @@
 +if ! dbus_probe /var/lib/shell/dbus.sock; then
 +  rm -rf /var/lib/shell/run
 +fi
-+mkdir -p /var/lib/shell/run /var/lib/shell/.cache /var/lib/shell/tmp
++mkdir -p /var/lib/shell/run /var/lib/shell/.cache /var/lib/shell/tmp /var/lib/shell/.config/dconf
 +chmod 700 /var/lib/shell/run
 +rm -f /var/lib/shell/run/gnome-shell-disable-extensions \
 +  /var/lib/shell/run/wayland-0 /var/lib/shell/run/wayland-0.lock

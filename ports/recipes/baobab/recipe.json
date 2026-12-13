@@ -1,0 +1,22 @@
+{
+  "name": "baobab",
+  "version": "50.0",
+  "release": 1,
+  "summary": "GNOME disk usage analyzer",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/baobab/50/baobab-50.0.tar.xz",
+  "sha256": "573c84f15f5f963a440500f6f43412c928ac2335f6b69dcb58f1a1fe5201024b",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita"
+  ]
+}
