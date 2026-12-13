@@ -38,3 +38,54 @@
                                         inset);
                return TRUE;
              }
+--- a/js/ui/dateMenu.js
++++ b/js/ui/dateMenu.js
+@@ -967,6 +967,8 @@
+     }
+ 
+     _getEventSource() {
++        if (!GLib.file_test('/usr/libexec/gnome-shell-calendar-server', GLib.FileTest.IS_EXECUTABLE))
++            return new Calendar.EmptyEventSource();
+         return new Calendar.DBusEventSource();
+     }
+ 
+--- a/js/ui/screenshot.js
++++ b/js/ui/screenshot.js
+@@ -1520,6 +1520,10 @@
+         this._screencastSupported = false;
+         this._currentMode = UIMode.SCREENSHOT;
+ 
++        if (GLib.getenv('LIBGL_ALWAYS_SOFTWARE') !== null &&
++            GLib.getenv('SILT_ENABLE_SCREENCAST') === null) {
++            this._screencastProxy = null;
++        } else {
+         this._screencastProxy = new ScreencastProxy(
+             Gio.DBus.session,
+             'org.gnome.Shell.Screencast',
+@@ -1554,6 +1558,7 @@
+                 new GLib.Error(ScreencastErrors, ScreencastError.SERVICE_CRASH,
+                     'Service crashed'));
+         });
++        }
+ 
+         this._lockdownSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.lockdown'});
+ 
+@@ -2414,6 +2419,9 @@
+         this.close(true);
+ 
+         // This is a bit awkward because creating a proxy synchronously hangs Shell.
++        if (!this._screencastProxy)
++            return;
++
+         let method =
+             this._screencastProxy.ScreencastAsync.bind(this._screencastProxy);
+         if (w !== -1) {
+@@ -2463,7 +2471,7 @@
+     }
+ 
+     async stopScreencast() {
+-        if (!this._screencastInProgress)
++        if (!this._screencastInProgress || !this._screencastProxy)
+             return;
+ 
+         // Set this before calling the method as the screen recording indicator

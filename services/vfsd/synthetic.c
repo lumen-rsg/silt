@@ -14,12 +14,17 @@ static uint32_t append_uint(char* bytes, uint32_t value) {
 NevaStatus vfsd_serve_synthetic_file(const NevaServiceInvocation* call) {
     int is_null = call->object_id == VFSD_SYNTH_DEV_NULL;
     int is_self = call->object_id == VFSD_SYNTH_PROC_SELF;
-    if (!is_null && !is_self) return NEVA_STATUS_STALE;
-    char content[32] = "pid=";
+    int is_statm = call->object_id == VFSD_SYNTH_PROC_STATM;
+    if (!is_null && !is_self && !is_statm) return NEVA_STATUS_STALE;
+    char content[48] = "pid=";
     uint32_t content_length = 0;
     if (is_self) {
         content_length = 4U + append_uint(content + 4, call->caller_pid);
         content[content_length++] = '\n';
+    } else if (is_statm) {
+        static const char statm_line[] = "8192 4096 256 128 0 3840 0\n";
+        content_length = (uint32_t)(sizeof(statm_line) - 1U);
+        memcpy(content, statm_line, content_length);
     }
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {

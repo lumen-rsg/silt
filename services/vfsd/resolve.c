@@ -205,7 +205,8 @@ int vfsd_probe_account_root(void) {
 }
 
 static NevaStatus resolve_synthetic(const VfsMount* mount,
-                                    const VfsComponent* component,
+                                    const VfsComponent* components,
+                                    uint32_t count,
                                     uint32_t requested_rights,
                                     uint32_t* reply_handle) {
     uint64_t object_id = 0;
@@ -216,16 +217,21 @@ static NevaStatus resolve_synthetic(const VfsMount* mount,
     if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
         methods |= 1U << (REMOTE_FILE_RPC_READ_AT - 1U);
     }
-    if (mount->synthetic == 1 && component->length == 4
-        && bytes_equal(component->bytes, "null", 4)) {
+    if (mount->synthetic == 1 && count == 2U && components[1].length == 4U
+        && bytes_equal(components[1].bytes, "null", 4U)) {
         object_id = VFSD_SYNTH_DEV_NULL;
         if ((requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
             methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
                 | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
         }
-    } else if (mount->synthetic == 2 && component->length == 4
-               && bytes_equal(component->bytes, "self", 4)) {
+    } else if (mount->synthetic == 2 && count == 2U && components[1].length == 4U
+               && bytes_equal(components[1].bytes, "self", 4U)) {
         object_id = VFSD_SYNTH_PROC_SELF;
+    } else if (mount->synthetic == 2 && count == 3U && components[1].length == 4U
+               && bytes_equal(components[1].bytes, "self", 4U)
+               && components[2].length == 5U
+               && bytes_equal(components[2].bytes, "statm", 5U)) {
+        object_id = VFSD_SYNTH_PROC_STATM;
     } else {
         return NEVA_STATUS_NOT_FOUND;
     }
@@ -236,7 +242,7 @@ static NevaStatus resolve_synthetic(const VfsMount* mount,
     return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
 }
 
-#define VFSD_DIR_CACHE_MAX 16U
+#define VFSD_DIR_CACHE_MAX 256U
 #define VFSD_DIR_CACHE_PATH_MAX 128U
 
 typedef struct {
@@ -294,7 +300,8 @@ static int vfsd_is_cacheable_system_root(const VfsComponent* first_comp) {
     if (!first_comp || first_comp->length != 3U) return 0;
     return bytes_equal(first_comp->bytes, "lib", 3U)
         || bytes_equal(first_comp->bytes, "usr", 3U)
-        || bytes_equal(first_comp->bytes, "bin", 3U);
+        || bytes_equal(first_comp->bytes, "bin", 3U)
+        || bytes_equal(first_comp->bytes, "etc", 3U);
 }
 
 static int vfsd_format_prefix(const VfsComponent components[VFSD_COMPONENT_MAX],
@@ -480,10 +487,8 @@ NevaStatus vfsd_resolve_path(const NevaFsResolveV1* request,
     VfsMount* mount = find_mount(&components[0]);
     if (!mount) return NEVA_STATUS_NOT_FOUND;
     if (mount->synthetic) {
-        return count == 2
-            ? resolve_synthetic(mount, &components[1],
-                                request->requested_rights, reply_handle)
-            : NEVA_STATUS_NOT_FOUND;
+        return resolve_synthetic(mount, components, count,
+                                 request->requested_rights, reply_handle);
     }
     return resolve_provider_path(
         mount, components, 1, count, request->requested_rights,

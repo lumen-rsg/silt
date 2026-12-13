@@ -724,7 +724,7 @@ static void collect_wait_events_depth(int fd, short events, uint32_t* out,
             return;
         }
         for (size_t i = 0; i < n; i++) {
-            if (*count >= cap || *has_untracked) {
+            if (*count >= cap) {
                 *has_untracked = 1;
                 break;
             }
@@ -814,7 +814,7 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
         int has_untracked = 0;
         for (nfds_t i = 0; i < nfds; i++) {
             if (fds[i].fd < 0) continue;
-            if (ev_count >= NEVA_EVENT_WAIT_ANY_MAX || has_untracked) {
+            if (ev_count >= NEVA_EVENT_WAIT_ANY_MAX) {
                 has_untracked = 1;
                 break;
             }
@@ -873,8 +873,7 @@ long silt_sys_ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* ts,
             continue;
         }
 
-        uint64_t step_ns = (idle_iters < 4U) ? 4000000ULL
-            : ((idle_iters < 16U) ? 10000000ULL : 25000000ULL);
+        uint64_t step_ns = (idle_iters < 4U) ? 1000000ULL : 2000000ULL;
         if (effective_deadline != UINT64_MAX) {
             uint64_t rem = effective_deadline > now ? effective_deadline - now : 0;
             if (rem < step_ns) step_ns = rem;

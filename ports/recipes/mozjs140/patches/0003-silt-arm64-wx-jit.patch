@@ -1,0 +1,49 @@
+--- a/js/src/jit/ProcessExecutableMemory.h
++++ b/js/src/jit/ProcessExecutableMemory.h
+@@ -21,7 +21,7 @@
+ // asserts that is <= INT32_MAX. If we ever want to increase this, we need to
+ // ensure RtlAddGrowableFunctionTable does the right thing because
+ // RUNTIME_FUNCTION::EndAddress is a (32-bit) DWORD.
+-static const size_t MaxCodeBytesPerProcess = 2044 * 1024 * 1024;
++static const size_t MaxCodeBytesPerProcess = 32 * 1024 * 1024;
+ #endif
+ 
+ // Limit on the number of bytes of code memory per buffer.  This limit comes
+--- a/js/src/jit/ProcessExecutableMemory.cpp
++++ b/js/src/jit/ProcessExecutableMemory.cpp
+@@ -915,7 +915,7 @@
+ 
+ bool js::jit::CanLikelyAllocateMoreExecutableMemory() {
+   // Use a 8 MB buffer.
+-  static const size_t BufferSize = 8 * 1024 * 1024;
++  static const size_t BufferSize = 2 * 1024 * 1024;
+ 
+   MOZ_ASSERT(execMemory.bytesAllocated() <= MaxCodeBytesPerProcess);
+ 
+--- a/js/src/jit/arm64/vixl/MozCpu-vixl.cpp
++++ b/js/src/jit/arm64/vixl/MozCpu-vixl.cpp
+@@ -151,7 +151,7 @@
+       // errata on Cortex-A53 819472, 826319, 827319 and 824069.
+       // See ARM DDI 0406B page B2-12 for more information.
+       //
+-      "   dc    civac, %[dline]\n"
++      "   dc    cvau, %[dline]\n"
+       :
+       : [dline] "r" (dline)
+       // This code does not write to memory, but the "memory" dependency
+--- a/js/src/jit/FlushICache.cpp
++++ b/js/src/jit/FlushICache.cpp
+@@ -13,12 +13,7 @@
+ 
+ #if defined(JS_CODEGEN_ARM) || defined(JS_CODEGEN_ARM64)
+ 
+-#  ifdef __linux__
+-#    include <linux/version.h>
+-#    define LINUX_HAS_MEMBARRIER (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0))
+-#  else
+-#    define LINUX_HAS_MEMBARRIER 0
+-#  endif
++#  define LINUX_HAS_MEMBARRIER 0
+ 
+ #  if LINUX_HAS_MEMBARRIER || defined(__android__)
+ #    include <string.h>

@@ -1,7 +1,7 @@
 {
   "name": "at-spi2-core",
   "version": "2.62.2",
-  "release": 1,
+  "release": 2,
   "summary": "Assistive Technology Service Provider Interface (ATK + AT-SPI2)",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/at-spi2-core/2.62/at-spi2-core-2.62.2.tar.xz",
@@ -25,7 +25,7 @@
     "-Dintrospection=disabled",
     "-Ddocs=false",
     "-Ddefault_bus=dbus-daemon",
-    "-Ddbus_daemon=/usr/bin/dbus-daemon"
+    "-Ddbus_daemon=/bin/dbus-daemon"
   ],
   "gir_sources": [
     {

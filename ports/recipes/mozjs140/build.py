@@ -54,7 +54,7 @@ def main() -> int:
             "--host=x86_64-unknown-linux-gnu",
             "--prefix=/usr",
             "--libdir=/lib",
-            "--disable-jit",
+            "--enable-jit",
             "--disable-jemalloc",
             "--disable-tests",
             "--disable-debug",

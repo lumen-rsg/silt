@@ -5,11 +5,8 @@
 +enable-animations=false
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,62 @@
 +#!/bin/sh
-+mkdir -p /var/lib/shell/run /var/lib/shell/.cache
-+chmod 700 /var/lib/shell/run
-+
 +export HOME=/var/lib/shell
 +export XDG_RUNTIME_DIR=/var/lib/shell/run
 +export XDG_DATA_DIRS=/usr/share
@@ -17,15 +14,11 @@
 +export GSETTINGS_BACKEND=memory
 +export LIBGL_ALWAYS_SOFTWARE=1
 +export GTK_A11Y=none
++export NO_AT_BRIDGE=1
 +export MESA_SHADER_CACHE_DIR=/var/lib/shell/.cache
 +export SILT_PRESENT_WAYLAND="${SILT_PRESENT_WAYLAND:-/var/lib/wayland/wayland-0}"
 +GNOME_RES="${GNOME_RES:-1280x800}"
 +export MUTTER_DEBUG_DUMMY_MODE_SPECS="$GNOME_RES"
-+
-+PERF_OV="/usr/share/glib-2.0/schemas/10_silt-perf.gschema.override"
-+if [ ! -f /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ]; then
-+  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
-+fi
 +
 +dbus_probe() {
 +  [ -e "$1" ] || return 1
@@ -33,6 +26,19 @@
 +    --dest=org.freedesktop.DBus --type=method_call --print-reply \
 +    /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1
 +}
++
++if ! dbus_probe /var/lib/shell/dbus.sock; then
++  rm -rf /var/lib/shell/run
++fi
++mkdir -p /var/lib/shell/run /var/lib/shell/.cache
++chmod 700 /var/lib/shell/run
++rm -f /var/lib/shell/run/gnome-shell-disable-extensions \
++  /var/lib/shell/run/wayland-0 /var/lib/shell/run/wayland-0.lock
++
++PERF_OV="/usr/share/glib-2.0/schemas/10_silt-perf.gschema.override"
++if [ ! -f /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ]; then
++  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
++fi
 +
 +need_wait=0
 +if ! dbus_probe /var/lib/shell/dbus.sock; then
@@ -50,7 +56,12 @@
 +  need_wait=1
 +fi
 +if [ "$need_wait" = 1 ]; then
-+  sleep 1
++  _w=0
++  while [ "$_w" -lt 20 ]; do
++    dbus_probe /var/lib/shell/dbus.sock && dbus_probe /var/lib/shell/sysdbus.sock && break
++    _w=$((_w + 1))
++  done
++  dbus_probe /var/lib/shell/dbus.sock && dbus_probe /var/lib/shell/sysdbus.sock || sleep 1
 +fi
 +
 +export DBUS_SESSION_BUS_ADDRESS=unix:path=/var/lib/shell/dbus.sock

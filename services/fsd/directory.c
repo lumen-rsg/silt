@@ -429,8 +429,11 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
                 | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE
                 | HANDLE_RIGHT_RENAME_LINK | HANDLE_RIGHT_WRITE_DATA
                 | HANDLE_RIGHT_METADATA_WRITE,
-            .flags = NEVA_DIRECTORY_INFO_FLAG_HAS_MODE,
+            .flags = NEVA_DIRECTORY_INFO_FLAG_HAS_MODE
+                | NEVA_DIRECTORY_INFO_FLAG_HAS_OWNER,
             .mode = dir_inode.mode & 0777U,
+            .uid = dir_inode.uid,
+            .gid = dir_inode.gid,
             .mtime_sec = dir_inode.mtime,
             .ctime_sec = dir_inode.ctime,
         };
@@ -505,9 +508,14 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
             NevfsInode new_inode;
             uint16_t kind = request->kind == NEVA_FS_KIND_DIRECTORY
                 ? NEVFS_KIND_DIRECTORY : NEVFS_KIND_FILE;
-            int rc = nevfs_dir_create(&state->nevfs, dir_ino, dir_gen,
-                                      name, request->name_length, kind,
-                                      request->mode & 0777U, &new_ino, &new_inode);
+            uint16_t owner_uid = (request->flags & NEVA_MUTATION_FLAG_SET_OWNER) != 0
+                ? request->owner_uid : 0U;
+            uint16_t owner_gid = (request->flags & NEVA_MUTATION_FLAG_SET_OWNER) != 0
+                ? request->owner_gid : 0U;
+            int rc = nevfs_dir_create_owned(
+                &state->nevfs, dir_ino, dir_gen, name, request->name_length,
+                kind, request->mode & 0777U, owner_uid, owner_gid,
+                &new_ino, &new_inode);
             if (rc != NEVFS_OK) return fsd_nevfs_status(rc);
             *reply_handle = fsd_mint_nevfs_inode(
                 state, port, new_ino, &new_inode, request->requested_rights);

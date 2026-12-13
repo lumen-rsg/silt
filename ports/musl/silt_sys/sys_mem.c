@@ -38,6 +38,15 @@ typedef struct {
 
 static SiltAnonChunk g_anon_pool[ANON_POOL_MAX_CHUNKS];
 static SiltSysLock g_anon_pool_lock;
+static size_t g_silt_mapped_pages;
+
+long silt_sys_mem_estimated_pages(void) {
+    silt_sys_lock(&g_anon_pool_lock);
+    size_t pages = g_silt_mapped_pages;
+    silt_sys_unlock(&g_anon_pool_lock);
+    if (pages < 4096U) pages = 4096U;
+    return (long)pages;
+}
 
 void silt_sys_mem_reset_locks_in_child(void) {
     silt_sys_lock_reset(&g_anon_pool_lock);
@@ -89,6 +98,7 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
                 }
             }
             uintptr_t base = c->base;
+            g_silt_mapped_pages += need_pages;
             silt_sys_unlock(&g_anon_pool_lock);
             for (size_t p = first; p < first + need_pages; p++) {
                 if (pool_bit_get(need_zero, p)) {
@@ -152,6 +162,7 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
     for (size_t p = 0; p < need_pages; p++) {
         pool_bit_set(c->used_bits, p, 1);
     }
+    g_silt_mapped_pages += need_pages;
     silt_sys_unlock(&g_anon_pool_lock);
     return (uintptr_t)mapped;
 }
@@ -342,6 +353,9 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         if (mapped < (int64_t)USER_MMAP_BASE) {
             return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
         }
+        silt_sys_lock(&g_anon_pool_lock);
+        g_silt_mapped_pages += aligned / USER_PAGE_SIZE;
+        silt_sys_unlock(&g_anon_pool_lock);
         return (long)mapped;
     }
 
@@ -441,6 +455,8 @@ long silt_sys_munmap(void* addr, size_t len) {
                     pool_bit_set(c->used_bits, p, 0);
                     pool_bit_set(c->dirty_bits, p, 1);
                 }
+                if (g_silt_mapped_pages >= count) g_silt_mapped_pages -= count;
+                else g_silt_mapped_pages = 0;
                 if (c->used_bits[0] == 0 && c->used_bits[1] == 0) {
                     size_t active_chunks = 0;
                     for (uint32_t j = 0; j < ANON_POOL_MAX_CHUNKS; j++) {
@@ -461,7 +477,15 @@ long silt_sys_munmap(void* addr, size_t len) {
         }
         silt_sys_unlock(&g_anon_pool_lock);
     }
-    return sys_munmap(addr, aligned) == NEVA_STATUS_OK ? 0 : -EINVAL;
+    if (sys_munmap(addr, aligned) == NEVA_STATUS_OK) {
+        size_t pages = aligned / USER_PAGE_SIZE;
+        silt_sys_lock(&g_anon_pool_lock);
+        if (g_silt_mapped_pages >= pages) g_silt_mapped_pages -= pages;
+        else g_silt_mapped_pages = 0;
+        silt_sys_unlock(&g_anon_pool_lock);
+        return 0;
+    }
+    return -EINVAL;
 }
 
 long silt_sys_mprotect(void* addr, size_t len, int prot) {

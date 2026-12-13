@@ -1656,10 +1656,11 @@ int nevfs_dir_enumerate(NevfsFs* fs, uint32_t dir_ino,
     return NEVFS_OK;
 }
 
-int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
-                     uint32_t expected_parent_gen, const uint8_t* name,
-                     uint16_t name_len, uint16_t kind, uint32_t mode,
-                     uint32_t* new_ino_out, NevfsInode* new_inode_out) {
+int nevfs_dir_create_owned(NevfsFs* fs, uint32_t parent_ino,
+                           uint32_t expected_parent_gen, const uint8_t* name,
+                           uint16_t name_len, uint16_t kind, uint32_t mode,
+                           uint16_t uid, uint16_t gid,
+                           uint32_t* new_ino_out, NevfsInode* new_inode_out) {
     if (!fs || !fs->mounted || fs->failed) return NEVFS_ERR_IO;
     if (!valid_name(name, name_len) || (mode & ~0777U) != 0
         || (kind != NEVFS_KIND_FILE && kind != NEVFS_KIND_DIRECTORY)) {
@@ -1699,6 +1700,8 @@ int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
     memset(&child, 0, sizeof(child));
     child.mode = (uint16_t)((kind == NEVFS_KIND_DIRECTORY ? NEVFS_S_IFDIR : NEVFS_S_IFREG)
                             | (mode & 0777U));
+    child.uid = uid;
+    child.gid = gid;
     child.atime = now;
     child.mtime = now;
     child.ctime = now;
@@ -1774,6 +1777,15 @@ int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
     if (new_ino_out) *new_ino_out = new_ino;
     if (new_inode_out) *new_inode_out = child;
     return NEVFS_OK;
+}
+
+int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
+                     uint32_t expected_parent_gen, const uint8_t* name,
+                     uint16_t name_len, uint16_t kind, uint32_t mode,
+                     uint32_t* new_ino_out, NevfsInode* new_inode_out) {
+    return nevfs_dir_create_owned(
+        fs, parent_ino, expected_parent_gen, name, name_len, kind, mode,
+        0U, 0U, new_ino_out, new_inode_out);
 }
 
 static int tx_destroy_inode(NevfsFs* fs, uint32_t ino, NevfsInode* inode) {

@@ -2,6 +2,7 @@
 
 #include <sched.h>
 #include <string.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #ifndef WNOHANG
@@ -462,7 +463,7 @@ static int pack_envp(SiltExecInfoV3* info, char* const envp[]) {
 long silt_sys_execve(const char* pathname, char* const argv[],
                      char* const envp[]) {
     if (!pathname) return -EFAULT;
-    char argv_buf[127];
+    char argv_buf[3072];
     size_t argv_len = 0;
     uint16_t argv_cnt = 0;
     char* fallback_argv[2] = { (char*)(uintptr_t)pathname, NULL };
@@ -470,7 +471,7 @@ long silt_sys_execve(const char* pathname, char* const argv[],
                              sizeof(argv_buf), &argv_len, &argv_cnt);
     if (arc < 0) return arc;
 
-    char rewritten[127];
+    char rewritten[3072];
     char current_path[NEVA_FS_PATH_MAX + 1U];
     if (strlen(pathname) >= sizeof(current_path)) return -ENAMETOOLONG;
     strcpy(current_path, pathname);
@@ -732,12 +733,23 @@ static void silt_signal_trampoline(int neva_sig) {
     int linux_sig = silt_neva_to_linux_sig(neva_sig);
     if (linux_sig <= 0 || linux_sig >= 32) return;
     void (*fn)(int) = g_user_handlers[linux_sig];
-    if ((g_user_sigflags[linux_sig] & SA_RESETHAND) != 0) {
+    unsigned long flags = g_user_sigflags[linux_sig];
+    if ((flags & SA_RESETHAND) != 0) {
         g_user_handlers[linux_sig] = NULL;
         g_user_sigflags[linux_sig] = 0;
         (void)sys_signal_action(neva_sig, (sighandler_t)0, 0, 1, NULL);
     }
-    if (fn) fn(linux_sig);
+    if (!fn) return;
+    if ((flags & SA_SIGINFO) != 0) {
+        siginfo_t si = { .si_signo = linux_sig };
+        ucontext_t uc = { 0 };
+        void (*si_fn)(int, siginfo_t*, void*) = NULL;
+        uintptr_t raw = (uintptr_t)fn;
+        memcpy(&si_fn, &raw, sizeof(si_fn));
+        si_fn(linux_sig, &si, &uc);
+        return;
+    }
+    fn(linux_sig);
 }
 
 static uint32_t proc_handle_for(pid_t pid) {

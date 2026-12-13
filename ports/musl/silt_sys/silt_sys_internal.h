@@ -101,6 +101,7 @@ typedef enum {
     SILT_SYS_TIMERFD,
     SILT_SYS_EPOLL,
     SILT_SYS_SIGNALFD,
+    SILT_SYS_PROC_STATM,
 } SiltSysKind;
 
 typedef struct {
@@ -112,9 +113,12 @@ typedef struct {
     int status_flags;
     uint8_t dir_writable;
     uint8_t dir_eof;
+    uint8_t meta_cached;
     uint64_t dir_cookie;
     uint64_t offset;
     uint64_t aux_value;
+    uint64_t cached_size;
+    uint64_t cached_change_gen;
     char path[NEVA_FS_PATH_MAX + 1U];
 } SiltSysDesc;
 
@@ -218,6 +222,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
 long silt_sys_munmap(void* addr, size_t len);
 long silt_sys_mprotect(void* addr, size_t len, int prot);
 long silt_sys_msync(void* addr, size_t len, int flags);
+long silt_sys_mem_estimated_pages(void);
 long silt_sys_madvise(void* addr, size_t len, int advice);
 long silt_sys_brk(uintptr_t addr);
 long silt_sys_memfd_create(const char* name, unsigned int flags);

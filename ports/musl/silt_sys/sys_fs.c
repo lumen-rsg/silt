@@ -211,9 +211,15 @@ static NevaServiceResult mutate_path(const char* norm, uint32_t rights,
         .name_offset = sizeof(*req),
         .name_length = llen,
         .kind = (uint16_t)kind,
+        .flags = method == DIRECTORY_RPC_CREATE
+            ? NEVA_MUTATION_FLAG_SET_OWNER : 0U,
         .requested_rights = rights,
         .mode = (uint32_t)(mode & 0777U & ~(uint32_t)g_silt_sys_umask),
         .expected_directory_generation = dinfo.directory_generation,
+        .owner_uid = method == DIRECTORY_RPC_CREATE
+            ? (uint16_t)neva_geteuid() : 0U,
+        .owner_gid = method == DIRECTORY_RPC_CREATE
+            ? (uint16_t)neva_getegid() : 0U,
     };
     memcpy(payload + sizeof(*req), leaf, llen);
     NevaServiceResult res = silt_sys_service_call(
@@ -246,12 +252,34 @@ static void fill_dir_stat(const NevaDirectoryInfoV1* info, int writable,
     st->st_ino = (ino_t)info->object_id;
     st->st_nlink = 1;
     st->st_blksize = 4096;
+    if ((info->flags & NEVA_DIRECTORY_INFO_FLAG_HAS_OWNER) != 0) {
+        st->st_uid = info->uid;
+        st->st_gid = info->gid;
+    }
     st->st_mode = (mode_t)(S_IFDIR | ((info->flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE)
         ? (mode_t)(info->mode & 0777U)
         : (writable ? 0755 : 0555)));
     st->st_atim.tv_sec = (time_t)info->mtime_sec;
     st->st_mtim.tv_sec = (time_t)info->mtime_sec;
     st->st_ctim.tv_sec = (time_t)(info->ctime_sec ? info->ctime_sec : info->mtime_sec);
+}
+
+static int is_proc_statm_path(const char* norm) {
+    if (strcmp(norm, "/proc/self/statm") == 0) return 1;
+    if (strncmp(norm, "/proc/", 6U) != 0) return 0;
+    char pid_path[48];
+    uint32_t pid = (uint32_t)sys_getpid();
+    char rev[12];
+    size_t r = 0;
+    do {
+        rev[r++] = (char)('0' + pid % 10U);
+        pid /= 10U;
+    } while (pid != 0);
+    memcpy(pid_path, "/proc/", 6U);
+    size_t pos = 6U;
+    while (r > 0) pid_path[pos++] = rev[--r];
+    memcpy(pid_path + pos, "/statm", 7U);
+    return strcmp(norm, pid_path) == 0;
 }
 
 long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
@@ -271,6 +299,17 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
         SiltSysKind k = strcmp(norm, "/dev/null") == 0 ? SILT_SYS_NULL
             : strcmp(norm, "/dev/zero") == 0 ? SILT_SYS_ZERO : SILT_SYS_URANDOM;
         int d = silt_sys_desc_alloc(k, 0, 0, status_flags, norm);
+        if (d < 0) return d;
+        int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
+        if (fd < 0) { silt_sys_desc_release(d); return fd; }
+        return fd;
+    }
+    if (is_proc_statm_path(norm)) {
+        if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
+        if ((flags & O_DIRECTORY) != 0) return -ENOTDIR;
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0) return -EACCES;
+        int d = silt_sys_desc_alloc(SILT_SYS_PROC_STATM, 0,
+                                    HANDLE_RIGHT_READ, status_flags, norm);
         if (d < 0) return d;
         int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
         if (fd < 0) { silt_sys_desc_release(d); return fd; }
@@ -392,6 +431,11 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
     int d = silt_sys_desc_alloc(SILT_SYS_FILE, resolved.handle, rights,
                                 status_flags, norm);
     if (d < 0) { (void)sys_handle_close(resolved.handle); return d; }
+    if (access_mode == O_RDONLY && (flags & O_TRUNC) == 0) {
+        g_silt_sys_descs[d].cached_size = info.byte_size;
+        g_silt_sys_descs[d].cached_change_gen = info.change_generation;
+        g_silt_sys_descs[d].meta_cached = 1;
+    }
     int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
     if (fd < 0) { silt_sys_desc_release(d); return fd; }
     silt_sys_fd_sync_cloexec(d);
@@ -448,9 +492,21 @@ long silt_sys_fstat(int fd, struct stat* st) {
         fill_dir_stat(&dinfo, d->dir_writable, st);
         return 0;
     }
+    if (d->kind == SILT_SYS_PROC_STATM) {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFREG | 0444;
+        st->st_nlink = 1;
+        st->st_blksize = 4096;
+        return 0;
+    }
     NevaRemoteFileInfoV1 info = { 0 };
     int rc = silt_sys_query_file(d->handle, &info);
     if (rc < 0) return rc;
+    if ((d->status_flags & O_ACCMODE) == O_RDONLY) {
+        d->cached_size = info.byte_size;
+        d->cached_change_gen = info.change_generation;
+        d->meta_cached = 1;
+    }
     fill_file_stat(&info, st);
     return 0;
 }
@@ -479,6 +535,13 @@ long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFCHR | 0666;
         st->st_nlink = 1;
+        return 0;
+    }
+    if (is_proc_statm_path(norm)) {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFREG | 0444;
+        st->st_nlink = 1;
+        st->st_blksize = 4096;
         return 0;
     }
     int prc = silt_sys_pty_stat_path(norm, st);
@@ -521,6 +584,9 @@ long silt_sys_faccessat(int dirfd, const char* path, int mode, int flags) {
     if (strcmp(norm, "/") == 0) {
         return (mode & W_OK) ? -EACCES : 0;
     }
+    if (is_proc_statm_path(norm)) {
+        return (mode & (W_OK | X_OK)) ? -EACCES : 0;
+    }
     uint32_t rights = HANDLE_RIGHT_METADATA_READ;
     if (mode & R_OK) rights |= HANDLE_RIGHT_READ_DATA;
     if (mode & W_OK) rights |= HANDLE_RIGHT_WRITE_DATA;
@@ -531,14 +597,16 @@ long silt_sys_faccessat(int dirfd, const char* path, int mode, int flags) {
         return 0;
     }
     if (res.handle) (void)sys_handle_close(res.handle);
-    NevaServiceResult dres = silt_sys_resolve_path(
-        norm, NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
-    if (dres.status == NEVA_STATUS_OK && dres.handle) {
-        (void)sys_handle_close(dres.handle);
-        return 0;
+    if (res.status == NEVA_STATUS_ACCESS_DENIED) {
+        NevaServiceResult dres = silt_sys_resolve_path(
+            norm, NEVA_RESOLVE_FLAG_DIRECTORY,
+            HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
+        if (dres.status == NEVA_STATUS_OK && dres.handle) {
+            (void)sys_handle_close(dres.handle);
+            return 0;
+        }
+        if (dres.handle) (void)sys_handle_close(dres.handle);
     }
-    if (dres.handle) (void)sys_handle_close(dres.handle);
     return -silt_sys_status_errno(res.status);
 }
 
@@ -899,6 +967,7 @@ long silt_sys_ftruncate(int fd, off_t length) {
     if (d->kind == SILT_SYS_SHM) return silt_sys_shm_ftruncate(d, length);
     if (d->kind != SILT_SYS_FILE) return -EINVAL;
     if ((d->status_flags & O_ACCMODE) == O_RDONLY) return -EINVAL;
+    d->meta_cached = 0;
     return resize_file(d->handle, (uint64_t)length);
 }
 
@@ -932,6 +1001,7 @@ long silt_sys_fallocate(int fd, int mode, off_t offset, off_t len) {
         int rc = silt_sys_query_file(d->handle, &info);
         if (rc < 0) return rc;
         if (need <= info.byte_size) return 0;
+        d->meta_cached = 0;
         return resize_file(d->handle, need);
     }
     return -EBADF;

@@ -89,10 +89,12 @@ def collect_sources(musl: Path) -> list[Path]:
     return selected
 
 
-def compile_one(task: tuple[list[str], Path, Path]) -> Path:
-    cmd_base, src, obj = task
+def compile_one(task: tuple[list[str], Path, Path, float]) -> Path:
+    cmd_base, src, obj, script_mtime = task
     obj.parent.mkdir(parents=True, exist_ok=True)
-    if obj.is_file() and obj.stat().st_mtime >= src.stat().st_mtime:
+    if (obj.is_file()
+            and obj.stat().st_mtime >= src.stat().st_mtime
+            and obj.stat().st_mtime >= script_mtime):
         return obj
     cmd = cmd_base + ['-c', str(src), '-o', str(obj)]
     subprocess.run(cmd, check=True)
@@ -126,7 +128,7 @@ def main() -> int:
         '-ffreestanding',
         '-nostdinc',
         '-fPIC',
-        '-Os',
+        '-O2',
         '-fno-stack-protector',
         '-fno-builtin',
         '-Wa,--noexecstack',
@@ -155,12 +157,13 @@ def main() -> int:
         '-I', str(musl / 'include'),
     ]
 
-    tasks: list[tuple[list[str], Path, Path]] = []
+    script_mtime = Path(__file__).stat().st_mtime
+    tasks: list[tuple[list[str], Path, Path, float]] = []
     objs: list[Path] = []
     for src in sources:
         rel = src.relative_to(musl / 'src')
         obj = (obj_dir / rel).with_suffix('.o')
-        tasks.append((common_flags, src, obj))
+        tasks.append((common_flags, src, obj, script_mtime))
         objs.append(obj)
 
     workers = min(8, max(1, os.cpu_count() or 4))

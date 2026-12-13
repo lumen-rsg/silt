@@ -44,7 +44,7 @@ dash_c_args = [
   '-march=armv8-a',
   '-ffreestanding',
   '-nostdlib',
-  '-fno-builtin',
+  '-O2',
   '-fPIE',
   '-DBSD=1',
   '-DSHELL=1',

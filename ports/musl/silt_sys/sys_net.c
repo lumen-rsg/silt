@@ -960,15 +960,11 @@ long silt_sys_recvmsg(int fd, struct msghdr* msg, int flags) {
         if (n == 0 || (size_t)n < msg->msg_iov[i].iov_len) break;
     }
 
-    int64_t q = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
-    if (q >= 0 && ((uint64_t)q & NEVA_BYTE_STREAM_HANDLE_READY) != 0) {
+    if (msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)) {
         int recvd[SILT_SCM_RIGHTS_MAX];
         size_t rcount = 0;
-        size_t max_fds = 0;
-        if (msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)) {
-            max_fds = (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int);
-            if (max_fds > SILT_SCM_RIGHTS_MAX) max_fds = SILT_SCM_RIGHTS_MAX;
-        }
+        size_t max_fds = (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int);
+        if (max_fds > SILT_SCM_RIGHTS_MAX) max_fds = SILT_SCM_RIGHTS_MAX;
         while (rcount < SILT_SCM_RIGHTS_MAX) {
             uint64_t tag = 0;
             int64_t h = (int64_t)sys_rpc(
