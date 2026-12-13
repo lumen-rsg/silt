@@ -1,7 +1,7 @@
 {
   "name": "gnome-calculator",
   "version": "51.1",
-  "release": 1,
+  "release": 2,
   "summary": "GNOME Calculator arithmetic, scientific, financial, and unit conversion application",
   "license": "GPL-3.0-or-later",
   "source_url": "https://download.gnome.org/sources/gnome-calculator/51/gnome-calculator-51.1.tar.xz",

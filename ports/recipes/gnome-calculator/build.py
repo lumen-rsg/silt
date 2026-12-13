@@ -51,7 +51,7 @@ def main() -> int:
             "--prefix=/usr",
             "--libdir=/lib",
             "--bindir=/bin",
-            "--libexecdir=/lib/gnome-calculator",
+            "--libexecdir=/usr/libexec",
             "--datadir=/usr/share",
             "--sysconfdir=/etc/conf.d",
             "--buildtype=release",
