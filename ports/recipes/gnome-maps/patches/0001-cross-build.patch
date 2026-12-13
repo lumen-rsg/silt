@@ -1,0 +1,59 @@
+--- a/meson.build
++++ b/meson.build
+@@ -64,13 +64,13 @@
+ 
+ cc = meson.get_compiler('c')
+ 
+-gjs = find_program('gjs')
++gjs = find_program('gjs', required: false)
+ 
+ subdir('po')
+ subdir('src')
+ subdir('lib')
+ subdir('data')
+-subdir('tests')
++# tests disabled for Silt cross-build
+ 
+ gnome.post_install(
+   glib_compile_schemas: true,
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -7,7 +7,7 @@
+ endif
+ 
+ script_conf = configuration_data()
+-script_conf.set('GJS', gjs.full_path())
++script_conf.set('GJS', '/bin/gjs')
+ script_conf.set('PACKAGE_VERSION', version)
+ script_conf.set('libdir', libdir)
+ script_conf.set('prefix', prefix)
+--- a/lib/meson.build
++++ b/lib/meson.build
+@@ -38,26 +38,5 @@
+ 	dependencies: libmaps_deps,
+ 	c_args: cflags,
+ 	install: true,
+-	install_dir: pkglibdir
++	install_dir: libdir
+ )
+-
+-libmaps_gir_targets = gnome.generate_gir(
+-	libmaps,
+-	sources: sources + [headers_private],
+-	nsversion: maps_gir_version,
+-	namespace: maps_gir_name,
+-	identifier_prefix: maps_ns,
+-	symbol_prefix: maps_ns.to_lower(),
+-	includes: [
+-		'GLib-2.0',
+-		'GObject-2.0',
+-		'Shumate-1.0',
+-		'Json-1.0',
+-	],
+-	install: true,
+-	install_dir_gir: join_paths(pkgdatadir, 'gir-' + maps_gir_version),
+-	install_dir_typelib: join_paths(pkglibdir, 'girepository-' + maps_gir_version)
+-)
+-
+-libmaps_gir = libmaps_gir_targets[0]
+-libmaps_typelib = libmaps_gir_targets[1]

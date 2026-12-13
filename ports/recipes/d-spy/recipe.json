@@ -1,0 +1,23 @@
+{
+  "name": "d-spy",
+  "version": "50.0",
+  "release": 1,
+  "summary": "GNOME D-Bus service, interface, and method explorer",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://download.gnome.org/sources/d-spy/50/d-spy-50.0.tar.xz",
+  "sha256": "1bddc86d8a2cf67b4f652dc461ccd8353112f088753420037c75f5454deaad10",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "libdex"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "libdex"
+  ]
+}

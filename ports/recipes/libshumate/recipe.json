@@ -1,0 +1,40 @@
+{
+  "name": "libshumate",
+  "version": "1.7.1",
+  "release": 1,
+  "summary": "GTK4 map rendering widget library",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libshumate/1.7/libshumate-1.7.1.tar.xz",
+  "sha256": "5316878f7d6a2124d8d53bdd3a34b3656f1c2337b2082aa59ed667969c0bd8f4",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "cairo",
+    "gtk4",
+    "libsoup3",
+    "json-glib",
+    "protobuf-c"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "cairo",
+    "silt-sqlite3",
+    "gtk4",
+    "libsoup3",
+    "json-glib",
+    "protobuf-c"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/libshumate/1.7.1/1.fc45/aarch64/libshumate-devel-1.7.1-1.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Shumate-1.0.gir",
+          "shared_library": "libshumate-1.0.so.1"
+        }
+      ]
+    }
+  ]
+}

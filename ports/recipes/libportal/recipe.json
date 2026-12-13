@@ -1,7 +1,7 @@
 {
   "name": "libportal",
   "version": "0.11.0",
-  "release": 1,
+  "release": 2,
   "summary": "Flatpak/XDG desktop portal client library (with GTK4 backend)",
   "license": "LGPL-3.0-only",
   "source_url": "https://github.com/flatpak/libportal/releases/download/0.11.0/libportal-0.11.0.tar.xz",
@@ -26,5 +26,16 @@
     "silt-musl",
     "glib2",
     "gtk4"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/libportal/0.11.0/2.fc45/aarch64/libportal-devel-0.11.0-2.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Xdp-1.0.gir",
+          "shared_library": "libportal.so.1"
+        }
+      ]
+    }
   ]
 }

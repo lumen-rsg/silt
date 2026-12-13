@@ -1,0 +1,60 @@
+{
+  "name": "gnome-maps",
+  "version": "51.3",
+  "release": 1,
+  "summary": "GNOME Maps geographical viewer and route planner",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-maps/51/gnome-maps-51.3.tar.xz",
+  "sha256": "dc5c2004219842972e01b1dc23b0863c865ddcbb95e396d932948c55d6fc7136",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "gjs",
+    "gobject-introspection",
+    "gtk4",
+    "geoclue2",
+    "libadwaita",
+    "libgweather",
+    "geocode-glib",
+    "libportal",
+    "libshumate",
+    "libxml2",
+    "librest",
+    "librsvg",
+    "json-glib",
+    "libsecret"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gjs",
+    "gobject-introspection",
+    "gtk4",
+    "geoclue2",
+    "libadwaita",
+    "libgweather",
+    "geocode-glib",
+    "libportal",
+    "libshumate",
+    "libxml2",
+    "librest",
+    "librsvg",
+    "json-glib",
+    "silt-sqlite3",
+    "libsecret"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gnome-maps/51.3/1.fc45/aarch64/gnome-maps-51.3-1.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "GnomeMaps-1.0.gir",
+          "shared_library": "libgnome-maps.so.0",
+          "gir_dir": "usr/share/gnome-maps/gir-1.0",
+          "typelib_dir": "lib/girepository-1.0"
+        }
+      ]
+    }
+  ]
+}

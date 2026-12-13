@@ -1,0 +1,31 @@
+{
+  "name": "libdex",
+  "version": "1.2.1",
+  "release": 1,
+  "summary": "Future-based programming and fiber library for GLib",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libdex/1.2/libdex-1.2.1.tar.xz",
+  "sha256": "04097471d43fa726de39174f550a4a05470c5b063403a84a6fb43238986cba6f",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "libucontext"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "libucontext"
+  ],
+  "configure_args": [
+    "-Ddocs=false",
+    "-Dexamples=false",
+    "-Dtests=false",
+    "-Dvapi=false",
+    "-Dintrospection=disabled",
+    "-Dliburing=disabled",
+    "-Dpygobject=false",
+    "-Dsysprof=false",
+    "-Dstack-protector=false",
+    "-Dgdbus=disabled"
+  ]
+}

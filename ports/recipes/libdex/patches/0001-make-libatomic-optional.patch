@@ -1,0 +1,17 @@
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -108,10 +108,9 @@
+ if host_machine.system() != 'darwin' and cc.get_argument_syntax() != 'msvc'
+-  libatomic_dep = cc.find_library('atomic')
+-  if not cc.links('int main(){}', dependencies: [libatomic_dep])
+-    error('libatomic dependency is missing!')
+-  endif
+-
++  libatomic_dep = cc.find_library('atomic', required: false)
+   if libatomic_dep.found()
++    if not cc.links('int main(){}', dependencies: [libatomic_dep])
++      error('libatomic dependency is missing!')
++    endif
+     libdex_deps += [libatomic_dep]
+   endif
+ endif
