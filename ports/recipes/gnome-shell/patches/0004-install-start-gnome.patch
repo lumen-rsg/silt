@@ -5,11 +5,12 @@
 +enable-animations=false
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,65 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +export XDG_RUNTIME_DIR=/var/lib/shell/run
 +export XDG_DATA_DIRS=/usr/share
++export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"
 +export GSETTINGS_SCHEMA_DIR=/var/lib/shell
 +export GSETTINGS_BACKEND=memory
 +export LIBGL_ALWAYS_SOFTWARE=1

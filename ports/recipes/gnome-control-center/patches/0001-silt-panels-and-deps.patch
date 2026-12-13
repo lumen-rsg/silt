@@ -1,0 +1,224 @@
+--- a/meson.build
++++ b/meson.build
+@@ -20,8 +20,8 @@
+ 
+ control_center_gettext = meson.project_name() + '-2.0'
+ 
+-host_is_linux = host_machine.system().contains('linux')
+-host_is_linux_not_s390 = host_is_linux and not host_machine.cpu().contains('s390')
++host_is_linux = false
++host_is_linux_not_s390 = false
+ 
+ cc = meson.get_compiler('c')
+ 
+@@ -188,16 +188,7 @@
+   required: false
+ )
+ 
+-# Needs to be a subproject since tecla does not declare dependencies
+-tecla_is_subproject = not tecla_dep.found()
+-if tecla_is_subproject
+-  tecla = subproject(
+-    'tecla',
+-    default_options: [
+-      'werror=false',
+-    ],
+-  )
+-endif
++tecla_is_subproject = false
+ 
+ subproject('libgxdp',
+   default_options: [
+@@ -232,7 +223,7 @@
+ gnome_bg_dep = dependency('gnome-bg-4')
+ gnome_qr_gtk_dep = dependency('gnome-qr-gtk-4')
+ gnome_settings_dep = dependency('gnome-settings-daemon', version: '>= 48.rc', fallback: 'gsd')
+-goa_dep = dependency('goa-1.0', version: goa_req_version, fallback: 'goa')
++goa_dep = dependency('goa-1.0', version: goa_req_version, required: false)
+ gsettings_desktop_dep = dependency('gsettings-desktop-schemas', version: '>= 51.beta')
+ libxml_dep = dependency('libxml-2.0')
+ pulse_dep = dependency('libpulse', version: pulse_req_version)
+@@ -241,7 +232,7 @@
+ gudev_dep = dependency('gudev-1.0', version: '>= 232')
+ epoxy_dep = dependency('epoxy')
+ gcr_dep = dependency('gcr-4', version: '>= 4.1.0')
+-pwquality_dep = dependency('pwquality', version: '>= 1.2.2')
++pwquality_dep = dependency('pwquality', version: '>= 1.2.2', required: false)
+ 
+ m_dep = cc.find_library('m')
+ 
+@@ -270,28 +261,9 @@
+                description: 'Define if langinfo.h supports _NL_TIME_FIRST_WEEKDAY')
+ endif
+ 
+-# Check for CUPS 1.4 or newer
+ cups_dep = dependency('cups', version : '>= 1.4', required: false)
+-assert(cups_dep.found(), 'CUPS 1.4 or newer not found')
+-
+-# https://bugzilla.gnome.org/show_bug.cgi?id=696766
+ cups_cflags = []
+-if cups_dep.version().version_compare('>= 1.6')
+-  cups_cflags += '-D_PPD_DEPRECATED='
+-endif
+-
+-# cups headers
+-check_headers = [
+-  ['HAVE_CUPS_CUPS_H', 'cups/cups.h'],
+-  ['HAVE_CUPS_PPD_H', 'cups/ppd.h']
+-]
+-
+-foreach header: check_headers
+-  assert(cc.has_header(header[1], args: cups_cflags), 'CUPS headers not found: ' + header[1])
+-endforeach
+-
+-config_h.set10('HAVE_CUPS_HTTPCONNECT2',
+-               cc.has_function('httpConnect2', dependencies: cups_dep),
++config_h.set10('HAVE_CUPS_HTTPCONNECT2', false,
+                description: 'Define if httpConnect2() is available in CUPS')
+ 
+ 
+@@ -366,6 +338,12 @@
+              description: 'Define to 1 to build the WWan panel')
+ config_h.set('HAVE_WWAN', host_is_linux,
+              description: 'Define to 1 if WWan is available')
++config_h.set('BUILD_COLOR', false)
++config_h.set('BUILD_ONLINE_ACCOUNTS', false)
++config_h.set('BUILD_PRINTERS', false)
++config_h.set('BUILD_PRIVACY', false)
++config_h.set('BUILD_SOUND', false)
++config_h.set('BUILD_SYSTEM', false)
+ 
+ if host_is_linux_not_s390
+   # gnome-bluetooth
+--- a/panels/meson.build
++++ b/panels/meson.build
+@@ -7,22 +7,15 @@
+ panels = [
+   'applications',
+   'background',
+-  'color',
+   'display',
+   'mouse',
+   'multitasking',
+   'notifications',
+-  'online-accounts',
+   'power',
+-  'printers',
+-  'privacy',
+   'search',
+   'sharing',
+-  'sound',
+-  'system',
+   'universal-access',
+   'wellbeing',
+-  'wwan',
+ ]
+ 
+ if host_is_linux
+--- a/panels/keyboard/meson.build
++++ b/panels/keyboard/meson.build
+@@ -118,10 +118,10 @@
+   deps += ibus_dep
+ endif
+ 
+-if tecla_is_subproject
++if tecla_dep.found()
++  keyboard_previewer_exec = tecla_dep.get_variable('app')
++else
+   keyboard_previewer_exec = get_option('prefix') / get_option('bindir') / 'tecla'
+-else
+-  keyboard_previewer_exec = tecla_dep.get_variable('app')
+ endif
+ 
+ keyboard_panel_lib = static_library(
+--- a/shell/cc-panel-loader.c
++++ b/shell/cc-panel-loader.c
+@@ -36,7 +36,9 @@
+ #ifdef BUILD_BLUETOOTH
+ extern GType cc_bluetooth_panel_get_type (void);
+ #endif /* BUILD_BLUETOOTH */
++#ifdef BUILD_COLOR
+ extern GType cc_color_panel_get_type (void);
++#endif
+ extern GType cc_date_time_panel_get_type (void);
+ extern GType cc_display_panel_get_type (void);
+ extern GType cc_keyboard_panel_get_type (void);
+@@ -47,14 +49,24 @@
+ extern GType cc_wifi_panel_get_type (void);
+ #endif /* BUILD_NETWORK */
+ extern GType cc_notifications_panel_get_type (void);
++#ifdef BUILD_ONLINE_ACCOUNTS
+ extern GType cc_online_accounts_panel_get_type (void);
++#endif
+ extern GType cc_power_panel_get_type (void);
++#ifdef BUILD_PRINTERS
+ extern GType cc_printers_panel_get_type (void);
++#endif
++#ifdef BUILD_PRIVACY
+ extern GType cc_privacy_panel_get_type (void);
++#endif
+ extern GType cc_search_panel_get_type (void);
+ extern GType cc_sharing_panel_get_type (void);
++#ifdef BUILD_SOUND
+ extern GType cc_sound_panel_get_type (void);
++#endif
++#ifdef BUILD_SYSTEM
+ extern GType cc_system_panel_get_type (void);
++#endif
+ extern GType cc_ua_panel_get_type (void);
+ #ifdef BUILD_WACOM
+ extern GType cc_wacom_panel_get_type (void);
+@@ -90,7 +102,9 @@
+ #ifdef BUILD_BLUETOOTH
+     PANEL_TYPE ("bluetooth", cc_bluetooth_panel_get_type, NULL),
+ #endif
++#ifdef BUILD_COLOR
+     PANEL_TYPE ("color", cc_color_panel_get_type, NULL),
++#endif
+     PANEL_TYPE ("display", cc_display_panel_get_type, NULL),
+     PANEL_TYPE ("keyboard", cc_keyboard_panel_get_type, NULL),
+     PANEL_TYPE ("mouse", cc_mouse_panel_get_type, NULL),
+@@ -100,14 +114,24 @@
+     PANEL_TYPE ("wifi", cc_wifi_panel_get_type, cc_wifi_panel_static_init_func),
+ #endif
+     PANEL_TYPE ("notifications", cc_notifications_panel_get_type, NULL),
++#ifdef BUILD_ONLINE_ACCOUNTS
+     PANEL_TYPE ("online-accounts", cc_online_accounts_panel_get_type, NULL),
++#endif
+     PANEL_TYPE ("power", cc_power_panel_get_type, NULL),
++#ifdef BUILD_PRINTERS
+     PANEL_TYPE ("printers", cc_printers_panel_get_type, NULL),
++#endif
++#ifdef BUILD_PRIVACY
+     PANEL_TYPE ("privacy", cc_privacy_panel_get_type, NULL),
++#endif
+     PANEL_TYPE ("search", cc_search_panel_get_type, NULL),
+     PANEL_TYPE ("sharing", cc_sharing_panel_get_type, cc_sharing_panel_static_init_func),
++#ifdef BUILD_SOUND
+     PANEL_TYPE ("sound", cc_sound_panel_get_type, NULL),
++#endif
++#ifdef BUILD_SYSTEM
+     PANEL_TYPE ("system", cc_system_panel_get_type, NULL),
++#endif
+     PANEL_TYPE ("universal-access", cc_ua_panel_get_type, NULL),
+ #ifdef BUILD_WACOM
+     PANEL_TYPE ("wacom", cc_wacom_panel_get_type, cc_wacom_panel_static_init_func),
+@@ -129,6 +153,7 @@
+     const gchar *name;
+ } CcSubpageLoaderVtable;
+ 
++#ifdef BUILD_SYSTEM
+ static CcSubpageLoaderVtable default_subpages[] = {
+     { CC_CATEGORY_SYSTEM, "about" },
+     { CC_CATEGORY_SYSTEM, "datetime" },
+@@ -137,6 +162,10 @@
+ };
+ static CcSubpageLoaderVtable *subpages_vtable = default_subpages;
+ static gsize supages_vtable_len = G_N_ELEMENTS (default_subpages);
++#else
++static CcSubpageLoaderVtable *subpages_vtable = NULL;
++static gsize supages_vtable_len = 0;
++#endif
+ 
+ static int
+ parse_categories (GDesktopAppInfo *app)
