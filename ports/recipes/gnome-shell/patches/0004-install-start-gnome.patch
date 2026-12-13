@@ -1,16 +1,48 @@
 --- /dev/null
 +++ b/src/10_silt-perf.gschema.override
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,14 @@
 +[org.gnome.desktop.interface]
 +enable-animations=false
 +font-name='Adwaita Sans 11'
 +monospace-font-name='Adwaita Mono 11'
 +
++[org.gnome.desktop.background]
++picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'
++picture-uri-dark='file:///usr/share/backgrounds/gnome/adwaita-d.jpg'
++
++[org.gnome.desktop.screensaver]
++picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'
++
 +[org.gnome.shell]
-+favorite-apps=['org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
++favorite-apps=['org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Loupe.desktop', 'org.gnome.Characters.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
+--- /dev/null
++++ b/src/mimeapps.list
+@@ -0,0 +1,22 @@
++[Default Applications]
++inode/directory=org.gnome.Nautilus.desktop
++text/plain=org.gnome.TextEditor.desktop
++text/x-csrc=org.gnome.TextEditor.desktop
++text/x-chdr=org.gnome.TextEditor.desktop
++text/x-python=org.gnome.TextEditor.desktop
++text/markdown=org.gnome.TextEditor.desktop
++application/json=org.gnome.TextEditor.desktop
++application/xml=org.gnome.TextEditor.desktop
++application/x-shellscript=org.gnome.TextEditor.desktop
++image/png=org.gnome.Loupe.desktop
++image/jpeg=org.gnome.Loupe.desktop
++image/webp=org.gnome.Loupe.desktop
++image/gif=org.gnome.Loupe.desktop
++image/bmp=org.gnome.Loupe.desktop
++image/tiff=org.gnome.Loupe.desktop
++image/qoi=org.gnome.Loupe.desktop
++image/x-qoi=org.gnome.Loupe.desktop
++image/vnd.microsoft.icon=org.gnome.Loupe.desktop
++font/ttf=org.gnome.font-viewer.desktop
++font/otf=org.gnome.font-viewer.desktop
++application/x-font-ttf=org.gnome.font-viewer.desktop
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,69 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +export SHELL="${SHELL:-/bin/sh}"
@@ -24,6 +56,8 @@
 +export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 +export GTK_A11Y=none
 +export NO_AT_BRIDGE=1
++export RAYON_NUM_THREADS=1
++export ASYNC_GLOBAL_EXECUTOR_THREADS=1
 +export MESA_SHADER_CACHE_DIR=/var/lib/shell/.cache
 +export SILT_PRESENT_WAYLAND="${SILT_PRESENT_WAYLAND:-/var/lib/wayland/wayland-0}"
 +GNOME_RES="${GNOME_RES:-1280x800}"
@@ -80,7 +114,7 @@
 +exec /bin/gnome-shell --wayland --headless --virtual-monitor "$GNOME_RES" "$@"
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -316,3 +316,12 @@
+@@ -316,3 +316,16 @@
    include_directories: [conf_inc],
    build_rpath: mutter_typelibdir,
  )
@@ -92,4 +126,8 @@
 +
 +install_data('10_silt-perf.gschema.override',
 +  install_dir: join_paths(datadir, 'glib-2.0', 'schemas'),
++)
++
++install_data('mimeapps.list',
++  install_dir: join_paths(datadir, 'applications'),
 +)

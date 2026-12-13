@@ -1,0 +1,13 @@
+{
+  "name": "gnome-backgrounds",
+  "version": "51.0.1",
+  "release": 1,
+  "summary": "Official GNOME 51 desktop backgrounds (selected light/dark JPEG pairs)",
+  "license": "GPL-2.0-or-later AND CC-BY-SA-4.0",
+  "source_url": "https://download.gnome.org/sources/gnome-backgrounds/51/gnome-backgrounds-51.0.1.tar.xz",
+  "sha256": "ec50534d7749be0e1503c5504f826c61d1460d2b41cb84518fa6b2f5547d1e1e",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [],
+  "requires": []
+}

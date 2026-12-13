@@ -26,6 +26,7 @@ EXCLUDED_REL = {
     'src/thread/__unmapself.c',
     'src/signal/restore.c',
     'src/passwd/getpwent_a.c',
+    'src/thread/lock_ptc.c',
 }
 
 

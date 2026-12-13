@@ -1,0 +1,76 @@
+--- a/meson.build
++++ b/meson.build
+@@ -44,7 +44,6 @@
+ endif
+ 
+ gjs = dependency('gjs-1.0', version: '>= 1.50')
+-gjs_console = find_program(gjs.get_variable(pkgconfig: 'gjs_console'), required: true)
+ dependency('gtk4', version: '>=4.6')
+ libadwaita = dependency ('libadwaita-1', version: '>= 1.9.alpha')
+ 
+@@ -73,7 +72,7 @@
+ subdir('lib')
+ subdir('src')
+ 
+-subdir('tests')
++# tests disabled for Silt cross-build
+ 
+ configure_file(
+   output: 'config.h',
+--- a/lib/meson.build
++++ b/lib/meson.build
+@@ -26,20 +26,8 @@
+   include_directories: top_inc,
+   dependencies: libgc_deps,
+   c_args: cflags,
++  link_args: ['-Wl,-soname,libgc.so'],
+   install: true,
+-  install_dir: characters_pkglibdir
++  install_dir: characters_libdir
+ )
+ 
+-gc_gir = gnome.generate_gir(
+-  libgc,
+-  sources: sources + [gc_enums[0], gc_enums[1], gc_h],
+-  nsversion: characters_gir_version,
+-  namespace: characters_ns,
+-  identifier_prefix: characters_ns,
+-  symbol_prefix: characters_ns.to_lower(),
+-  header: gc_h,
+-  includes: ['Gio-2.0', 'Pango-1.0'],
+-  install: true,
+-  install_dir_gir: join_paths(characters_pkgdatadir, 'gir-' + characters_gir_version),
+-  install_dir_typelib: join_paths(characters_pkglibdir, 'girepository-' + characters_gir_version)
+-)
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,5 +1,5 @@
+ script_conf = configuration_data()
+-script_conf.set('GJS', gjs_console.full_path())
++script_conf.set('GJS', '/bin/gjs-console')
+ script_conf.set('PACKAGE_VERSION', characters_version)
+ script_conf.set('appid', application_id)
+ script_conf.set('libdir', characters_libdir)
+@@ -10,13 +10,17 @@
+     output: application_id,
+     configuration: script_conf,
+     install: true,
+-    install_dir: characters_pkgdatadir
++    install_dir: characters_pkgdatadir,
++    install_mode: 'rwxr-xr-x'
+ )
+ 
+-install_symlink(
+-  'gnome-characters',
+-  install_dir: characters_bindir,
+-  pointing_to: characters_pkgdatadir / application_id,
++configure_file(
++    input: 'org.gnome.Characters.in',
++    output: 'gnome-characters',
++    configuration: script_conf,
++    install: true,
++    install_dir: characters_bindir,
++    install_mode: 'rwxr-xr-x'
+ )
+ 
+ resource_data = files(

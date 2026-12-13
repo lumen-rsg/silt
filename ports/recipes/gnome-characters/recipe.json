@@ -1,0 +1,41 @@
+{
+  "name": "gnome-characters",
+  "version": "51.0",
+  "release": 2,
+  "summary": "GNOME Characters character and emoji map application",
+  "license": "BSD-3-Clause AND GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-characters/51/gnome-characters-51.0.tar.xz",
+  "sha256": "8b90e9d7fcff43622ed34677f0029cd74b440185f1639af48c439f63bebadc31",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "pango",
+    "gtk4",
+    "libadwaita",
+    "gjs"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "pango",
+    "gtk4",
+    "libadwaita",
+    "gjs"
+  ],
+  "configure_args": [
+    "-Dinstalled_tests=false"
+  ],
+  "gir_sources": [
+    {
+      "rpm_url": "https://kojipkgs.fedoraproject.org/packages/gnome-characters/51.0/1.fc45/aarch64/gnome-characters-51.0-1.fc45.aarch64.rpm",
+      "girs": [
+        {
+          "name": "Gc-1.0.gir",
+          "shared_library": "libgc.so",
+          "gir_dir": "usr/share/gir-1.0",
+          "typelib_dir": "lib/girepository-1.0"
+        }
+      ]
+    }
+  ]
+}

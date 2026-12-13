@@ -35,7 +35,7 @@ os.execv(silt_cc, [silt_cc] + args)
     env["CARGO_PROFILE_RELEASE_LTO"] = "false"
     env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"] = str(rust_linker)
     env["RUSTFLAGS"] = (
-        f"-C target-feature=-crt-static -C link-arg=-Wl,-soname,libglycin-2.so.0 -L native={sdk / 'lib'}"
+        f"--cfg=rustix_use_libc -C target-feature=-crt-static -C link-arg=-Wl,-soname,libglycin-2.so.0 -L native={sdk / 'lib'}"
     )
     env["PKG_CONFIG"] = str(sdk / "bin" / "silt-pkg-config")
     env["PKG_CONFIG_ALLOW_CROSS"] = "1"
@@ -89,7 +89,7 @@ Cflags: -I${includedir}/glycin-2
 
     env_gtk4 = env.copy()
     env_gtk4["RUSTFLAGS"] = (
-        f"-C target-feature=-crt-static -C link-arg=-Wl,-soname,libglycin-gtk4-2.so.0 "
+        f"--cfg=rustix_use_libc -C target-feature=-crt-static -C link-arg=-Wl,-soname,libglycin-gtk4-2.so.0 "
         f"-L native={lib_dir} -L native={sdk / 'lib'}"
     )
     subprocess.run(

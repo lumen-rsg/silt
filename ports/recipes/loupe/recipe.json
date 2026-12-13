@@ -1,0 +1,28 @@
+{
+  "name": "loupe",
+  "version": "51.2",
+  "release": 1,
+  "summary": "GNOME Image Viewer (Loupe) with in-process glycin-builtin decoding",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://download.gnome.org/sources/loupe/51/loupe-51.2.tar.xz",
+  "sha256": "64ae1f9b381227eada39cb659edf29656ff7e42348823391678fcc01cdac01b8",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "cairo",
+    "gtk4",
+    "libadwaita",
+    "libgweather",
+    "lcms2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "cairo",
+    "gtk4",
+    "libadwaita",
+    "libgweather",
+    "lcms2"
+  ]
+}

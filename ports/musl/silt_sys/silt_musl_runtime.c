@@ -1,6 +1,7 @@
 #include "silt_sys_internal.h"
 
 #include "libc.h"
+#include "lock.h"
 #include "pthread_impl.h"
 
 #include <elf.h>
@@ -22,8 +23,62 @@ extern int _dl_tls_get_module(size_t index, void** image_out,
 extern void _dl_run_init_arrays(void);
 extern void __init_libc(char** envp, char* pn);
 
-static uintptr_t g_static_dtv[33] = { 1, 0 };
-static struct tls_module g_silt_tls_mods[32];
+static uintptr_t g_static_dtv[65] = { 1, 0 };
+static struct tls_module g_silt_tls_mods[64];
+static uintptr_t g_silt_main_tp = 0;
+static pthread_rwlock_t g_silt_ptc_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t g_silt_tls_sync_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void silt_sync_tls_layout(void) {
+    size_t above_tp = GAP_ABOVE_TP;
+    size_t tls_align = 16U;
+    size_t mod_cnt = 0U;
+    if (_dl_tls_layout(&above_tp, &tls_align, &mod_cnt) == 0 && mod_cnt > 0U) {
+        if (mod_cnt > 64U) mod_cnt = 64U;
+        struct tls_module* head = NULL;
+        struct tls_module* tail = NULL;
+        size_t loaded = 0U;
+        for (size_t i = 0; i < mod_cnt; i++) {
+            void* image = NULL;
+            size_t filesz = 0, memsz = 0, align = 16, offset = 0;
+            if (_dl_tls_get_module(i, &image, &filesz, &memsz, &align, &offset) != 0) {
+                break;
+            }
+            struct tls_module* m = &g_silt_tls_mods[i];
+            memset(m, 0, sizeof(*m));
+            m->image = image;
+            m->len = filesz;
+            m->size = memsz;
+            m->align = align;
+            m->offset = offset;
+            if (!head) head = m;
+            else tail->next = m;
+            tail = m;
+            loaded++;
+        }
+        libc.tls_head = head;
+        libc.tls_cnt = loaded;
+    } else {
+        libc.tls_head = NULL;
+        libc.tls_cnt = 0;
+    }
+
+    uintptr_t tp = g_silt_main_tp;
+    g_static_dtv[0] = libc.tls_cnt ? libc.tls_cnt : 1;
+    if (libc.tls_cnt > 0U) {
+        for (size_t i = 0; i < libc.tls_cnt && i < 64U; i++) {
+            g_static_dtv[i + 1U] = tp + g_silt_tls_mods[i].offset;
+        }
+    } else {
+        g_static_dtv[1] = tp + GAP_ABOVE_TP;
+    }
+
+    if (tls_align < 16U) tls_align = 16U;
+    size_t raw_need = sizeof(struct pthread) + above_tp + tls_align
+        + (libc.tls_cnt + 1U) * sizeof(uintptr_t);
+    libc.tls_align = tls_align;
+    libc.tls_size = (raw_need + 15U) & ~(size_t)15U;
+}
 
 // Override musl's weak __init_tls so we preserve ld-silt.so.1's tpidr_el0 and
 // initialize musl's struct pthread inside the 1024-byte headroom below TP.
@@ -54,53 +109,25 @@ void __init_tls(size_t* aux) {
         td->canary = canary;
     }
 
-    size_t above_tp = GAP_ABOVE_TP;
-    size_t tls_align = 16U;
-    size_t mod_cnt = 0U;
-    if (_dl_tls_layout(&above_tp, &tls_align, &mod_cnt) == 0 && mod_cnt > 0U) {
-        if (mod_cnt > 32U) mod_cnt = 32U;
-        struct tls_module* head = NULL;
-        struct tls_module* tail = NULL;
-        for (size_t i = 0; i < mod_cnt; i++) {
-            void* image = NULL;
-            size_t filesz = 0, memsz = 0, align = 16, offset = 0;
-            if (_dl_tls_get_module(i, &image, &filesz, &memsz, &align, &offset) != 0) {
-                break;
-            }
-            struct tls_module* m = &g_silt_tls_mods[i];
-            memset(m, 0, sizeof(*m));
-            m->image = image;
-            m->len = filesz;
-            m->size = memsz;
-            m->align = align;
-            m->offset = offset;
-            if (!head) head = m;
-            else tail->next = m;
-            tail = m;
-        }
-        libc.tls_head = head;
-        libc.tls_cnt = mod_cnt;
-    } else {
-        libc.tls_head = NULL;
-        libc.tls_cnt = 0;
-    }
-
-    g_static_dtv[0] = libc.tls_cnt ? libc.tls_cnt : 1;
-    if (libc.tls_cnt > 0U) {
-        for (size_t i = 0; i < libc.tls_cnt && i < 32U; i++) {
-            g_static_dtv[i + 1U] = tp + g_silt_tls_mods[i].offset;
-        }
-    } else {
-        g_static_dtv[1] = tp + GAP_ABOVE_TP;
-    }
+    g_silt_main_tp = tp;
+    silt_sync_tls_layout();
     td->dtv = g_static_dtv;
-
-    if (tls_align < 16U) tls_align = 16U;
-    size_t raw_need = sizeof(struct pthread) + above_tp + tls_align
-        + (libc.tls_cnt + 1U) * sizeof(uintptr_t);
     libc.can_do_threads = 1;
-    libc.tls_align = tls_align;
-    libc.tls_size = (raw_need + 15U) & ~(size_t)15U;
+}
+
+hidden void __inhibit_ptc(void) {
+    pthread_rwlock_wrlock(&g_silt_ptc_rwlock);
+}
+
+hidden void __acquire_ptc(void) {
+    pthread_rwlock_rdlock(&g_silt_ptc_rwlock);
+    pthread_mutex_lock(&g_silt_tls_sync_lock);
+    silt_sync_tls_layout();
+    pthread_mutex_unlock(&g_silt_tls_sync_lock);
+}
+
+hidden void __release_ptc(void) {
+    pthread_rwlock_unlock(&g_silt_ptc_rwlock);
 }
 
 typedef struct {
