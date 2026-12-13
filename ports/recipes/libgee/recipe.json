@@ -1,0 +1,13 @@
+{
+  "name": "libgee",
+  "version": "0.20.8",
+  "release": 1,
+  "summary": "GObject-based interfaces and classes for commonly used data structures",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/libgee/0.20/libgee-0.20.8.tar.xz",
+  "sha256": "189815ac143d89867193b0c52b7dc31f3aa108a15f04d6b5dca2b6adfad0b0ee",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": ["glib2"],
+  "requires": ["silt-musl", "glib2"]
+}

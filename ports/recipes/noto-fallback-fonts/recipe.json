@@ -1,0 +1,13 @@
+{
+  "name": "noto-fallback-fonts",
+  "version": "2026.12",
+  "release": 1,
+  "summary": "Compact Google Noto fallback fonts (Arabic, CJK SC, Math, Symbols2)",
+  "license": "OFL-1.1",
+  "source_url": "https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSansArabic/hinted/ttf/NotoSansArabic-Regular.ttf",
+  "sha256": "bdff3e5659d67e67def05b33f749683b9376ae819d65d3dd62ac4640b3aaef48",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [],
+  "requires": []
+}

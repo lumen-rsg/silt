@@ -1,0 +1,15 @@
+--- a/meson.build
++++ b/meson.build
+@@ -129,12 +129,9 @@
+ subdir('lib')
+ subdir('src')
+ subdir('search-provider')
+-subdir('help')
+ endif
+ endif
+ 
+ if get_option('doc')
+ subdir('doc')
+ endif
+-
+-subdir('tests')

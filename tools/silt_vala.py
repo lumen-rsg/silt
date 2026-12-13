@@ -25,7 +25,20 @@ RPM_VAPIS = [
         "https://kojipkgs.fedoraproject.org/packages/libgweather/4.6.0/6.fc45/aarch64/libgweather-devel-4.6.0-6.fc45.aarch64.rpm",
         ("gweather4.vapi", "gweather4.deps"),
     ),
+    (
+        "gtksourceview5-devel-5.22.0-1.fc46.aarch64.rpm",
+        "https://dl.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/aarch64/os/Packages/g/gtksourceview5-devel-5.22.0-1.fc46.aarch64.rpm",
+        ("gtksourceview-5.vapi", "gtksourceview-5.deps"),
+    ),
+    (
+        "libsoup3-devel-3.6.6-8.fc45.aarch64.rpm",
+        "https://kojipkgs.fedoraproject.org/packages/libsoup3/3.6.6/8.fc45/aarch64/libsoup3-devel-3.6.6-8.fc45.aarch64.rpm",
+        ("libsoup-3.0.vapi", "libsoup-3.0.deps"),
+    ),
 ]
+
+BLUEPRINT_URL = "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v0.22.2/blueprint-compiler-v0.22.2.tar.gz"
+BLUEPRINT_SHA256 = "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6"
 
 
 def _download_checked(url: str, dst: Path, expected_sha256: str = "") -> None:
@@ -129,16 +142,46 @@ def ensure_host_vala(silt_source: Path, silt_build: Path) -> tuple[Path, Path]:
 
 
 def create_valac_wrapper(bld_dir: Path, silt_source: Path, silt_build: Path) -> Path:
-    """Create host_bin/valac wrapper injecting bundled + Fedora 45 VAPI dirs; return host_bin path."""
+    """Create host_bin/valac wrapper injecting bundled, SDK, and Fedora VAPIs; return host_bin path."""
     valac_bin, extra_vapi_dir = ensure_host_vala(silt_source, silt_build)
     std_vapi_dir = valac_bin.parent.parent / "share" / "vala-0.56" / "vapi"
+    sdk_vapi_dir = silt_build / "sdk" / "usr" / "share" / "vala" / "vapi"
     host_bin = bld_dir / "host_bin"
     host_bin.mkdir(parents=True, exist_ok=True)
     wrap = host_bin / "valac"
     wrap.write_text(
         "#!/bin/sh\n"
-        f'exec "{valac_bin}" "$@" --vapidir="{extra_vapi_dir}" --vapidir="{std_vapi_dir}"\n',
+        f'exec "{valac_bin}" "$@" --vapidir="{sdk_vapi_dir}" --vapidir="{extra_vapi_dir}" --vapidir="{std_vapi_dir}"\n',
         encoding="utf-8",
     )
     wrap.chmod(0o755)
     return host_bin
+
+
+def install_blueprint_compiler(host_bin: Path, silt_source: Path, silt_build: Path) -> Path:
+    """Ensure host blueprint-compiler 0.22.2 wrapper exists in host_bin and return its path."""
+    bp_root = silt_build / "host-blueprint-compiler"
+    src_dir = bp_root / "blueprint-compiler-v0.22.2"
+    if not (src_dir / "blueprintcompiler" / "main.py").is_file():
+        cache_dir = silt_source / "subprojects" / "packagecache"
+        tarball = cache_dir / "blueprint-compiler-v0.22.2.tar.gz"
+        _download_checked(BLUEPRINT_URL, tarball, BLUEPRINT_SHA256)
+        if bp_root.exists():
+            shutil.rmtree(bp_root)
+        bp_root.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tarball, "r:gz") as tf:
+            tf.extractall(bp_root)
+
+    host_bin.mkdir(parents=True, exist_ok=True)
+    bp_bin = host_bin / "blueprint-compiler"
+    bp_bin.write_text(
+        "#!/usr/bin/python3\n"
+        "import os, sys\n"
+        f'sys.path.insert(0, "{src_dir}")\n'
+        'os.environ.setdefault("GI_TYPELIB_PATH", "/usr/lib64/girepository-1.0:/usr/lib/girepository-1.0")\n'
+        "from blueprintcompiler import main\n"
+        "main.main()\n",
+        encoding="utf-8",
+    )
+    bp_bin.chmod(0o755)
+    return bp_bin
