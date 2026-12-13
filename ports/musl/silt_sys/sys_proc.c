@@ -684,7 +684,7 @@ int silt_linux_to_neva_sig(int sig) {
         case SIGTSTP: return NEVA_NATIVE_SIGTSTP;
         case SIGTTIN: return NEVA_NATIVE_SIGTTIN;
         case SIGTTOU: return NEVA_NATIVE_SIGTTOU;
-        default: return (sig > 0 && sig < 24) ? sig : 0;
+        default: return (sig > 0 && sig < 32) ? sig : 0;
     }
 }
 
@@ -700,7 +700,7 @@ int silt_neva_to_linux_sig(int neva_sig) {
         case NEVA_NATIVE_SIGTSTP: return SIGTSTP;
         case NEVA_NATIVE_SIGTTIN: return SIGTTIN;
         case NEVA_NATIVE_SIGTTOU: return SIGTTOU;
-        default: return (neva_sig > 0 && neva_sig < 24) ? neva_sig : 0;
+        default: return (neva_sig > 0 && neva_sig < 32) ? neva_sig : 0;
     }
 }
 
@@ -709,7 +709,7 @@ uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask) {
     for (int s = 1; s < 32; s++) {
         if ((linux_mask & (1ULL << (unsigned int)(s - 1))) != 0) {
             int ns = silt_linux_to_neva_sig(s);
-            if (ns > 0 && ns < 24) out |= (1U << (unsigned int)ns);
+            if (ns > 0 && ns < 32) out |= (1U << (unsigned int)ns);
         }
     }
     return out;
@@ -717,7 +717,7 @@ uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask) {
 
 static uint64_t silt_neva_to_linux_sigmask(uint32_t neva_mask) {
     uint64_t out = 0;
-    for (int ns = 1; ns < 24; ns++) {
+    for (int ns = 1; ns < 32; ns++) {
         if ((neva_mask & (1U << (unsigned int)ns)) != 0) {
             int ls = silt_neva_to_linux_sig(ns);
             if (ls > 0 && ls < 64) out |= (1ULL << (unsigned int)(ls - 1));

@@ -5,7 +5,7 @@
 +enable-animations=false
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +export XDG_RUNTIME_DIR=/var/lib/shell/run
@@ -13,6 +13,7 @@
 +export GSETTINGS_SCHEMA_DIR=/var/lib/shell
 +export GSETTINGS_BACKEND=memory
 +export LIBGL_ALWAYS_SOFTWARE=1
++export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 +export GTK_A11Y=none
 +export NO_AT_BRIDGE=1
 +export MESA_SHADER_CACHE_DIR=/var/lib/shell/.cache
@@ -34,9 +35,10 @@
 +chmod 700 /var/lib/shell/run
 +rm -f /var/lib/shell/run/gnome-shell-disable-extensions \
 +  /var/lib/shell/run/wayland-0 /var/lib/shell/run/wayland-0.lock
++rm -rf /var/lib/shell/.config/ibus
 +
 +PERF_OV="/usr/share/glib-2.0/schemas/10_silt-perf.gschema.override"
-+if [ ! -f /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ]; then
++if [ ! -f /var/lib/shell/gschemas.compiled ] || [ /usr/share/glib-2.0/schemas -nt /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ]; then
 +  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
 +fi
 +

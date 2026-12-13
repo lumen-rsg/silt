@@ -1,10 +1,29 @@
 --- /dev/null
 +++ b/meson.build
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,37 @@
 +project('iso-codes', version: '4.17.0', meson_version: '>= 1.0')
 +
 +datadir = get_option('prefix') / get_option('datadir')
 +install_subdir('data', install_dir: datadir / 'iso-codes', strip_directory: true)
++
++py = find_program('python3')
++xml_script = files('bin/xml_from_json.py')
++data_dir = meson.current_source_dir() / 'data'
++xml_dir = datadir / 'xml' / 'iso-codes'
++
++foreach spec : [
++  ['iso_639.xml', 'iso_639-2'],
++  ['iso_639_3.xml', 'iso_639-3'],
++  ['iso_3166.xml', 'iso_3166-1'],
++]
++  custom_target(
++    spec[0],
++    output: spec[0],
++    command: [py, xml_script, spec[1], data_dir, '@OUTPUT@'],
++    install: true,
++    install_dir: xml_dir,
++  )
++endforeach
 +
 +conf = configuration_data()
 +conf.set('prefix', get_option('prefix'))

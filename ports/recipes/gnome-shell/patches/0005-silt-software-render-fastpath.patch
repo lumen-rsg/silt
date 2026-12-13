@@ -89,3 +89,20 @@
              return;
  
          // Set this before calling the method as the screen recording indicator
+--- a/src/st/st-cursor.c
++++ b/src/st/st-cursor.c
+@@ -173,7 +173,13 @@
+   dir = g_file_get_parent (file);
+   frames = json_node_get_array (root);
+ 
+-  for (i = 0; i < json_array_get_length (frames); i++)
++  guint n_frames = json_array_get_length (frames);
++  if (n_frames > 1 &&
++      g_getenv ("LIBGL_ALWAYS_SOFTWARE") != NULL &&
++      g_getenv ("SILT_ANIMATED_CURSORS") == NULL)
++    n_frames = 1;
++
++  for (i = 0; i < (int) n_frames; i++)
+     {
+       StCursorFrame frame = { 0, };
+       JsonObject *frame_desc;
