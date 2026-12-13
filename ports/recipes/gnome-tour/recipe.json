@@ -1,0 +1,22 @@
+{
+  "name": "gnome-tour",
+  "version": "50.0",
+  "release": 1,
+  "summary": "GNOME Tour guided desktop greeter application",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-tour/50/gnome-tour-50.0.tar.xz",
+  "sha256": "6ce1187031a365bf226a0cd146f17b4773e7ed450883f7cd502f5ecf432b5325",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita"
+  ]
+}

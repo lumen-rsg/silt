@@ -14,7 +14,7 @@
 +picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'
 +
 +[org.gnome.shell]
-+favorite-apps=['org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Loupe.desktop', 'org.gnome.Characters.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
++favorite-apps=['org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Loupe.desktop', 'org.gnome.Characters.desktop', 'org.gnome.Weather.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
 --- /dev/null
 +++ b/src/mimeapps.list
 @@ -0,0 +1,22 @@

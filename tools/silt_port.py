@@ -93,6 +93,9 @@ def _extract_archive(archive: Path, dst_src: Path, subpaths: list[str] | None = 
     if dst_src.exists():
         shutil.rmtree(dst_src)
     dst_src.mkdir(parents=True, exist_ok=True)
+    if archive.suffix.lower() in (".ttf", ".otf"):
+        shutil.copy2(archive, dst_src / archive.name)
+        return
     with tempfile.TemporaryDirectory(dir=dst_src.parent, prefix=".extract-") as tmp:
         cmd = ["tar", "-xf", str(archive), "-C", tmp]
         if subpaths:
