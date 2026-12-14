@@ -72,7 +72,8 @@ int silt_sys_resolve_at_path(int dirfd, const char* path,
     }
     SiltSysDesc* d = silt_sys_fd_get(dirfd, NULL);
     if (!d) return -EBADF;
-    if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR)
+    if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR
+         && d->kind != SILT_SYS_ROOT_DIR)
         || !d->path[0]) return -ENOTDIR;
     return normalize_from(d->path, path, out);
 }
@@ -319,6 +320,16 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
         if (fd < 0) { silt_sys_desc_release(d); return fd; }
         return fd;
     }
+    if (strcmp(norm, "/") == 0) {
+        if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0) return -EISDIR;
+        int d = silt_sys_desc_alloc(SILT_SYS_ROOT_DIR, 0, 0, status_flags, norm);
+        if (d < 0) return d;
+        int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
+        if (fd < 0) { silt_sys_desc_release(d); return fd; }
+        silt_sys_fd_sync_cloexec(d);
+        return fd;
+    }
     if (strcmp(norm, "/dev/tty") == 0) return silt_sys_open_terminal(norm, flags, 0, 0);
     if (strcmp(norm, "/dev/ptmx") == 0) return silt_sys_open_terminal(norm, flags, 0, 1);
     uint64_t pty_id = 0;
@@ -498,6 +509,14 @@ long silt_sys_fstat(int fd, struct stat* st) {
     }
     if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR) {
         return silt_sys_proc_fstat(d, st);
+    }
+    if (d->kind == SILT_SYS_ROOT_DIR) {
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 1;
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 1;
+        st->st_blksize = 4096;
+        return 0;
     }
     if (d->kind == SILT_SYS_PROC_STATM) {
         memset(st, 0, sizeof(*st));
@@ -1162,7 +1181,8 @@ long silt_sys_chdir(const char* path) {
 long silt_sys_fchdir(int fd) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR)
+    if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR
+         && d->kind != SILT_SYS_ROOT_DIR)
         || !d->path[0]) return -ENOTDIR;
     strcpy(g_silt_sys_cwd, d->path);
     return 0;
@@ -1271,4 +1291,54 @@ long silt_sys_mknodat(int dirfd, const char* path, mode_t mode, dev_t dev) {
         NEVA_FS_KIND_FILE, DIRECTORY_RPC_CREATE);
     if (res.handle) (void)sys_handle_close(res.handle);
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
+}
+
+long silt_sys_root_getdents(SiltSysDesc* d, void* dirp, unsigned int count) {
+    static const char* const k_root_candidates[] = {
+        ".", "..", "bin", "boot", "dev", "etc", "home",
+        "lib", "proc", "root", "tmp", "usr", "var", "test.txt",
+    };
+    static const size_t k_count = sizeof(k_root_candidates) / sizeof(k_root_candidates[0]);
+    if (!d || d->kind != SILT_SYS_ROOT_DIR) return -ENOTDIR;
+    if (!dirp && count > 0) return -EFAULT;
+
+    size_t idx = (size_t)d->offset;
+    unsigned int written = 0;
+    while (idx < k_count) {
+        const char* name = k_root_candidates[idx];
+        ino_t ino = 1;
+        unsigned char dtype = DT_DIR;
+        if (idx >= 2U) {
+            char path[32];
+            size_t nlen = strlen(name);
+            path[0] = '/';
+            memcpy(path + 1U, name, nlen + 1U);
+            struct stat st;
+            if (silt_sys_newfstatat(AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+                idx++;
+                continue;
+            }
+            ino = st.st_ino ? st.st_ino : (ino_t)(idx + 2U);
+            dtype = S_ISDIR(st.st_mode) ? DT_DIR
+                : S_ISREG(st.st_mode) ? DT_REG
+                : S_ISLNK(st.st_mode) ? DT_LNK : DT_UNKNOWN;
+        }
+        size_t nlen = strlen(name);
+        size_t rec_len = (offsetof(struct dirent, d_name) + nlen + 1U + 7U) & ~7U;
+        if (written + rec_len > count) {
+            if (written == 0) return -EINVAL;
+            break;
+        }
+        struct dirent* out = (struct dirent*)((uint8_t*)dirp + written);
+        memset(out, 0, rec_len);
+        out->d_ino = ino;
+        out->d_off = (off_t)(idx + 1U);
+        out->d_reclen = (unsigned short)rec_len;
+        out->d_type = dtype;
+        memcpy(out->d_name, name, nlen + 1U);
+        written += (unsigned int)rec_len;
+        idx++;
+    }
+    d->offset = (uint64_t)idx;
+    return (long)written;
 }

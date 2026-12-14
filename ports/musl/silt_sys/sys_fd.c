@@ -519,7 +519,8 @@ long silt_sys_pipe2(int pipefd[2], int flags) {
 long silt_sys_lseek(int fd, off_t offset, int whence) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if ((d->kind == SILT_SYS_DIRECTORY || d->kind == SILT_SYS_PROC_DIR)
+    if ((d->kind == SILT_SYS_DIRECTORY || d->kind == SILT_SYS_PROC_DIR
+         || d->kind == SILT_SYS_ROOT_DIR)
         && offset == 0 && whence == SEEK_SET) {
         if (d->kind == SILT_SYS_DIRECTORY && d->aux_handle) {
             (void)sys_shm_unmap(d->aux_handle);
@@ -864,6 +865,7 @@ static long fd_read_impl(int fd, void* buf, size_t count, off_t* off_ov) {
             return silt_sys_proc_read(d, buf, count, off_ov);
         case SILT_SYS_DIRECTORY:
         case SILT_SYS_PROC_DIR:
+        case SILT_SYS_ROOT_DIR:
             return -EISDIR;
         default:
             return -EBADF;
@@ -986,6 +988,7 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
     if (d->kind == SILT_SYS_PROC_DIR) return silt_sys_proc_getdents(d, dirp, count);
+    if (d->kind == SILT_SYS_ROOT_DIR) return silt_sys_root_getdents(d, dirp, count);
     if (d->kind != SILT_SYS_DIRECTORY) return -ENOTDIR;
     if (!dirp && count > 0) return -EFAULT;
 

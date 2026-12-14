@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -116,10 +117,45 @@ PACKAGES = [
 ]
 
 
+def _version_sort_key(version: str, release: int) -> tuple[list[tuple[int, int | str]], int]:
+    parts: list[tuple[int, int | str]] = []
+    for tok in re.split(r"(\d+)", version):
+        if not tok:
+            continue
+        if tok.isdigit():
+            parts.append((0, int(tok)))
+        else:
+            parts.append((1, tok))
+    return parts, int(release)
+
+
+def _select_latest_port_packages(ports_repo: Path, skip_names: set[str]) -> list[tuple[str, Path]]:
+    index_path = ports_repo / "index.json"
+    if not index_path.is_file():
+        return []
+    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    latest: dict[str, tuple[tuple[list[tuple[int, int | str]], int], str, Path]] = {}
+    for entry in index_data.get("packages", []):
+        name = entry.get("name", "")
+        filename = entry.get("filename", "")
+        if not name or not filename or name in skip_names:
+            continue
+        spkg_path = ports_repo / filename
+        if not spkg_path.is_file():
+            raise FileNotFoundError(f"Missing port archive referenced in index: {spkg_path}")
+        key = _version_sort_key(str(entry.get("version", "")), int(entry.get("release", 0)))
+        prev = latest.get(name)
+        if prev is None or key > prev[0]:
+            latest[name] = (key, filename, spkg_path)
+    return [(fn, path) for _, fn, path in sorted(latest.values(), key=lambda item: item[1])]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--silt-source", type=Path, default=Path("/home/cv2/CLionProjects/silt-os"))
     parser.add_argument("--silt-build", type=Path, default=Path("/home/cv2/CLionProjects/silt-os/build"))
+    parser.add_argument("--ports-repo", type=Path, default=None)
+    parser.add_argument("--no-ports", action="store_true")
     parser.add_argument("--host", default="cv2@192.168.1.100")
     parser.add_argument("--remote-dir", default="/srv/silt-repo/public")
     args = parser.parse_args()
@@ -128,6 +164,7 @@ def main() -> None:
     key = args.silt_source / "tests/pkg/dev-signing-key.pem"
     pub = args.silt_source / "rootfs/etc/pkg/keys.pub"
     web_dir = args.silt_source / "web/silt-repo"
+    ports_repo = None if args.no_ports else (args.ports_repo or (args.silt_build / "ports-repo"))
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -185,6 +222,11 @@ def main() -> None:
                 ],
                 check=True,
             )
+
+        if ports_repo is not None and ports_repo.is_dir():
+            base_names = {pkg["name"] for pkg in PACKAGES}
+            for filename, src_spkg in _select_latest_port_packages(ports_repo, base_names):
+                shutil.copy2(src_spkg, arch_dir / filename)
 
         subprocess.run(
             [sys.executable, str(mkpkg), "repo", "--dir", str(arch_dir), "--key", str(key)],

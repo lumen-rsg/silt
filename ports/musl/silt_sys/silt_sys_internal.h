@@ -104,6 +104,7 @@ typedef enum {
     SILT_SYS_PROC_STATM,
     SILT_SYS_PROC_FILE,
     SILT_SYS_PROC_DIR,
+    SILT_SYS_ROOT_DIR,
 } SiltSysKind;
 
 typedef struct {
@@ -181,6 +182,7 @@ int silt_sys_resolve_at_path(int dirfd, const char* path,
                              char out[NEVA_FS_PATH_MAX + 1U]);
 NevaServiceResult silt_sys_resolve_path(const char* path, uint32_t flags,
                                         uint32_t rights);
+long silt_sys_root_getdents(SiltSysDesc* d, void* dirp, unsigned int count);
 int silt_sys_query_file(uint32_t handle, NevaRemoteFileInfoV1* info);
 long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode);
 long silt_sys_fstat(int fd, struct stat* st);

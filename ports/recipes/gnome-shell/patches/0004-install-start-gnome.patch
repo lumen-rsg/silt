@@ -42,10 +42,14 @@
 +application/x-font-ttf=org.gnome.font-viewer.desktop
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,79 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
-+export SHELL="${SHELL:-/bin/sh}"
++if [ -x /bin/zsh ]; then
++  export SHELL=/bin/zsh
++else
++  export SHELL="${SHELL:-/bin/sh}"
++fi
 +export LANG="${LANG:-C.UTF-8}"
 +if [ -z "${LC_ALL:-}" ] || [ "$LC_ALL" = C ] || [ "$LC_ALL" = POSIX ]; then
 +  export LC_ALL=C.UTF-8
@@ -85,7 +89,8 @@
 +rm -rf /var/lib/shell/.config/ibus
 +
 +PERF_OV="/usr/share/glib-2.0/schemas/10_silt-perf.gschema.override"
-+if [ ! -f /var/lib/shell/gschemas.compiled ] || [ /usr/share/glib-2.0/schemas -nt /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ]; then
++ZSH_OV="/usr/share/glib-2.0/schemas/20_silt-zsh.gschema.override"
++if [ ! -f /var/lib/shell/gschemas.compiled ] || [ /usr/share/glib-2.0/schemas -nt /var/lib/shell/gschemas.compiled ] || [ "$PERF_OV" -nt /var/lib/shell/gschemas.compiled ] || [ "$ZSH_OV" -nt /var/lib/shell/gschemas.compiled ]; then
 +  /bin/glib-compile-schemas /usr/share/glib-2.0/schemas --targetdir=/var/lib/shell
 +fi
 +
