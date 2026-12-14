@@ -1,0 +1,36 @@
+{
+  "name": "gnome-system-monitor",
+  "version": "51.1",
+  "release": 2,
+  "summary": "Process viewer and system resource monitor for GNOME",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-system-monitor/51/gnome-system-monitor-51.1.tar.xz",
+  "sha256": "acf0a61b02b18d20e29cc36cd275ed48fe5e2beeaac99140b299e659cb6493c6",
+  "build_system": "meson",
+  "configure_args": [
+    "--libexecdir=/usr/libexec",
+    "-Dsystemd=false",
+    "-Db_lto=false"
+  ],
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "librsvg",
+    "glibmm2.68",
+    "gtkmm4.0",
+    "libgtop2",
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "librsvg",
+    "glibmm2.68",
+    "gtkmm4.0",
+    "libgtop2",
+    "libcxx"
+  ]
+}

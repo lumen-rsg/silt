@@ -72,7 +72,8 @@ int silt_sys_resolve_at_path(int dirfd, const char* path,
     }
     SiltSysDesc* d = silt_sys_fd_get(dirfd, NULL);
     if (!d) return -EBADF;
-    if (d->kind != SILT_SYS_DIRECTORY || !d->path[0]) return -ENOTDIR;
+    if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR)
+        || !d->path[0]) return -ENOTDIR;
     return normalize_from(d->path, path, out);
 }
 
@@ -304,6 +305,9 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
         if (fd < 0) { silt_sys_desc_release(d); return fd; }
         return fd;
     }
+    if (silt_sys_proc_is_path(norm)) {
+        return silt_sys_proc_open(norm, flags);
+    }
     if (is_proc_statm_path(norm)) {
         if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
         if ((flags & O_DIRECTORY) != 0) return -ENOTDIR;
@@ -492,6 +496,9 @@ long silt_sys_fstat(int fd, struct stat* st) {
         fill_dir_stat(&dinfo, d->dir_writable, st);
         return 0;
     }
+    if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR) {
+        return silt_sys_proc_fstat(d, st);
+    }
     if (d->kind == SILT_SYS_PROC_STATM) {
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFREG | 0444;
@@ -536,6 +543,9 @@ long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags
         st->st_mode = S_IFCHR | 0666;
         st->st_nlink = 1;
         return 0;
+    }
+    if (silt_sys_proc_is_path(norm)) {
+        return silt_sys_proc_stat(norm, st, flags);
     }
     if (is_proc_statm_path(norm)) {
         memset(st, 0, sizeof(*st));
@@ -583,6 +593,9 @@ long silt_sys_faccessat(int dirfd, const char* path, int mode, int flags) {
     if (rc < 0) return rc;
     if (strcmp(norm, "/") == 0) {
         return (mode & W_OK) ? -EACCES : 0;
+    }
+    if (silt_sys_proc_is_path(norm)) {
+        return silt_sys_proc_access(norm, mode);
     }
     if (is_proc_statm_path(norm)) {
         return (mode & (W_OK | X_OK)) ? -EACCES : 0;
@@ -869,6 +882,10 @@ long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) 
         return (long)n;
     }
 
+    if (silt_sys_proc_is_path(norm)) {
+        return silt_sys_proc_readlink(norm, buf, bufsiz);
+    }
+
     struct stat st;
     int rc = (int)silt_sys_newfstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW);
     if (rc < 0) return rc;
@@ -1022,8 +1039,17 @@ long silt_sys_fsync(int fd) {
 
 long silt_sys_fstatfs(int fd, struct statfs* buf) {
     if (!buf) return -EFAULT;
-    if (!silt_sys_fd_get(fd, NULL)) return -EBADF;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
     memset(buf, 0, sizeof(*buf));
+    if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR
+        || d->kind == SILT_SYS_PROC_STATM) {
+        buf->f_type = 0x9fa0;
+        buf->f_bsize = 4096;
+        buf->f_namelen = 255;
+        buf->f_frsize = 4096;
+        return 0;
+    }
     buf->f_type = 0x53494C54;
     buf->f_bsize = 4096;
     buf->f_blocks = 4096;
@@ -1054,10 +1080,19 @@ long silt_sys_fstatfs(int fd, struct statfs* buf) {
 
 long silt_sys_statfs(const char* path, struct statfs* buf) {
     if (!path || !buf) return -EFAULT;
+    char norm[NEVA_FS_PATH_MAX + 1U];
+    int nrc = silt_sys_normalize_path(path, norm);
     struct stat st;
     long rc = silt_sys_newfstatat(AT_FDCWD, path, &st, 0);
     if (rc < 0) return rc;
     memset(buf, 0, sizeof(*buf));
+    if (nrc == 0 && silt_sys_proc_is_path(norm)) {
+        buf->f_type = 0x9fa0;
+        buf->f_bsize = 4096;
+        buf->f_namelen = 255;
+        buf->f_frsize = 4096;
+        return 0;
+    }
     buf->f_type = 0x53494C54;
     buf->f_bsize = 4096;
     buf->f_blocks = 4096;
@@ -1102,6 +1137,14 @@ long silt_sys_chdir(const char* path) {
         strcpy(g_silt_sys_cwd, norm);
         return 0;
     }
+    if (silt_sys_proc_is_path(norm)) {
+        struct stat st;
+        long prc = silt_sys_proc_stat(norm, &st, 0);
+        if (prc < 0) return prc;
+        if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+        strcpy(g_silt_sys_cwd, norm);
+        return 0;
+    }
     NevaServiceResult res = silt_sys_resolve_path(
         norm, NEVA_RESOLVE_FLAG_DIRECTORY,
         HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
@@ -1119,7 +1162,8 @@ long silt_sys_chdir(const char* path) {
 long silt_sys_fchdir(int fd) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if (d->kind != SILT_SYS_DIRECTORY || !d->path[0]) return -ENOTDIR;
+    if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR)
+        || !d->path[0]) return -ENOTDIR;
     strcpy(g_silt_sys_cwd, d->path);
     return 0;
 }

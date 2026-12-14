@@ -102,6 +102,8 @@ typedef enum {
     SILT_SYS_EPOLL,
     SILT_SYS_SIGNALFD,
     SILT_SYS_PROC_STATM,
+    SILT_SYS_PROC_FILE,
+    SILT_SYS_PROC_DIR,
 } SiltSysKind;
 
 typedef struct {
@@ -119,6 +121,8 @@ typedef struct {
     uint64_t aux_value;
     uint64_t cached_size;
     uint64_t cached_change_gen;
+    char* proc_buf;
+    size_t proc_len;
     char path[NEVA_FS_PATH_MAX + 1U];
 } SiltSysDesc;
 
@@ -148,6 +152,7 @@ int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
 int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags);
 int silt_sys_fd_capacity(int required);
 SiltSysDesc* silt_sys_fd_get(int fd, int* err_out);
+int silt_sys_fd_desc_index(int fd);
 void silt_sys_desc_release(int desc_idx);
 void silt_sys_fd_sync_cloexec(int desc_idx);
 int silt_sys_status_errno(NevaStatus status);
@@ -301,6 +306,7 @@ long silt_sys_eventfd_io(SiltSysDesc* desc, void* buf, size_t len, int writing);
 long silt_sys_timerfd_read(SiltSysDesc* desc, void* buf, size_t len);
 long silt_sys_signalfd_read(SiltSysDesc* desc, void* buf, size_t len);
 void silt_sys_epoll_release(uint32_t handle);
+void silt_sys_epoll_notify_fd_closed(int fd, int desc_idx);
 void silt_sys_timerfd_release(uint32_t handle);
 void silt_sys_signalfd_release(uint32_t handle);
 uint64_t silt_sys_signalfd_watched_mask(void);
@@ -364,3 +370,22 @@ long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags);
 long silt_sys_uname(struct utsname* buf);
 long silt_sys_prlimit64(pid_t pid, unsigned int resource, const void* new_rlim,
                         void* old_rlim);
+
+// Synthetic /proc & Linux telemetry syscalls (sys_procfs.c)
+struct sysinfo;
+struct rusage;
+struct tms;
+int silt_sys_proc_is_path(const char* norm);
+long silt_sys_proc_open(const char* norm, int flags);
+long silt_sys_proc_stat(const char* norm, struct stat* st, int flags);
+long silt_sys_proc_fstat(SiltSysDesc* d, struct stat* st);
+long silt_sys_proc_access(const char* norm, int mode);
+long silt_sys_proc_readlink(const char* norm, char* buf, size_t bufsiz);
+long silt_sys_proc_read(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov);
+long silt_sys_proc_getdents(SiltSysDesc* d, void* dirp, unsigned int count);
+void silt_sys_proc_close(SiltSysDesc* d);
+int silt_sys_proc_set_comm(const char* name, size_t len);
+long silt_sys_sysinfo(struct sysinfo* info);
+long silt_sys_sched_getaffinity(pid_t pid, size_t cpusetsize, unsigned char* mask);
+long silt_sys_getrusage(int who, struct rusage* ru);
+long silt_sys_times(struct tms* buf);

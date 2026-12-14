@@ -1,0 +1,26 @@
+{
+  "name": "btop",
+  "version": "1.4.7",
+  "release": 2,
+  "summary": "Resource monitor that shows usage and stats for processor, memory, disks, network and processes",
+  "license": "Apache-2.0",
+  "source_url": "https://github.com/aristocratos/btop/archive/refs/tags/v1.4.7.tar.gz",
+  "sha256": "933de2e4d1b2211a638be463eb6e8616891bfba73aef5d38060bd8319baeefc6",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DBTOP_GPU=OFF",
+    "-DBTOP_LTO=OFF",
+    "-DBTOP_STATIC=OFF",
+    "-DBUILD_TESTING=OFF",
+    "-DCMAKE_INSTALL_PREFIX=/usr",
+    "-DCMAKE_INSTALL_BINDIR=/bin",
+    "-DCMAKE_INSTALL_DATADIR=/usr/share"
+  ],
+  "depends": [
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "libcxx"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "name": "cairomm1.16",
+  "version": "1.18.1",
+  "release": 1,
+  "summary": "C++ API for the Cairo graphics library",
+  "license": "LGPL-2.0-or-later",
+  "source_url": "https://www.cairographics.org/releases/cairomm-1.18.1.tar.xz",
+  "sha256": "e0e996a979ee52c840dca3ee74f5d005e3259b94ddce58f255d3b6f47c8cb41d",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dmaintainer-mode=false",
+    "-Dbuild-documentation=false",
+    "-Dbuild-examples=false",
+    "-Dbuild-tests=false",
+    "-Dboost-shared=false"
+  ],
+  "depends": [
+    "cairo",
+    "libsigc++30",
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "cairo",
+    "libsigc++30",
+    "libcxx"
+  ]
+}

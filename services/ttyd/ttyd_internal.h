@@ -8,6 +8,8 @@
 #define TTY_CLIENT_CONTROLLER_ID 2ULL
 #define TTY_EDIT_CAPACITY 255U
 #define INITD_CONTROL_READY 1U
+#define TTYD_POSIX_OUTPUT_CAPACITY 16384U
+#define TTYD_POSIX_WRITE_MAX 4096U
 
 typedef struct {
     uint8_t bytes[NEVA_TTY_INPUT_CAPACITY];
@@ -66,6 +68,9 @@ typedef struct {
     uint8_t input_flags;
     uint8_t extended;
     uint8_t input_kind[NEVA_TTY_INPUT_CAPACITY];
+    uint32_t posix_output_head;
+    uint32_t posix_output_count;
+    uint8_t posix_output[TTYD_POSIX_OUTPUT_CAPACITY];
 } TtyOwnership;
 
 extern uint32_t g_port;
@@ -83,6 +88,31 @@ static inline TtyOwnership* tty_owner(TtyState* tty) {
     return tty == &g_uart ? &g_uart_owner : &g_pair_owners[tty - g_pairs];
 }
 
+static inline int ttyd_uses_posix_out(const TtyState* tty) {
+    return tty && !tty->uart && tty_owner((TtyState*)tty)->posix != 0;
+}
+
+static inline uint32_t ttyd_output_count(const TtyState* tty) {
+    if (!tty) return 0;
+    return ttyd_uses_posix_out(tty)
+        ? tty_owner((TtyState*)tty)->posix_output_count
+        : tty->output.count;
+}
+
+static inline uint32_t ttyd_output_capacity(const TtyState* tty) {
+    return ttyd_uses_posix_out(tty)
+        ? TTYD_POSIX_OUTPUT_CAPACITY : NEVA_TTY_OUTPUT_CAPACITY;
+}
+
+static inline void ttyd_output_clear(TtyState* tty) {
+    if (!tty) return;
+    tty->output.head = 0;
+    tty->output.count = 0;
+    TtyOwnership* owner = tty_owner(tty);
+    owner->posix_output_head = 0;
+    owner->posix_output_count = 0;
+}
+
 static inline uint64_t uptime_ms(void) {
     return sys_rpc(g_system, SYSTEM_RPC_UPTIME, 0, 0);
 }
@@ -96,6 +126,7 @@ static inline void tty_state_changed(TtyState* tty) {
 // line_discipline.c
 int ttyd_input_pop(TtyState* tty, uint8_t* byte);
 int ttyd_output_pop(TtyState* tty, uint8_t* byte);
+uint32_t ttyd_output_pop_bulk(TtyState* tty, uint8_t* dst, uint32_t max_count);
 NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
                              uint32_t count);
 void ttyd_signal_foreground(TtyState* tty, uint32_t signal_number);

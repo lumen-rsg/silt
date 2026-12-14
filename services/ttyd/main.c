@@ -125,13 +125,37 @@ void main(void) {
     }
     neva_println("C8_TTYD: EL0 line discipline ready");
 
+    uint64_t now_ms = uptime_ms();
+    uint64_t last_uart_ms = now_ms;
+    uint64_t last_lease_ms = now_ms;
+    uint32_t burst = 0;
+
     for (;;) {
-        uint64_t deadline = (uptime_ms() + 250U) * 1000000ULL;
+        uint64_t deadline = (now_ms + 250U) * 1000000ULL;
         NevaServiceInvocation call = sys_service_recv_or_wake(
             g_binding, deadline);
-        drain_uart();
-        expire_master_leases();
-        if (call.status != NEVA_STATUS_OK) continue;
+        if (call.status != NEVA_STATUS_OK) {
+            burst = 0;
+            now_ms = uptime_ms();
+            last_uart_ms = now_ms;
+            drain_uart();
+            if (now_ms - last_lease_ms >= 250U) {
+                expire_master_leases();
+                last_lease_ms = now_ms;
+            }
+            continue;
+        }
+        if ((++burst & 63U) == 0) {
+            now_ms = uptime_ms();
+            if (now_ms - last_uart_ms >= 20U) {
+                drain_uart();
+                last_uart_ms = now_ms;
+            }
+            if (now_ms - last_lease_ms >= 250U) {
+                expire_master_leases();
+                last_lease_ms = now_ms;
+            }
+        }
         if (call.object_type == NEVA_OBJECT_TYPE_TTY_CONTROLLER
             && call.interface_id == NEVA_TTY_CONTROLLER_INTERFACE_ID
             && (call.object_id == TTY_UART_OBJECT_ID || call.object_id == TTY_CLIENT_CONTROLLER_ID)) {

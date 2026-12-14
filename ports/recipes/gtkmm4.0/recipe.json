@@ -1,0 +1,31 @@
+{
+  "name": "gtkmm4.0",
+  "version": "4.24.0",
+  "release": 1,
+  "summary": "C++ interface for GTK 4",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/gtkmm/4.24/gtkmm-4.24.0.tar.xz",
+  "sha256": "7fd9cea356e7d3b74bf7d2a51d7e0e6763f3f9f1cddc5e77c8b0b5b7fa9d5e5a",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dmaintainer-mode=false",
+    "-Dbuild-documentation=false",
+    "-Dbuild-demos=false",
+    "-Dbuild-tests=false"
+  ],
+  "depends": [
+    "gtk4",
+    "glibmm2.68",
+    "cairomm1.16",
+    "pangomm2.48",
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "gtk4",
+    "glibmm2.68",
+    "cairomm1.16",
+    "pangomm2.48",
+    "libcxx"
+  ]
+}

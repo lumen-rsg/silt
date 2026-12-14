@@ -168,6 +168,8 @@ static void desc_close_detached(SiltSysDesc* d) {
         silt_sys_epoll_release(d->handle);
     } else if (d->kind == SILT_SYS_SIGNALFD) {
         silt_sys_signalfd_release(d->handle);
+    } else if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR) {
+        silt_sys_proc_close(d);
     } else if (d->kind == SILT_SYS_DIRECTORY) {
         if (d->aux_handle) (void)sys_shm_unmap(d->aux_handle);
         if (d->handle) (void)sys_handle_close(d->handle);
@@ -216,6 +218,14 @@ SiltSysDesc* silt_sys_fd_get(int fd, int* err_out) {
     SiltSysDesc* d = fd_get_locked(fd, err_out);
     silt_sys_unlock(&g_silt_fd_lock);
     return d;
+}
+
+int silt_sys_fd_desc_index(int fd) {
+    silt_sys_lock(&g_silt_fd_lock);
+    SiltSysDesc* d = fd_get_locked(fd, NULL);
+    int idx = d ? ((int)g_silt_sys_fds[fd].desc_idx - 1) : -1;
+    silt_sys_unlock(&g_silt_fd_lock);
+    return idx;
 }
 
 void silt_sys_fd_sync_cloexec(int desc_idx) {
@@ -315,6 +325,7 @@ long silt_sys_close(int fd) {
     g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
     SiltSysDesc closed = desc_release_locked(idx);
     silt_sys_unlock(&g_silt_fd_lock);
+    silt_sys_epoll_notify_fd_closed(fd, idx);
     desc_close_detached(&closed);
     return 0;
 }
@@ -345,8 +356,9 @@ long silt_sys_dup3(int oldfd, int newfd, int flags) {
         return -EBADF;
     }
     SiltSysDesc closed = { 0 };
+    int old_new_idx = -1;
     if (g_silt_sys_fds[newfd].desc_idx) {
-        int old_new_idx = (int)g_silt_sys_fds[newfd].desc_idx - 1;
+        old_new_idx = (int)g_silt_sys_fds[newfd].desc_idx - 1;
         g_silt_sys_fds[newfd] = (SiltSysFd){ 0 };
         closed = desc_release_locked(old_new_idx);
     }
@@ -358,6 +370,9 @@ long silt_sys_dup3(int oldfd, int newfd, int flags) {
     g_silt_sys_descs[desc].references++;
     fd_sync_cloexec_locked(desc);
     silt_sys_unlock(&g_silt_fd_lock);
+    if (old_new_idx >= 0) {
+        silt_sys_epoll_notify_fd_closed(newfd, old_new_idx);
+    }
     desc_close_detached(&closed);
     return newfd;
 }
@@ -504,8 +519,9 @@ long silt_sys_pipe2(int pipefd[2], int flags) {
 long silt_sys_lseek(int fd, off_t offset, int whence) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if (d->kind == SILT_SYS_DIRECTORY && offset == 0 && whence == SEEK_SET) {
-        if (d->aux_handle) {
+    if ((d->kind == SILT_SYS_DIRECTORY || d->kind == SILT_SYS_PROC_DIR)
+        && offset == 0 && whence == SEEK_SET) {
+        if (d->kind == SILT_SYS_DIRECTORY && d->aux_handle) {
             (void)sys_shm_unmap(d->aux_handle);
             d->aux_handle = 0;
         }
@@ -520,12 +536,15 @@ long silt_sys_lseek(int fd, off_t offset, int whence) {
         return 0;
     }
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
-        && d->kind != SILT_SYS_PROC_STATM) {
+        && d->kind != SILT_SYS_PROC_STATM
+        && d->kind != SILT_SYS_PROC_FILE) {
         return -ESPIPE;
     }
     uint64_t size = 0;
     if (whence == SEEK_END) {
-        if (d->kind == SILT_SYS_SHM) {
+        if (d->kind == SILT_SYS_PROC_FILE) {
+            size = (uint64_t)d->proc_len;
+        } else if (d->kind == SILT_SYS_SHM) {
             size = d->aux_value;
         } else if (d->kind == SILT_SYS_FILE) {
             if (d->meta_cached) {
@@ -841,7 +860,10 @@ static long fd_read_impl(int fd, void* buf, size_t count, off_t* off_ov) {
             return file_io(d, buf, count, 0, off_ov);
         case SILT_SYS_PROC_STATM:
             return proc_statm_io(d, buf, count, off_ov);
+        case SILT_SYS_PROC_FILE:
+            return silt_sys_proc_read(d, buf, count, off_ov);
         case SILT_SYS_DIRECTORY:
+        case SILT_SYS_PROC_DIR:
             return -EISDIR;
         default:
             return -EBADF;
@@ -898,7 +920,8 @@ long silt_sys_pread64(int fd, void* buf, size_t count, off_t offset) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
-        && d->kind != SILT_SYS_PROC_STATM) return -ESPIPE;
+        && d->kind != SILT_SYS_PROC_STATM
+        && d->kind != SILT_SYS_PROC_FILE) return -ESPIPE;
     return fd_read_impl(fd, buf, count, &offset);
 }
 
@@ -907,7 +930,8 @@ long silt_sys_pwrite64(int fd, const void* buf, size_t count, off_t offset) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
-        && d->kind != SILT_SYS_PROC_STATM) return -ESPIPE;
+        && d->kind != SILT_SYS_PROC_STATM
+        && d->kind != SILT_SYS_PROC_FILE) return -ESPIPE;
     return fd_write_impl(fd, buf, count, &offset);
 }
 
@@ -961,6 +985,7 @@ long silt_sys_ioctl(int fd, unsigned long req, long arg) {
 long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
+    if (d->kind == SILT_SYS_PROC_DIR) return silt_sys_proc_getdents(d, dirp, count);
     if (d->kind != SILT_SYS_DIRECTORY) return -ENOTDIR;
     if (!dirp && count > 0) return -EFAULT;
 

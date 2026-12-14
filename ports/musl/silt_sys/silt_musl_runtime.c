@@ -239,7 +239,7 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
         struct pthread* self = __pthread_self();
         if (self && !self->stack) {
             self->stack = (void*)stack_top;
-            self->stack_size = 512U * 1024U;
+            self->stack_size = 4U * 1024U * 1024U;
         }
     }
     _dl_run_init_arrays();

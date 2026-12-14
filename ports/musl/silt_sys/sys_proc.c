@@ -1035,20 +1035,36 @@ long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
 
 long silt_sys_futex(volatile int* uaddr, int op, int val,
                     uintptr_t arg4, volatile int* uaddr2, int val3) {
-    (void)val3;
     if (!uaddr) return -EFAULT;
     int cmd = op & 0x7F;
     uint32_t priv = (op & 128) ? NEVA_FUTEX_PRIVATE : 0U;
-    if (cmd == 0 /* FUTEX_WAIT */) {
+    if (cmd == 0 /* FUTEX_WAIT */ || cmd == 9 /* FUTEX_WAIT_BITSET */) {
+        if (cmd == 9 && val3 == 0) return -EINVAL;
         uint64_t deadline_ns = NEVA_DEADLINE_INFINITE;
         const struct timespec* ts = (const struct timespec*)arg4;
         if (ts) {
             if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) {
                 return -EINVAL;
             }
-            deadline_ns = silt_sys_now_ns()
-                + (uint64_t)ts->tv_sec * 1000000000ULL
-                + (uint64_t)ts->tv_nsec;
+            if ((uint64_t)ts->tv_sec >= (UINT64_MAX - 1000000000ULL) / 1000000000ULL) {
+                deadline_ns = NEVA_DEADLINE_INFINITE;
+            } else {
+                uint64_t ts_ns = (uint64_t)ts->tv_sec * 1000000000ULL
+                    + (uint64_t)ts->tv_nsec;
+                if (cmd == 0) {
+                    deadline_ns = silt_sys_now_ns() + ts_ns;
+                } else if ((op & 256) != 0 /* FUTEX_CLOCK_REALTIME */) {
+                    struct timespec rt_now = { 0 };
+                    (void)silt_sys_clock_gettime(CLOCK_REALTIME, &rt_now);
+                    uint64_t rt_ns = (uint64_t)rt_now.tv_sec * 1000000000ULL
+                        + (uint64_t)rt_now.tv_nsec;
+                    uint64_t mono_now = silt_sys_now_ns();
+                    deadline_ns = ts_ns > rt_ns
+                        ? mono_now + (ts_ns - rt_ns) : mono_now;
+                } else {
+                    deadline_ns = ts_ns;
+                }
+            }
         }
         int64_t rc = sys_futex(
             (uintptr_t)uaddr, NEVA_FUTEX_WAIT | priv, (uint32_t)val,
@@ -1060,7 +1076,8 @@ long silt_sys_futex(volatile int* uaddr, int op, int val,
         if (rc == NEVA_STATUS_FAULT) return -EFAULT;
         return -EINVAL;
     }
-    if (cmd == 1 /* FUTEX_WAKE */) {
+    if (cmd == 1 /* FUTEX_WAKE */ || cmd == 10 /* FUTEX_WAKE_BITSET */) {
+        if (cmd == 10 && val3 == 0) return -EINVAL;
         int64_t rc = sys_futex(
             (uintptr_t)uaddr, NEVA_FUTEX_WAKE | priv, (uint32_t)val, 0, 0, 0);
         if (rc >= 0) return (long)rc;
@@ -1117,6 +1134,7 @@ long silt_sys_prctl(int option, unsigned long arg2, unsigned long arg3,
             memset(g_thread_names[slot].name, 0, sizeof(g_thread_names[slot].name));
             memcpy(g_thread_names[slot].name, src, len);
             silt_sys_unlock(&g_proc_lock);
+            (void)silt_sys_proc_set_comm(g_thread_names[slot].name, len);
             return 0;
         }
         case 16 /* PR_GET_NAME */: {

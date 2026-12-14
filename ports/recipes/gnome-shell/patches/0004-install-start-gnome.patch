@@ -42,10 +42,14 @@
 +application/x-font-ttf=org.gnome.font-viewer.desktop
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,74 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +export SHELL="${SHELL:-/bin/sh}"
++export LANG="${LANG:-C.UTF-8}"
++if [ -z "${LC_ALL:-}" ] || [ "$LC_ALL" = C ] || [ "$LC_ALL" = POSIX ]; then
++  export LC_ALL=C.UTF-8
++fi
 +export TMPDIR=/var/lib/shell/tmp
 +export XDG_CONFIG_HOME=/var/lib/shell/.config
 +export XDG_RUNTIME_DIR=/var/lib/shell/run

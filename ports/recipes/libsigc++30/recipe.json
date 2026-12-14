@@ -1,0 +1,24 @@
+{
+  "name": "libsigc++30",
+  "version": "3.8.1",
+  "release": 1,
+  "summary": "Typesafe callback framework for C++",
+  "license": "LGPL-3.0-or-later",
+  "source_url": "https://github.com/libsigcplusplus/libsigcplusplus/releases/download/3.8.1/libsigc++-3.8.1.tar.xz",
+  "sha256": "4ff41d1474e501d3baeced4c989d154338206ac16471e614376496b63fe252d1",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dmaintainer-mode=false",
+    "-Dbuild-documentation=false",
+    "-Dbuild-examples=false",
+    "-Dbuild-tests=false",
+    "-Dbenchmark=false"
+  ],
+  "depends": [
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "libcxx"
+  ]
+}

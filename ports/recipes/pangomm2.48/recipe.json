@@ -1,0 +1,27 @@
+{
+  "name": "pangomm2.48",
+  "version": "2.58.0",
+  "release": 1,
+  "summary": "C++ interface for Pango",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/pangomm/2.58/pangomm-2.58.0.tar.xz",
+  "sha256": "217514c1a65035c2fce6e69e33b0d92bafa2594cc474e995a4473441b10f3a33",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dmaintainer-mode=false",
+    "-Dbuild-documentation=false"
+  ],
+  "depends": [
+    "pango",
+    "glibmm2.68",
+    "cairomm1.16",
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "pango",
+    "glibmm2.68",
+    "cairomm1.16",
+    "libcxx"
+  ]
+}

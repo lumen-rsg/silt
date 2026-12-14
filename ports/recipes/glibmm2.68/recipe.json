@@ -1,0 +1,26 @@
+{
+  "name": "glibmm2.68",
+  "version": "2.90.0",
+  "release": 1,
+  "summary": "C++ interface for GLib and GIO",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/glibmm/2.90/glibmm-2.90.0.tar.xz",
+  "sha256": "e2efa45643f16b9fea2d6299f2f403d672eaeacddf0ff7f8094e1af9b0f5980b",
+  "build_system": "meson",
+  "configure_args": [
+    "-Dmaintainer-mode=false",
+    "-Dbuild-documentation=false",
+    "-Dbuild-examples=false"
+  ],
+  "depends": [
+    "glib2",
+    "libsigc++30",
+    "libcxx"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "libsigc++30",
+    "libcxx"
+  ]
+}

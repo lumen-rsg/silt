@@ -62,7 +62,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
         if (call->arg0 == NEVA_TTY_QUERY_READINESS) {
             uint64_t ready = 0;
             if (tty->input.count > 0 || tty->eof_pending) ready |= NEVA_TTY_READY_READABLE;
-            if (!tty->hung_up && tty->output.count < NEVA_TTY_OUTPUT_CAPACITY) {
+            if (!tty->hung_up && ttyd_output_count(tty) < ttyd_output_capacity(tty)) {
                 ready |= NEVA_TTY_READY_WRITABLE;
             }
             if (tty->hung_up) ready |= NEVA_TTY_READY_HUNG_UP;
@@ -142,7 +142,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
         NevaStatus status = background_access(call, foreground, SIGTTOU);
         if (status == NEVA_STATUS_OK && call->method == PTY_SLAVE_RPC_DRAIN) {
             if (call->arg0 || call->arg1 || call->payload_length) status = NEVA_STATUS_INVALID_ARGUMENT;
-            else if (tty->output.count) status = NEVA_STATUS_WOULD_BLOCK;
+            else if (ttyd_output_count(tty) > 0) status = NEVA_STATUS_WOULD_BLOCK;
         } else if (status == NEVA_STATUS_OK) {
             if (call->arg0 < NEVA_TTY_FLUSH_INPUT || call->arg0 > NEVA_TTY_FLUSH_BOTH
                 || call->arg1 || call->payload_length) status = NEVA_STATUS_INVALID_ARGUMENT;
@@ -150,7 +150,7 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
                 if (call->arg0 & NEVA_TTY_FLUSH_INPUT) {
                     tty->input.head = tty->input.count = tty->edit_length = tty->eof_pending = 0;
                 }
-                if (call->arg0 & NEVA_TTY_FLUSH_OUTPUT) tty->output.head = tty->output.count = 0;
+                if (call->arg0 & NEVA_TTY_FLUSH_OUTPUT) ttyd_output_clear(tty);
                 tty_state_changed(tty);
             }
         }

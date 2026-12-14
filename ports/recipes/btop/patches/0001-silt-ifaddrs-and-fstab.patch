@@ -1,0 +1,44 @@
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -329,11 +329,11 @@
+ 	};
+ 
+ 	class IfAddrsPtr {
+-		struct ifaddrs* ifaddr;
+-		int status;
++		struct ifaddrs* ifaddr = nullptr;
++		int status = -1;
+ 	public:
+ 		IfAddrsPtr() { status = getifaddrs(&ifaddr); }
+-		~IfAddrsPtr() noexcept { freeifaddrs(ifaddr); }
++		~IfAddrsPtr() noexcept { if (ifaddr != nullptr) freeifaddrs(ifaddr); }
+ 		IfAddrsPtr(const IfAddrsPtr &) = delete;
+ 		IfAddrsPtr& operator=(IfAddrsPtr& other) = delete;
+ 		IfAddrsPtr(IfAddrsPtr &&) = delete;
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -2230,6 +2230,11 @@
+ 					}
+ 				}
+ 
++				{
++					std::error_code fstab_ec;
++					if (use_fstab and not fs::exists("/etc/fstab", fstab_ec))
++						use_fstab = false;
++				}
+ 				//? Get list of "real" filesystems from /proc/filesystems
+ 				vector<string> fstypes;
+ 				if (only_physical and not use_fstab) {
+@@ -2248,9 +2253,10 @@
+ 				}
+ 
+ 				//? Get disk list to use from fstab if enabled
+-				if (use_fstab and fs::last_write_time("/etc/fstab") != fstab_time) {
++				std::error_code fstab_time_ec;
++				if (use_fstab and fs::last_write_time("/etc/fstab", fstab_time_ec) != fstab_time and not fstab_time_ec) {
+ 					fstab.clear();
+-					fstab_time = fs::last_write_time("/etc/fstab");
++					fstab_time = fs::last_write_time("/etc/fstab", fstab_time_ec);
+ 					diskread.open("/etc/fstab");
+ 					if (diskread.good()) {
+ 						for (string instr; diskread >> instr;) {

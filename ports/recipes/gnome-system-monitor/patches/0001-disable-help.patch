@@ -1,0 +1,11 @@
+--- a/meson.build
++++ b/meson.build
+@@ -150,7 +150,7 @@
+ subdir('po')
+ subdir('scripts')
+ subdir('src')
+-subdir('help')
++# subdir('help')  # silt: omit yelp help docs (no itstool)
+ 
+ 
+ message('\n'.join(['',

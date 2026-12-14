@@ -1,0 +1,64 @@
+--- a/sysdeps/linux/glibtop_private.c
++++ b/sysdeps/linux/glibtop_private.c
+@@ -65,6 +65,8 @@
+ 	fp = popen (cmd, "r");
+ 
+ 	memset (buffer, '\0', bufsiz);
++	if (!fp)
++		return;
+ 
+ 	size_t psize = fread (buffer, 1, bufsiz - 1, fp);
+ 	if (psize == bufsiz)
+--- a/sysdeps/linux/disk.c
++++ b/sysdeps/linux/disk.c
+@@ -20,6 +20,7 @@
+ */
+ 
+ #include <config.h>
++#include <unistd.h>
+ #include <glibtop/error.h>
+ #include <glibtop/disk.h>
+ 
+@@ -227,15 +228,20 @@
+ void
+ glibtop_get_disk_s (glibtop *server, glibtop_disk *buf)
+ {
+-	partition_info primary_part[GLIBTOP_NDISK];
+-	char buffer [STAT_BUFSIZ], *p, map_buffer [STAT_BUFSIZ], *m;
++	partition_info *primary_part;
++	char *buffer, *p, *map_buffer, *m;
+ 	int i;
+ 
+ 	memset (buf, 0, sizeof (glibtop_disk));
+ 
+-	file_to_buffer (server, buffer, sizeof buffer, FILENAME);
++	primary_part = g_new0 (partition_info, GLIBTOP_NDISK);
++	buffer = g_malloc0 (STAT_BUFSIZ);
++	map_buffer = g_malloc0 (STAT_BUFSIZ);
+ 
+-	get_from_pipe (map_buffer, STAT_BUFSIZ, CMD_PIPE);
++	file_to_buffer (server, buffer, STAT_BUFSIZ, FILENAME);
++
++	if (access ("/usr/bin/lsblk", X_OK) == 0 || access ("/bin/lsblk", X_OK) == 0)
++		get_from_pipe (map_buffer, STAT_BUFSIZ, CMD_PIPE);
+ 
+ 	/*
+ 	 * GLOBAL
+@@ -249,6 +255,8 @@
+ 	 */
+ 
+ 	server->ndisk = max_lines(p);
++	if (server->ndisk > GLIBTOP_NDISK)
++		server->ndisk = GLIBTOP_NDISK;
+ 
+ 	find_primary_part (primary_part, m);
+ 
+@@ -281,4 +289,8 @@
+ 		p = skip_line (p); /* move to ^ */
+ 
+ 	}
++
++	g_free (map_buffer);
++	g_free (buffer);
++	g_free (primary_part);
+ }

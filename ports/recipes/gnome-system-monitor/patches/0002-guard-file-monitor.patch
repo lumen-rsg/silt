@@ -1,0 +1,24 @@
+--- a/src/prettytable.cpp
++++ b/src/prettytable.cpp
+@@ -29,13 +29,16 @@
+   for (std::vector<std::string>::iterator it = dirs.begin (); it != dirs.end (); ++it)
+     {
+       std::string path = (*it).append ("/applications");
+-      Glib::RefPtr<Gio::File> file = Gio::File::create_for_path (path);
+-      Glib::RefPtr<Gio::FileMonitor> monitor = file->monitor_directory ();
++      try {
++        Glib::RefPtr<Gio::File> file = Gio::File::create_for_path (path);
++        Glib::RefPtr<Gio::FileMonitor> monitor = file->monitor_directory ();
+ 
+-      monitor->set_rate_limit (1000); // 1 second
++        monitor->set_rate_limit (1000); // 1 second
+ 
+-      monitor->signal_changed ().connect (sigc::mem_fun (*this, &PrettyTable::file_monitor_event));
+-      monitors[path] = monitor;
++        monitor->signal_changed ().connect (sigc::mem_fun (*this, &PrettyTable::file_monitor_event));
++        monitors[path] = monitor;
++      } catch (const Glib::Error&) {
++      }
+     }
+ 
+   this->init_gio_app_cache ();

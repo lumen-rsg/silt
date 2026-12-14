@@ -24,12 +24,21 @@ int ttyd_input_pop(TtyState* tty, uint8_t* byte) {
     return 0;
 }
 
-static int output_push(TtyState* tty, const uint8_t* bytes, uint32_t count) {
-    if (count > NEVA_TTY_OUTPUT_CAPACITY - tty->output.count) {
-        if (tty->output_queue_rejects != UINT32_MAX) {
-            tty->output_queue_rejects++;
+static void output_push_bytes(TtyState* tty, const uint8_t* bytes,
+                              uint32_t count) {
+    if (count == 0) return;
+    if (ttyd_uses_posix_out(tty)) {
+        TtyOwnership* owner = tty_owner(tty);
+        uint32_t tail = (owner->posix_output_head + owner->posix_output_count)
+            % TTYD_POSIX_OUTPUT_CAPACITY;
+        uint32_t first = TTYD_POSIX_OUTPUT_CAPACITY - tail;
+        if (first > count) first = count;
+        memcpy(owner->posix_output + tail, bytes, first);
+        if (count > first) {
+            memcpy(owner->posix_output, bytes + first, count - first);
         }
-        return -1;
+        owner->posix_output_count += count;
+        return;
     }
     for (uint32_t i = 0; i < count; i++) {
         uint16_t tail = (uint16_t)((tty->output.head + tty->output.count)
@@ -37,21 +46,50 @@ static int output_push(TtyState* tty, const uint8_t* bytes, uint32_t count) {
         tty->output.bytes[tail] = bytes[i];
         tty->output.count++;
     }
-    return 0;
+}
+
+uint32_t ttyd_output_pop_bulk(TtyState* tty, uint8_t* dst, uint32_t max_count) {
+    if (!tty || !dst || max_count == 0) return 0;
+    if (ttyd_uses_posix_out(tty)) {
+        TtyOwnership* owner = tty_owner(tty);
+        uint32_t avail = owner->posix_output_count;
+        uint32_t n = avail < max_count ? avail : max_count;
+        if (n == 0) return 0;
+        uint32_t first = TTYD_POSIX_OUTPUT_CAPACITY - owner->posix_output_head;
+        if (first > n) first = n;
+        memcpy(dst, owner->posix_output + owner->posix_output_head, first);
+        if (n > first) {
+            memcpy(dst + first, owner->posix_output, n - first);
+        }
+        owner->posix_output_head = (owner->posix_output_head + n)
+            % TTYD_POSIX_OUTPUT_CAPACITY;
+        owner->posix_output_count -= n;
+        return n;
+    }
+    uint32_t avail = tty->output.count;
+    uint32_t n = avail < max_count ? avail : max_count;
+    if (n == 0) return 0;
+    uint32_t first = NEVA_TTY_OUTPUT_CAPACITY - tty->output.head;
+    if (first > n) first = n;
+    memcpy(dst, tty->output.bytes + tty->output.head, first);
+    if (n > first) {
+        memcpy(dst + first, tty->output.bytes, n - first);
+    }
+    tty->output.head = (uint16_t)((tty->output.head + n)
+                                  % NEVA_TTY_OUTPUT_CAPACITY);
+    tty->output.count = (uint16_t)(tty->output.count - n);
+    return n;
 }
 
 int ttyd_output_pop(TtyState* tty, uint8_t* byte) {
-    if (tty->output.count == 0) return -1;
-    *byte = tty->output.bytes[tty->output.head];
-    tty->output.head = (uint16_t)((tty->output.head + 1U)
-                                  % NEVA_TTY_OUTPUT_CAPACITY);
-    tty->output.count--;
-    return 0;
+    return ttyd_output_pop_bulk(tty, byte, 1U) == 1U ? 0 : -1;
 }
 
 NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
                                    uint32_t count) {
-    if (!tty || !bytes || count == 0 || count > NEVA_TTY_IO_MAX) {
+    uint32_t max_write = ttyd_uses_posix_out(tty)
+        ? TTYD_POSIX_WRITE_MAX : NEVA_TTY_IO_MAX;
+    if (!tty || !bytes || count == 0 || count > max_write) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     if (tty->hung_up) return NEVA_STATUS_PEER_CLOSED;
@@ -81,25 +119,34 @@ NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
     }
     int onlcr = (tty->flags & (NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR))
         == (NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR);
+    uint32_t cap = ttyd_output_capacity(tty);
+    uint32_t cur = ttyd_output_count(tty);
     uint32_t expanded = count;
     if (onlcr) {
         for (uint32_t i = 0; i < count; i++) {
             if (bytes[i] == '\n') expanded++;
         }
     }
-    if (expanded > NEVA_TTY_OUTPUT_CAPACITY) return NEVA_STATUS_INVALID_ARGUMENT;
-    if (expanded > NEVA_TTY_OUTPUT_CAPACITY - tty->output.count) {
+    if (expanded > cap) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (expanded > cap - cur) {
         if (tty->output_queue_rejects != UINT32_MAX) {
             tty->output_queue_rejects++;
         }
         return NEVA_STATUS_WOULD_BLOCK;
     }
-    for (uint32_t i = 0; i < count; i++) {
-        if (onlcr && bytes[i] == '\n') {
-            static const uint8_t cr = '\r';
-            (void)output_push(tty, &cr, 1);
+    if (!onlcr) {
+        output_push_bytes(tty, bytes, count);
+    } else {
+        uint32_t start = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            if (bytes[i] == '\n') {
+                static const uint8_t cr = '\r';
+                if (i > start) output_push_bytes(tty, bytes + start, i - start);
+                output_push_bytes(tty, &cr, 1U);
+                start = i;
+            }
         }
-        (void)output_push(tty, &bytes[i], 1);
+        if (count > start) output_push_bytes(tty, bytes + start, count - start);
     }
     tty_state_changed(tty);
     return NEVA_STATUS_OK;
@@ -165,7 +212,7 @@ NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte) {
         if (!(tty->flags & NEVA_TTY_FLAG_NOFLSH)) {
             tty_clear_edit(tty, 0);
             tty->input.head = tty->input.count = 0;
-            tty->output.head = tty->output.count = 0;
+            ttyd_output_clear(tty);
         }
         tty_echo(tty,
                  byte == tty->attributes.intr

@@ -12,6 +12,7 @@
 typedef struct {
     int in_use;
     int fd;
+    int desc_idx;
     uint32_t events;
     epoll_data_t data;
 } SiltEpollEntry;
@@ -72,6 +73,22 @@ void silt_sys_epoll_release(uint32_t handle) {
         g_epolls[handle - 1U] = (SiltEpollInst){ 0 };
         silt_sys_unlock(&g_event_lock);
     }
+}
+
+void silt_sys_epoll_notify_fd_closed(int fd, int desc_idx) {
+    if (fd < 0) return;
+    silt_sys_lock(&g_event_lock);
+    for (uint32_t e = 0; e < SILT_EPOLL_MAX; e++) {
+        if (!g_epolls[e].active) continue;
+        for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
+            SiltEpollEntry* ent = &g_epolls[e].entries[i];
+            if (ent->in_use && ent->fd == fd
+                && (desc_idx < 0 || ent->desc_idx == desc_idx)) {
+                *ent = (SiltEpollEntry){ 0 };
+            }
+        }
+    }
+    silt_sys_unlock(&g_event_lock);
 }
 
 void silt_sys_timerfd_release(uint32_t handle) {
@@ -981,13 +998,23 @@ long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
     if (ed->kind != SILT_SYS_EPOLL || ed->handle == 0 || ed->handle > SILT_EPOLL_MAX) {
         return -EINVAL;
     }
-    if (fd == epfd || !silt_sys_fd_get(fd, NULL)) return fd == epfd ? -EINVAL : -EBADF;
+    if (fd == epfd) return -EINVAL;
+    int cur_desc = silt_sys_fd_desc_index(fd);
+    if (cur_desc < 0) return -EBADF;
 
     silt_sys_lock(&g_event_lock);
     SiltEpollInst* inst = &g_epolls[ed->handle - 1U];
     int found = -1, free_idx = -1;
     for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
-        if (inst->entries[i].in_use && inst->entries[i].fd == fd) { found = i; break; }
+        if (inst->entries[i].in_use && inst->entries[i].fd == fd) {
+            if (inst->entries[i].desc_idx != cur_desc) {
+                inst->entries[i] = (SiltEpollEntry){ 0 };
+                if (free_idx < 0) free_idx = i;
+                continue;
+            }
+            found = i;
+            break;
+        }
         if (!inst->entries[i].in_use && free_idx < 0) free_idx = i;
     }
     long rc = -EINVAL;
@@ -997,7 +1024,11 @@ long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
         else if (free_idx < 0) rc = -ENOMEM;
         else {
             inst->entries[free_idx] = (SiltEpollEntry){
-                .in_use = 1, .fd = fd, .events = ev->events, .data = ev->data,
+                .in_use = 1,
+                .fd = fd,
+                .desc_idx = cur_desc,
+                .events = ev->events,
+                .data = ev->data,
             };
             rc = 0;
         }
@@ -1005,6 +1036,7 @@ long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
         if (!ev) rc = -EFAULT;
         else if (found < 0) rc = -ENOENT;
         else {
+            inst->entries[found].desc_idx = cur_desc;
             inst->entries[found].events = ev->events;
             inst->entries[found].data = ev->data;
             rc = 0;
@@ -1022,7 +1054,6 @@ long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
 
 long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
                           int timeout, const sigset_t* sigmask, size_t sigsetsize) {
-    (void)sigmask; (void)sigsetsize;
     if (maxevents <= 0) return -EINVAL;
     if (!events) return -EFAULT;
     SiltSysDesc* ed = silt_sys_fd_get(epfd, NULL);
@@ -1031,50 +1062,106 @@ long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
         return -EINVAL;
     }
     uint32_t ep_handle = ed->handle;
+    uint64_t deadline_ns = (timeout > 0)
+        ? silt_sys_now_ns() + (uint64_t)timeout * 1000000ULL : 0ULL;
 
-    struct pollfd pfds[SILT_SYS_FD_MAX];
-    int entry_idx[SILT_SYS_FD_MAX];
-    nfds_t count = 0;
-    silt_sys_lock(&g_event_lock);
-    SiltEpollInst* inst = &g_epolls[ep_handle - 1U];
-    for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
-        if (!inst->entries[i].in_use || inst->entries[i].events == 0) continue;
-        short pev = 0;
-        if (inst->entries[i].events & EPOLLIN) pev |= POLLIN;
-        if (inst->entries[i].events & EPOLLOUT) pev |= POLLOUT;
-        if (inst->entries[i].events & EPOLLPRI) pev |= POLLPRI;
-        pfds[count] = (struct pollfd){ .fd = inst->entries[i].fd, .events = pev };
-        entry_idx[count++] = i;
-    }
-    silt_sys_unlock(&g_event_lock);
+    for (;;) {
+        int snap_idx[SILT_SYS_FD_MAX];
+        int snap_fd[SILT_SYS_FD_MAX];
+        int snap_desc[SILT_SYS_FD_MAX];
+        uint32_t snap_ev[SILT_SYS_FD_MAX];
+        nfds_t snap_n = 0;
 
-    struct timespec ts;
-    const struct timespec* tsp = NULL;
-    if (timeout >= 0) {
-        ts.tv_sec = timeout / 1000;
-        ts.tv_nsec = (long)(timeout % 1000) * 1000000L;
-        tsp = &ts;
-    }
-    long rc = silt_sys_ppoll(pfds, count, tsp, sigmask, sigsetsize);
-    if (rc <= 0) return rc;
-
-    int out = 0;
-    silt_sys_lock(&g_event_lock);
-    inst = &g_epolls[ep_handle - 1U];
-    for (nfds_t i = 0; i < count && out < maxevents; i++) {
-        if (pfds[i].revents == 0) continue;
-        SiltEpollEntry* e = &inst->entries[entry_idx[i]];
-        if (!e->in_use) continue;
-        uint32_t rev = 0;
-        if (pfds[i].revents & POLLIN) rev |= EPOLLIN;
-        if (pfds[i].revents & POLLOUT) rev |= EPOLLOUT;
-        if (pfds[i].revents & POLLHUP) rev |= EPOLLHUP;
-        if (pfds[i].revents & POLLERR) rev |= EPOLLERR;
-        if (rev != 0) {
-            events[out++] = (struct epoll_event){ .events = rev, .data = e->data };
-            if ((e->events & EPOLLONESHOT) != 0) e->events = 0;
+        silt_sys_lock(&g_event_lock);
+        SiltEpollInst* inst = &g_epolls[ep_handle - 1U];
+        for (int i = 0; i < SILT_SYS_FD_MAX; i++) {
+            if (!inst->entries[i].in_use || inst->entries[i].events == 0) continue;
+            snap_idx[snap_n] = i;
+            snap_fd[snap_n] = inst->entries[i].fd;
+            snap_desc[snap_n] = inst->entries[i].desc_idx;
+            snap_ev[snap_n] = inst->entries[i].events;
+            snap_n++;
         }
+        silt_sys_unlock(&g_event_lock);
+
+        struct pollfd pfds[SILT_SYS_FD_MAX];
+        int entry_idx[SILT_SYS_FD_MAX];
+        int entry_desc[SILT_SYS_FD_MAX];
+        int stale_idx[SILT_SYS_FD_MAX];
+        nfds_t count = 0;
+        nfds_t stale_count = 0;
+        for (nfds_t i = 0; i < snap_n; i++) {
+            int cur_desc = silt_sys_fd_desc_index(snap_fd[i]);
+            if (cur_desc < 0 || cur_desc != snap_desc[i]) {
+                stale_idx[stale_count++] = i;
+                continue;
+            }
+            short pev = 0;
+            if (snap_ev[i] & EPOLLIN) pev |= POLLIN;
+            if (snap_ev[i] & EPOLLOUT) pev |= POLLOUT;
+            if (snap_ev[i] & EPOLLPRI) pev |= POLLPRI;
+            if (pev == 0) continue;
+            pfds[count] = (struct pollfd){ .fd = snap_fd[i], .events = pev };
+            entry_desc[count] = snap_desc[i];
+            entry_idx[count++] = snap_idx[i];
+        }
+
+        if (stale_count > 0) {
+            silt_sys_lock(&g_event_lock);
+            inst = &g_epolls[ep_handle - 1U];
+            for (nfds_t k = 0; k < stale_count; k++) {
+                nfds_t s = (nfds_t)stale_idx[k];
+                SiltEpollEntry* e = &inst->entries[snap_idx[s]];
+                if (e->in_use && e->fd == snap_fd[s] && e->desc_idx == snap_desc[s]) {
+                    *e = (SiltEpollEntry){ 0 };
+                }
+            }
+            silt_sys_unlock(&g_event_lock);
+        }
+
+        struct timespec ts = { 0 };
+        const struct timespec* tsp = NULL;
+        if (timeout == 0) {
+            tsp = &ts;
+        } else if (timeout > 0) {
+            uint64_t now = silt_sys_now_ns();
+            uint64_t rem = deadline_ns > now ? deadline_ns - now : 0ULL;
+            ts.tv_sec = (time_t)(rem / 1000000000ULL);
+            ts.tv_nsec = (long)(rem % 1000000000ULL);
+            tsp = &ts;
+        }
+        long rc = silt_sys_ppoll(pfds, count, tsp, sigmask, sigsetsize);
+        if (rc <= 0) return rc;
+
+        int out = 0;
+        silt_sys_lock(&g_event_lock);
+        inst = &g_epolls[ep_handle - 1U];
+        for (nfds_t i = 0; i < count; i++) {
+            if (pfds[i].revents == 0) continue;
+            SiltEpollEntry* e = &inst->entries[entry_idx[i]];
+            if (!e->in_use || e->fd != pfds[i].fd || e->desc_idx != entry_desc[i]) {
+                continue;
+            }
+            if ((pfds[i].revents & POLLNVAL) != 0) {
+                *e = (SiltEpollEntry){ 0 };
+                continue;
+            }
+            if (out >= maxevents) continue;
+            uint32_t rev = 0;
+            if (pfds[i].revents & POLLIN) rev |= EPOLLIN;
+            if (pfds[i].revents & POLLOUT) rev |= EPOLLOUT;
+            if (pfds[i].revents & POLLPRI) rev |= EPOLLPRI;
+            if (pfds[i].revents & POLLHUP) rev |= EPOLLHUP;
+            if (pfds[i].revents & POLLERR) rev |= EPOLLERR;
+            if (rev != 0) {
+                events[out++] = (struct epoll_event){ .events = rev, .data = e->data };
+                if ((e->events & EPOLLONESHOT) != 0) e->events = 0;
+            }
+        }
+        silt_sys_unlock(&g_event_lock);
+
+        if (out > 0) return out;
+        if (timeout == 0) return 0;
+        if (timeout > 0 && silt_sys_now_ns() >= deadline_ns) return 0;
     }
-    silt_sys_unlock(&g_event_lock);
-    return out;
 }

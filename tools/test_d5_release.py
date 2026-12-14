@@ -63,7 +63,7 @@ def main():
             await_session(session)
             check(True, 'normal session starts after initd readiness')
             output = command('echo D5_ENV=$SHELL:$HOME:$USER:$LC_ALL; pwd; umask')
-            check(b'D5_ENV=/bin/sh:/var/lib/shell:session:C' in output, 'startup environment')
+            check(b'D5_ENV=/bin/sh:/var/lib/shell:session:C.UTF-8' in output, 'startup environment')
             check(b'/var/lib/shell\n' in output and any(line in (b'22', b'0022') for line in output.splitlines()), 'startup cwd and umask')
             output = command('check-signals d5-exec; echo D5_STATUS=$?')
             check(b'D5_EXEC:' in output and b'D5_STATUS=0\n' in output, 'native exec and refusal assertions')

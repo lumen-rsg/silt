@@ -1,0 +1,18 @@
+{
+  "name": "libgtop2",
+  "version": "2.41.5",
+  "release": 2,
+  "summary": "Library for reading system and process monitoring information",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/libgtop/2.41/libgtop-2.41.5.tar.xz",
+  "sha256": "e23e58345c8cd4db99138ca4fd68ea9030f8f68f74cca9d5a88dd480e5d42482",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2"
+  ]
+}

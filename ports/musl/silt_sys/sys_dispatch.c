@@ -289,6 +289,15 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_sched_yield:
             sys_yield();
             return 0;
+        case SYS_sched_getaffinity:
+            return silt_sys_sched_getaffinity((pid_t)a1, (size_t)a2,
+                                              (unsigned char*)(uintptr_t)a3);
+        case SYS_times:
+            return silt_sys_times((struct tms*)(uintptr_t)a1);
+        case SYS_getrusage:
+            return silt_sys_getrusage((int)a1, (struct rusage*)(uintptr_t)a2);
+        case SYS_sysinfo:
+            return silt_sys_sysinfo((struct sysinfo*)(uintptr_t)a1);
 
         // Time, RNG, & misc
         case SYS_clock_gettime:

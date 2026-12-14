@@ -421,11 +421,11 @@ long silt_sys_tty_write(uint32_t tty, const void* buf, size_t len, int status_fl
     const uint8_t* bytes = (const uint8_t*)buf;
     size_t sent = 0;
     uint64_t epoch = sys_signal_epoch();
-    const size_t max_chunk = NEVA_TTY_IO_MAX / 2U;
+    size_t max_chunk = 2048U;
     while (sent < len) {
         size_t chunk = len - sent;
         if (chunk > max_chunk) chunk = max_chunk;
-        uint8_t payload[NEVA_TTY_IO_MAX];
+        uint8_t payload[2048];
         memcpy(payload, bytes + sent, chunk);
         SiltCleanup cleanup;
         uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
@@ -435,6 +435,11 @@ long silt_sys_tty_write(uint32_t tty, const void* buf, size_t len, int status_fl
         silt_cleanup_end(&cleanup);
         if (res.status == NEVA_STATUS_OK) {
             sent += chunk;
+            continue;
+        }
+        if (res.status == NEVA_STATUS_INVALID_ARGUMENT
+            && max_chunk > NEVA_TTY_IO_MAX / 2U) {
+            max_chunk = NEVA_TTY_IO_MAX / 2U;
             continue;
         }
         if (res.status == NEVA_STATUS_INTERRUPTED && sys_signal_epoch() == epoch) {
@@ -461,28 +466,45 @@ long silt_sys_pty_io(uint32_t master, void* buf, size_t len, int status_flags,
     size_t count = 0;
     uint64_t epoch = sys_signal_epoch();
     while (count < len) {
-        uint8_t payload[NEVA_TTY_IO_MAX];
-        uint32_t length = (len - count > sizeof(payload))
-            ? (uint32_t)sizeof(payload) : (uint32_t)(len - count);
-        if (writing) memcpy(payload, bytes + count, length);
-        NevaServiceResult res = sys_service_call(
-            master,
-            writing ? PTY_MASTER_RPC_WRITE_INPUT : PTY_MASTER_RPC_READ_OUTPUT,
-            writing ? (uint64_t)(uintptr_t)payload : 0, 0, 0,
-            writing ? length : 0, NEVA_DEADLINE_INFINITE);
-        if (writing && (int64_t)res.value > 0 && res.value <= length) {
-            count += (size_t)res.value;
-            continue;
-        }
-        if (!writing && (int64_t)res.value > 0) {
-            bytes[count++] = NEVA_TTY_BYTE_DECODE(res.value);
-            continue;
-        }
-        if (!writing && res.status == NEVA_STATUS_OK) break;
-        if (res.status != NEVA_STATUS_WOULD_BLOCK) {
-            if (count > 0) break;
-            if (res.status == NEVA_STATUS_PEER_CLOSED) return writing ? -EPIPE : 0;
-            return res.status == NEVA_STATUS_INTERRUPTED ? -EINTR : -EIO;
+        if (writing) {
+            uint8_t payload[NEVA_TTY_IO_MAX];
+            uint32_t length = (len - count > sizeof(payload))
+                ? (uint32_t)sizeof(payload) : (uint32_t)(len - count);
+            memcpy(payload, bytes + count, length);
+            NevaServiceResult res = sys_service_call(
+                master, PTY_MASTER_RPC_WRITE_INPUT,
+                (uint64_t)(uintptr_t)payload, 0, 0, length,
+                NEVA_DEADLINE_INFINITE);
+            if ((int64_t)res.value > 0 && res.value <= length) {
+                count += (size_t)res.value;
+                continue;
+            }
+            if (res.status != NEVA_STATUS_WOULD_BLOCK) {
+                if (count > 0) break;
+                if (res.status == NEVA_STATUS_PEER_CLOSED) return -EPIPE;
+                return res.status == NEVA_STATUS_INTERRUPTED ? -EINTR : -EIO;
+            }
+        } else {
+            uint8_t payload[NEVA_SERVICE_PAYLOAD_MAX];
+            uint32_t length = (len - count > sizeof(payload))
+                ? (uint32_t)sizeof(payload) : (uint32_t)(len - count);
+            NevaServiceResult res = sys_service_call(
+                master, PTY_MASTER_RPC_READ_OUTPUT,
+                (uint64_t)(uintptr_t)payload, 0, 0, length,
+                NEVA_DEADLINE_INFINITE);
+            if ((int64_t)res.value > 0 && res.value <= length) {
+                size_t got = (size_t)res.value;
+                memcpy(bytes + count, payload, got);
+                count += got;
+                if (got < length) break;
+                continue;
+            }
+            if (res.status == NEVA_STATUS_OK) break;
+            if (res.status != NEVA_STATUS_WOULD_BLOCK) {
+                if (count > 0) break;
+                if (res.status == NEVA_STATUS_PEER_CLOSED) return 0;
+                return res.status == NEVA_STATUS_INTERRUPTED ? -EINTR : -EIO;
+            }
         }
         if (count > 0) break;
         if (status_flags & O_NONBLOCK) return -EAGAIN;
