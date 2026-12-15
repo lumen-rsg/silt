@@ -330,6 +330,9 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_prctl((int)a1, (unsigned long)a2,
                                   (unsigned long)a3, (unsigned long)a4,
                                   (unsigned long)a5);
+        case SYS_reboot:
+            return silt_sys_reboot((int)a1, (int)a2, (int)a3,
+                                   (void*)(uintptr_t)a4);
         default:
             return -ENOSYS;
     }

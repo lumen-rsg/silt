@@ -285,6 +285,9 @@ void main(void) {
         uint64_t current = initd_now_ms();
         initd_capability_poll_controls_timeout(
             &g_backend, &g_supervisor, current, 250U);
+        if (g_backend.power_action != 0) {
+            initd_capability_execute_power_action(&g_backend, &g_supervisor);
+        }
         initd_capability_poll_processes(&g_backend, &g_supervisor, current);
         (void)init_supervisor_step(&g_supervisor, initd_now_ms());
     }

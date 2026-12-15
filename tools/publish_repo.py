@@ -48,7 +48,7 @@ PACKAGES = [
     {
         "name": "silt-wl-apps",
         "version": "0.1.0",
-        "release": 1,
+        "release": 2,
         "summary": "Silt OS Wayland client applications (wl-simple-shm, wl-term)",
         "license": "MIT",
         "provides": ["silt-wl-apps"],
@@ -112,6 +112,21 @@ PACKAGES = [
         "files": [
             ("ports/weston/weston.elf", "bin/weston", 0o755),
             ("apps/waylandd/waylandd", "bin/waylandd", 0o755),
+        ],
+    },
+    {
+        "name": "silt-power",
+        "version": "0.1.0",
+        "release": 1,
+        "summary": "Silt OS power management utilities (shutdown, reboot, poweroff, halt)",
+        "license": "MIT",
+        "provides": ["silt-power", "shutdown", "reboot", "poweroff", "halt"],
+        "requires": ["silt-musl"],
+        "files": [
+            ("apps/power/shutdown.elf", "bin/shutdown", 0o755),
+            ("apps/power/shutdown.elf", "bin/reboot", 0o755),
+            ("apps/power/shutdown.elf", "bin/poweroff", 0o755),
+            ("apps/power/shutdown.elf", "bin/halt", 0o755),
         ],
     },
 ]

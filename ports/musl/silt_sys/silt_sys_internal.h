@@ -372,6 +372,7 @@ long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags);
 long silt_sys_uname(struct utsname* buf);
 long silt_sys_prlimit64(pid_t pid, unsigned int resource, const void* new_rlim,
                         void* old_rlim);
+long silt_sys_reboot(int magic1, int magic2, int cmd, void* arg);
 
 // Synthetic /proc & Linux telemetry syscalls (sys_procfs.c)
 struct sysinfo;

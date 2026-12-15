@@ -18,6 +18,9 @@ typedef struct {
     uint32_t control_port;
     uint32_t control_remote;
     uint32_t control_binding;
+    uint32_t power_remote;
+    uint8_t power_action;
+    uint8_t power_force;
     uint32_t catalog_port[3];
     uint32_t catalog_remote[3];
     uint32_t activation_port[INITD_MAX_UNITS];
@@ -51,3 +54,5 @@ void initd_capability_poll_controls(InitCapabilityBackend* context,
 void initd_capability_poll_processes(InitCapabilityBackend* context,
                                      InitSupervisor* supervisor,
                                      uint64_t now_ms);
+void initd_capability_execute_power_action(InitCapabilityBackend* context,
+                                           InitSupervisor* supervisor);

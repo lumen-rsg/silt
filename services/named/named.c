@@ -179,6 +179,7 @@ void main(void) {
     add_entry("console", HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("auth", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
     add_entry("tcpip", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
+    add_entry("power", HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC);
 
     if (spawn_view_thread(system_view_thread, g_sys_stack, sizeof(g_sys_stack)) < 0
         || spawn_view_thread(admin_view_thread, g_admin_stack,

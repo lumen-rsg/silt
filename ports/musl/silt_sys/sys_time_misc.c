@@ -266,3 +266,68 @@ long silt_sys_prlimit64(pid_t pid, unsigned int resource, const void* new_rlim,
     }
     return 0;
 }
+
+#define SILT_INITD_POWEROFF 3U
+#define SILT_INITD_REBOOT   4U
+#define SILT_INITD_HALT     5U
+#define SILT_POWER_FORCE    1U
+
+long silt_sys_reboot(int magic1, int magic2, int cmd, void* arg) {
+    if ((uint32_t)magic1 != 0xfee1deadU) return -EINVAL;
+    if (magic2 != 672274793 && magic2 != 85072278
+        && magic2 != 369367448 && magic2 != 537993216) {
+        return -EINVAL;
+    }
+
+    uint32_t method;
+    switch ((uint32_t)cmd) {
+        case 0x4321fedcU: // RB_POWER_OFF
+            method = SILT_INITD_POWEROFF;
+            break;
+        case 0xcdef0123U: // RB_HALT_SYSTEM
+            method = SILT_INITD_HALT;
+            break;
+        case 0x01234567U: // RB_AUTOBOOT
+        case 0xa1b2c3d4U: // LINUX_REBOOT_CMD_RESTART2
+            method = SILT_INITD_REBOOT;
+            break;
+        default:
+            return -EINVAL;
+    }
+
+    uint64_t flags = 0;
+    if (arg != NULL && strcmp((const char*)arg, "force") == 0) {
+        flags = SILT_POWER_FORCE;
+    }
+
+    NevaStartupHandleV1 rec;
+    uint32_t power_h = NEVA_INVALID_HANDLE;
+    int close_power = 0;
+    if (neva_startup_find("power", &rec) == NEVA_STATUS_OK && rec.handle) {
+        power_h = rec.handle;
+    } else {
+        static const char power_name[] = "power";
+        uint32_t named_h = sys_ns_lookup("named");
+        if (named_h != NEVA_INVALID_HANDLE) {
+            NevaServiceResult lookup = sys_service_call(
+                named_h, NAMED_RPC_LOOKUP,
+                (uint64_t)(uintptr_t)power_name, 0,
+                NEVA_INVALID_HANDLE, (uint32_t)sizeof(power_name),
+                NEVA_DEADLINE_INFINITE);
+            (void)sys_handle_close(named_h);
+            if (lookup.status == NEVA_STATUS_OK && lookup.handle) {
+                power_h = lookup.handle;
+                close_power = 1;
+            }
+        }
+    }
+    if (!power_h) return -EPERM;
+
+    NevaServiceResult res = sys_service_call(
+        power_h, method, flags, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+    if (close_power) (void)sys_handle_close(power_h);
+    if (res.status == NEVA_STATUS_OK) return 0;
+    if (res.status == NEVA_STATUS_ACCESS_DENIED) return -EPERM;
+    if (res.status == NEVA_STATUS_BUSY) return -EBUSY;
+    return -EIO;
+}

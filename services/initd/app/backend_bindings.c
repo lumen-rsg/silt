@@ -43,6 +43,9 @@ int initd_provider_handle(InitCapabilityBackend* context,
                    manifest, capability->provider, "bootstrap.system")) {
         *handle = context->system;
     } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "initd.power")) {
+        *handle = context->power_remote;
+    } else if (init_manifest_string_equals(
                    manifest, capability->provider, "devmgr.net0")) {
         *handle = context->logical_net;
     } else if (init_manifest_string_equals(

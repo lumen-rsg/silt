@@ -130,6 +130,15 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                 goto fail;
             }
         }
+        if (context->power_remote != NEVA_INVALID_HANDLE
+            && initd_append_binding(
+                   blob, &binding_count, &name_cursor,
+                   context->power_remote,
+                   HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                       | HANDLE_RIGHT_TRANSFER,
+                   NEVA_SPAWN_TRANSFER_COPY, "power", 5) != INIT_STATUS_OK) {
+            goto fail;
+        }
     }
     if (definition->service_type == INIT_SERVICE_NOTIFY
         && initd_append_binding(blob, &binding_count, &name_cursor,
@@ -406,6 +415,26 @@ void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
     NevaServiceInvocation invocation = sys_service_recv(
         binding, (receive_now + timeout_ms) * 1000000ULL);
     if (invocation.status != NEVA_STATUS_OK) return;
+    if (invocation.method == INITD_CONTROL_POWEROFF
+        || invocation.method == INITD_CONTROL_REBOOT
+        || invocation.method == INITD_CONTROL_HALT) {
+        int64_t reply_status;
+        if (invocation.caller_euid != 0U && invocation.caller_euid != 1000U) {
+            reply_status = NEVA_STATUS_ACCESS_DENIED;
+        } else if (context->power_action != 0) {
+            reply_status = INIT_STATUS_BUSY;
+        } else {
+            context->power_action = (uint8_t)(
+                invocation.method == INITD_CONTROL_REBOOT ? 2U
+                : (invocation.method == INITD_CONTROL_HALT ? 3U : 1U));
+            context->power_force = (uint8_t)(
+                (invocation.arg0 & INITD_POWER_FLAG_FORCE) != 0U);
+            reply_status = NEVA_STATUS_OK;
+        }
+        (void)sys_service_reply(binding, invocation.invocation,
+                                (uint64_t)reply_status, 0);
+        return;
+    }
     InitStatus status = INIT_STATUS_STALE;
     if (invocation.arg0 > 0
         && invocation.arg0 <= supervisor->manifest->unit_count) {
@@ -478,4 +507,130 @@ void initd_capability_poll_processes(InitCapabilityBackend* context,
                          supervisor->manifest,
                          supervisor->manifest->units[unit].name));
     }
+}
+
+static int is_infra_service(const InitManifest* manifest, uint16_t unit) {
+    return initd_unit_executable_is(manifest, unit, "fsd")
+        || initd_unit_executable_is(manifest, unit, "vfsd")
+        || initd_unit_executable_is(manifest, unit, "named")
+        || initd_unit_executable_is(manifest, unit, "authd")
+        || initd_unit_executable_is(manifest, unit, "ttyd")
+        || initd_unit_executable_is(manifest, unit, "tcpipd");
+}
+
+static void stop_unit_group(InitCapabilityBackend* context,
+                            InitSupervisor* supervisor,
+                            const uint8_t* selected, uint64_t budget_ms) {
+    uint16_t count = supervisor->manifest->unit_count;
+    int any = 0;
+    for (uint16_t u = 0; u < count; u++) {
+        if (!selected[u] || context->process[u] == 0) continue;
+        (void)sys_rpc(context->process[u], PROCESS_RPC_SIGNAL, SIGTERM, 0);
+        any = 1;
+    }
+    if (!any) return;
+
+    uint64_t deadline = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0)
+        + budget_ms;
+    while (sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0) < deadline) {
+        initd_capability_poll_processes(context, supervisor, initd_now_ms());
+        int alive = 0;
+        for (uint16_t u = 0; u < count; u++) {
+            if (selected[u] && context->process[u] != 0) {
+                alive = 1;
+                break;
+            }
+        }
+        if (!alive) return;
+        sys_sleep(10);
+    }
+
+    any = 0;
+    for (uint16_t u = 0; u < count; u++) {
+        if (!selected[u] || context->process[u] == 0) continue;
+        (void)sys_rpc(context->process[u], PROCESS_RPC_TERMINATE,
+                      INIT_RESULT_SIGNAL, 0);
+        any = 1;
+    }
+    if (any) {
+        sys_sleep(50);
+        initd_capability_poll_processes(context, supervisor, initd_now_ms());
+    }
+}
+
+void initd_capability_execute_power_action(InitCapabilityBackend* context,
+                                           InitSupervisor* supervisor) {
+    if (!context || !supervisor || context->power_action == 0) return;
+
+    const InitManifest* manifest = supervisor->manifest;
+    uint16_t count = manifest->unit_count;
+    for (uint16_t u = 0; u < count; u++) {
+        supervisor->units[u].desired_active = 0;
+    }
+    supervisor->transaction_active = 0;
+
+    if (context->power_action == 2) {
+        initd_log_info("initd: rebooting system");
+    } else if (context->power_action == 3) {
+        initd_log_info("initd: halting system");
+    } else {
+        initd_log_info("initd: shutting down system (poweroff)");
+    }
+
+    int nevfs_unit = -1;
+    uint8_t leaf_mask[INITD_MAX_UNITS] = { 0 };
+    uint8_t mid_mask[INITD_MAX_UNITS] = { 0 };
+    uint8_t fs_mask[INITD_MAX_UNITS] = { 0 };
+    for (uint16_t u = 0; u < count; u++) {
+        if (initd_unit_name_is(manifest, u, "nevfsfs.service")
+            || initd_unit_executable_is(manifest, u, "fsd")) {
+            if (nevfs_unit < 0 || initd_unit_name_is(manifest, u, "nevfsfs.service")) {
+                nevfs_unit = (int)u;
+            }
+            fs_mask[u] = 1;
+        } else if (is_infra_service(manifest, u)) {
+            mid_mask[u] = 1;
+        } else {
+            leaf_mask[u] = 1;
+        }
+    }
+
+    if (!context->power_force) {
+        stop_unit_group(context, supervisor, leaf_mask, 2000U);
+        stop_unit_group(context, supervisor, mid_mask, 1500U);
+    }
+
+    if (nevfs_unit >= 0 && context->activation_remote[nevfs_unit] != NEVA_INVALID_HANDLE) {
+        uint64_t sync_budget_ms = context->power_force ? 500U : 2000U;
+        uint64_t sync_deadline = (sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0)
+            + sync_budget_ms) * 1000000ULL;
+        (void)sys_service_call(
+            context->activation_remote[nevfs_unit],
+            MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT, 0, 0, 0, 0, sync_deadline);
+        (void)sys_service_call(
+            context->activation_remote[nevfs_unit],
+            MOUNT_PROVIDER_RPC_FLUSH, 0, 0, 0, 0, sync_deadline);
+        initd_log_ok("initd: filesystem synced");
+    }
+
+    if (!context->power_force) {
+        stop_unit_group(context, supervisor, fs_mask, 1000U);
+    }
+
+    if (context->power_action == 2) {
+        initd_log_ok("initd: system reboot");
+    } else if (context->power_action == 3) {
+        initd_log_ok("initd: system halt");
+    } else {
+        initd_log_ok("initd: system poweroff");
+    }
+    sys_sleep(50);
+
+    uint32_t rpc = context->power_action == 2
+        ? SYSTEM_RPC_REBOOT : SYSTEM_RPC_POWEROFF;
+    (void)sys_rpc(context->system, rpc, 0, 0);
+
+    initd_log_err("initd: power action unsupported");
+    context->power_action = 0;
+    context->power_force = 0;
 }

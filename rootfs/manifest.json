@@ -1,6 +1,6 @@
 {
   "format": "nevfs-v1",
-  "size_mib": 12,
+  "size_mib": 14,
   "applications": [
     "check-cleanup",
     "check-dynlink",
@@ -31,6 +31,7 @@
     "pkg",
     "pkgd",
     "ps",
+    "shutdown",
     "ssh",
     "ssh-keygen",
     "sshd",
@@ -156,7 +157,10 @@
     "mv": "coreutils",
     "chmod": "coreutils",
     "stat": "coreutils",
-    "sync": "coreutils"
+    "sync": "coreutils",
+    "halt": "shutdown",
+    "poweroff": "shutdown",
+    "reboot": "shutdown"
   },
   "executable_paths": [
     "bin/siltctl",

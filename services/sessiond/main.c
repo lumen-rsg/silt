@@ -26,6 +26,7 @@ void main(int argc, char* argv[]) {
     uint32_t tty_control = sessiond_startup_handle(
         "tty.control", NEVA_OBJECT_TYPE_TTY_CONTROLLER);
     uint32_t tcpip = sessiond_startup_handle("tcpip", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t power = sessiond_startup_handle("power", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     NevaStartupHandleV1 forbidden;
     NevaDomainLimitsV1 limits = sessiond_limits(0);
     if (!factory || !executable || !console || !system || !root || !auth || !ready
@@ -98,7 +99,7 @@ void main(int argc, char* argv[]) {
         ? auth : 0U;
     int64_t process_result = sessiond_spawn_shell(
         factory, executable, domain, console, system, root, catalog,
-        client_tty.handle, ready, tcpip, child_auth,
+        client_tty.handle, ready, tcpip, child_auth, power,
         ly_mode ? "ly-launch" : NULL);
     (void)sys_handle_close(client_tty.handle);
     if (process_result <= 0 || process_result > UINT32_MAX) {

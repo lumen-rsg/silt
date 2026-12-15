@@ -119,7 +119,13 @@ static InitStatus prepare_control(InitCapabilityBackend* context) {
         context->control_port, interface_id,
         (1U << (INITD_CONTROL_READY - 1U))
             | (1U << (INITD_CONTROL_WATCHDOG - 1U)), 0);
-    if (!context->control_port || !context->control_remote) {
+    context->power_remote = mint_remote(
+        context->control_port, interface_id,
+        (1U << (INITD_CONTROL_POWEROFF - 1U))
+            | (1U << (INITD_CONTROL_REBOOT - 1U))
+            | (1U << (INITD_CONTROL_HALT - 1U)), 0);
+    if (!context->control_port || !context->control_remote
+        || !context->power_remote) {
         return INIT_STATUS_BACKEND;
     }
 
