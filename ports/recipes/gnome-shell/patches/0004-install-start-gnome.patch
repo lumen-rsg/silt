@@ -2,7 +2,7 @@
 +++ b/src/10_silt-perf.gschema.override
 @@ -0,0 +1,14 @@
 +[org.gnome.desktop.interface]
-+enable-animations=false
++enable-animations=true
 +font-name='Adwaita Sans 11'
 +monospace-font-name='Adwaita Mono 11'
 +
@@ -121,7 +121,7 @@
 +  dbus_probe /var/lib/shell/dbus.sock && dbus_probe /var/lib/shell/sysdbus.sock || sleep 1
 +fi
 +
-+exec /bin/gnome-shell --wayland --headless --virtual-monitor "$GNOME_RES" "$@"
++exec /bin/gnome-shell --wayland --headless --virtual-monitor "$GNOME_RES" --force-animations "$@"
 --- a/src/meson.build
 +++ b/src/meson.build
 @@ -316,3 +316,16 @@

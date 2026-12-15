@@ -1482,6 +1482,63 @@ exec /usr/bin/pkg-config "$@"
 """
     _write_exec(bin_dir / "silt-pkg-config", pkg_cfg_script)
 
+    llvm_src_inc = silt_build / "ports-build" / "llvm" / "src" / "llvm" / "include"
+    llvm_bld_inc = silt_build / "ports-build" / "llvm" / "build" / "target" / "include"
+    llvm_bld_lib = silt_build / "ports-build" / "llvm" / "build" / "target" / "lib"
+    has_cross_llvm = (
+        (llvm_bld_lib / "libLLVM.so.21.1").is_file()
+        and llvm_src_inc.is_dir()
+        and llvm_bld_inc.is_dir()
+    )
+    if has_cross_llvm:
+        if not (llvm_bld_lib / "libLLVM.so").exists():
+            os.symlink("libLLVM.so.21.1", llvm_bld_lib / "libLLVM.so")
+        llvm_cfg_script = f"""#!/usr/bin/env python3
+import sys
+
+INC_SRC = {str(llvm_src_inc)!r}
+INC_BLD = {str(llvm_bld_inc)!r}
+LIBDIR = {str(llvm_bld_lib)!r}
+CPPFLAGS = f"-I{{INC_BLD}} -I{{INC_SRC}} -D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS"
+COMPONENTS = "aarch64 aarch64asmparser aarch64codegen aarch64desc aarch64disassembler aarch64info aarch64utils aggressiveinstcombine analysis asmparser asmprinter bitreader bitwriter codegen core coroutines engine executionengine instcombine ipo irreader jitlink mc mcdisassembler mcjit mcparser native nativecodegen object orcjit orcshared orctargetprocess passes runtimedyld scalaropts selectiondag support target targetparser transformutils vectorize"
+
+VALUES = {{
+    "--version": "21.1.8",
+    "--prefix": "/usr",
+    "--includedir": INC_SRC,
+    "--libdir": LIBDIR,
+    "--cppflags": CPPFLAGS,
+    "--cflags": CPPFLAGS,
+    "--cxxflags": f"{{CPPFLAGS}} -std=c++17",
+    "--ldflags": f"-L{{LIBDIR}}",
+    "--libs": "-lLLVM",
+    "--system-libs": "-lz -lm",
+    "--shared-mode": "shared",
+    "--has-rtti": "YES",
+    "--build-mode": "Release",
+    "--host-target": "aarch64-unknown-linux-musl",
+    "--targets-built": "AArch64",
+    "--components": COMPONENTS,
+}}
+
+out = []
+saw_libs = False
+for arg in sys.argv[1:]:
+    if arg in ("--link-shared", "--link-static"):
+        continue
+    if arg in VALUES:
+        out.append(VALUES[arg])
+        if arg == "--libs":
+            saw_libs = True
+    elif not arg.startswith("-") and saw_libs:
+        continue
+    elif arg.startswith("--"):
+        continue
+
+print(" ".join(out))
+"""
+        _write_exec(bin_dir / "silt-llvm-config", llvm_cfg_script)
+
     host_gperf = shutil.which("gperf")
     if host_gperf:
         _symlink(host_gperf, bin_dir / "gperf")
@@ -1745,6 +1802,8 @@ set(CMAKE_INSTALL_SYSCONFDIR "/etc/conf.d" CACHE PATH "Sysconf dir")
             host_tools.append(f"{tool_name} = '{found}'")
     host_tools.append(f"sassc = '{bin_dir / 'sassc'}'")
     host_tools.append(f"cvt = '{bin_dir / 'cvt'}'")
+    if has_cross_llvm:
+        host_tools.append(f"llvm-config = '{bin_dir / 'silt-llvm-config'}'")
     extra_bins = ("\n" + "\n".join(host_tools)) if host_tools else ""
 
     meson_cross = f"""[binaries]

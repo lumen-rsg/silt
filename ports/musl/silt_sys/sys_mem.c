@@ -34,6 +34,7 @@ typedef struct {
     size_t npages;
     uint64_t used_bits[2];
     uint64_t dirty_bits[2];
+    uint64_t prot_dirty_bits[2];
 } SiltAnonChunk;
 
 static SiltAnonChunk g_anon_pool[ANON_POOL_MAX_CHUNKS];
@@ -159,6 +160,8 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
     c->used_bits[1] = 0;
     c->dirty_bits[0] = 0;
     c->dirty_bits[1] = 0;
+    c->prot_dirty_bits[0] = 0;
+    c->prot_dirty_bits[1] = 0;
     for (size_t p = 0; p < need_pages; p++) {
         pool_bit_set(c->used_bits, p, 1);
     }
@@ -438,42 +441,104 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     return -EACCES;
 }
 
+static SiltAnonChunk* find_anon_chunk_locked(uintptr_t uaddr, size_t aligned) {
+    for (uint32_t i = 0; i < ANON_POOL_MAX_CHUNKS; i++) {
+        SiltAnonChunk* c = &g_anon_pool[i];
+        if (!c->in_use) continue;
+        uintptr_t c_end = c->base + c->npages * USER_PAGE_SIZE;
+        if (uaddr >= c->base && uaddr + aligned <= c_end) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static SiltAnonChunk* find_anon_chunk_by_base_locked(uintptr_t base) {
+    for (uint32_t i = 0; i < ANON_POOL_MAX_CHUNKS; i++) {
+        SiltAnonChunk* c = &g_anon_pool[i];
+        if (c->in_use && c->base == base) return c;
+    }
+    return NULL;
+}
+
+static int anon_chunk_should_unmap_locked(const SiltAnonChunk* c,
+                                          size_t freed_first,
+                                          size_t freed_count) {
+    for (size_t p = 0; p < c->npages; p++) {
+        if (p >= freed_first && p < freed_first + freed_count) continue;
+        if (pool_bit_get(c->used_bits, p)) return 0;
+    }
+    size_t active_chunks = 0;
+    for (uint32_t j = 0; j < ANON_POOL_MAX_CHUNKS; j++) {
+        if (g_anon_pool[j].in_use) active_chunks++;
+    }
+    return active_chunks > 1U || c->npages >= 32U;
+}
+
 long silt_sys_munmap(void* addr, size_t len) {
     if (!addr || len == 0 || len > SIZE_MAX - (USER_PAGE_SIZE - 1U)) return -EINVAL;
     size_t aligned = page_align(len);
     uintptr_t uaddr = (uintptr_t)addr;
     if ((uaddr & (USER_PAGE_SIZE - 1U)) == 0 && aligned <= UINTPTR_MAX - uaddr) {
         silt_sys_lock(&g_anon_pool_lock);
-        for (uint32_t i = 0; i < ANON_POOL_MAX_CHUNKS; i++) {
-            SiltAnonChunk* c = &g_anon_pool[i];
-            if (!c->in_use) continue;
-            uintptr_t c_end = c->base + c->npages * USER_PAGE_SIZE;
-            if (uaddr >= c->base && uaddr + aligned <= c_end) {
-                size_t first = (uaddr - c->base) / USER_PAGE_SIZE;
-                size_t count = aligned / USER_PAGE_SIZE;
+        SiltAnonChunk* c = find_anon_chunk_locked(uaddr, aligned);
+        if (c) {
+            size_t first = (uaddr - c->base) / USER_PAGE_SIZE;
+            size_t count = aligned / USER_PAGE_SIZE;
+            int has_prot_dirty = 0;
+            for (size_t p = first; p < first + count; p++) {
+                if (pool_bit_get(c->prot_dirty_bits, p)) {
+                    has_prot_dirty = 1;
+                    break;
+                }
+            }
+            if (anon_chunk_should_unmap_locked(c, first, count)) {
+                uintptr_t unmap_base = c->base;
+                size_t unmap_len = c->npages * USER_PAGE_SIZE;
+                *c = (SiltAnonChunk){ 0 };
+                if (g_silt_mapped_pages >= count) g_silt_mapped_pages -= count;
+                else g_silt_mapped_pages = 0;
+                silt_sys_unlock(&g_anon_pool_lock);
+                (void)sys_munmap((void*)unmap_base, unmap_len);
+                return 0;
+            }
+            if (has_prot_dirty) {
+                uintptr_t chunk_base = c->base;
+                for (size_t p = first; p < first + count; p++) {
+                    pool_bit_set(c->used_bits, p, 1);
+                }
+                silt_sys_unlock(&g_anon_pool_lock);
+                NevaStatus st = sys_mprotect(
+                    (void*)uaddr, aligned, VM_PROT_READ | VM_PROT_WRITE);
+                silt_sys_lock(&g_anon_pool_lock);
+                c = find_anon_chunk_by_base_locked(chunk_base);
+                if (!c || st != NEVA_STATUS_OK) {
+                    silt_sys_unlock(&g_anon_pool_lock);
+                    return 0;
+                }
+                for (size_t p = first; p < first + count; p++) {
+                    pool_bit_set(c->prot_dirty_bits, p, 0);
+                    pool_bit_set(c->dirty_bits, p, 1);
+                    pool_bit_set(c->used_bits, p, 0);
+                }
+            } else {
                 for (size_t p = first; p < first + count; p++) {
                     pool_bit_set(c->used_bits, p, 0);
                     pool_bit_set(c->dirty_bits, p, 1);
                 }
-                if (g_silt_mapped_pages >= count) g_silt_mapped_pages -= count;
-                else g_silt_mapped_pages = 0;
-                if (c->used_bits[0] == 0 && c->used_bits[1] == 0) {
-                    size_t active_chunks = 0;
-                    for (uint32_t j = 0; j < ANON_POOL_MAX_CHUNKS; j++) {
-                        if (g_anon_pool[j].in_use) active_chunks++;
-                    }
-                    if (active_chunks > 1U || c->npages >= 32U) {
-                        uintptr_t unmap_base = c->base;
-                        size_t unmap_len = c->npages * USER_PAGE_SIZE;
-                        *c = (SiltAnonChunk){ 0 };
-                        silt_sys_unlock(&g_anon_pool_lock);
-                        (void)sys_munmap((void*)unmap_base, unmap_len);
-                        return 0;
-                    }
-                }
+            }
+            if (g_silt_mapped_pages >= count) g_silt_mapped_pages -= count;
+            else g_silt_mapped_pages = 0;
+            if (anon_chunk_should_unmap_locked(c, 0, 0)) {
+                uintptr_t unmap_base = c->base;
+                size_t unmap_len = c->npages * USER_PAGE_SIZE;
+                *c = (SiltAnonChunk){ 0 };
                 silt_sys_unlock(&g_anon_pool_lock);
+                (void)sys_munmap((void*)unmap_base, unmap_len);
                 return 0;
             }
+            silt_sys_unlock(&g_anon_pool_lock);
+            return 0;
         }
         silt_sys_unlock(&g_anon_pool_lock);
     }
@@ -496,17 +561,40 @@ long silt_sys_mprotect(void* addr, size_t len, int prot) {
     if (prot & PROT_EXEC) vprot |= VM_PROT_EXEC;
     size_t aligned = page_align(len);
     uintptr_t uaddr = (uintptr_t)addr;
-    if ((uaddr & (USER_PAGE_SIZE - 1U)) == 0 && aligned <= UINTPTR_MAX - uaddr
-        && vprot == (VM_PROT_READ | VM_PROT_WRITE)) {
+    if ((uaddr & (USER_PAGE_SIZE - 1U)) == 0 && aligned <= UINTPTR_MAX - uaddr) {
         silt_sys_lock(&g_anon_pool_lock);
-        for (uint32_t i = 0; i < ANON_POOL_MAX_CHUNKS; i++) {
-            SiltAnonChunk* c = &g_anon_pool[i];
-            if (!c->in_use) continue;
-            uintptr_t c_end = c->base + c->npages * USER_PAGE_SIZE;
-            if (uaddr >= c->base && uaddr + aligned <= c_end) {
-                silt_sys_unlock(&g_anon_pool_lock);
-                return 0;
+        SiltAnonChunk* c = find_anon_chunk_locked(uaddr, aligned);
+        if (c) {
+            uintptr_t chunk_base = c->base;
+            size_t first = (uaddr - chunk_base) / USER_PAGE_SIZE;
+            size_t count = aligned / USER_PAGE_SIZE;
+            if (vprot == (VM_PROT_READ | VM_PROT_WRITE)) {
+                int has_prot_dirty = 0;
+                for (size_t p = first; p < first + count; p++) {
+                    if (pool_bit_get(c->prot_dirty_bits, p)) {
+                        has_prot_dirty = 1;
+                        break;
+                    }
+                }
+                if (!has_prot_dirty) {
+                    silt_sys_unlock(&g_anon_pool_lock);
+                    return 0;
+                }
             }
+            silt_sys_unlock(&g_anon_pool_lock);
+            if (sys_mprotect(addr, aligned, vprot) != NEVA_STATUS_OK) {
+                return -EACCES;
+            }
+            silt_sys_lock(&g_anon_pool_lock);
+            c = find_anon_chunk_by_base_locked(chunk_base);
+            if (c) {
+                int dirty_val = (vprot == (VM_PROT_READ | VM_PROT_WRITE)) ? 0 : 1;
+                for (size_t p = first; p < first + count; p++) {
+                    pool_bit_set(c->prot_dirty_bits, p, dirty_val);
+                }
+            }
+            silt_sys_unlock(&g_anon_pool_lock);
+            return 0;
         }
         silt_sys_unlock(&g_anon_pool_lock);
     }

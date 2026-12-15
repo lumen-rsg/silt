@@ -73,6 +73,7 @@ typedef struct {
     int win_h;
     int cols;
     int rows;
+    int last_cursor_visible;
 
     TermCell primary[TERM_MAX_ROWS][TERM_MAX_COLS];
     TermCell alt[TERM_MAX_ROWS][TERM_MAX_COLS];
@@ -793,13 +794,13 @@ static void term_put_byte(WlTermApp* app, uint8_t ch) {
 
 static void render_term(WlTermApp* app) {
     if (!app->configured || !app->pixels || !app->buffer) return;
-    if (app->last_cursor_row != app->cur_row || app->last_cursor_col != app->cur_col) {
+    if (app->last_cursor_row != app->cur_row || app->last_cursor_col != app->cur_col
+        || app->last_cursor_visible != app->cursor_visible) {
         mark_dirty_row(app, app->last_cursor_row);
         mark_dirty_row(app, app->cur_row);
         app->last_cursor_row = app->cur_row;
         app->last_cursor_col = app->cur_col;
-    } else if (app->cursor_visible) {
-        mark_dirty_row(app, app->cur_row);
+        app->last_cursor_visible = app->cursor_visible;
     }
     if (!app->dirty) return;
     app->dirty = 0;
@@ -1342,6 +1343,7 @@ int main(int argc, char* argv[]) {
     app->child_pid = -1;
     app->running = 1;
     app->cursor_visible = 1;
+    app->last_cursor_visible = -1;
     app->autowrap = 1;
     app->cols = 80;
     app->rows = 25;

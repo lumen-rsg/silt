@@ -26,10 +26,39 @@ static inline uint64_t read_cntfrq(void) {
     return freq;
 }
 
-static inline uint64_t read_cntvct(void) {
+static inline uint64_t read_cntpct(void) {
     uint64_t ticks;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks));
+    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(ticks));
     return ticks;
+}
+
+static uint64_t read_counter_epoch(uint64_t freq) {
+    static int g_epoch_init;
+    static uint64_t g_counter_epoch;
+    if (__builtin_expect(__atomic_load_n(&g_epoch_init, __ATOMIC_ACQUIRE) != 2, 0)) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_epoch_init, &expected, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            uint64_t ep = 0;
+            uint32_t sys_h = system_handle();
+            if (sys_h != 0) {
+                ep = sys_rpc(sys_h, SYSTEM_RPC_COUNTER_EPOCH, 0, 0);
+                if (ep == (uint64_t)-1) {
+                    uint64_t raw = read_cntpct();
+                    uint64_t up_ms = sys_rpc(sys_h, SYSTEM_RPC_UPTIME, 0, 0);
+                    uint64_t up_ticks = (up_ms / 1000ULL) * freq
+                        + ((up_ms % 1000ULL) * freq) / 1000ULL;
+                    ep = raw - up_ticks;
+                }
+            }
+            g_counter_epoch = ep;
+            __atomic_store_n(&g_epoch_init, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_epoch_init, __ATOMIC_ACQUIRE) != 2) {
+            }
+        }
+    }
+    return g_counter_epoch;
 }
 #endif
 
@@ -37,7 +66,7 @@ uint64_t silt_sys_now_ns(void) {
 #if defined(__aarch64__)
     uint64_t freq = read_cntfrq();
     if (__builtin_expect(freq != 0, 1)) {
-        uint64_t ticks = read_cntvct();
+        uint64_t ticks = read_cntpct() - read_counter_epoch(freq);
         uint64_t sec = ticks / freq;
         uint64_t rem = ticks % freq;
         return sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
