@@ -124,3 +124,60 @@ int nsh_exec_vmo_vector(uint32_t root, uint32_t vmo,
     (void)sys_handle_close(interp_vmo);
     return -1;
 }
+
+int nsh_exec_vmo_vector_env(uint32_t root, uint32_t vmo,
+                            const char* arguments, size_t argument_length,
+                            uint16_t argument_count,
+                            const char* const* envp, uint16_t env_count) {
+    char interp_path[NEVA_FS_PATH_MAX + 1U];
+    int has_interp = nsh_find_interp(vmo, interp_path, sizeof(interp_path));
+    if (has_interp < 0) return -1;
+
+    uint32_t exec_target = vmo;
+    uint32_t interp_vmo = 0;
+    if (has_interp > 0) {
+        interp_vmo = nsh_open_exec_vmo(root, interp_path);
+        if (!interp_vmo || neva_prepare_exec_vmo(interp_vmo) < 0) {
+            if (interp_vmo) (void)sys_handle_close(interp_vmo);
+            return -1;
+        }
+        if (sys_handle_set_flags(vmo, 0) != NEVA_STATUS_OK) {
+            (void)sys_handle_close(interp_vmo);
+            return -1;
+        }
+        exec_target = interp_vmo;
+    } else if (neva_prepare_exec_vmo(vmo) < 0) {
+        return -1;
+    }
+
+    static SiltExecInfoV3 info;
+    memset(&info, 0, sizeof(info));
+    info.magic = SILT_EXEC_INFO_MAGIC;
+    info.version = SILT_EXEC_INFO_VERSION;
+    info.total_size = sizeof(info);
+    info.creation_mask = 022U;
+    if (has_interp > 0) {
+        info.dyn_exec_vmo = vmo;
+        info.dyn_flags = SILT_EXEC_DYN_FLAG_PRESENT;
+    }
+    if (silt_exec_string_append(
+            &info, "/", 1U, &info.working_directory.offset) == 0) {
+        info.working_directory.length = 1U;
+    }
+    if (envp) {
+        for (uint16_t i = 0; i < env_count && i < SILT_EXEC_ENVIRONMENT_MAX; i++) {
+            if (!envp[i]) break;
+            size_t len = strlen(envp[i]);
+            if (silt_exec_string_append(
+                    &info, envp[i], len, &info.environment[i].offset) < 0) {
+                break;
+            }
+            info.environment[i].length = (uint16_t)len;
+            info.environment_count++;
+        }
+    }
+    (void)sys_exec_image(exec_target, arguments, argument_length,
+                         argument_count, &info, sizeof(info));
+    if (interp_vmo) (void)sys_handle_close(interp_vmo);
+    return -1;
+}

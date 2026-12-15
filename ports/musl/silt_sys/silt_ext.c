@@ -22,6 +22,13 @@ void syslog_r(int priority, void* data, const char* fmt, ...) {
 }
 
 #define AUTH_LOGIN 1U
+#define AUTH_SWITCH_USER 3U
+
+static int find_auth_service(NevaStartupHandleV1* record) {
+    if (neva_startup_find("auth", record) == NEVA_STATUS_OK) return 0;
+    if (neva_startup_find("auth.login", record) == NEVA_STATUS_OK) return 0;
+    return -1;
+}
 
 __attribute__((visibility("default")))
 int silt_auth_verify_password(const char* username, const char* password,
@@ -29,7 +36,7 @@ int silt_auth_verify_password(const char* username, const char* password,
     if (token_out) *token_out = NEVA_INVALID_HANDLE;
 
     NevaStartupHandleV1 record;
-    if (neva_startup_find("auth", &record) != NEVA_STATUS_OK) {
+    if (find_auth_service(&record) < 0) {
         errno = EACCES;
         return -1;
     }
@@ -66,6 +73,53 @@ int silt_auth_verify_password(const char* username, const char* password,
 
     if (token_out) *token_out = token;
     else (void)sys_handle_close(token);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int silt_auth_switch_user(const char* username, uint32_t* token_out) {
+    if (token_out) *token_out = NEVA_INVALID_HANDLE;
+    if (!username || username[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t len = 0;
+    while (username[len] != '\0') {
+        if (username[len] == ':' || username[len] == '\n' || len >= 31U) {
+            errno = EINVAL;
+            return -1;
+        }
+        len++;
+    }
+    NevaStartupHandleV1 record;
+    if (find_auth_service(&record) < 0) {
+        errno = EACCES;
+        return -1;
+    }
+    NevaServiceResult res = sys_service_call(
+        record.handle, AUTH_SWITCH_USER, (uint64_t)(uintptr_t)username, 0, 0,
+        (uint32_t)(len + 1U), NEVA_DEADLINE_INFINITE);
+    if (res.status != NEVA_STATUS_OK || res.handle == NEVA_INVALID_HANDLE) {
+        if (res.handle != NEVA_INVALID_HANDLE) (void)sys_handle_close(res.handle);
+        errno = res.status == NEVA_STATUS_NOT_FOUND ? ENOENT : EPERM;
+        return -1;
+    }
+    if (token_out) *token_out = res.handle;
+    else (void)sys_handle_close(res.handle);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int silt_credential_apply(uint32_t token) {
+    if (token == NEVA_INVALID_HANDLE) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (sys_credential_apply(token) != 0) {
+        (void)sys_handle_close(token);
+        errno = EPERM;
+        return -1;
+    }
     return 0;
 }
 

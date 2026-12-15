@@ -127,16 +127,22 @@ int vfsd_split_path(const NevaFsResolveV1* request, uint32_t payload_length,
                     uint32_t* component_count);
 int vfsd_probe_account_root(void);
 NevaStatus vfsd_resolve_path(const NevaFsResolveV1* request,
-                             uint32_t payload_length, uint32_t* reply_handle);
+                             uint32_t payload_length,
+                             uint16_t caller_euid, uint16_t caller_egid,
+                             uint32_t* reply_handle);
 NevaStatus vfsd_resolve_system_ro(const NevaFsResolveV1* request,
                                   uint32_t payload_length,
+                                  uint16_t caller_euid, uint16_t caller_egid,
                                   uint32_t* reply_handle);
 NevaStatus vfsd_resolve_account_ro(const NevaFsResolveV1* request,
                                    uint32_t payload_length,
+                                   uint16_t caller_euid, uint16_t caller_egid,
                                    uint32_t* reply_handle);
 NevaStatus vfsd_resolve_unit_namespace(uint16_t unit_index,
                                        const NevaFsResolveV1* request,
                                        uint32_t payload_length,
+                                       uint16_t caller_euid,
+                                       uint16_t caller_egid,
                                        uint32_t* reply_handle);
 
 // namespace.c

@@ -51,6 +51,7 @@ CAPABILITY_KINDS = {"Require": 1, "Provide": 2, "Credential": 3}
 FS_KINDS = {
     "ReadOnly": 1,
     "ReadWrite": 2,
+    "ReadWriteExec": 2,
     "StateDirectory": 3,
     "RuntimeDirectory": 4,
     "Preopen": 5,
@@ -100,6 +101,7 @@ FS_RW_RIGHTS = (
     | RIGHTS["create"] | RIGHTS["remove"] | RIGHTS["rename-link"]
     | RIGHTS["metadata-write"]
 )
+FS_RW_EXEC_RIGHTS = FS_RW_RIGHTS | RIGHTS["execute-map"]
 FS_DIRECTORY_RIGHTS = (
     RIGHTS["lookup"] | RIGHTS["enumerate"] | RIGHTS["metadata-read"]
 )
@@ -310,8 +312,8 @@ def _parse_filesystem(section: configparser.SectionProxy) \
                 rights = FS_RO_NOEXEC_RIGHTS
             if key == "Directory":
                 rights = FS_DIRECTORY_RIGHTS
-            if key in {"ReadWrite", "StateDirectory", "RuntimeDirectory"}:
-                rights = FS_RW_RIGHTS
+            if key in {"ReadWrite", "ReadWriteExec", "StateDirectory", "RuntimeDirectory"}:
+                rights = FS_RW_EXEC_RIGHTS if key == "ReadWriteExec" else FS_RW_RIGHTS
                 if any(_path_overlaps(target, other) for other in writable_targets):
                     raise UnitCompileError("overlapping writable filesystem grants")
                 writable_targets.append(target)

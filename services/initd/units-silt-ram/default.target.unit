@@ -1,8 +1,8 @@
 [Unit]
 Name=default.target
 Type=target
-Requires=nevfsfs.service,vfsd.service,provision.service,named.service,auth.service,tcpip.service,ttyd.service,waylandd.service,pkgd.service,sshd.service,shell.service
-After=nevfsfs.service,vfsd.service,provision.service,named.service,auth.service,tcpip.service,ttyd.service,waylandd.service,pkgd.service,sshd.service,shell.service
+Requires=sysinit.target,waylandd.service,pkgd.service,sshd.service,shell.service
+After=sysinit.target,waylandd.service,pkgd.service,sshd.service,shell.service
 CriticalAction=rescue
 
 [Filesystem]

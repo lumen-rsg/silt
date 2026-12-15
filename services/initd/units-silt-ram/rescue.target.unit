@@ -1,0 +1,6 @@
+[Unit]
+Name=rescue.target
+Type=target
+Requires=sysinit.target,shell.service
+After=sysinit.target,shell.service
+CriticalAction=rescue

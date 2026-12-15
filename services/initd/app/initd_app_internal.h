@@ -74,3 +74,21 @@ int initd_verify_auth_account_consumer(void);
 int initd_verify_filesystem_restarts(void);
 int initd_verify_tty_restart(void);
 int initd_run_vm_failure_service(void);
+
+// initd_log.c
+#define INITD_LOG_OK   0
+#define INITD_LOG_WARN 1
+#define INITD_LOG_ERR  2
+#define INITD_LOG_INFO 3
+
+void initd_log_emit(int level, const char* msg);
+void initd_log_kv(int level, const char* key, const char* val);
+void initd_log_u64(int level, const char* prefix, uint64_t val);
+void initd_log_kv_i64(int level, const char* k1, const char* v1,
+                      const char* k2, int64_t v2);
+void initd_log_terminal_action(uint16_t unit_num, uint64_t action,
+                                 uint64_t result);
+void initd_log_ok(const char* msg);
+void initd_log_warn(const char* msg);
+void initd_log_err(const char* msg);
+void initd_log_info(const char* msg);

@@ -287,9 +287,13 @@ InitStatus init_supervisor_start(InitSupervisor* supervisor,
         InitUnitRuntime* runtime = &supervisor->units[index];
         runtime->transaction_member = supervisor->transaction.included[index];
         if (!runtime->transaction_member) continue;
+        int completed_oneshot = runtime->desired_active
+            && runtime->state == INIT_STATE_INACTIVE
+            && runtime->result == INIT_RESULT_SUCCESS;
         runtime->desired_active = 1;
-        if (runtime->state == INIT_STATE_INACTIVE
-            || runtime->state == INIT_STATE_FAILED) {
+        if (!completed_oneshot
+            && (runtime->state == INIT_STATE_INACTIVE
+                || runtime->state == INIT_STATE_FAILED)) {
             runtime->state = INIT_STATE_QUEUED;
             runtime->result = INIT_RESULT_NONE;
             runtime->state_since_ms = now_ms;

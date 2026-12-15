@@ -1,0 +1,6 @@
+[Unit]
+Name=sysinit.target
+Type=target
+Requires=nevfsfs.service,vfsd.service,provision.service,named.service,auth.service,tcpip.service,ttyd.service
+After=nevfsfs.service,vfsd.service,provision.service,named.service,auth.service,tcpip.service,ttyd.service
+CriticalAction=rescue

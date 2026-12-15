@@ -167,11 +167,11 @@ def main() -> int:
         session.start()
         enter_recovery(session, runner)
         boot_markers = (
-            b"B2_INITD_READY: PASS",
-            b"B3_INITD_READY: PASS",
-            b"B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS",
+            b"INITD_READY: PASS",
+            b"INITD_SERVICES_READY: PASS",
+            b"EL0_PROVIDERS: fat32/ext4/nevfs PASS",
             b"B5_VFSD: namespace/data PASS",
-            b"B8_SESSION_READY: uid-scoped manager/catalog PASS",
+            b"SESSION_READY: uid-scoped manager/catalog PASS",
         )
         session.read_until(boot_markers[1], timeout=120)
         for marker in boot_markers:
@@ -184,7 +184,7 @@ def main() -> int:
             return 1
 
         # The recovery prompt can appear before the asynchronous kernel/service
-        # self-tests finish. Re-synchronize after B3_INITD_READY so later
+        # self-tests finish. Re-synchronize after INITD_SERVICES_READY so later
         # commands cannot be swallowed by their terminal restart coverage.
         start = len(session.output)
         session.send("")
@@ -614,9 +614,9 @@ def main() -> int:
             session.send("(printf 'D4_RESTART_READ_READY\\n'; read answer; printf 'D4_RESTART_READ:%s\\n' \"$answer\")")
             if not session.read_until(b"D4_RESTART_READ_READY\n", timeout=15, start_offset=begin):
                 raise TimeoutError("foreground read job did not start")
-            restart_service(0x4E45564154545931, b"C8_TTY_RESTART: foreground authority restored PASS")
+            restart_service(0x4E45564154545931, b"TTY_RESTART: foreground authority restored PASS")
             restart_service(0x4E45565543000000 + 1000,
-                            b"C7_MANAGER_RESTART: retained generation/query-only recovery PASS")
+                            b"MANAGER_RESTART: retained generation/query-only recovery PASS")
             begin = len(session.output)
             session.send("D4_RECOVERED")
             read_ok = session.read_until(b"D4_RESTART_READ:D4_RECOVERED\n", timeout=15, start_offset=begin)
@@ -637,8 +637,8 @@ def main() -> int:
             if not session.read_until(b"D4_RESTART_BUSY\n", timeout=15, start_offset=begin):
                 raise TimeoutError("foreground busy job did not start")
             restart_service(0x4E45565543000000 + 1000,
-                            b"C7_MANAGER_RESTART: retained generation/query-only recovery PASS")
-            restart_service(0x4E45564154545931, b"C8_TTY_RESTART: foreground authority restored PASS")
+                            b"MANAGER_RESTART: retained generation/query-only recovery PASS")
+            restart_service(0x4E45564154545931, b"TTY_RESTART: foreground authority restored PASS")
             begin = len(session.output)
             session.send_raw(b"\x03")
             record("Ctrl-C targets recovered foreground job",
@@ -672,7 +672,7 @@ def main() -> int:
         start = len(session.output)
         session.send("exit")
         teardown = session.read_until(
-            b"B8_SESSION_TEARDOWN: capability/event cleanup PASS",
+            b"SESSION_TEARDOWN: capability/event cleanup PASS",
             timeout=30, start_offset=start,
         )
         record("session teardown", teardown)

@@ -113,8 +113,8 @@ void main(void) {
     if (vfsd_probe_account_root() < 0) sys_exit(1);
     g_system = startup_handle("system", NEVA_OBJECT_SYSTEM);
     g_activation = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
-    neva_println(NEVA_SILT_MINIMAL ? "SILT_VFS: NevFS provider ready"
-                              : "B5_EL0_PROVIDERS: fat32/ext4/nevfs PASS");
+    neva_log_ok(NEVA_SILT_MINIMAL ? "SILT_VFS: NevFS provider ready"
+                                : "EL0_PROVIDERS: fat32/ext4/nevfs PASS");
     uint32_t binding = neva_activation_bind();
     if (!g_activation || !binding || !notify_ready()) sys_exit(1);
     while (1) {

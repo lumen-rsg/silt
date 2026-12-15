@@ -92,6 +92,7 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
             .mode = inode.mode & 0777U,
             .uid = inode.uid,
             .gid = inode.gid,
+            .link_count = inode.links_count,
             .mtime_sec = (uint32_t)inode.mtime,
         };
         return NEVA_STATUS_OK;
@@ -130,19 +131,13 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         if (!fsd_valid_file_metadata(call, &meta)) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
-        int rc = NEVFS_OK;
-        uint32_t expected_gen = (uint32_t)meta->expected_change_generation;
-        if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
-            rc = nevfs_set_mode(&state->nevfs, ino, gen,
-                                expected_gen, meta->mode);
-            if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
-            expected_gen = 0;
+        NevaStatus status = fsd_apply_nevfs_metadata(state, ino, gen,
+                                                     &inode, call, meta);
+        if (status == NEVA_STATUS_OK
+            && (meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+            fsd_pager_invalidate_inode(state, ino);
         }
-        if (rc == NEVFS_OK && (meta->fields & NEVA_METADATA_FIELD_MTIME) != 0) {
-            rc = nevfs_set_mtime(&state->nevfs, ino, gen,
-                                 expected_gen, meta->mtime_sec);
-        }
-        return fsd_nevfs_status(rc);
+        return status;
     }
     int write = call->method == REMOTE_FILE_RPC_WRITE_AT;
     if ((!write && call->method != REMOTE_FILE_RPC_READ_AT)

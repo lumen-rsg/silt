@@ -340,7 +340,7 @@ def run_m5c_service(neva_source: Path, kernel: Path, smp: int, output_dir: Path)
             out6_s = out6.decode('utf-8', errors='replace')
             assert rc6 != 0 and 'should_not_run' not in out6_s, (rc6, out6_s)
             session.drain(0.3)
-            assert b'B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS' in session.output, (
+            assert b'AUTH_ACCOUNT_CONSUMER: remote login path PASS' in session.output, (
                 'authd remote login path was not exercised')
             print('[m5c-service] 6/7 authd password fail-closed: PASS')
 

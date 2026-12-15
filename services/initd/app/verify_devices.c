@@ -62,7 +62,7 @@ int initd_verify_tty_restart(void) {
         if (!foreground) sys_sleep(1);
     }
     if (!foreground) return -1;
-    neva_println("C8_TTY_RESTART: foreground authority restored PASS");
+    neva_println("TTY_RESTART: foreground authority restored PASS");
     return 0;
 }
 

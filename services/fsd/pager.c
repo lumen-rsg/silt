@@ -321,7 +321,7 @@ static NevaStatus page_cache_prepare_supply(
                 state->page_cache_policy_evictions++;
             }
             if (state->page_cache_policy_evictions == 1) {
-                neva_println("C6_EL0_CACHE: stable-key FIFO eviction PASS");
+                neva_println("EL0_CACHE: stable-key FIFO eviction PASS");
             }
             return NEVA_STATUS_OK;
         }
@@ -598,7 +598,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
         }
         cache_entry->dirty = 1;
         binding->dirty_generation[fault->page_index] = fault->fault_cookie;
-        neva_println("C6_DIRTY_NOTIFY: generation-qualified PASS");
+        neva_println("DIRTY_NOTIFY: generation-qualified PASS");
         return NEVA_STATUS_OK;
     }
 
@@ -683,10 +683,10 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
                 FsdPageCacheEntry* cache_entry = page_cache_find(
                     state, binding->object_id, fault->page_index);
                 if (cache_entry) cache_entry->dirty = 0;
-                neva_println("C6_WRITEBACK: durable exact-generation PASS");
+                neva_println("WRITEBACK: durable exact-generation PASS");
                 return NEVA_STATUS_OK;
             }
-            neva_println("C6_WRITEBACK_ERROR: exact generation retained PASS");
+            neva_println("WRITEBACK_ERROR: exact generation retained PASS");
             return NEVA_STATUS_IO;
         }
         return status == NEVA_STATUS_OK ? NEVA_STATUS_BAD_STATE : status;

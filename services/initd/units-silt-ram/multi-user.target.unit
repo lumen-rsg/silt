@@ -1,0 +1,6 @@
+[Unit]
+Name=multi-user.target
+Type=target
+Requires=sysinit.target,pkgd.service,sshd.service,shell.service
+After=sysinit.target,pkgd.service,sshd.service,shell.service
+CriticalAction=rescue

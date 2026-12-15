@@ -142,7 +142,16 @@ static void __attribute__((noreturn)) silt_thread_start(void* p) {
 }
 
 hidden int __clone(int (*func)(void*), void* stack, int flags, void* arg, ...) {
-    if (!func || !stack) return -EINVAL;
+    if (!func) return -EINVAL;
+    if ((flags & CLONE_THREAD) == 0) {
+        long pid = silt_sys_clone((unsigned long)flags, stack, NULL, NULL, NULL);
+        if (pid == 0) {
+            int rc = func(arg);
+            _Exit(rc);
+        }
+        return (int)pid;
+    }
+    if (!stack) return -EINVAL;
     va_list ap;
     va_start(ap, arg);
     int* ptid = va_arg(ap, int*);

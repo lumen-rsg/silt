@@ -3,7 +3,7 @@
 // Initd's graph is gone. This sealed nsh mode needs only the bootstrap console;
 // it must not wait for ttyd, a namespace provider, or the session manager.
 void main(void) {
-    neva_println("B2_RESCUE_MODE: initd death recovered");
+    neva_println("RESCUE_MODE: initd death recovered");
     neva_println("nsh: sealed recovery mode (console only)");
     char line[128];
     for (;;) {

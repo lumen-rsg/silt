@@ -209,7 +209,9 @@ NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call) {
             || meta->size != sizeof(*meta)
             || meta->fields == 0
             || (meta->fields & ~NEVA_METADATA_FIELDS_MASK) != 0
-            || ((meta->fields & NEVA_METADATA_FIELD_MTIME) == 0 && meta->mtime_sec != 0)) {
+            || ((meta->fields & NEVA_METADATA_FIELD_MTIME) == 0 && meta->mtime_sec != 0)
+            || ((meta->fields & NEVA_METADATA_FIELD_UID) == 0 && meta->owner_uid != 0)
+            || ((meta->fields & NEVA_METADATA_FIELD_GID) == 0 && meta->owner_gid != 0)) {
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
         if (meta->expected_change_generation != temporary->generation) {

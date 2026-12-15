@@ -24,7 +24,8 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                              uint32_t domain, uint32_t console,
                              uint32_t system, uint32_t root,
                              uint32_t catalog, uint32_t tty, uint32_t ready,
-                             uint32_t tcpip);
+                             uint32_t tcpip, uint32_t auth,
+                             const char* argv0);
 int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
                                      uint32_t domain, uint32_t console,
                                      uint32_t system, uint32_t root,

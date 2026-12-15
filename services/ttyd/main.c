@@ -101,7 +101,7 @@ void main(void) {
     if (!g_port || !g_console || !g_system || read_event <= 0
         || read_event > UINT32_MAX || state_event <= 0
         || state_event > UINT32_MAX) {
-        neva_println("C8_TTYD: FAIL bootstrap");
+        neva_log_err("TTYD: FAIL bootstrap");
         sys_exit(1);
     }
     g_state_event = (uint32_t)state_event;
@@ -111,7 +111,7 @@ void main(void) {
     if ((int64_t)sys_rpc(
             g_console, CONSOLE_RPC_REGISTER_READ_EVENT,
             (uint32_t)read_event, 0) != 0) {
-        neva_println("C8_TTYD: FAIL UART event");
+        neva_log_err("TTYD: FAIL UART event");
         sys_exit(1);
     }
     g_binding = bind_port((uint32_t)read_event);
@@ -120,10 +120,10 @@ void main(void) {
                g_binding, SERVICE_BINDING_RPC_REGISTER_PEER_EVENT,
                g_state_event, 0) != NEVA_STATUS_OK
         || !notify_ready()) {
-        neva_println("C8_TTYD: FAIL bind");
+        neva_log_err("TTYD: FAIL bind");
         sys_exit(1);
     }
-    neva_println("C8_TTYD: EL0 line discipline ready");
+    neva_log_ok("TTYD: EL0 line discipline ready");
 
     uint64_t now_ms = uptime_ms();
     uint64_t last_uart_ms = now_ms;

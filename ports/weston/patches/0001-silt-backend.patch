@@ -47,7 +47,7 @@
  static int
  vlog(const char *fmt, va_list ap)
  {
-@@ -217,6 +220,13 @@
+@@ -217,6 +220,14 @@
  	char timestr[128];
  	int len = 0;
  	char *str;
@@ -57,11 +57,12 @@
 +	va_copy(ap_copy, ap);
 +	vsnprintf(conbuf, sizeof(conbuf), fmt, ap_copy);
 +	va_end(ap_copy);
-+	weston_silt_console_puts(conbuf);
++	if (weston_logfile == stderr || weston_logfile == NULL)
++		weston_silt_console_puts(conbuf);
  
  	if (weston_log_scope_is_enabled(log_scope)) {
  		int len_va;
-@@ -240,6 +250,14 @@
+@@ -240,6 +251,15 @@
  static int
  vlog_continue(const char *fmt, va_list argp)
  {
@@ -71,7 +72,8 @@
 +	va_copy(ap_copy, argp);
 +	vsnprintf(conbuf, sizeof(conbuf), fmt, ap_copy);
 +	va_end(ap_copy);
-+	weston_silt_console_puts(conbuf);
++	if (weston_logfile == stderr || weston_logfile == NULL)
++		weston_silt_console_puts(conbuf);
 +
  	return weston_log_scope_vprintf(log_scope, fmt, argp);
  }

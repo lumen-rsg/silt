@@ -172,7 +172,7 @@ void main(void) {
     uint32_t system_handle = startup_handle("system", 0);
     uint32_t public_binding = bind_view("public.port");
     if (!system_handle || !public_binding) {
-        neva_println("named: bootstrap binding failed");
+        neva_log_err("named: bootstrap binding failed");
         sys_exit(1);
     }
 
@@ -183,7 +183,7 @@ void main(void) {
     if (spawn_view_thread(system_view_thread, g_sys_stack, sizeof(g_sys_stack)) < 0
         || spawn_view_thread(admin_view_thread, g_admin_stack,
                              sizeof(g_admin_stack)) < 0) {
-        neva_println("named: view thread spawn failed");
+        neva_log_err("named: view thread spawn failed");
         sys_exit(1);
     }
     while (!__atomic_load_n(&g_sys_ready, __ATOMIC_ACQUIRE)
@@ -191,7 +191,7 @@ void main(void) {
         sys_yield();
     }
 
-    neva_println("B3_NAMED_READY: PASS");
+    neva_log_ok("NAMED_READY: PASS");
     notify_ready();
     while (1) {
         serve(public_binding, NEVA_NAMED_VIEW_PUBLIC);

@@ -1,0 +1,94 @@
+#!/bin/sh
+set -eu
+
+CONF_DIR="/etc/conf.d"
+CONF_FILE="$CONF_DIR/default-target"
+TARGETS="default.target multi-user.target login.target graphical.target rescue.target sysinit.target"
+
+usage() {
+    cat <<'EOF'
+Usage: siltctl <command> [args]
+
+Commands:
+  get-default             Show configured default boot target
+  set-default <target>    Set default boot target for next boot
+  list-targets            List available boot targets
+  -h, --help              Show this help message
+EOF
+}
+
+is_valid_target() {
+    t="$1"
+    for candidate in $TARGETS; do
+        if [ "$t" = "$candidate" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+read_default_target() {
+    if [ ! -f "$CONF_FILE" ]; then
+        printf '%s\n' "default.target"
+        return 0
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Strip CR and leading/trailing spaces/tabs
+        line=$(printf '%s' "$line" | tr -d '\r')
+        line=${line#"${line%%[! 	]*}"}
+        line=${line%"${line##*[! 	]}"}
+        case "$line" in
+            ""|\#*) continue ;;
+            *)
+                printf '%s\n' "$line"
+                return 0
+                ;;
+        esac
+    done < "$CONF_FILE"
+    printf '%s\n' "default.target"
+}
+
+if [ $# -lt 1 ]; then
+    usage >&2
+    exit 1
+fi
+
+case "$1" in
+    get-default)
+        read_default_target
+        ;;
+    set-default)
+        if [ $# -ne 2 ]; then
+            echo "siltctl: usage: siltctl set-default <target>" >&2
+            exit 1
+        fi
+        target="$2"
+        if ! is_valid_target "$target"; then
+            echo "siltctl: unknown target '$target'" >&2
+            echo "Valid targets: $TARGETS" >&2
+            exit 1
+        fi
+        mkdir -p "$CONF_DIR"
+        printf '%s\n' "$target" > "$CONF_FILE"
+        chmod 644 "$CONF_FILE"
+        echo "Default boot target set to $target"
+        ;;
+    list-targets)
+        current=$(read_default_target)
+        for candidate in $TARGETS; do
+            if [ "$candidate" = "$current" ]; then
+                printf '%s\n' "$candidate (default)"
+            else
+                printf '%s\n' "$candidate"
+            fi
+        done
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "siltctl: unknown command '$1'" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

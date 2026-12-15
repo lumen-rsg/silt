@@ -56,9 +56,14 @@ void nsh_start_session(uint32_t root, uint32_t group,
 void nsh_launch_sshd(void);
 void nsh_launch_waylandd(void);
 void nsh_launch_pkgd(void);
+void nsh_launch_ly(void);
 
 // dyn_exec.c
 uint32_t nsh_open_exec_vmo(uint32_t root, const char* path);
 int nsh_exec_vmo_vector(uint32_t root, uint32_t vmo,
                         const char* arguments, size_t argument_length,
                         uint16_t argument_count);
+int nsh_exec_vmo_vector_env(uint32_t root, uint32_t vmo,
+                            const char* arguments, size_t argument_length,
+                            uint16_t argument_count,
+                            const char* const* envp, uint16_t env_count);

@@ -117,8 +117,8 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
         (void)sys_handle_close(entries[i].process_handle);
         (void)sys_handle_close(entries[i].group_handle);
     }
-    neva_println(
-        "C7_MANAGER_RESTART: retained generation/query-only recovery PASS");
+    neva_log_ok(
+        "MANAGER_RESTART: retained generation/query-only recovery PASS");
     _Alignas(16) static uint8_t watcher_stack[8192];
     if (sessiond_watcher_start(&watcher, exit_event, watcher_stack,
                                sizeof(watcher_stack)) < 0) {
@@ -142,7 +142,7 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
     (void)sys_handle_close(exit_event);
     (void)sys_handle_close(tty_state_event);
     if (exit_status != NEVA_STATUS_OK) return -1;
-    neva_println("B8_SESSION_TEARDOWN: capability/event cleanup PASS");
+    neva_log_ok("SESSION_TEARDOWN: capability/event cleanup PASS");
     sys_exit(0);
 }
 
@@ -174,19 +174,19 @@ void sessiond_run_sshd_service(void) {
         || neva_startup_find("credential", &forbidden)
                != NEVA_STATUS_NOT_FOUND
         || sessiond_apply_autologin(auth, proof) < 0 || neva_geteuid() != 1000) {
-        neva_println("sshd.service: FAIL bootstrap/auth boundary");
+        neva_log_err("sshd.service: FAIL bootstrap/auth boundary");
         sys_exit(1);
     }
 
     g_tty_controller = tty_control;
     int64_t domain_result = sys_factory_create_domain(factory, &limits);
     if (domain_result <= 0 || domain_result > UINT32_MAX) {
-        neva_println("sshd.service: FAIL domain create");
+        neva_log_err("sshd.service: FAIL domain create");
         sys_exit(1);
     }
     SessionExitWatcher watcher;
     if (sessiond_watcher_init(&watcher) < 0) {
-        neva_println("sshd.service: FAIL watcher init");
+        neva_log_err("sshd.service: FAIL watcher init");
         sys_exit(1);
     }
     uint32_t domain = (uint32_t)domain_result;
@@ -205,7 +205,7 @@ void sessiond_run_sshd_service(void) {
     if (!port || !binding || !catalog
         || port_registration != NEVA_STATUS_OK || empty_result <= 0
         || empty_result > UINT32_MAX) {
-        neva_println("sshd.service: FAIL catalog/domain setup");
+        neva_log_err("sshd.service: FAIL catalog/domain setup");
         sys_exit(1);
     }
     uint32_t empty_event = (uint32_t)empty_result;
@@ -213,7 +213,7 @@ void sessiond_run_sshd_service(void) {
         factory, executable, domain, console, system, root, catalog,
         tcpip, auth);
     if (process_result <= 0 || process_result > UINT32_MAX) {
-        neva_println("sshd.service: FAIL launcher spawn");
+        neva_log_err("sshd.service: FAIL launcher spawn");
         sys_exit(1);
     }
     uint32_t process = (uint32_t)process_result;
@@ -224,7 +224,7 @@ void sessiond_run_sshd_service(void) {
         || (NevaStatus)(int64_t)sys_rpc(
                process, PROCESS_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                sizeof(info)) != NEVA_STATUS_OK) {
-        neva_println("sshd.service: FAIL process query");
+        neva_log_err("sshd.service: FAIL process query");
         sys_exit(1);
     }
     NevaProcessGroupCreateV1 group_create = {
@@ -238,7 +238,7 @@ void sessiond_run_sshd_service(void) {
         job_control, JOB_CONTROL_RPC_CREATE_GROUP,
         (uint64_t)(uintptr_t)&group_create, sizeof(group_create));
     if (group_result <= 0 || group_result > UINT32_MAX) {
-        neva_println("sshd.service: FAIL group creation");
+        neva_log_err("sshd.service: FAIL group creation");
         sys_exit(1);
     }
     uint32_t group = (uint32_t)group_result;
@@ -249,7 +249,7 @@ void sessiond_run_sshd_service(void) {
             != NEVA_STATUS_OK
         || (NevaStatus)(int64_t)sys_rpc(
                process, PROCESS_RPC_RESUME, 0, 0) != NEVA_STATUS_OK) {
-        neva_println("sshd.service: FAIL resume");
+        neva_log_err("sshd.service: FAIL resume");
         sys_exit(1);
     }
 
@@ -259,7 +259,7 @@ void sessiond_run_sshd_service(void) {
             control, INITD_CONTROL_READY, startup->unit_id,
             startup->instance_generation, 0, 0,
             NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
-        neva_println("sshd.service: FAIL control ready");
+        neva_log_err("sshd.service: FAIL control ready");
         sys_exit(1);
     }
 
@@ -267,7 +267,7 @@ void sessiond_run_sshd_service(void) {
     _Alignas(16) static uint8_t sshd_watcher_stack[8192];
     if (sessiond_watcher_start(&watcher, exit_event, sshd_watcher_stack,
                                sizeof(sshd_watcher_stack)) < 0) {
-        neva_println("sshd.service: FAIL exit watcher");
+        neva_log_err("sshd.service: FAIL exit watcher");
         sys_exit(1);
     }
     while (!__atomic_load_n(&watcher.exited, __ATOMIC_ACQUIRE)) {

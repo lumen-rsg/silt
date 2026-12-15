@@ -311,7 +311,7 @@ long silt_sys_bind(int fd, const struct sockaddr* addr, socklen_t addrlen) {
         uint32_t ep = tcpip_endpoint();
         if (!ep) return -EACCES;
 
-        int mfd = (int)silt_sys_openat(AT_FDCWD, norm, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        int mfd = (int)silt_sys_openat(AT_FDCWD, norm, O_CREAT | O_EXCL | O_WRONLY, 0666);
         if (mfd < 0) return mfd == -EEXIST ? -EADDRINUSE : mfd;
 
         uint64_t cookie[2] = { 0, 0 };

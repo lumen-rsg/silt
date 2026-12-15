@@ -119,10 +119,14 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t domain, uint32_t console,
                            uint32_t system, uint32_t root,
                            uint32_t catalog, uint32_t tty, uint32_t ready,
-                           uint32_t tcpip) {
+                           uint32_t tcpip, uint32_t auth,
+                           const char* argv0) {
     uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    uint16_t count = tcpip ? 8 : 7;
+    uint16_t count = 7U + (tcpip ? 1U : 0U) + (auth ? 1U : 0U);
+    uint16_t idx = 7U;
+    size_t arg_bytes = (argv0 && argv0[0]) ? strlen(argv0) + 1U : 0U;
+    if (arg_bytes > 64U) return NEVA_STATUS_INVALID_ARGUMENT;
     *spec = (NevaSpawnSpecV1){
         .magic = NEVA_SPAWN_SPEC_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -130,13 +134,18 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
         .executable_handle = executable,
         .domain_handle = domain,
         .arguments_offset = sizeof(*spec),
-        .bindings_offset = sizeof(*spec),
+        .arguments_length = (uint32_t)arg_bytes,
+        .argument_count = arg_bytes ? 1U : 0U,
+        .bindings_offset = sizeof(*spec) + (uint32_t)arg_bytes,
         .binding_count = count,
         .flags = NEVA_SPAWN_FLAG_START_SUSPENDED,
         .unit_id = 1,
         .instance_generation = 1,
     };
-    uint32_t cursor = sizeof(*spec)
+    if (arg_bytes > 0U) {
+        memcpy(blob + spec->arguments_offset, argv0, arg_bytes);
+    }
+    uint32_t cursor = spec->bindings_offset
         + spec->binding_count * sizeof(NevaSpawnHandleV1);
     spec->names_offset = cursor;
     if (append_binding(blob, 0, console,
@@ -164,9 +173,13 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                           "tty", &cursor) < 0
         || append_binding(blob, 6, ready, HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
                           "boot.ready", &cursor) < 0
-        || (tcpip && append_binding(blob, 7, tcpip,
+        || (tcpip && append_binding(blob, idx++, tcpip,
                                     HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
-                                    "tcpip", &cursor) < 0)) {
+                                    "tcpip", &cursor) < 0)
+        || (auth && append_binding(blob, idx++, auth,
+                                   HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                                       | HANDLE_RIGHT_TRANSFER,
+                                   "auth.login", &cursor) < 0)) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;

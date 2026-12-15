@@ -3,6 +3,7 @@ Name=shell.service
 Type=service
 Requires=auth.service,named.service,vfsd.service,tcpip.service,ttyd.service
 After=auth.service,named.service,vfsd.service,tcpip.service,ttyd.service
+Conflicts=ly.service
 
 [Service]
 Exec=sessiond
@@ -17,14 +18,14 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc,autologin=session.autologin|rpc+inspect+transfer|move,tty.control=tty.service|write+rpc+inspect+transfer,tcpip=tcpip.service|write+rpc+transfer
+Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc+transfer,autologin=session.autologin|rpc+inspect+transfer|move,tty.control=tty.service|write+rpc+inspect+transfer,tcpip=tcpip.service|write+rpc+transfer
 Credential=factory=session.factory|rpc+admin|move
 
 [Filesystem]
 Root=empty
 PrivateTmp=yes
-ReadOnly=/bin,/lib,/usr/libexec,/boot,/test.txt,/etc/passwd,/etc/group,/etc/os-release,/etc/motd,/etc/profile,/etc/hosts,/etc/machine-id,/etc/services,/etc/resolv.conf,/etc/ssl
+ReadOnly=/bin,/lib,/usr/libexec,/boot,/test.txt
 ReadOnlyNoExec=/var/lib/wayland,/usr/share,/var/lib/pkg
-ReadWrite=/etc/conf.d
-Directory=/etc,/var,/var/lib,/usr
-StateDirectory=/var/lib/shell
+ReadWrite=/etc
+Directory=/var,/var/lib,/usr
+ReadWriteExec=/var/lib/shell,/home,/root

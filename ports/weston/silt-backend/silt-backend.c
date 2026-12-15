@@ -102,7 +102,7 @@ silt_startup_handle(const char *name, uint32_t type)
 }
 
 static void
-silt_console_log(const char *msg)
+silt_console_log_tag(const char *tag, const char *msg)
 {
     if (!msg)
         return;
@@ -110,10 +110,19 @@ silt_console_log(const char *msg)
     uint32_t con = 1U;
     if (neva_startup_find("console", &rec) == NEVA_STATUS_OK && rec.handle)
         con = rec.handle;
-    size_t len = strlen(msg);
-    if (len > 0)
-        (void)sys_rpc(con, CONSOLE_RPC_PRINT, (uintptr_t)msg, len);
-    (void)sys_rpc(con, CONSOLE_RPC_PUTC, '\n', 0);
+    char line[384];
+    int n = snprintf(line, sizeof(line), "%s%s\n", tag ? tag : "", msg);
+    if (n <= 0)
+        return;
+    size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1U;
+    line[len] = '\0';
+    (void)sys_rpc(con, CONSOLE_RPC_PRINT, (uintptr_t)line, len);
+}
+
+static void
+silt_console_log(const char *msg)
+{
+    silt_console_log_tag("[\033[1;31m ERR! \033[0m]  ::  ", msg);
 }
 
 static void
@@ -123,8 +132,15 @@ silt_xkb_log_fn(struct xkb_context *ctx, enum xkb_log_level level,
     char buf[256];
     (void)ctx;
     (void)level;
-    vsnprintf(buf, sizeof(buf), fmt, args);
-    silt_console_log(buf);
+    int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    if (n <= 0)
+        return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1U;
+    while (len > 0 && (buf[len - 1U] == '\n' || buf[len - 1U] == '\r'))
+        len--;
+    buf[len] = '\0';
+    if (len > 0)
+        silt_console_log_tag("[\033[1;33m WARN \033[0m]  ::  ", buf);
 }
 
 static struct silt_head *
@@ -153,7 +169,7 @@ silt_notify_ready(void *data)
              b->width, b->height,
              b->is_virtio_gpu ? "virtio-gpu" : "headless",
              b->input_count);
-    silt_console_log(banner);
+    silt_console_log_tag("[\033[1;32m  OK  \033[0m]  ::  ", banner);
 
     uint32_t control = silt_startup_handle("control",
                                            NEVA_OBJECT_TYPE_REMOTE_OBJECT);
@@ -684,7 +700,7 @@ silt_backend_create(struct weston_compositor *compositor)
                  "WESTON_SILT_INPUT[%u]: name=%.31s caps=0x%llx",
                  b->input_count, info.device_name,
                  (unsigned long long)info.capabilities);
-        silt_console_log(ibuf);
+        silt_console_log_tag("[\033[1;36m INFO \033[0m]  ::  ", ibuf);
         NevaServiceResult ev = sys_service_call(
             h, INPUT_DRIVER_RPC_DUP_EVENT, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
         b->input_handles[b->input_count] = h;

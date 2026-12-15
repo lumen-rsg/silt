@@ -76,7 +76,7 @@ int nsh_check_user_catalog(void) {
         || neva_startup_find("autologin", &forbidden) != NEVA_STATUS_NOT_FOUND
         || neva_startup_find("session.exec", &forbidden)
                != NEVA_STATUS_NOT_FOUND) {
-        neva_println("B8_USER_CATALOG: startup authority mismatch");
+        neva_println("USER_CATALOG: startup authority mismatch");
         return -1;
     }
     NevaServiceResult count = sys_service_call(
@@ -97,7 +97,7 @@ int nsh_check_user_catalog(void) {
         && foreign_result.status == NEVA_STATUS_ACCESS_DENIED
         && system_result.status == NEVA_STATUS_ACCESS_DENIED;
     if (!valid) {
-        neva_print("B8_USER_CATALOG: results count=");
+        neva_print("USER_CATALOG: results count=");
         neva_print_int((uint64_t)(int64_t)count.status);
         neva_print(" own=");
         neva_print_int((uint64_t)(int64_t)own_result.status);
@@ -175,23 +175,8 @@ int nsh_test_fork_exec(void) {
         if (before_query != NEVA_STATUS_OK) {
             memset(&child_before, 0, sizeof(child_before));
         }
-        neva_print("C7_FORK_EXEC_DETAIL: wait=");
-        neva_print_int((uint64_t)(int64_t)waited.status);
-        neva_print(" exit=");
-        neva_print_int((uint64_t)(int64_t)waited.exit_status);
-        neva_print(" query="); neva_print_int((uint64_t)(int64_t)before_query);
-        neva_print(" inherited="); neva_print_int(inherited);
-        neva_print(" state="); neva_print_int(child_after.state);
-        neva_print(" job="); neva_print_int(self_info.job_control_id);
-        neva_putc('/'); neva_print_int(child_before.job_control_id);
-        neva_putc('/'); neva_print_int(child_after.job_control_id);
-        neva_print(" sid="); neva_print_int(self_info.session_id);
-        neva_putc('/'); neva_print_int(child_before.session_id);
-        neva_putc('/'); neva_print_int(child_after.session_id);
-        neva_print(" pgid="); neva_print_int(self_info.process_group_id);
-        neva_putc('/'); neva_print_int(child_before.process_group_id);
-        neva_putc('/'); neva_print_int(child_after.process_group_id);
-        neva_println("");
+        neva_log_u64(NEVA_LOG_ERR, "FORK_EXEC_DETAIL: wait=",
+                     (uint64_t)(int64_t)waited.status);
     }
     (void)sys_handle_close(fork_result.child_process_handle);
     return preserved ? 0 : -1;

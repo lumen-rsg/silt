@@ -261,6 +261,10 @@ static void test_single_and_multigroup(void) {
     assert(nevfs_write_at(fs, f1, 0, 0, 0, (const uint8_t*)"NEWDATA", 7, NULL) == NEVFS_OK);
     assert(nevfs_write_at(fs, f2, 0, 0, 0, (const uint8_t*)"OLDDATA", 7, NULL) == NEVFS_OK);
     assert(nevfs_set_mode(fs, f1, 0, 0, 0755) == NEVFS_OK);
+    assert(nevfs_set_owner(fs, f1, 0, 0, 1001, 1, 2002, 1) == NEVFS_OK);
+    NevfsInode own_inode = { 0 };
+    assert(nevfs_read_inode(fs, f1, &own_inode) == NEVFS_OK);
+    assert(own_inode.uid == 1001 && own_inode.gid == 2002);
 
     uint32_t replaced = 0;
     assert(nevfs_dir_rename(fs, d1, 0, (const uint8_t*)"a", 1,

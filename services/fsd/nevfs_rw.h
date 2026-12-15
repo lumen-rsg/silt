@@ -11,7 +11,7 @@
 #define NEVFS_INODE_SIZE 128U
 #define NEVFS_BLOCKS_PER_GROUP 8192U
 #define NEVFS_INODES_PER_GROUP 2048U
-#define NEVFS_MAX_GROUPS 16U
+#define NEVFS_MAX_GROUPS 64U
 #define NEVFS_ROOT_INO 2U
 #define NEVFS_MAX_FILE_SIZE (128U * 1024U * 1024U)
 #define NEVFS_NAME_MAX 255U
@@ -136,6 +136,9 @@ int nevfs_set_mode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                    uint32_t expected_change_gen, uint32_t mode);
 int nevfs_set_mtime(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                     uint32_t expected_change_gen, uint64_t mtime_sec);
+int nevfs_set_owner(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
+                    uint32_t expected_change_gen, uint32_t uid, int set_uid,
+                    uint32_t gid, int set_gid);
 int nevfs_dir_lookup(NevfsFs* fs, uint32_t dir_ino, uint32_t expected_dir_gen,
                      const uint8_t* name, uint16_t name_len,
                      uint32_t* child_ino_out, NevfsInode* child_inode_out);

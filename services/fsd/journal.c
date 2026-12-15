@@ -105,7 +105,7 @@ int fsd_journal_load(FsdState* state) {
     }
     state->overlay = state->journal_payload;
     if (fsd_journal_finish(state) < 0) return -1;
-    neva_println("B5_JOURNAL_RECOVERY: committed replay PASS");
+    neva_println("JOURNAL_RECOVERY: committed replay PASS");
     return 0;
 }
 

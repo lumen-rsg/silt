@@ -1,0 +1,13 @@
+{
+  "name": "ly",
+  "version": "0.6.0",
+  "release": 1,
+  "summary": "Lightweight TUI login/display manager for Silt OS",
+  "license": "WTFPL",
+  "source_url": "https://codeberg.org/fairyglade/ly/archive/v0.6.0.tar.gz",
+  "sha256": "eff67ac6023c9417001ed41b23c4f93a41dc3f7c7123e128411079970a8d3cc2",
+  "build_system": "script",
+  "skip_sdk_merge": true,
+  "depends": [],
+  "requires": ["silt-musl"]
+}

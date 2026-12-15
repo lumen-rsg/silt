@@ -27,6 +27,7 @@ endforeach
 
 initd_app_objects = []
 foreach source_name : [
+  'initd_log',
   'backend_objects',
   'backend_bindings',
   'backend_lifecycle',
@@ -68,18 +69,24 @@ initd_silt_ram_units = files(
   'units/auth.endpoint.unit',
   'units/auth.service.unit',
   'units/nevfsfs.service.unit',
-  'units/provision.service.unit',
+  'units-silt-ram/provision.service.unit',
   'units/root.mount.unit',
   'units/tcpip.endpoint.unit',
   'units/tcpip.service.unit',
   'units/tty.endpoint.unit',
   'units/ttyd.service.unit',
   'units-silt-ram/default.target.unit',
+  'units-silt-ram/sysinit.target.unit',
+  'units-silt-ram/multi-user.target.unit',
+  'units-silt-ram/graphical.target.unit',
+  'units-silt-ram/login.target.unit',
+  'units-silt-ram/rescue.target.unit',
   'units-silt-ram/vfsd.service.unit',
   'units-silt-ram/named.service.unit',
   'units-silt-ram/waylandd.service.unit',
   'units-silt-ram/pkgd.service.unit',
   'units-silt-ram/sshd.service.unit',
+  'units-silt-ram/ly.service.unit',
   'units-silt-ram/shell.service.unit',
 )
 

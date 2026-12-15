@@ -22,6 +22,7 @@ int pkgd_ensure_dir(const char* path) {
             tmp[i] = '\0';
             if (strcmp(tmp, "/sysroot") != 0 && strcmp(tmp, "/sysroot/usr") != 0 &&
                 strcmp(tmp, "/sysroot/etc") != 0 &&
+                strcmp(tmp, "/sysroot/boot") != 0 &&
                 strcmp(tmp, "/var") != 0 && strcmp(tmp, "/var/lib") != 0 &&
                 !(stat(tmp, &st) == 0 && S_ISDIR(st.st_mode))) {
                 if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
@@ -52,6 +53,7 @@ int pkgd_sysroot_path(const char* pkg_path, char* out, size_t out_sz) {
     if (strstr(pkg_path, "..") != NULL) return -1;
     if (strncmp(pkg_path, "/bin/", 5) != 0 &&
         strncmp(pkg_path, "/lib/", 5) != 0 &&
+        strncmp(pkg_path, "/boot/neva", 10) != 0 &&
         strncmp(pkg_path, "/usr/libexec/", 13) != 0 &&
         strncmp(pkg_path, "/usr/share/", 11) != 0 &&
         strncmp(pkg_path, "/etc/conf.d/", 12) != 0) {

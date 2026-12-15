@@ -9,7 +9,7 @@ def await_session(session):
         raise TimeoutError('Silt session startup failed: ' + repr(session.output[-2500:]))
     if SESSION_MARKER not in session.output:
         raise AssertionError('missing session-script completion marker')
-    if session.output.index(b'B3_INITD_READY: PASS') > session.output.index(SESSION_MARKER):
+    if session.output.index(b'INITD_SERVICES_READY: PASS') > session.output.index(SESSION_MARKER):
         raise AssertionError('session started before initd readiness')
 
 

@@ -238,7 +238,7 @@ void main(void) {
     if (!g_system_h || !g_endpoint
         || spawn_helper_thread(activation_thread, g_act_stack,
                                sizeof(g_act_stack)) < 0) {
-        neva_println("tcpipd: activation binding failed");
+        neva_log_err("tcpipd: activation binding failed");
         sys_exit(1);
     }
     int act_state = 0;
@@ -247,13 +247,11 @@ void main(void) {
         sys_yield();
     }
     if (act_state < 0) {
-        neva_println("tcpipd: activation binding failed");
+        neva_log_err("tcpipd: activation binding failed");
         sys_exit(1);
     }
 
-    neva_print("tcpipd: started, pid=");
-    neva_print_int(g_my_pid);
-    neva_putc('\n');
+    neva_log_u64(NEVA_LOG_INFO, "tcpipd: started, pid=", g_my_pid);
 
     g_net_h = startup_handle("net.driver", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     if (g_net_h != 0 && tcpip_net_open_ring() == 0) {
@@ -264,16 +262,16 @@ void main(void) {
         g_net_ring->magic = ring_magic;
         if (corrupt.status != NEVA_STATUS_INVALID_ARGUMENT) sys_exit(1);
 
-        neva_println("B7_NET_RING_CORRUPTION: fail-closed PASS");
-        neva_println("B7_NET_PACKET_RING: bounded shared transport PASS");
-        neva_print("tcpipd: MAC=");
+        neva_log_ok("NET_RING_CORRUPTION: fail-closed PASS");
+        neva_log_ok("NET_PACKET_RING: bounded shared transport PASS");
+        char mac[18];
+        const char* hex = "0123456789ABCDEF";
         for (int i = 0; i < 6; i++) {
-            const char* hex = "0123456789ABCDEF";
-            neva_putc(hex[(g_mac[i] >> 4) & 0xFU]);
-            neva_putc(hex[g_mac[i] & 0xFU]);
-            if (i < 5) neva_putc(':');
+            mac[i * 3] = hex[(g_mac[i] >> 4) & 0xFU];
+            mac[i * 3 + 1] = hex[g_mac[i] & 0xFU];
+            mac[i * 3 + 2] = (i < 5) ? ':' : '\0';
         }
-        neva_putc('\n');
+        neva_log_kv(NEVA_LOG_INFO, "tcpipd: MAC=", mac);
 
         g_net_ready = 1;
         g_gateway_ip = pack_ip(10, 0, 2, 2);
@@ -285,7 +283,7 @@ void main(void) {
             sys_exit(1);
         }
     } else {
-        neva_println("tcpipd: headless ready");
+        neva_log_ok("tcpipd: headless ready");
     }
 
     if (spawn_helper_thread(timer_wake_thread, g_timer_stack,

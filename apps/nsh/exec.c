@@ -243,6 +243,45 @@ uint32_t nsh_open_exec_vmo(uint32_t root, const char* path) {
     return executable.status == NEVA_STATUS_OK ? executable.handle : 0;
 }
 
+void nsh_launch_ly(void) {
+    NevaStartupHandleV1 ready;
+    if (neva_startup_find("boot.ready", &ready) == NEVA_STATUS_OK) {
+        NevaStatus status;
+        do {
+            status = sys_event_wait(ready.handle, NEVA_DEADLINE_INFINITE, 0);
+        } while (status == NEVA_STATUS_INTERRUPTED);
+        (void)sys_handle_close(ready.handle);
+    }
+    NevaStartupHandleV1 root_record;
+    uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
+        ? root_record.handle : NEVA_INVALID_HANDLE;
+    if (!root) sys_exit(127);
+
+    static const char* const ly_env[] = {
+        "TERM=xterm",
+        "PATH=/bin:/usr/bin",
+        "LANG=C.UTF-8",
+    };
+    uint32_t ly_vmo = nsh_open_exec_vmo(root, "/bin/ly");
+    if (ly_vmo) {
+        neva_log_ok("ly.service: launching /bin/ly");
+        static const char ly_args[] = "/bin/ly";
+        (void)nsh_exec_vmo_vector_env(
+            root, ly_vmo, ly_args, sizeof(ly_args), 1, ly_env, 3);
+        (void)sys_handle_close(ly_vmo);
+    }
+
+    neva_log_warn("ly.service: /bin/ly unavailable; falling back to /bin/sh");
+    uint32_t sh_vmo = nsh_open_exec_vmo(root, "/bin/sh");
+    if (sh_vmo) {
+        static const char sh_args[] = "/bin/sh\0-l";
+        (void)nsh_exec_vmo_vector_env(
+            root, sh_vmo, sh_args, sizeof(sh_args), 2, ly_env, 3);
+        (void)sys_handle_close(sh_vmo);
+    }
+    sys_exit(127);
+}
+
 void nsh_launch_sshd(void) {
     NevaStartupHandleV1 root_record;
     uint32_t root = neva_startup_find("fs.root", &root_record) == NEVA_STATUS_OK
@@ -317,8 +356,7 @@ void nsh_launch_sshd(void) {
             count--;
         }
         mapping[count] = '\0';
-        neva_print("SSHD_HOSTKEY: ");
-        neva_println((const char*)mapping);
+        neva_log_kv(NEVA_LOG_INFO, "SSHD_HOSTKEY: ", (const char*)mapping);
     }
     if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
     else if (shm) (void)sys_handle_close(shm);
@@ -326,10 +364,10 @@ void nsh_launch_sshd(void) {
 
     uint32_t sshd_vmo = nsh_open_exec_vmo(root, "/bin/sshd");
     if (!sshd_vmo) {
-        neva_println("sshd.service: FAIL open /bin/sshd");
+        neva_log_err("sshd.service: FAIL open /bin/sshd");
         sys_exit(127);
     }
-    neva_println("SSHD_SERVICE: starting /bin/sshd on port 22");
+    neva_log_ok("SSHD_SERVICE: starting /bin/sshd on port 22");
     static const char sshd_args[] = "/bin/sshd\0-D\0-f\0/etc/ssh/sshd_config";
     (void)nsh_exec_vmo_vector(root, sshd_vmo, sshd_args, sizeof(sshd_args), 4);
     sys_exit(127);
@@ -342,14 +380,14 @@ void nsh_launch_waylandd(void) {
     if (!root) sys_exit(127);
     uint32_t weston_vmo = nsh_open_exec_vmo(root, "/bin/weston");
     if (!weston_vmo) {
-        neva_println("waylandd.service: FAIL open /bin/weston");
+        neva_log_err("waylandd.service: FAIL open /bin/weston");
         sys_exit(127);
     }
     static const char weston_args[] =
-        "/bin/weston\0--no-config\0-B\0silt\0--shell=kiosk-shell.so\0-S\0wayland-0";
+        "/bin/weston\0--no-config\0-B\0silt\0--shell=kiosk-shell.so\0-S\0wayland-0\0--log=/var/lib/wayland/weston.log";
     (void)nsh_exec_vmo_vector(
-        root, weston_vmo, weston_args, sizeof(weston_args), 7);
-    neva_println("waylandd.service: FAIL exec /bin/weston");
+        root, weston_vmo, weston_args, sizeof(weston_args), 8);
+    neva_log_err("waylandd.service: FAIL exec /bin/weston");
     sys_exit(127);
 }
 
@@ -360,12 +398,12 @@ void nsh_launch_pkgd(void) {
     if (!root) sys_exit(127);
     uint32_t pkgd_vmo = nsh_open_exec_vmo(root, "/bin/pkgd");
     if (!pkgd_vmo) {
-        neva_println("pkgd.service: FAIL open /bin/pkgd");
+        neva_log_err("pkgd.service: FAIL open /bin/pkgd");
         sys_exit(127);
     }
     static const char pkgd_args[] = "/bin/pkgd";
     (void)nsh_exec_vmo_vector(
         root, pkgd_vmo, pkgd_args, sizeof(pkgd_args), 1);
-    neva_println("pkgd.service: FAIL exec /bin/pkgd");
+    neva_log_err("pkgd.service: FAIL exec /bin/pkgd");
     sys_exit(127);
 }

@@ -535,6 +535,96 @@ static int test_shutdown_deadline(void) {
     return failed;
 }
 
+static int test_multi_stage_targets(void) {
+    int failed = 0;
+    int vfsd = init_manifest_find_unit(&g_manifest, "vfsd.service");
+    int provision = init_manifest_find_unit(&g_manifest, "provision.service");
+    int target = init_manifest_find_unit(&g_manifest, "default.target");
+    FakeBackend fake = { 0 };
+    static const InitBackendVTable vtable = {
+        .start = fake_start,
+        .request_stop = fake_stop,
+        .terminal_action = fake_terminal,
+    };
+    InitSupervisor supervisor;
+    failed += expect(init_supervisor_init(
+                         &supervisor, &g_manifest,
+                         (InitBackend){ .vtable = &vtable, .context = &fake })
+                         == INIT_STATUS_OK
+                         && init_supervisor_start(
+                                &supervisor, "provision.service", 0)
+                                == INIT_STATUS_OK,
+                     "stage 1 provision transaction starts");
+
+    for (uint32_t round = 0; round < 16; round++) {
+        if (supervisor.units[provision].state == INIT_STATE_STARTING) break;
+        int progressed = 0;
+        for (uint16_t unit = 0; unit < g_manifest.unit_count; unit++) {
+            if (supervisor.units[unit].state == INIT_STATE_STARTING) {
+                failed += expect(init_supervisor_notify_ready(
+                                     &supervisor, unit,
+                                     supervisor.units[unit].generation,
+                                     1U + round)
+                                     == INIT_STATUS_OK,
+                                 "stage 1 dependency reaches ready");
+                progressed = 1;
+                break;
+            }
+        }
+        if (!progressed) break;
+    }
+    failed += expect(supervisor.units[vfsd].state == INIT_STATE_READY
+                         && supervisor.units[provision].state == INIT_STATE_STARTING
+                         && fake.start_calls[provision] == 1,
+                     "stage 1 starts provision once dependencies are ready");
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)provision,
+                         supervisor.units[provision].generation, 20)
+                         == INIT_STATUS_OK
+                         && init_supervisor_notify_exit(
+                                &supervisor, (uint16_t)provision,
+                                supervisor.units[provision].generation,
+                                INIT_RESULT_SUCCESS, 21)
+                                == INIT_STATUS_OK
+                         && supervisor.units[provision].desired_active == 1
+                         && supervisor.units[provision].state
+                                == INIT_STATE_INACTIVE
+                         && supervisor.units[provision].result
+                                == INIT_RESULT_SUCCESS,
+                     "completed oneshot records clean inactive success");
+
+    failed += expect(init_supervisor_start(&supervisor, "default.target", 30)
+                         == INIT_STATUS_OK
+                         && fake.start_calls[provision] == 1
+                         && fake.start_calls[vfsd] == 1,
+                     "stage 2 preserves ready services and completed oneshot");
+
+    for (uint32_t round = 0; round < 32; round++) {
+        int progressed = 0;
+        for (uint16_t unit = 0; unit < g_manifest.unit_count; unit++) {
+            if (supervisor.units[unit].state == INIT_STATE_STARTING) {
+                failed += expect(init_supervisor_notify_ready(
+                                     &supervisor, unit,
+                                     supervisor.units[unit].generation,
+                                     31U + round)
+                                     == INIT_STATUS_OK,
+                                 "stage 2 starting unit reaches ready");
+                progressed = 1;
+                break;
+            }
+        }
+        if (!progressed || supervisor.units[target].state == INIT_STATE_READY) {
+            break;
+        }
+    }
+    failed += expect(!supervisor.transaction_active
+                         && supervisor.units[target].state == INIT_STATE_READY
+                         && fake.start_calls[provision] == 1
+                         && fake.start_calls[vfsd] == 1,
+                     "stage 2 reaches target without re-running completed units");
+    return failed;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <manifest>\n", argv[0]);
@@ -549,6 +639,7 @@ int main(int argc, char** argv) {
     if (!failed) failed += test_supervisor();
     if (!failed) failed += test_rate_limit_and_rescue();
     if (!failed) failed += test_shutdown_deadline();
+    if (!failed) failed += test_multi_stage_targets();
     if (failed) return 1;
     puts("initd_core_test: PASS");
     return 0;

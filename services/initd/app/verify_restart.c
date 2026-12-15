@@ -139,7 +139,7 @@ int initd_verify_activation_restart(void) {
         && query_status == NEVA_STATUS_OK
         && after.generation > before.generation;
     if (!valid) {
-        neva_print("B3_ACTIVATION_DIAG: result=");
+        neva_print("ACTIVATION_DIAG: result=");
         neva_print_int((uint64_t)(int64_t)resolved.status);
         neva_print(" handle=");
         neva_print_int(resolved.handle);

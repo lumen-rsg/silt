@@ -208,8 +208,55 @@ int fsd_valid_file_metadata(const NevaServiceInvocation* call,
     if ((meta->fields & NEVA_METADATA_FIELD_MTIME) == 0 && meta->mtime_sec != 0) {
         return 0;
     }
+    if ((meta->fields & NEVA_METADATA_FIELD_UID) != 0) {
+        if (meta->owner_uid > UINT16_MAX) return 0;
+    } else if (meta->owner_uid != 0) {
+        return 0;
+    }
+    if ((meta->fields & NEVA_METADATA_FIELD_GID) != 0) {
+        if (meta->owner_gid > UINT16_MAX) return 0;
+    } else if (meta->owner_gid != 0) {
+        return 0;
+    }
     *meta_out = meta;
     return 1;
+}
+
+NevaStatus fsd_apply_nevfs_metadata(FsdState* state, uint32_t ino, uint32_t gen,
+                                    const NevfsInode* inode,
+                                    const NevaServiceInvocation* call,
+                                    const NevaFileMetadataV1* meta) {
+    if (call->caller_euid != 0) {
+        if (inode->uid != call->caller_euid) return NEVA_STATUS_ACCESS_DENIED;
+        if ((meta->fields & NEVA_METADATA_FIELD_UID) != 0
+            && meta->owner_uid != inode->uid) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if ((meta->fields & NEVA_METADATA_FIELD_GID) != 0
+            && meta->owner_gid != inode->gid
+            && meta->owner_gid != call->caller_egid) {
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+    }
+    int rc = NEVFS_OK;
+    uint32_t expected_gen = (uint32_t)meta->expected_change_generation;
+    if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
+        rc = nevfs_set_mode(&state->nevfs, ino, gen, expected_gen, meta->mode);
+        expected_gen = 0;
+    }
+    if (rc == NEVFS_OK
+        && (meta->fields & (NEVA_METADATA_FIELD_UID | NEVA_METADATA_FIELD_GID)) != 0) {
+        rc = nevfs_set_owner(
+            &state->nevfs, ino, gen, expected_gen,
+            meta->owner_uid, (meta->fields & NEVA_METADATA_FIELD_UID) != 0,
+            meta->owner_gid, (meta->fields & NEVA_METADATA_FIELD_GID) != 0);
+        expected_gen = 0;
+    }
+    if (rc == NEVFS_OK && (meta->fields & NEVA_METADATA_FIELD_MTIME) != 0) {
+        rc = nevfs_set_mtime(&state->nevfs, ino, gen, expected_gen,
+                             meta->mtime_sec);
+    }
+    return fsd_nevfs_status(rc);
 }
 
 static NevaStatus tree_rename(FsdState* state, uint32_t parent,
@@ -442,18 +489,8 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
     if (call->method == DIRECTORY_RPC_SET_METADATA) {
         const NevaFileMetadataV1* meta = NULL;
         if (!fsd_valid_file_metadata(call, &meta)) return NEVA_STATUS_INVALID_ARGUMENT;
-        int rc = NEVFS_OK;
-        uint32_t expected_gen = (uint32_t)meta->expected_change_generation;
-        if ((meta->fields & NEVA_METADATA_FIELD_MODE) != 0) {
-            rc = nevfs_set_mode(&state->nevfs, dir_ino, dir_gen,
-                                expected_gen, meta->mode);
-            expected_gen = 0;
-        }
-        if (rc == NEVFS_OK && (meta->fields & NEVA_METADATA_FIELD_MTIME) != 0) {
-            rc = nevfs_set_mtime(&state->nevfs, dir_ino, dir_gen,
-                                 expected_gen, meta->mtime_sec);
-        }
-        return fsd_nevfs_status(rc);
+        return fsd_apply_nevfs_metadata(state, dir_ino, dir_gen,
+                                        &dir_inode, call, meta);
     }
     if (call->method == DIRECTORY_RPC_ENUMERATE) {
         if (call->payload_length != sizeof(NevaDirectoryEnumerateV1) || !call->handle) {

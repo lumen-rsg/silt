@@ -1,0 +1,13 @@
+{
+  "name": "make",
+  "version": "4.4.1",
+  "release": 1,
+  "summary": "GNU Make build automation tool",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz",
+  "sha256": "dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3",
+  "build_system": "script",
+  "skip_sdk_merge": true,
+  "depends": [],
+  "requires": ["silt-musl"]
+}

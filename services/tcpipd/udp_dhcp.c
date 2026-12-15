@@ -165,15 +165,19 @@ void tcpip_dhcp_process(const uint8_t* data, uint32_t len) {
         g_ip = offered_ip;
         dhcp_parse_options(data, len);
         g_dhcp_state = 4;
-        neva_print("tcpipd: DHCP bound, ip=");
-        neva_print_int((g_ip >> 24) & 0xFFU);
-        neva_putc('.');
-        neva_print_int((g_ip >> 16) & 0xFFU);
-        neva_putc('.');
-        neva_print_int((g_ip >> 8) & 0xFFU);
-        neva_putc('.');
-        neva_print_int(g_ip & 0xFFU);
-        neva_putc('\n');
+        char ip[16];
+        size_t pos = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            uint32_t oct = (g_ip >> (uint32_t)shift) & 0xFFU;
+            char num[8];
+            int_to_str_buf(oct, num, (int)sizeof(num));
+            for (size_t i = 0; num[i] && pos + 1U < sizeof(ip); i++) {
+                ip[pos++] = num[i];
+            }
+            if (shift > 0 && pos + 1U < sizeof(ip)) ip[pos++] = '.';
+        }
+        ip[pos] = '\0';
+        neva_log_kv(NEVA_LOG_OK, "tcpipd: DHCP bound, ip=", ip);
     }
 }
 
@@ -185,6 +189,6 @@ void tcpip_dhcp_start(void) {
     g_dhcp_retries = 0;
     g_dhcp_retry_time = tcpip_uptime_ms() + DHCP_RETRY_MS;
     tcpip_dhcp_build_packet(DHCPDISCOVER, 0);
-    neva_println("tcpipd: DHCP discover sent");
+    neva_log_info("tcpipd: DHCP discover sent");
 }
 

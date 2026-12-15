@@ -57,7 +57,7 @@ def main():
         if args.expect_recovery:
             check(session.read_until(runner.PROMPT, timeout=120), 'failed startup restores recovery')
             check(b'nsh: session startup failed;' in session.output, 'startup failure diagnosed')
-            check(b'B3_INITD_READY: PASS' in session.output, 'service graph remains ready')
+            check(b'INITD_SERVICES_READY: PASS' in session.output, 'service graph remains ready')
             check(b'nsh: neva shell v1.0' in command('about', runner.PROMPT), 'recovery accepts commands')
         else:
             await_session(session)

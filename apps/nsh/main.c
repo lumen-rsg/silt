@@ -10,6 +10,9 @@ void main(int argc, char* argv[]) {
     if (argc == 1 && strcmp(argv[0], "pkgd-launch") == 0) {
         nsh_launch_pkgd();
     }
+    if (argc == 1 && strcmp(argv[0], "ly-launch") == 0) {
+        nsh_launch_ly();
+    }
     if (argc == 2 && strcmp(argv[1], "c7-exec-probe") == 0) {
         sys_exit(0);
     }
@@ -30,32 +33,32 @@ void main(int argc, char* argv[]) {
     // executable. An installed nsh is an ordinary child with a pager image.
     if (argc == 0) {
         if (nsh_check_user_catalog() < 0) {
-            neva_println("B8_USER_CATALOG: FAIL");
+            neva_log_err("USER_CATALOG: FAIL");
             sys_exit(1);
         }
         if (nsh_check_session_manager() < 0) {
-            neva_println("C7_LIBSILT_MANAGER: FAIL");
+            neva_log_err("LIBSILT_MANAGER: FAIL");
             sys_exit(1);
         }
-        neva_println("C7_LIBSILT_MANAGER: scoped POSIX subset PASS");
+        neva_log_ok("LIBSILT_MANAGER: scoped POSIX subset PASS");
         int fork_exec_status = nsh_test_fork_exec();
         if (fork_exec_status < 0) {
-            neva_println("C7_FORK_EXEC: FAIL");
+            neva_log_err("FORK_EXEC: FAIL");
             sys_exit(1);
         }
-        neva_println("C7_FORK_EXEC: inherited/preserved membership PASS");
-        neva_println("B8_USER_CATALOG: own-only lookup/no manager authority PASS");
+        neva_log_ok("FORK_EXEC: inherited/preserved membership PASS");
+        neva_log_ok("USER_CATALOG: own-only lookup/no manager authority PASS");
     }
     uint32_t shell_group = nsh_own_group();
     uint32_t shell_tty = neva_tty_handle();
     if (!shell_group || !shell_tty
         || neva_tty_set_foreground(shell_tty, shell_group) != NEVA_STATUS_OK
         || nsh_test_tty_authority(shell_tty, shell_group) < 0) {
-        neva_println("C8_SHELL_JOBS: FAIL terminal/group bootstrap");
+        neva_log_err("SHELL_JOBS: FAIL terminal/group bootstrap");
         sys_exit(1);
     }
-    neva_println("C8_TTY_AUTHORITY: rights/type/generation rejection PASS");
-    neva_println("C8_SHELL_JOBS: foreground/background terminal control PASS");
+    neva_log_ok("TTY_AUTHORITY: rights/type/generation rejection PASS");
+    neva_log_ok("SHELL_JOBS: foreground/background terminal control PASS");
     uint32_t passwd = nsh_resolve(
         root, "/etc/passwd", 0,
         HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
@@ -65,11 +68,11 @@ void main(int argc, char* argv[]) {
     if (!passwd || shadow) {
         if (passwd) (void)sys_handle_close(passwd);
         if (shadow) (void)sys_handle_close(shadow);
-        neva_println("B8_SESSION_FILESYSTEM: FAIL secret view");
+        neva_log_err("SESSION_FILESYSTEM: FAIL secret view");
         sys_exit(1);
     }
     (void)sys_handle_close(passwd);
-    neva_println("B8_SESSION_FILESYSTEM: passwd visible/shadow denied PASS");
+    neva_log_ok("SESSION_FILESYSTEM: passwd visible/shadow denied PASS");
 
     ShellJob jobs[SHELL_JOB_MAX] = { 0 };
     if (argc == 0) {
@@ -84,7 +87,7 @@ void main(int argc, char* argv[]) {
             if (status == NEVA_STATUS_OK) {
                 nsh_start_session(root, shell_group, jobs);
             } else {
-                neva_println("nsh: boot readiness failed; recovery console available");
+                neva_log_warn("nsh: boot readiness failed; recovery console available");
             }
         }
     }
@@ -220,16 +223,16 @@ void main(int argc, char* argv[]) {
         }
         else if (strcmp(tokens[0], "vmo-test") == 0) {
             neva_println(nsh_test_vmo_contract() == 0
-                ? "C6_VMO_TEST: PASS" : "C6_VMO_TEST: FAIL");
+                ? "VMO_TEST: PASS" : "VMO_TEST: FAIL");
         }
         else if (strcmp(tokens[0], "c7-manager-test") == 0) {
             neva_println(nsh_check_session_manager() == 0
-                ? "C7_MANAGER_SURFACE: restart-stable calls PASS"
-                : "C7_MANAGER_SURFACE: FAIL");
+                ? "MANAGER_SURFACE: restart-stable calls PASS"
+                : "MANAGER_SURFACE: FAIL");
         }
         else if (strcmp(tokens[0], "c9bench") == 0) {
             if (neva_item_c_benchmark(root) < 0) {
-                neva_println("C9_DIAGNOSTICS: FAIL workload");
+                neva_println("VM_DIAGNOSTICS: FAIL workload");
             }
         }
         else {

@@ -74,7 +74,7 @@ int sessiond_restore_tty_after_restart(uint32_t tty,
     if (status != NEVA_STATUS_OK) return -1;
     *state_event = sessiond_duplicate_tty_state_event(tty);
     if (!*state_event) return -1;
-    neva_println("C8_TTY_RESTART: foreground authority restored PASS");
+    neva_log_ok("TTY_RESTART: foreground authority restored PASS");
     return 1;
 }
 

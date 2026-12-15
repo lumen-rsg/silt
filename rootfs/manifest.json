@@ -71,6 +71,7 @@
     "silt-backend.so"
   ],
   "required_paths": [
+    "bin/siltctl",
     "boot/c1/binary",
     "boot/c1/empty",
     "boot/c1/lines",
@@ -158,6 +159,7 @@
     "sync": "coreutils"
   },
   "executable_paths": [
+    "bin/siltctl",
     "boot/check-shebang.sh",
     "boot/d5/bad",
     "boot/d5/long",

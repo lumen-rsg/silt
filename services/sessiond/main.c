@@ -7,6 +7,7 @@ void main(int argc, char* argv[]) {
     if (argc >= 1 && strcmp(argv[0], "sshd") == 0) {
         sessiond_run_sshd_service();
     }
+    int ly_mode = (argc >= 1 && strcmp(argv[0], "ly") == 0);
     uint32_t factory = sessiond_startup_handle(
         "factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY);
     uint32_t executable = sessiond_startup_handle("session.exec", NEVA_OBJECT_TYPE_FILE);
@@ -35,7 +36,7 @@ void main(int argc, char* argv[]) {
         || sys_factory_create_domain(factory, &limits)
                != NEVA_STATUS_ACCESS_DENIED
         || sessiond_apply_autologin(auth, proof) < 0 || neva_geteuid() != 1000) {
-        neva_println("B8_SESSION_MANAGER: FAIL bootstrap/auth boundary");
+        neva_log_err("SESSION_MANAGER: FAIL bootstrap/auth boundary");
         sys_exit(1);
     }
 
@@ -43,7 +44,7 @@ void main(int argc, char* argv[]) {
         tty_control, TTY_CONTROLLER_RPC_OPEN_UART, 0, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
     if (tty_result.status != NEVA_STATUS_OK || !tty_result.handle) {
-        neva_println("C8_SESSION_TTY: FAIL open UART");
+        neva_log_err("SESSION_TTY: FAIL open UART");
         sys_exit(1);
     }
     uint32_t tty = tty_result.handle;
@@ -51,7 +52,7 @@ void main(int argc, char* argv[]) {
     int recovery = sessiond_recover_live_session(
         job_control, manager_domain, system, tty);
     if (recovery < 0) {
-        neva_println("C7_MANAGER_RESTART: FAIL");
+        neva_log_err("MANAGER_RESTART: FAIL");
         sys_exit(1);
     }
     // A recovered session already owns its child domain. Do not allocate an
@@ -63,7 +64,7 @@ void main(int argc, char* argv[]) {
         || domain_result <= 0 || domain_result > UINT32_MAX
         || sessiond_foreign_domain_probe(factory, executable, manager_domain)
                != NEVA_STATUS_ACCESS_DENIED) {
-        neva_println("B8_SESSION_MANAGER: FAIL factory scope");
+        neva_log_err("SESSION_MANAGER: FAIL factory scope");
         sys_exit(1);
     }
     NevaServiceResult client_tty = sys_service_call(tty_control, TTY_CONTROLLER_RPC_OPEN_UART,
@@ -87,16 +88,21 @@ void main(int argc, char* argv[]) {
     if (!port || !binding || !catalog
         || port_registration != NEVA_STATUS_OK || empty_result <= 0
         || empty_result > UINT32_MAX) {
-        neva_println("B8_SESSION_MANAGER: FAIL catalog/domain setup");
+        neva_log_err("SESSION_MANAGER: FAIL catalog/domain setup");
         sys_exit(1);
     }
     uint32_t empty_event = (uint32_t)empty_result;
+    NevaStartupHandleV1 auth_record = { 0 };
+    uint32_t child_auth = (neva_startup_find("auth", &auth_record) == NEVA_STATUS_OK
+                           && (auth_record.rights & HANDLE_RIGHT_TRANSFER) != 0)
+        ? auth : 0U;
     int64_t process_result = sessiond_spawn_shell(
         factory, executable, domain, console, system, root, catalog,
-        client_tty.handle, ready, tcpip);
+        client_tty.handle, ready, tcpip, child_auth,
+        ly_mode ? "ly-launch" : NULL);
     (void)sys_handle_close(client_tty.handle);
     if (process_result <= 0 || process_result > UINT32_MAX) {
-        neva_println("B8_SESSION_MANAGER: FAIL shell spawn");
+        neva_log_err("SESSION_MANAGER: FAIL shell spawn");
         sys_exit(1);
     }
     uint32_t process = (uint32_t)process_result;
@@ -131,7 +137,7 @@ void main(int argc, char* argv[]) {
         || job_info.process_group_id != 0
         || job_info.process_group_generation != 0 || job_info.flags != 0
         || info.euid != 1000) {
-        neva_println("B8_SESSION_MANAGER: FAIL child identity");
+        neva_log_err("SESSION_MANAGER: FAIL child identity");
         sys_exit(1);
     }
 
@@ -146,7 +152,7 @@ void main(int argc, char* argv[]) {
         job_control, JOB_CONTROL_RPC_CREATE_GROUP,
         (uint64_t)(uintptr_t)&group_create, sizeof(group_create));
     if (group_result <= 0 || group_result > UINT32_MAX) {
-        neva_println("C7_JOB_CONTROL: FAIL group creation");
+        neva_log_err("JOB_CONTROL: FAIL group creation");
         sys_exit(1);
     }
     uint32_t group = (uint32_t)group_result;
@@ -185,14 +191,14 @@ void main(int argc, char* argv[]) {
                != (NEVA_PROCESS_JOB_FLAG_ATTACHED
                    | NEVA_PROCESS_JOB_FLAG_GROUP_LEADER
                    | NEVA_PROCESS_JOB_FLAG_SESSION_LEADER)) {
-        neva_println("C7_JOB_CONTROL: FAIL attach/resume");
+        neva_log_err("JOB_CONTROL: FAIL attach/resume");
         sys_exit(1);
     }
 
     if ((NevaStatus)(int64_t)sys_rpc(
             group, PROCESS_GROUP_RPC_SIGNAL, SIGSTOP,
             group_info.generation) != NEVA_STATUS_OK) {
-        neva_println("C7_JOB_CONTROL: FAIL stop");
+        neva_log_err("JOB_CONTROL: FAIL stop");
         sys_exit(1);
     }
     NevaWaitResult stopped = sys_wait_capability(
@@ -208,13 +214,13 @@ void main(int argc, char* argv[]) {
         || (NevaStatus)(int64_t)sys_event_wait(
                (uint32_t)process_state_event, 0, EVENT_WAIT_NONBLOCK)
                != NEVA_STATUS_OK) {
-        neva_println("C7_JOB_CONTROL: FAIL stopped report");
+        neva_log_err("JOB_CONTROL: FAIL stopped report");
         sys_exit(1);
     }
     if ((NevaStatus)(int64_t)sys_rpc(
             group, PROCESS_GROUP_RPC_SIGNAL, SIGCONT,
             group_info.generation) != NEVA_STATUS_OK) {
-        neva_println("C7_JOB_CONTROL: FAIL continue");
+        neva_log_err("JOB_CONTROL: FAIL continue");
         sys_exit(1);
     }
     NevaWaitResult continued = sys_wait_capability(
@@ -231,22 +237,22 @@ void main(int argc, char* argv[]) {
             && query_status == NEVA_STATUS_OK
             && job_info.last_transition
                    == NEVA_PROCESS_TRANSITION_CONTINUED) {
-            neva_println("C7_JOB_CONTROL: FAIL continued report missing");
+            neva_log_err("JOB_CONTROL: FAIL continued report missing");
         } else {
-            neva_println("C7_JOB_CONTROL: FAIL continued transition");
+            neva_log_err("JOB_CONTROL: FAIL continued transition");
         }
         sys_exit(1);
     }
     if ((NevaStatus)(int64_t)sys_event_wait(
             (uint32_t)process_state_event, 0, EVENT_WAIT_NONBLOCK)
             != NEVA_STATUS_OK) {
-        neva_println("C7_JOB_CONTROL: FAIL continued process event");
+        neva_log_err("JOB_CONTROL: FAIL continued process event");
         sys_exit(1);
     }
     if ((NevaStatus)(int64_t)sys_event_wait(
             (uint32_t)group_state_event, 0, EVENT_WAIT_NONBLOCK)
             != NEVA_STATUS_OK) {
-        neva_println("C7_JOB_CONTROL: FAIL continued group event");
+        neva_log_err("JOB_CONTROL: FAIL continued group event");
         sys_exit(1);
     }
 
@@ -261,7 +267,7 @@ void main(int argc, char* argv[]) {
         || (NevaStatus)(int64_t)sys_rpc(
                group, PROCESS_GROUP_RPC_SIGNAL, SIGSTOP,
                group_info.generation + 1U) != NEVA_STATUS_STALE) {
-        neva_println("C7_JOB_CONTROL: FAIL rights/stale generation");
+        neva_log_err("JOB_CONTROL: FAIL rights/stale generation");
         sys_exit(1);
     }
     for (uint32_t cycle = 0; cycle < NEVA_PROCESS_REPORT_MAX / 2U; cycle++) {
@@ -272,7 +278,7 @@ void main(int argc, char* argv[]) {
             || (NevaStatus)(int64_t)sys_rpc(
                    group, PROCESS_GROUP_RPC_SIGNAL, SIGCONT,
                    group_info.generation) != NEVA_STATUS_OK) {
-            neva_println("C7_JOB_CONTROL: FAIL report fill");
+            neva_log_err("JOB_CONTROL: FAIL report fill");
             sys_exit(1);
         }
     }
@@ -285,7 +291,7 @@ void main(int argc, char* argv[]) {
                != NEVA_STATUS_OK
         || job_info.state != NEVA_PROCESS_RUNNING
         || job_info.last_transition != NEVA_PROCESS_TRANSITION_CONTINUED) {
-        neva_println("C7_JOB_CONTROL: FAIL report backpressure");
+        neva_log_err("JOB_CONTROL: FAIL report backpressure");
         sys_exit(1);
     }
     for (uint32_t report = 0; report < NEVA_PROCESS_REPORT_MAX; report++) {
@@ -295,7 +301,7 @@ void main(int argc, char* argv[]) {
             process, WAIT_REPORT_STOPPED | WAIT_REPORT_CONTINUED | WAIT_NOHANG,
             NEVA_DEADLINE_INFINITE);
         if (queued.status != NEVA_STATUS_OK || queued.kind != expected_kind) {
-            neva_println("C7_JOB_CONTROL: FAIL report FIFO");
+            neva_log_err("JOB_CONTROL: FAIL report FIFO");
             sys_exit(1);
         }
     }
@@ -303,7 +309,7 @@ void main(int argc, char* argv[]) {
             (1U << 31) | group_info.generation,
             WAIT_REPORT_STOPPED | WAIT_NOHANG,
             NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_BAD_HANDLE) {
-        neva_println("C7_JOB_CONTROL: FAIL forged selector");
+        neva_log_err("JOB_CONTROL: FAIL forged selector");
         sys_exit(1);
     }
     (void)sys_handle_close(signal_only);
@@ -324,27 +330,27 @@ void main(int argc, char* argv[]) {
         || entries[0].process_id != info.process_id
         || entries[0].process_group_id != group_info.process_group_id
         || !entries[0].process_handle || !entries[0].group_handle) {
-        neva_println("C7_JOB_CONTROL: FAIL recovery enumeration");
+        neva_log_err("JOB_CONTROL: FAIL recovery enumeration");
         sys_exit(1);
     }
     (void)sys_handle_close(entries[0].process_handle);
     (void)sys_handle_close(entries[0].group_handle);
     uint32_t exit_event = (uint32_t)exit_result;
-    neva_println("B8_FACTORY_SCOPE: non-root/owned-domain limits PASS");
-    neva_println("B8_SESSION_READY: uid-scoped manager/catalog PASS");
-    neva_println("C7_PROCESS_CAPABILITY: generation/sequence query PASS");
-    neva_println("C7_JOB_CONTROL: group/FIFO/rights/recovery PASS");
-    neva_println("C8_UART_SESSION: foreground terminal capability PASS");
+    neva_log_ok("FACTORY_SCOPE: non-root/owned-domain limits PASS");
+    neva_log_ok("SESSION_READY: uid-scoped manager/catalog PASS");
+    neva_log_ok("PROCESS_CAPABILITY: generation/sequence query PASS");
+    neva_log_ok("JOB_CONTROL: group/FIFO/rights/recovery PASS");
+    neva_log_ok("UART_SESSION: foreground terminal capability PASS");
 
     uint32_t tty_state_event = sessiond_duplicate_tty_state_event(tty);
     if (!tty_state_event) {
-        neva_println("C8_SESSION_TTY: FAIL state event");
+        neva_log_err("SESSION_TTY: FAIL state event");
         sys_exit(1);
     }
     _Alignas(16) static uint8_t watcher_stack[8192];
     if (sessiond_watcher_start(&watcher, exit_event, watcher_stack,
                                sizeof(watcher_stack)) < 0) {
-        neva_println("C8_SESSION_TTY: FAIL exit watcher");
+        neva_log_err("SESSION_TTY: FAIL exit watcher");
         sys_exit(1);
     }
     int restart_manager = 0;
@@ -353,7 +359,7 @@ void main(int argc, char* argv[]) {
         if (sessiond_restore_tty_after_restart(
                 tty, &tty_state_event) < 0) {
             sessiond_watcher_stop(&watcher);
-            neva_println("C8_SESSION_TTY: FAIL restart recovery");
+            neva_log_err("SESSION_TTY: FAIL restart recovery");
             sys_exit(1);
         }
         uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
@@ -369,7 +375,7 @@ void main(int argc, char* argv[]) {
         process, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);
     if (exited.status != NEVA_STATUS_OK || exited.kind != WAIT_KIND_EXITED
         || exited.child_pid != info.process_id) {
-        neva_println("C7_JOB_CONTROL: FAIL exit wait");
+        neva_log_err("JOB_CONTROL: FAIL exit wait");
         sys_exit(1);
     }
 
@@ -377,7 +383,7 @@ void main(int argc, char* argv[]) {
             domain, SERVICE_DOMAIN_RPC_TERMINATE, 0, 0) != NEVA_STATUS_OK
         || sys_event_wait(empty_event, NEVA_DEADLINE_INFINITE, 0)
                != NEVA_STATUS_OK) {
-        neva_println("B8_SESSION_TEARDOWN: FAIL");
+        neva_log_err("SESSION_TEARDOWN: FAIL");
         sys_exit(1);
     }
     NevaDomainInfoV1 domain_info;
@@ -387,9 +393,9 @@ void main(int argc, char* argv[]) {
             != NEVA_STATUS_OK
         || domain_info.state != NEVA_DOMAIN_EMPTY
         || domain_info.process_count != 0) {
-        neva_println("B8_SESSION_TEARDOWN: FAIL accounting");
+        neva_log_err("SESSION_TEARDOWN: FAIL accounting");
         sys_exit(1);
     }
-    neva_println("B8_SESSION_TEARDOWN: capability/event cleanup PASS");
+    neva_log_ok("SESSION_TEARDOWN: capability/event cleanup PASS");
     sys_exit(0);
 }

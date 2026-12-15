@@ -101,17 +101,21 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
         return vfsd_resolve_unit_namespace(
             namespace_unit(call->object_id),
             (NevaFsResolveV1*)(uintptr_t)call->arg0,
-            call->payload_length, reply_handle);
+            call->payload_length, call->caller_euid, call->caller_egid,
+            reply_handle);
     }
     if (system_ro) {
         return vfsd_resolve_system_ro((NevaFsResolveV1*)(uintptr_t)call->arg0,
-                                 call->payload_length, reply_handle);
+                                      call->payload_length, call->caller_euid,
+                                      call->caller_egid, reply_handle);
     }
     if (account_ro) {
         return vfsd_resolve_account_ro((NevaFsResolveV1*)(uintptr_t)call->arg0,
-                                  call->payload_length, reply_handle);
+                                       call->payload_length, call->caller_euid,
+                                       call->caller_egid, reply_handle);
     }
     return vfsd_resolve_path((NevaFsResolveV1*)(uintptr_t)call->arg0,
-                        call->payload_length, reply_handle);
+                             call->payload_length, call->caller_euid,
+                             call->caller_egid, reply_handle);
 }
 

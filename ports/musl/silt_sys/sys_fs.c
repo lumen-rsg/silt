@@ -235,7 +235,7 @@ static void fill_file_stat(const NevaRemoteFileInfoV1* info, struct stat* st) {
     memset(st, 0, sizeof(*st));
     st->st_dev = (dev_t)info->volume_id;
     st->st_ino = (ino_t)info->object_id;
-    st->st_nlink = 1;
+    st->st_nlink = info->link_count ? (nlink_t)info->link_count : 1;
     st->st_uid = info->uid;
     st->st_gid = info->gid;
     st->st_size = (off_t)info->byte_size;
@@ -630,9 +630,12 @@ long silt_sys_faccessat(int dirfd, const char* path, int mode, int flags) {
     }
     if (res.handle) (void)sys_handle_close(res.handle);
     if (res.status == NEVA_STATUS_ACCESS_DENIED) {
+        uint32_t dir_rights = HANDLE_RIGHT_METADATA_READ;
+        if (mode & R_OK) dir_rights |= HANDLE_RIGHT_ENUMERATE;
+        if (mode & W_OK) dir_rights |= HANDLE_RIGHT_WRITE_DATA;
+        if (mode & X_OK) dir_rights |= HANDLE_RIGHT_LOOKUP;
         NevaServiceResult dres = silt_sys_resolve_path(
-            norm, NEVA_RESOLVE_FLAG_DIRECTORY,
-            HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
+            norm, NEVA_RESOLVE_FLAG_DIRECTORY, dir_rights);
         if (dres.status == NEVA_STATUS_OK && dres.handle) {
             (void)sys_handle_close(dres.handle);
             return 0;
@@ -791,28 +794,55 @@ long silt_sys_linkat(int olddirfd, const char* oldpath,
         || split_parent_leaf(new_norm, new_parent, new_leaf) < 0) {
         return -EINVAL;
     }
+    if (strcmp(old_parent, "/") == 0 || strcmp(new_parent, "/") == 0) {
+        return -EACCES;
+    }
     NevaServiceResult src_dir = silt_sys_resolve_path(
         old_parent, NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_RENAME_LINK);
     if (src_dir.status != NEVA_STATUS_OK || !src_dir.handle) {
         return -silt_sys_status_errno(src_dir.status);
     }
-    NevaServiceResult dst_dir = silt_sys_resolve_path(
-        new_parent, NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_METADATA_READ);
-    if (dst_dir.status != NEVA_STATUS_OK || !dst_dir.handle) {
-        (void)sys_handle_close(src_dir.handle);
-        return -silt_sys_status_errno(dst_dir.status);
-    }
-    NevaDirectoryInfoV1 sinfo = { 0 }, dinfo = { 0 };
-    if (query_dir(src_dir.handle, &sinfo) < 0 || query_dir(dst_dir.handle, &dinfo) < 0) {
-        (void)sys_handle_close(dst_dir.handle);
+    NevaDirectoryInfoV1 sinfo = { 0 };
+    if (query_dir(src_dir.handle, &sinfo) < 0) {
         (void)sys_handle_close(src_dir.handle);
         return -EIO;
     }
-    uint32_t transfer = sys_handle_dup(
-        dst_dir.handle, HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE
-            | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_TRANSFER);
+
+    uint32_t dst_dir_handle = 0;
+    uint32_t transfer = 0;
+    uint32_t target_generation = sinfo.directory_generation;
+    if (strcmp(old_parent, new_parent) != 0) {
+        NevaServiceResult dst_dir = silt_sys_resolve_path(
+            new_parent, NEVA_RESOLVE_FLAG_DIRECTORY,
+            HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_METADATA_READ);
+        if (dst_dir.status != NEVA_STATUS_OK || !dst_dir.handle) {
+            (void)sys_handle_close(src_dir.handle);
+            return -silt_sys_status_errno(dst_dir.status);
+        }
+        dst_dir_handle = dst_dir.handle;
+        NevaDirectoryInfoV1 dinfo = { 0 };
+        if (query_dir(dst_dir_handle, &dinfo) < 0) {
+            (void)sys_handle_close(dst_dir_handle);
+            (void)sys_handle_close(src_dir.handle);
+            return -EIO;
+        }
+        if (sinfo.volume_id != dinfo.volume_id) {
+            (void)sys_handle_close(dst_dir_handle);
+            (void)sys_handle_close(src_dir.handle);
+            return -EXDEV;
+        }
+        target_generation = dinfo.directory_generation;
+        transfer = sys_handle_dup(
+            dst_dir_handle,
+            HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER);
+        if (!transfer) {
+            (void)sys_handle_close(dst_dir_handle);
+            (void)sys_handle_close(src_dir.handle);
+            return -ENOMEM;
+        }
+    }
+
     uint16_t olen = (uint16_t)strlen(old_leaf);
     uint16_t nlen = (uint16_t)strlen(new_leaf);
     uint8_t payload[sizeof(NevaFsRenameV1) + 2U * NEVA_FS_COMPONENT_MAX];
@@ -828,16 +858,15 @@ long silt_sys_linkat(int olddirfd, const char* oldpath,
         .target_name_offset = (uint32_t)(sizeof(*req) + olen),
         .target_name_length = nlen,
         .source_generation = sinfo.directory_generation,
-        .target_generation = dinfo.directory_generation,
+        .target_generation = target_generation,
     };
     memcpy(payload + sizeof(*req), old_leaf, olen);
     memcpy(payload + sizeof(*req) + olen, new_leaf, nlen);
-    NevaServiceResult res = transfer ? silt_sys_service_call(
+    NevaServiceResult res = silt_sys_service_call(
         src_dir.handle, DIRECTORY_RPC_LINK, (uint64_t)(uintptr_t)payload,
-        0, transfer, sizeof(*req) + olen + nlen, NEVA_DEADLINE_INFINITE)
-        : (NevaServiceResult){ .status = NEVA_STATUS_NO_MEMORY };
+        0, transfer, sizeof(*req) + olen + nlen, NEVA_DEADLINE_INFINITE);
     if (transfer) (void)sys_handle_close(transfer);
-    (void)sys_handle_close(dst_dir.handle);
+    if (dst_dir_handle) (void)sys_handle_close(dst_dir_handle);
     (void)sys_handle_close(src_dir.handle);
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
 }
@@ -983,17 +1012,102 @@ long silt_sys_fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
     return out;
 }
 
+static long set_file_owner(uint32_t handle, uid_t owner, gid_t group) {
+    uint32_t fields = 0U;
+    if (owner != (uid_t)-1) {
+        if (owner > UINT16_MAX) return -EINVAL;
+        fields |= NEVA_METADATA_FIELD_UID;
+    }
+    if (group != (gid_t)-1) {
+        if (group > UINT16_MAX) return -EINVAL;
+        fields |= NEVA_METADATA_FIELD_GID;
+    }
+    NevaRemoteFileInfoV1 info = { 0 };
+    int rc = silt_sys_query_file(handle, &info);
+    if (rc < 0) return rc;
+    if (fields == 0U) return 0;
+    NevaFileMetadataV1 req = {
+        .magic = NEVA_FILE_METADATA_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(req),
+        .fields = fields,
+        .expected_change_generation = info.change_generation,
+        .owner_uid = (fields & NEVA_METADATA_FIELD_UID) != 0 ? (uint32_t)owner : 0U,
+        .owner_gid = (fields & NEVA_METADATA_FIELD_GID) != 0 ? (uint32_t)group : 0U,
+    };
+    NevaServiceResult res = silt_sys_service_call(
+        handle, REMOTE_FILE_RPC_SET_METADATA, (uint64_t)(uintptr_t)&req,
+        0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
+    if (res.status == NEVA_STATUS_ACCESS_DENIED) return -EPERM;
+    return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
+}
+
 long silt_sys_fchown(int fd, uid_t owner, gid_t group) {
-    (void)owner; (void)group;
-    if (!silt_sys_fd_get(fd, NULL)) return -EBADF;
-    return 0;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY) return -EINVAL;
+    if (d->path[0]) return silt_sys_fchownat(AT_FDCWD, d->path, owner, group, 0);
+    if (d->kind == SILT_SYS_FILE) return set_file_owner(d->handle, owner, group);
+    return -EINVAL;
 }
 
 long silt_sys_fchownat(int dirfd, const char* path, uid_t owner, gid_t group,
                        int flags) {
-    (void)owner; (void)group; (void)flags;
+    uint32_t fields = 0U;
+    if (owner != (uid_t)-1) {
+        if (owner > UINT16_MAX) return -EINVAL;
+        fields |= NEVA_METADATA_FIELD_UID;
+    }
+    if (group != (gid_t)-1) {
+        if (group > UINT16_MAX) return -EINVAL;
+        fields |= NEVA_METADATA_FIELD_GID;
+    }
     char norm[NEVA_FS_PATH_MAX + 1U];
-    return silt_sys_resolve_at_path(dirfd, path, norm);
+    int rc = silt_sys_resolve_at_path(dirfd, path, norm);
+    if (rc < 0) return rc;
+    uint32_t rflags = (flags & AT_SYMLINK_NOFOLLOW) ? NEVA_RESOLVE_FLAG_NOFOLLOW : 0;
+    NevaServiceResult dres = silt_sys_resolve_path(
+        norm, rflags | NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_METADATA_WRITE | HANDLE_RIGHT_METADATA_READ);
+    if (dres.status == NEVA_STATUS_OK && dres.handle) {
+        NevaDirectoryInfoV1 dinfo = { 0 };
+        int dq = query_dir(dres.handle, &dinfo);
+        if (dq < 0) {
+            (void)sys_handle_close(dres.handle);
+            return dq;
+        }
+        if (fields == 0U) {
+            (void)sys_handle_close(dres.handle);
+            return 0;
+        }
+        NevaFileMetadataV1 req = {
+            .magic = NEVA_FILE_METADATA_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(req),
+            .fields = fields,
+            .expected_change_generation = dinfo.directory_generation,
+            .owner_uid = (fields & NEVA_METADATA_FIELD_UID) != 0 ? (uint32_t)owner : 0U,
+            .owner_gid = (fields & NEVA_METADATA_FIELD_GID) != 0 ? (uint32_t)group : 0U,
+        };
+        NevaServiceResult set = silt_sys_service_call(
+            dres.handle, DIRECTORY_RPC_SET_METADATA,
+            (uint64_t)(uintptr_t)&req, 0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
+        (void)sys_handle_close(dres.handle);
+        if (set.status == NEVA_STATUS_ACCESS_DENIED) return -EPERM;
+        return set.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(set.status);
+    }
+    if (dres.handle) (void)sys_handle_close(dres.handle);
+    if (dres.status == NEVA_STATUS_ACCESS_DENIED) return -EACCES;
+
+    NevaServiceResult res = silt_sys_resolve_path(
+        norm, rflags, HANDLE_RIGHT_METADATA_WRITE | HANDLE_RIGHT_METADATA_READ);
+    if (res.status != NEVA_STATUS_OK || !res.handle) {
+        if (res.handle) (void)sys_handle_close(res.handle);
+        return -silt_sys_status_errno(res.status);
+    }
+    long out = set_file_owner(res.handle, owner, group);
+    (void)sys_handle_close(res.handle);
+    return out;
 }
 
 long silt_sys_ftruncate(int fd, off_t length) {

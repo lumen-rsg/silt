@@ -1,0 +1,28 @@
+{
+  "name": "llvm",
+  "version": "21.1.8",
+  "release": 3,
+  "summary": "LLVM, Clang, LLD, and LLVM binutils for native AArch64 compilation on Silt OS",
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "source_url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-project-21.1.8.src.tar.xz",
+  "sha256": "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142",
+  "extract_subpaths": [
+    "cmake",
+    "llvm",
+    "clang",
+    "lld",
+    "third-party"
+  ],
+  "build_system": "script",
+  "skip_sdk_merge": true,
+  "depends": [
+    "libcxx",
+    "zlib"
+  ],
+  "requires": [
+    "silt-musl",
+    "libcxx",
+    "silt-zlib",
+    "silt-dev"
+  ]
+}

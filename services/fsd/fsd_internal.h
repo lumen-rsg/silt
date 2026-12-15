@@ -261,6 +261,10 @@ int fsd_find_child(FsdState* state, uint32_t parent, const uint8_t* name,
 // directory.c
 int fsd_valid_file_metadata(const NevaServiceInvocation* call,
                             const NevaFileMetadataV1** meta_out);
+NevaStatus fsd_apply_nevfs_metadata(FsdState* state, uint32_t ino, uint32_t gen,
+                                    const NevfsInode* inode,
+                                    const NevaServiceInvocation* call,
+                                    const NevaFileMetadataV1* meta);
 NevaStatus fsd_serve_directory(FsdState* state, uint32_t port,
                                const NevaServiceInvocation* call,
                                uint32_t* reply_handle);

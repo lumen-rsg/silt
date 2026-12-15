@@ -284,7 +284,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         return INIT_STATUS_BACKEND;
     }
     (void)sys_handle_close(bootstrap_catalog);
-    neva_println("B9_COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS");
+    initd_log_ok("COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS");
     (void)sys_handle_close(
         context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U]);
     context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U] = 0;
@@ -334,7 +334,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                 : mint_remote(
                       context->activation_port[unit], interface_id,
                       neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE)
-                          | (is_authd ? neva_named_method_mask(2U) : 0),
+                          | (is_authd ? (neva_named_method_mask(2U)
+                                         | neva_named_method_mask(3U)) : 0),
                       NEVA_REMOTE_FLAG_ALLOW_ASYNC);
             if (!context->activation_port[unit]
                 || !context->activation_remote[unit]) {

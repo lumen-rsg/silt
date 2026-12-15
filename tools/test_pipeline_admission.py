@@ -71,7 +71,7 @@ def main():
     try:
         session.start()
         enter_recovery(session, runner)
-        check(b'B3_INITD_READY: PASS' in session.output, 'service graph ready')
+        check(b'INITD_SERVICES_READY: PASS' in session.output, 'service graph ready')
         start = len(session.output)
         session.send('')
         check(session.read_until(runner.PROMPT, timeout=15, start_offset=start), 'recovery prompt')

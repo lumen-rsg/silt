@@ -117,6 +117,7 @@ def _stage_runtime_pkg(
     pkg_root: Path,
     sdk: Path,
     exclude_paths: set[str] | None = None,
+    preserve_symlinks: bool = False,
 ) -> list[str]:
     if pkg_root.exists():
         shutil.rmtree(pkg_root)
@@ -129,6 +130,12 @@ def _stage_runtime_pkg(
 
     def copy_item(src: Path, dst: Path, strip_flag: str | None) -> None:
         if str(dst.relative_to(pkg_root)) in excluded:
+            return
+        if preserve_symlinks and src.is_symlink():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            os.symlink(os.readlink(src), dst)
             return
         real_src = src.resolve() if src.is_symlink() else src
         if not real_src.exists() or real_src.is_dir():
@@ -232,6 +239,15 @@ def _stage_runtime_pkg(
                     rel = item.relative_to(base_lib)
                     strip_flag = "--strip-unneeded" if (item.name.endswith(".so") or ".so." in item.name) else None
                     copy_item(item, pkg_root / "lib" / rel, strip_flag)
+
+    # 2f. Clang resource dir (/lib/clang/...)
+    for base_lib in (staging / "lib", staging / "usr" / "lib"):
+        clang_dir = base_lib / "clang"
+        if clang_dir.is_dir():
+            for item in sorted(clang_dir.rglob("*")):
+                if item.is_file() or item.is_symlink():
+                    rel = item.relative_to(base_lib)
+                    copy_item(item, pkg_root / "lib" / rel, None)
 
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
@@ -417,12 +433,19 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         silt_gir.process_recipe_girs(recipe, silt_build, sdk, stg_dir)
 
     # Merge dev headers, .pc files, and shared libs into SDK for downstream ports
-    with _flock(silt_build / ".sdk.lock"):
-        _merge_tree(stg_dir, sdk)
+    if not recipe.get("skip_sdk_merge", False):
+        with _flock(silt_build / ".sdk.lock"):
+            _merge_tree(stg_dir, sdk)
 
     # Package runtime files as .spkg
     exclude_paths = set(recipe.get("exclude_paths", []))
-    sonames = _stage_runtime_pkg(stg_dir, pkg_dir, sdk, exclude_paths)
+    sonames = _stage_runtime_pkg(
+        stg_dir,
+        pkg_dir,
+        sdk,
+        exclude_paths,
+        preserve_symlinks=bool(recipe.get("preserve_symlinks", False)),
+    )
     for rel_path, content in recipe.get("extra_files", {}).items():
         dst = pkg_dir / rel_path
         dst.parent.mkdir(parents=True, exist_ok=True)

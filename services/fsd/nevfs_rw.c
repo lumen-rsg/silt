@@ -1410,6 +1410,36 @@ int nevfs_set_mtime(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
     return tx_commit(fs);
 }
 
+int nevfs_set_owner(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
+                    uint32_t expected_change_gen, uint32_t uid, int set_uid,
+                    uint32_t gid, int set_gid) {
+    if (!fs || !fs->mounted || fs->failed) return NEVFS_ERR_IO;
+    if ((set_uid && uid > UINT16_MAX) || (set_gid && gid > UINT16_MAX)) {
+        return NEVFS_ERR_INVAL;
+    }
+
+    NevfsInode inode;
+    int rc = nevfs_validate_inode(fs, ino, expected_gen, 0, &inode);
+    if (rc != NEVFS_OK) return rc;
+    if (expected_change_gen != 0 && inode.change_gen != expected_change_gen) {
+        return NEVFS_ERR_STALE;
+    }
+
+    tx_begin(fs);
+    if (set_uid) inode.uid = (uint16_t)uid;
+    if (set_gid) inode.gid = (uint16_t)gid;
+    uint64_t now = nevfs_now_sec(fs);
+    if (now != 0) inode.ctime = now;
+    inode.change_gen++;
+    if (inode.change_gen == 0) inode.change_gen = 1;
+    rc = tx_write_inode(fs, ino, &inode);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    return tx_commit(fs);
+}
+
 static int dir_find_entry(NevfsFs* fs, const NevfsInode* dir_inode,
                           const uint8_t* name, uint16_t name_len,
                           uint32_t* blk_out, uint32_t* off_out,

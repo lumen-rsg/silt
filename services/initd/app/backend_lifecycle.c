@@ -26,8 +26,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         context->bundle, BOOT_BUNDLE_RPC_OPEN_EXECUTABLE,
         (uint64_t)(uintptr_t)executable_name, definition->executable.length);
     if (executable <= 0 || executable > UINT32_MAX) {
-        neva_print("initd: executable open failed unit=");
-        neva_println(executable_name);
+        initd_log_kv(INITD_LOG_ERR, "initd: executable open failed unit=",
+                     executable_name);
         return INIT_STATUS_BACKEND;
     }
 
@@ -42,8 +42,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     uint32_t domain = initd_create_domain(
         context->factory, flags, max_processes);
     if (!domain) {
-        neva_print("initd: domain create failed unit=");
-        neva_println(executable_name);
+        initd_log_kv(INITD_LOG_ERR, "initd: domain create failed unit=",
+                     executable_name);
         (void)sys_handle_close((uint32_t)executable);
         return INIT_STATUS_BACKEND;
     }
@@ -164,7 +164,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
             if (job_control <= 0 || job_control > UINT32_MAX) goto fail;
             context->job_control[unit] = (uint32_t)job_control;
         }
-        if (initd_unit_name_is(manifest, unit, "shell.service")
+        if ((initd_unit_name_is(manifest, unit, "shell.service")
+             || initd_unit_name_is(manifest, unit, "ly.service"))
             && initd_append_binding(
                    blob, &binding_count, &name_cursor, context->boot_ready,
                    HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
@@ -245,11 +246,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     if (session_executable) (void)sys_handle_close(session_executable);
     (void)sys_handle_close((uint32_t)executable);
     if (process <= 0 || process > UINT32_MAX) {
-        neva_print("initd: spawn failed unit=");
-        neva_print(executable_name);
-        neva_print(" status=");
-        neva_print_int((uint64_t)process);
-        neva_putc('\n');
+        initd_log_kv_i64(INITD_LOG_ERR, "initd: spawn failed unit=",
+                         executable_name, " status=", process);
         (void)sys_handle_close(domain);
         return INIT_STATUS_BACKEND;
     }
@@ -271,8 +269,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     (void)sys_handle_close(domain);
     context->domain[unit] = 0;
     *process_cookie = (uint32_t)process;
-    neva_print("initd: start unit=");
-    neva_println(init_manifest_string(manifest, definition->name));
+    initd_log_kv(INITD_LOG_INFO, "initd: start unit=",
+                 init_manifest_string(manifest, definition->name));
     return INIT_STATUS_OK;
 
 spawned_fail:
@@ -284,8 +282,8 @@ spawned_fail:
     return INIT_STATUS_BACKEND;
 
 fail:
-    neva_print("initd: binding failed unit=");
-    neva_println(executable_name);
+    initd_log_kv(INITD_LOG_ERR, "initd: binding failed unit=",
+                 executable_name);
     (void)sys_handle_close((uint32_t)executable);
     if (session_executable) (void)sys_handle_close(session_executable);
     if (is_sessiond && context->user_factory[unit]) {
@@ -375,18 +373,13 @@ static void capability_terminal_action(void* opaque, uint16_t unit,
                                        InitCriticalAction action,
                                        InitUnitResult result) {
     InitCapabilityBackend* context = (InitCapabilityBackend*)opaque;
-    neva_print("initd: terminal action unit=");
-    neva_print_int(unit + 1U);
-    neva_print(" action=");
-    neva_print_int(action);
-    neva_print(" result=");
-    neva_print_int(result);
-    neva_putc('\n');
+    initd_log_terminal_action((uint16_t)(unit + 1U), (uint64_t)action,
+                                (uint64_t)result);
     if (action == INIT_CRITICAL_RESCUE) {
         if (capability_enter_rescue(context) == 0) {
-            neva_println("B2_RESCUE_TARGET: ENTERED");
+            initd_log_warn("RESCUE_TARGET: ENTERED");
         } else {
-            neva_println("B2_RESCUE_TARGET: FAILED");
+            initd_log_err("RESCUE_TARGET: FAILED");
         }
     }
 }
@@ -429,9 +422,10 @@ void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
             }
         }
         if (status == INIT_STATUS_OK && invocation.method == INITD_CONTROL_READY) {
-            neva_print("initd: ready unit=");
-            neva_println(init_manifest_string(
-                supervisor->manifest, supervisor->manifest->units[unit].name));
+            initd_log_kv(INITD_LOG_OK, "initd: ready unit=",
+                         init_manifest_string(
+                             supervisor->manifest,
+                             supervisor->manifest->units[unit].name));
         }
     }
     (void)sys_service_reply(binding, invocation.invocation,
@@ -479,8 +473,9 @@ void initd_capability_poll_processes(InitCapabilityBackend* context,
         context->domain[unit] = 0;
         (void)init_supervisor_notify_exit(
             supervisor, unit, generation, result, now_ms);
-        neva_print("initd: exit unit=");
-        neva_println(init_manifest_string(
-            supervisor->manifest, supervisor->manifest->units[unit].name));
+        initd_log_kv(INITD_LOG_INFO, "initd: exit unit=",
+                     init_manifest_string(
+                         supervisor->manifest,
+                         supervisor->manifest->units[unit].name));
     }
 }

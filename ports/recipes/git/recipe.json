@@ -1,0 +1,14 @@
+{
+  "name": "git",
+  "version": "2.56.1",
+  "release": 1,
+  "summary": "Distributed version control system with HTTP/HTTPS remote support",
+  "license": "GPL-2.0-only",
+  "source_url": "https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz",
+  "sha256": "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f",
+  "build_system": "script",
+  "skip_sdk_merge": true,
+  "depends": ["curl", "zlib"],
+  "requires": ["silt-musl", "curl", "silt-zlib", "silt-libressl"],
+  "config_files": ["/etc/conf.d/gitconfig"]
+}

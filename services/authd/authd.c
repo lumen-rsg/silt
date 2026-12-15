@@ -4,10 +4,13 @@
 
 #include "libneva.h"
 
+#include "crypt_sha.h"
 #include "filesystem_service.h"
 
 #define AUTH_LOGIN 1U
 #define AUTH_SESSION_AUTOLOGIN 2U
+#define AUTH_SWITCH_USER 3U
+#define AUTH_ACCOUNT_BUFFER_SIZE 16384U
 #define INITD_CONTROL_READY 1U
 #define PBKDF2_MIN_ITERATIONS 1000U
 #define PBKDF2_MAX_ITERATIONS 100000U
@@ -82,6 +85,13 @@ static int verify_shadow(const char* data, int length, const char* username,
         const char* line_end = data + start + line_length;
         if (field >= line_end || *field == ':' || *field == '!' || *field == '*') {
             return -1;
+        }
+        const char* field_end = field;
+        while (field_end < line_end && *field_end != ':') field_end++;
+        size_t full_len = (size_t)(field_end - field);
+        if (full_len >= 4U && field[0] == '$'
+            && (field[1] == '5' || field[1] == '6') && field[2] == '$') {
+            return authd_verify_sha_crypt(password, field, full_len);
         }
         for (size_t i = 0; i < sizeof(scheme) - 1; i++) {
             if (field + i >= line_end || field[i] != scheme[i]) return -1;
@@ -178,34 +188,47 @@ static int read_file(uint32_t root, const char* path, char* buffer,
                0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
                != NEVA_STATUS_OK
         || info.magic != NEVA_FILE_INFO_MAGIC || info.byte_size == 0
-        || info.byte_size >= capacity || info.byte_size > 4096U) {
+        || info.byte_size >= capacity) {
         if (file) (void)sys_handle_close(file);
         return -1;
     }
     uint32_t shm = sys_shm_create(4096);
     uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : NULL;
-    uint32_t transfer = shm ? sys_handle_dup(
-        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
-    NevaFileIoV1 io = {
-        .magic = NEVA_FILE_IO_MAGIC,
-        .version = NEVA_FILESYSTEM_ABI_VERSION,
-        .size = sizeof(io),
-        .data_region_handle = transfer,
-        .data_length = (uint32_t)info.byte_size,
-        .expected_change_generation = info.change_generation,
-    };
-    status = transfer && mapping && mapping != (void*)-1
-        ? sys_service_call(
-              file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
-              0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status
-        : NEVA_STATUS_BAD_STATE;
-    if (status == NEVA_STATUS_OK) memcpy(buffer, mapping, info.byte_size);
-    (void)sys_handle_close(transfer);
+    status = (shm && mapping && mapping != (void*)-1)
+        ? NEVA_STATUS_OK : NEVA_STATUS_BAD_STATE;
+    uint64_t total = info.byte_size;
+    uint64_t offset = 0U;
+    while (status == NEVA_STATUS_OK && offset < total) {
+        uint32_t chunk = (uint32_t)(total - offset > 4096U ? 4096U : total - offset);
+        uint32_t transfer = sys_handle_dup(
+            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        if (!transfer) {
+            status = NEVA_STATUS_NO_MEMORY;
+            break;
+        }
+        NevaFileIoV1 io = {
+            .magic = NEVA_FILE_IO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(io),
+            .offset = offset,
+            .data_region_handle = transfer,
+            .data_length = chunk,
+            .expected_change_generation = info.change_generation,
+        };
+        status = sys_service_call(
+            file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
+            0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status;
+        (void)sys_handle_close(transfer);
+        if (status == NEVA_STATUS_OK) {
+            memcpy(buffer + offset, mapping, chunk);
+            offset += chunk;
+        }
+    }
     if (mapping && mapping != (void*)-1) (void)sys_shm_unmap(shm);
     else if (shm) (void)sys_handle_close(shm);
     (void)sys_handle_close(file);
     if (status != NEVA_STATUS_OK) return -1;
-    int length = (int)info.byte_size;
+    int length = (int)total;
     buffer[length] = '\0';
     return length;
 }
@@ -253,8 +276,8 @@ static int verify_account_view(uint32_t root, char* passwd, size_t passwd_size,
         || info.root_object_id == 0
         || read_file(root, "/etc/passwd", passwd, passwd_size) < 7
         || strncmp(passwd, "root:x:", 7) != 0
-        || read_file(root, "/etc/shadow", shadow, shadow_size) < 7
-        || strncmp(shadow, "root:!:", 7) != 0) {
+        || read_file(root, "/etc/shadow", shadow, shadow_size) < 5
+        || strncmp(shadow, "root:", 5) != 0) {
         return -1;
     }
 
@@ -307,10 +330,9 @@ static void notify_ready(void) {
         control, INITD_CONTROL_READY, startup->unit_id,
         startup->instance_generation, 0, 0, NEVA_DEADLINE_INFINITE);
     if (!control || result.status != NEVA_STATUS_OK) {
-        neva_print("authd: readiness status=");
-        neva_print_int((uint64_t)(int64_t)result.status);
-        neva_putc('\n');
-        neva_println("authd: readiness failed");
+        neva_log_u64(NEVA_LOG_ERR, "authd: readiness status=",
+                     (uint64_t)(int64_t)result.status);
+        neva_log_err("authd: readiness failed");
         sys_exit(1);
     }
 }
@@ -330,6 +352,57 @@ static void serve_activation(uint32_t binding, uint32_t endpoint,
         if (duplicate && status != NEVA_STATUS_OK) {
             (void)sys_handle_close(duplicate);
         }
+        return;
+    }
+    if (call.method == AUTH_SWITCH_USER) {
+        if (call.handle) (void)sys_handle_close(call.handle);
+        if (call.caller_euid != 0U || call.payload_length == 0U
+            || call.payload_length >= 32U) {
+            (void)sys_service_reply(
+                binding, call.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+            return;
+        }
+        char username[32];
+        const char* raw = (const char*)(uintptr_t)call.arg0;
+        uint32_t ulen = 0U;
+        while (ulen < call.payload_length && raw[ulen] != '\0') {
+            if (raw[ulen] == ':' || raw[ulen] == '\n') {
+                (void)sys_service_reply(
+                    binding, call.invocation,
+                    (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+                return;
+            }
+            username[ulen] = raw[ulen];
+            ulen++;
+        }
+        if (ulen == 0U) {
+            (void)sys_service_reply(
+                binding, call.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        username[ulen] = '\0';
+
+        uint16_t uid = 0;
+        uint16_t gid = 0;
+        int passwd_length = read_file(
+            filesystem_root, "/etc/passwd", passwd_data, passwd_capacity);
+        int found = passwd_length > 0
+            && find_user_ids(passwd_data, passwd_length, username,
+                             &uid, &gid) == 0;
+        neva_secure_clear(passwd_data, passwd_capacity);
+        uint32_t token = found ? sys_credential_mint(
+            authority, call.caller_pid, uid, gid) : 0;
+        if (!token) {
+            (void)sys_service_reply(
+                binding, call.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND, 0);
+            return;
+        }
+        NevaStatus status = sys_service_reply(
+            binding, call.invocation, NEVA_STATUS_OK, token);
+        if (status != NEVA_STATUS_OK) (void)sys_handle_close(token);
         return;
     }
     if (call.method != AUTH_SESSION_AUTOLOGIN || call.payload_length != 0
@@ -364,7 +437,7 @@ static void serve_activation(uint32_t binding, uint32_t endpoint,
             (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
         return;
     }
-    neva_println("B8_AUTH_CAPABILITY: autologin proof confined PASS");
+    neva_log_ok("AUTH_CAPABILITY: autologin proof confined PASS");
     NevaStatus status = sys_service_reply(
         binding, call.invocation, NEVA_STATUS_OK, token);
     if (status != NEVA_STATUS_OK) (void)sys_handle_close(token);
@@ -379,13 +452,13 @@ typedef struct {
 
 static AuthActivationArgs g_act_args;
 _Alignas(16) static uint8_t g_act_stack[16384];
-static char g_act_passwd[2048];
+static char g_act_passwd[AUTH_ACCOUNT_BUFFER_SIZE];
 
 static void activation_thread(uint64_t arg) {
     (void)arg;
     uint32_t activation = neva_activation_bind();
     if (activation == 0) {
-        neva_println("authd: activation binding failed");
+        neva_log_err("authd: activation binding failed");
         sys_exit(1);
     }
     __atomic_store_n(&g_act_args.ready, 1U, __ATOMIC_RELEASE);
@@ -402,27 +475,27 @@ void main(void) {
     uint32_t system = startup_handle("system", 0);
     uint32_t endpoint = sys_ipc_endpoint_create();
     if (endpoint == 0 || system == 0) {
-        neva_println("authd: activation binding failed");
+        neva_log_err("authd: activation binding failed");
         sys_exit(1);
     }
 
     uint32_t filesystem_root = startup_handle(
         "fs.root", NEVA_OBJECT_TYPE_NAMESPACE_VIEW);
     if (filesystem_root == 0 || authority == 0) {
-        neva_println("authd: account view missing");
+        neva_log_err("authd: account view missing");
         sys_exit(1);
     }
-    static char passwd_data[2048];
-    static char shadow_data[2048];
+    static char passwd_data[AUTH_ACCOUNT_BUFFER_SIZE];
+    static char shadow_data[AUTH_ACCOUNT_BUFFER_SIZE];
     if (verify_account_view(
             filesystem_root, passwd_data, sizeof(passwd_data),
             shadow_data, sizeof(shadow_data)) < 0) {
-        neva_println("B6_AUTH_ACCOUNT_VIEW: FAIL");
+        neva_log_err("AUTH_ACCOUNT_VIEW: FAIL");
         sys_exit(1);
     }
     neva_secure_clear(passwd_data, sizeof(passwd_data));
     neva_secure_clear(shadow_data, sizeof(shadow_data));
-    neva_println("B6_AUTH_ACCOUNT_VIEW: read-only isolation PASS");
+    neva_log_ok("AUTH_ACCOUNT_VIEW: read-only isolation PASS");
 
     g_act_args.endpoint = endpoint;
     g_act_args.authority = authority;
@@ -435,14 +508,14 @@ void main(void) {
         .stack = (uint64_t)(uintptr_t)(g_act_stack + sizeof(g_act_stack)),
     };
     if (sys_thread_create(&req) <= 0) {
-        neva_println("authd: activation thread failed");
+        neva_log_err("authd: activation thread failed");
         sys_exit(1);
     }
     while (!__atomic_load_n(&g_act_args.ready, __ATOMIC_ACQUIRE)) {
         sys_yield();
     }
 
-    neva_println("authd: ready");
+    neva_log_ok("authd: ready");
     notify_ready();
 
     while (1) {
@@ -483,8 +556,8 @@ void main(void) {
                 filesystem_root, "/etc/shadow", shadow_data,
                 sizeof(shadow_data));
             if (passwd_length > 0 && shadow_length > 0) {
-                neva_println(
-                    "B6_AUTH_ACCOUNT_CONSUMER: remote login path PASS");
+                neva_log_ok(
+                    "AUTH_ACCOUNT_CONSUMER: remote login path PASS");
             }
             if (passwd_length > 0 && shadow_length > 0
                 && find_user_ids(passwd_data, passwd_length, request,

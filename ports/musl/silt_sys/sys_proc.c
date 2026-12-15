@@ -1003,7 +1003,10 @@ long silt_sys_getgroups(int size, gid_t list[]) {
 }
 
 long silt_sys_setgroups(size_t size, const gid_t list[]) {
-    (void)size; (void)list;
+    if (neva_geteuid() == 0U
+        && (size == 0U || (size == 1U && list && list[0] == (gid_t)neva_getegid()))) {
+        return 0;
+    }
     return -EPERM;
 }
 

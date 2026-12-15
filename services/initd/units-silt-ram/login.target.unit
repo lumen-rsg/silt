@@ -1,0 +1,6 @@
+[Unit]
+Name=login.target
+Type=target
+Requires=sysinit.target,waylandd.service,pkgd.service,sshd.service,ly.service
+After=sysinit.target,waylandd.service,pkgd.service,sshd.service,ly.service
+CriticalAction=rescue

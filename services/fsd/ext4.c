@@ -4,7 +4,7 @@ int fsd_parse_ext4(FsdState* state) {
     uint8_t block[1024];
     if (fsd_block_submit(state, 2, 2, block) < 0
         || fsd_read_le16(block + 56) != 0xEF53U) {
-        neva_println("B5_EXT4: superblock FAIL");
+        neva_println("EXT4: superblock FAIL");
         return -1;
     }
     uint32_t block_size = 1024U << fsd_read_le32(block + 24);
@@ -14,17 +14,17 @@ int fsd_parse_ext4(FsdState* state) {
     uint32_t inodes_per_group = fsd_read_le32(block + 40);
     uint32_t incompat = fsd_read_le32(block + 96);
     if (block_size != 1024U || inode_size < 128U || inode_size > 512U) {
-        neva_println("B5_EXT4: geometry FAIL");
+        neva_println("EXT4: geometry FAIL");
         return -1;
     }
     if (block_count == 0 || block_count > state->sector_count / 2U
         || blocks_per_group == 0 || inodes_per_group < 3
         || incompat != 0x40U) {
-        neva_println("B5_EXT4: feature FAIL");
+        neva_println("EXT4: feature FAIL");
         return -1;
     }
     if (fsd_block_submit(state, 4, 2, block) < 0) {
-        neva_println("B5_EXT4: group FAIL");
+        neva_println("EXT4: group FAIL");
         return -1;
     }
     uint32_t inode_table = fsd_read_le32(block + 8);
@@ -37,7 +37,7 @@ int fsd_parse_ext4(FsdState* state) {
         || fsd_read_le16(block + 40) != 0xA30AU
         || fsd_read_le16(block + 42) != 1U
         || fsd_read_le16(block + 46) != 0U) {
-        neva_println("B5_EXT4: inode FAIL");
+        neva_println("EXT4: inode FAIL");
         return -1;
     }
     state->file_size = fsd_read_le32(block + 4);
@@ -47,7 +47,7 @@ int fsd_parse_ext4(FsdState* state) {
     if (state->file_size == 0 || physical_block == 0
         || physical_block >= block_count
         || state->file_start_sector >= state->sector_count) {
-        neva_println("B5_EXT4: extent FAIL");
+        neva_println("EXT4: extent FAIL");
         return -1;
     }
     return 0;
