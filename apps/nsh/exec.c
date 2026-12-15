@@ -257,6 +257,39 @@ void nsh_launch_ly(void) {
         ? root_record.handle : NEVA_INVALID_HANDLE;
     if (!root) sys_exit(127);
 
+    uint32_t display_active = nsh_resolve(
+        root, "/var/lib/wayland/display-active", 0,
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
+    if (display_active) {
+        (void)sys_handle_close(display_active);
+        uint32_t wl_term_vmo = nsh_open_exec_vmo(root, "/bin/wl-term");
+        uint32_t ly_file = nsh_resolve(
+            root, "/bin/ly", 0,
+            HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
+                | HANDLE_RIGHT_METADATA_READ);
+        if (ly_file) (void)sys_handle_close(ly_file);
+        if (wl_term_vmo && ly_file) {
+            neva_log_ok("ly.service: launching /bin/ly on display");
+            static const char* const wl_ly_env[] = {
+                "XDG_RUNTIME_DIR=/var/lib/wayland",
+                "WAYLAND_DISPLAY=wayland-0",
+                "TERM=xterm-256color",
+                "COLORTERM=truecolor",
+                "PATH=/bin:/usr/bin",
+                "LANG=C.UTF-8",
+                "LC_ALL=C.UTF-8",
+            };
+            static const char wl_ly_args[] =
+                "/bin/wl-term\0--replay-console\0/bin/ly";
+            (void)nsh_exec_vmo_vector_env(
+                root, wl_term_vmo, wl_ly_args, sizeof(wl_ly_args), 3,
+                wl_ly_env, 7);
+            (void)sys_handle_close(wl_term_vmo);
+        } else if (wl_term_vmo) {
+            (void)sys_handle_close(wl_term_vmo);
+        }
+    }
+
     static const char* const ly_env[] = {
         "TERM=xterm",
         "PATH=/bin:/usr/bin",

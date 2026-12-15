@@ -8,6 +8,8 @@ wl_term_c_args = musl_app_c_args + [
   '-I' + source_root / 'vendor/libxkbcommon-1.7.0/include',
   '-I' + source_root / 'ports/wayland-protocols',
   '-I' + meson.project_build_root() / 'ports/wayland-protocols',
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
 ]
 
 wl_term_o = custom_target(

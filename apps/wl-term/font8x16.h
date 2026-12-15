@@ -101,3 +101,208 @@ static const uint8_t g_font8x16[95][16] = {
     {0x00,0x00,0x70,0x18,0x18,0x18,0x0E,0x18,0x18,0x18,0x18,0x70,0x00,0x00,0x00,0x00}, // '}'
     {0x00,0x00,0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // '~'
 };
+
+static inline void font8x16_box_arm(uint8_t out[16], uint8_t u, uint8_t r,
+                                    uint8_t d, uint8_t l) {
+    // Arm weights: 0=none, 1=light, 2=heavy, 3=double
+    // Center intersection is at pixel x=3 (bit 0x10), y=7 (and double uses x={2,4}=0x28, y={6,9}).
+    if (u) {
+        uint8_t yend = (l || r) ? ((l == 3U || r == 3U) ? 10U : 8U) : 8U;
+        for (uint8_t y = 0; y < yend; y++) {
+            if (u == 1U) out[y] |= 0x10U;
+            else if (u == 2U) out[y] |= 0x18U;
+            else if (u == 3U) out[y] |= 0x28U;
+        }
+    }
+    if (d) {
+        uint8_t ystart = (l || r) ? ((l == 3U || r == 3U) ? 6U : 7U) : 8U;
+        for (uint8_t y = ystart; y < 16U; y++) {
+            if (d == 1U) out[y] |= 0x10U;
+            else if (d == 2U) out[y] |= 0x18U;
+            else if (d == 3U) out[y] |= 0x28U;
+        }
+    }
+    if (l) {
+        uint8_t mask = (u == 3U || d == 3U) ? 0xFCU : (u || d) ? 0xF0U : 0xF0U;
+        if (l == 1U) out[7] |= mask;
+        else if (l == 2U) { out[7] |= mask; out[8] |= mask; }
+        else if (l == 3U) { out[6] |= mask; out[9] |= mask; }
+    }
+    if (r) {
+        uint8_t mask = (u == 3U || d == 3U) ? 0x2FU : (u || d) ? 0x1FU : 0x0FU;
+        if (r == 1U) out[7] |= mask;
+        else if (r == 2U) { out[7] |= mask; out[8] |= mask; }
+        else if (r == 3U) { out[6] |= mask; out[9] |= mask; }
+    }
+}
+
+static inline void font8x16_glyph(uint32_t cp, uint8_t out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = 0;
+    if (cp >= 32U && cp <= 126U) {
+        for (int i = 0; i < 16; i++) out[i] = g_font8x16[cp - 32U][i];
+        return;
+    }
+    // Box Drawing (U+2500..U+257F)
+    if (cp >= 0x2500U && cp <= 0x257FU) {
+        switch (cp) {
+        case 0x2500U: font8x16_box_arm(out, 0, 1, 0, 1); return; // ─
+        case 0x2501U: font8x16_box_arm(out, 0, 2, 0, 2); return; // ━
+        case 0x2502U: font8x16_box_arm(out, 1, 0, 1, 0); return; // │
+        case 0x2503U: font8x16_box_arm(out, 2, 0, 2, 0); return; // ┃
+        case 0x250CU: font8x16_box_arm(out, 0, 1, 1, 0); return; // ┌
+        case 0x250FU: font8x16_box_arm(out, 0, 2, 2, 0); return; // ┏
+        case 0x2510U: font8x16_box_arm(out, 0, 0, 1, 1); return; // ┐
+        case 0x2513U: font8x16_box_arm(out, 0, 0, 2, 2); return; // ┓
+        case 0x2514U: font8x16_box_arm(out, 1, 1, 0, 0); return; // └
+        case 0x2517U: font8x16_box_arm(out, 2, 2, 0, 0); return; // ┗
+        case 0x2518U: font8x16_box_arm(out, 1, 0, 0, 1); return; // ┘
+        case 0x251BU: font8x16_box_arm(out, 2, 0, 0, 2); return; // ┛
+        case 0x251CU: font8x16_box_arm(out, 1, 1, 1, 0); return; // ├
+        case 0x2523U: font8x16_box_arm(out, 2, 2, 2, 0); return; // ┣
+        case 0x2524U: font8x16_box_arm(out, 1, 0, 1, 1); return; // ┤
+        case 0x252BU: font8x16_box_arm(out, 2, 0, 2, 2); return; // ┫
+        case 0x252CU: font8x16_box_arm(out, 0, 1, 1, 1); return; // ┬
+        case 0x2533U: font8x16_box_arm(out, 0, 2, 2, 2); return; // ┳
+        case 0x2534U: font8x16_box_arm(out, 1, 1, 0, 1); return; // ┴
+        case 0x253BU: font8x16_box_arm(out, 2, 2, 0, 2); return; // ┻
+        case 0x253CU: font8x16_box_arm(out, 1, 1, 1, 1); return; // ┼
+        case 0x254BU: font8x16_box_arm(out, 2, 2, 2, 2); return; // ╋
+        case 0x2550U: font8x16_box_arm(out, 0, 3, 0, 3); return; // ═
+        case 0x2551U: font8x16_box_arm(out, 3, 0, 3, 0); return; // ║
+        case 0x2552U: font8x16_box_arm(out, 0, 3, 1, 0); return; // ╒
+        case 0x2553U: font8x16_box_arm(out, 0, 1, 3, 0); return; // ╓
+        case 0x2554U: font8x16_box_arm(out, 0, 3, 3, 0); return; // ╔
+        case 0x2555U: font8x16_box_arm(out, 0, 0, 1, 3); return; // ╕
+        case 0x2556U: font8x16_box_arm(out, 0, 0, 3, 1); return; // ╖
+        case 0x2557U: font8x16_box_arm(out, 0, 0, 3, 3); return; // ╗
+        case 0x2558U: font8x16_box_arm(out, 1, 3, 0, 0); return; // ╘
+        case 0x2559U: font8x16_box_arm(out, 3, 1, 0, 0); return; // ╙
+        case 0x255AU: font8x16_box_arm(out, 3, 3, 0, 0); return; // ╚
+        case 0x255BU: font8x16_box_arm(out, 1, 0, 0, 3); return; // ╛
+        case 0x255CU: font8x16_box_arm(out, 3, 0, 0, 1); return; // ╜
+        case 0x255DU: font8x16_box_arm(out, 3, 0, 0, 3); return; // ╝
+        case 0x255EU: font8x16_box_arm(out, 1, 3, 1, 0); return; // ╞
+        case 0x255FU: font8x16_box_arm(out, 3, 1, 3, 0); return; // ╟
+        case 0x2560U: font8x16_box_arm(out, 3, 3, 3, 0); return; // ╠
+        case 0x2561U: font8x16_box_arm(out, 1, 0, 1, 3); return; // ╡
+        case 0x2562U: font8x16_box_arm(out, 3, 0, 3, 1); return; // ╢
+        case 0x2563U: font8x16_box_arm(out, 3, 0, 3, 3); return; // ╣
+        case 0x2564U: font8x16_box_arm(out, 0, 3, 1, 3); return; // ╤
+        case 0x2565U: font8x16_box_arm(out, 0, 1, 3, 1); return; // ╥
+        case 0x2566U: font8x16_box_arm(out, 0, 3, 3, 3); return; // ╦
+        case 0x2567U: font8x16_box_arm(out, 1, 3, 0, 3); return; // ╧
+        case 0x2568U: font8x16_box_arm(out, 3, 1, 0, 1); return; // ╨
+        case 0x2569U: font8x16_box_arm(out, 3, 3, 0, 3); return; // ╩
+        case 0x256AU: font8x16_box_arm(out, 1, 3, 1, 3); return; // ╪
+        case 0x256BU: font8x16_box_arm(out, 3, 1, 3, 1); return; // ╫
+        case 0x256CU: font8x16_box_arm(out, 3, 3, 3, 3); return; // ╬
+        case 0x256DU: out[7]=0x07U; out[8]=0x08U; out[9]=0x10U; for (int y=10;y<16;y++) out[y]=0x10U; return; // ╭
+        case 0x256EU: out[7]=0xE0U; out[8]=0x10U; out[9]=0x08U; for (int y=10;y<16;y++) out[y]=0x10U; return; // ╮
+        case 0x256FU: for (int y=0;y<7;y++) out[y]=0x10U; out[7]=0x10U; out[8]=0x20U; out[9]=0xC0U; return; // ╯
+        case 0x2570U: for (int y=0;y<7;y++) out[y]=0x10U; out[7]=0x10U; out[8]=0x08U; out[9]=0x07U; return; // ╰
+        case 0x2574U: font8x16_box_arm(out, 0, 0, 0, 1); return; // ╴
+        case 0x2575U: font8x16_box_arm(out, 1, 0, 0, 0); return; // ╵
+        case 0x2576U: font8x16_box_arm(out, 0, 1, 0, 0); return; // ╶
+        case 0x2577U: font8x16_box_arm(out, 0, 0, 1, 0); return; // ╷
+        default: font8x16_box_arm(out, 1, 1, 1, 1); return;
+        }
+    }
+    // Block Elements (U+2580..U+259F)
+    if (cp >= 0x2580U && cp <= 0x259FU) {
+        if (cp == 0x2580U) { for (int y = 0; y < 8; y++) out[y] = 0xFFU; return; }
+        if (cp >= 0x2581U && cp <= 0x2588U) {
+            int top = 16 - (int)((cp - 0x2580U) * 2U);
+            for (int y = top; y < 16; y++) out[y] = 0xFFU;
+            return;
+        }
+        if (cp >= 0x2589U && cp <= 0x258FU) {
+            uint8_t cols = (uint8_t)(8U - (cp - 0x2588U));
+            uint8_t mask = (uint8_t)(0xFFU << (8U - cols));
+            for (int y = 0; y < 16; y++) out[y] = mask;
+            return;
+        }
+        if (cp == 0x2590U) { for (int y = 0; y < 16; y++) out[y] = 0x0FU; return; }
+        if (cp == 0x2591U) { for (int y = 0; y < 16; y++) out[y] = (y & 1) ? 0x22U : 0x88U; return; }
+        if (cp == 0x2592U) { for (int y = 0; y < 16; y++) out[y] = (y & 1) ? 0x55U : 0xAAU; return; }
+        if (cp == 0x2593U) { for (int y = 0; y < 16; y++) out[y] = (y & 1) ? 0xDDU : 0x77U; return; }
+        if (cp == 0x2594U) { out[0] = 0xFFU; out[1] = 0xFFU; return; }
+        if (cp == 0x2595U) { for (int y = 0; y < 16; y++) out[y] = 0x01U; return; }
+        uint8_t ul = 0, ur = 0, ll = 0, lr = 0;
+        switch (cp) {
+        case 0x2596U: ll = 1; break;
+        case 0x2597U: lr = 1; break;
+        case 0x2598U: ul = 1; break;
+        case 0x2599U: ul = 1; ll = 1; lr = 1; break;
+        case 0x259AU: ul = 1; lr = 1; break;
+        case 0x259BU: ul = 1; ur = 1; ll = 1; break;
+        case 0x259CU: ul = 1; ur = 1; lr = 1; break;
+        case 0x259DU: ur = 1; break;
+        case 0x259EU: ur = 1; ll = 1; break;
+        case 0x259FU: ur = 1; ll = 1; lr = 1; break;
+        default: break;
+        }
+        uint8_t top_m = (uint8_t)((ul ? 0xF0U : 0U) | (ur ? 0x0FU : 0U));
+        uint8_t bot_m = (uint8_t)((ll ? 0xF0U : 0U) | (lr ? 0x0FU : 0U));
+        for (int y = 0; y < 8; y++) out[y] = top_m;
+        for (int y = 8; y < 16; y++) out[y] = bot_m;
+        return;
+    }
+    // Braille Patterns (U+2800..U+28FF)
+    if (cp >= 0x2800U && cp <= 0x28FFU) {
+        uint8_t bits = (uint8_t)(cp - 0x2800U);
+        static const uint8_t ys[4] = { 1, 5, 9, 13 };
+        static const uint8_t lbit[4] = { 0x01, 0x02, 0x04, 0x40 };
+        static const uint8_t rbit[4] = { 0x08, 0x10, 0x20, 0x80 };
+        for (int r = 0; r < 4; r++) {
+            uint8_t row_mask = 0;
+            if (bits & lbit[r]) row_mask |= 0x60U;
+            if (bits & rbit[r]) row_mask |= 0x0CU;
+            if (row_mask) {
+                out[ys[r]] |= row_mask;
+                out[ys[r] + 1] |= row_mask;
+            }
+        }
+        return;
+    }
+    switch (cp) {
+    case 0x00A0U: return; // NBSP
+    case 0x00B7U: out[7] = 0x18U; out[8] = 0x18U; return; // ·
+    case 0x2013U:
+    case 0x2014U: out[7] = 0xFFU; return; // – —
+    case 0x2022U: // •
+        out[6] = 0x18U; out[7] = 0x3CU; out[8] = 0x3CU; out[9] = 0x18U;
+        return;
+    case 0x2190U: // ←
+        out[7] = 0xFFU; out[6] = 0x20U; out[8] = 0x20U; out[5] = 0x10U; out[9] = 0x10U;
+        return;
+    case 0x2191U: // ↑
+        for (int y = 3; y <= 12; y++) out[y] = 0x18U;
+        out[4] = 0x3CU; out[5] = 0x7EU;
+        return;
+    case 0x2192U: // →
+        out[7] = 0xFFU; out[6] = 0x04U; out[8] = 0x04U; out[5] = 0x08U; out[9] = 0x08U;
+        return;
+    case 0x2193U: // ↓
+        for (int y = 3; y <= 12; y++) out[y] = 0x18U;
+        out[10] = 0x7EU; out[11] = 0x3CU;
+        return;
+    case 0x25B6U:
+    case 0x25B8U:
+        out[4] = 0x40U; out[5] = 0x60U; out[6] = 0x70U; out[7] = 0x78U;
+        out[8] = 0x70U; out[9] = 0x60U; out[10] = 0x40U;
+        return;
+    case 0x25C0U:
+    case 0x25C2U:
+        out[4] = 0x02U; out[5] = 0x06U; out[6] = 0x0EU; out[7] = 0x1EU;
+        out[8] = 0x0EU; out[9] = 0x06U; out[10] = 0x02U;
+        return;
+    case 0x2713U:
+    case 0x2714U:
+        out[5] = 0x02U; out[6] = 0x04U; out[7] = 0x08U;
+        out[8] = 0x90U; out[9] = 0x60U; out[10] = 0x20U;
+        return;
+    default:
+        for (int i = 0; i < 16; i++) out[i] = g_font8x16['?' - 32U][i];
+        return;
+    }
+}

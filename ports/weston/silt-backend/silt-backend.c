@@ -81,6 +81,7 @@ struct silt_backend {
     uint64_t fb_bytes;
     uint32_t *fb_pixels;
     bool is_virtio_gpu;
+    bool had_client_frame;
 
     uint32_t input_handles[SILT_MAX_INPUTS];
     uint32_t input_events[SILT_MAX_INPUTS];
@@ -170,6 +171,16 @@ silt_notify_ready(void *data)
              b->is_virtio_gpu ? "virtio-gpu" : "headless",
              b->input_count);
     silt_console_log_tag("[\033[1;32m  OK  \033[0m]  ::  ", banner);
+
+    if (b->is_virtio_gpu) {
+        FILE *f = fopen("/var/lib/wayland/display-active", "w");
+        if (f) {
+            fprintf(f, "%ux%u\n", b->width, b->height);
+            fclose(f);
+        }
+    } else {
+        (void)unlink("/var/lib/wayland/display-active");
+    }
 
     uint32_t control = silt_startup_handle("control",
                                            NEVA_OBJECT_TYPE_REMOTE_OBJECT);
@@ -424,6 +435,29 @@ silt_output_repaint(struct weston_output *output_base)
 
     pixman_region32_init(&damage);
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
+    if (b->is_virtio_gpu && !b->had_client_frame) {
+        bool has_client = false;
+        struct weston_view *view;
+        wl_list_for_each(view, &ec->view_list, link) {
+            struct weston_surface *surf = view->surface;
+            if (!surf || !surf->is_mapped)
+                continue;
+            if (surf->role_name &&
+                (strcmp(surf->role_name, "kiosk-shell-background") == 0 ||
+                 strcmp(surf->role_name, "wl_pointer-cursor") == 0)) {
+                continue;
+            }
+            has_client = true;
+            break;
+        }
+        if (!has_client) {
+            pixman_region32_fini(&damage);
+            wl_event_source_timer_update(output->finish_frame_timer, 16);
+            return 0;
+        }
+        b->had_client_frame = true;
+        output->first_repaint = true;
+    }
     ec->renderer->repaint_output(&output->base, &damage, output->renderbuffer);
 
     if (b->is_virtio_gpu) {
