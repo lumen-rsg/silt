@@ -1,0 +1,41 @@
+{
+  "name": "firefox",
+  "version": "140.17.0esr",
+  "release": 1,
+  "summary": "Mozilla Firefox 140 ESR web browser (Wayland + WebRender + VA-API)",
+  "license": "MPL-2.0",
+  "source_url": "https://archive.mozilla.org/pub/firefox/releases/140.17.0esr/source/firefox-140.17.0esr.source.tar.xz",
+  "sha256": "4d6ed3b18b2069c55bab12d8ba95da6013ac0b036d8a031df8b9f39a25d05c33",
+  "build_system": "script",
+  "build_script": "build.py",
+  "skip_sdk_merge": true,
+  "depends": [
+    "libcxx",
+    "icu",
+    "gtk3",
+    "dbus",
+    "pulseaudio",
+    "mesa",
+    "libdrm",
+    "libva",
+    "ffmpeg",
+    "dav1d"
+  ],
+  "requires": [
+    "silt-musl",
+    "silt-zlib",
+    "silt-wayland",
+    "libcxx",
+    "icu",
+    "gtk3",
+    "dbus",
+    "pulseaudio",
+    "mesa",
+    "libdrm",
+    "libva",
+    "ffmpeg",
+    "dav1d",
+    "adwaita-icon-theme",
+    "noto-fallback-fonts"
+  ]
+}

@@ -256,6 +256,30 @@ def _stage_runtime_pkg(
                     rel = item.relative_to(base_lib)
                     copy_item(item, pkg_root / "lib" / rel, None)
 
+    # 2g. Firefox runtime tree (/lib/firefox/...)
+    for base_lib in (staging / "lib", staging / "usr" / "lib"):
+        ff_dir = base_lib / "firefox"
+        if ff_dir.is_dir():
+            for item in sorted(ff_dir.rglob("*")):
+                if item.is_file() or item.is_symlink():
+                    rel = item.relative_to(base_lib)
+                    dst_item = pkg_root / "lib" / rel
+                    if item.is_symlink() and not item.is_dir():
+                        target = os.readlink(item)
+                        if not os.path.isabs(target):
+                            dst_item.parent.mkdir(parents=True, exist_ok=True)
+                            if dst_item.exists() or dst_item.is_symlink():
+                                dst_item.unlink()
+                            os.symlink(target, dst_item)
+                            continue
+                    strip_flag = None
+                    if _is_elf(item):
+                        if item.name.endswith(".so") or ".so." in item.name:
+                            strip_flag = "--strip-unneeded"
+                        else:
+                            strip_flag = "--strip-all"
+                    copy_item(item, dst_item, strip_flag)
+
     # 3. /usr/share (excluding docs/man/info/pkgconfig/dev-only dirs)
     share_dir = staging / "usr" / "share"
     skip_share_top = {

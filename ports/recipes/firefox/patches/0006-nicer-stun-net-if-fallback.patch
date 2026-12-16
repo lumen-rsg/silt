@@ -1,0 +1,26 @@
+--- a/dom/media/webrtc/transport/third_party/nICEr/src/stun/stun.h
++++ b/dom/media/webrtc/transport/third_party/nICEr/src/stun/stun.h
+@@ -39,17 +39,21 @@
+ #else
+ #include <sys/param.h>
+ #include <sys/socket.h>
+-#ifndef LINUX
++#if !defined(LINUX) || !__has_include(<linux/if.h>)
+ #include <net/if.h>
+ #ifdef DARWIN
+ #include <net/if_var.h>
+ #endif
++#if __has_include(<net/if_dl.h>)
+ #include <net/if_dl.h>
++#endif
++#if __has_include(<net/if_types.h>)
+ #include <net/if_types.h>
++#endif
+ #else
+ #include <linux/if.h>
+ #endif
+-#ifndef BSD
++#if !defined(BSD) && __has_include(<net/route.h>)
+ #include <net/route.h>
+ #endif
+ #include <netinet/in.h>

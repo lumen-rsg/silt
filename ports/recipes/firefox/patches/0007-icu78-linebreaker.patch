@@ -1,0 +1,12 @@
+--- a/intl/lwbrk/LineBreaker.cpp
++++ b/intl/lwbrk/LineBreaker.cpp
+@@ -453,6 +453,9 @@
+       /* AKSARA_START = 45,                 [AS] */ CLASS_CHARACTER,
+       /* VIRAMA_FINAL = 46,                 [VF] */ CLASS_CHARACTER,
+       /* VIRAMA = 47,                       [VI] */ CLASS_CHARACTER,
++#if U_ICU_VERSION_MAJOR_NUM >= 78
++      /* UNAMBIGUOUS_HYPHEN = 48,           [HH] */ CLASS_CHARACTER,
++#endif
+   };
+ 
+   static_assert(U_LB_COUNT == std::size(sUnicodeLineBreakToClass),

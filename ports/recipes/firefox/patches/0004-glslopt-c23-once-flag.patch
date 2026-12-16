@@ -1,0 +1,36 @@
+--- a/third_party/rust/glslopt/glsl-optimizer/include/c11/threads_posix.h
++++ b/third_party/rust/glslopt/glsl-optimizer/include/c11/threads_posix.h
+@@ -51,7 +51,10 @@
+ #include <pthread.h>
+ 
+ /*---------------------------- macros ----------------------------*/
++#ifndef ONCE_FLAG_INIT
+ #define ONCE_FLAG_INIT PTHREAD_ONCE_INIT
++#define GLSLOPT_NEED_ONCE_FLAG 1
++#endif
+ #ifdef INIT_ONCE_STATIC_INIT
+ #define TSS_DTOR_ITERATIONS PTHREAD_DESTRUCTOR_ITERATIONS
+ #else
+@@ -66,7 +69,9 @@ typedef pthread_cond_t  cnd_t;
+ typedef pthread_t       thrd_t;
+ typedef pthread_key_t   tss_t;
+ typedef pthread_mutex_t mtx_t;
++#ifdef GLSLOPT_NEED_ONCE_FLAG
+ typedef pthread_once_t  once_flag;
++#endif
+ 
+ 
+ /*
+@@ -91,10 +96,12 @@ impl_thrd_routine(void *p)
+ /*--------------- 7.25.2 Initialization functions ---------------*/
+ // 7.25.2.1
++#ifdef GLSLOPT_NEED_ONCE_FLAG
+ static inline void
+ call_once(once_flag *flag, void (*func)(void))
+ {
+     pthread_once(flag, func);
+ }
++#endif
+ 
+ 
+ /*------------- 7.25.3 Condition variable functions -------------*/

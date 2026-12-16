@@ -794,6 +794,25 @@ def _stage_khronos_headers(usr_inc: Path) -> None:
 #endif
 """, encoding="utf-8")
 
+    (asm_dir / "unistd.h").write_text("""#ifndef _SILT_ASM_UNISTD_H
+#define _SILT_ASM_UNISTD_H
+#include <bits/syscall.h>
+#endif
+""", encoding="utf-8")
+
+    (asm_dir / "hwcap.h").write_text("""#ifndef _SILT_ASM_HWCAP_H
+#define _SILT_ASM_HWCAP_H
+#include <bits/hwcap.h>
+#endif
+""", encoding="utf-8")
+
+    (linux_dir / "unistd.h").write_text("""#ifndef _SILT_LINUX_UNISTD_H
+#define _SILT_LINUX_UNISTD_H
+#define _LINUX_UNISTD_H_
+#include <asm/unistd.h>
+#endif
+""", encoding="utf-8")
+
     (asm_dir / "ioctl.h").write_text("""#ifndef _SILT_ASM_IOCTL_H
 #define _SILT_ASM_IOCTL_H
 #define _IOC_NRBITS 8
@@ -822,6 +841,7 @@ def _stage_khronos_headers(usr_inc: Path) -> None:
 
     (linux_dir / "types.h").write_text("""#ifndef _SILT_LINUX_TYPES_H
 #define _SILT_LINUX_TYPES_H
+#define _LINUX_TYPES_H
 #include <stddef.h>
 #include <stdint.h>
 typedef int8_t __s8;
@@ -832,18 +852,26 @@ typedef int32_t __s32;
 typedef uint32_t __u32;
 typedef int64_t __s64;
 typedef uint64_t __u64;
-typedef uint16_t __le16;
-typedef uint16_t __be16;
-typedef uint32_t __le32;
-typedef uint32_t __be32;
-typedef uint64_t __le64;
-typedef uint64_t __be64;
-typedef size_t __kernel_size_t;
-typedef ptrdiff_t __kernel_ssize_t;
-typedef long __kernel_long_t;
-typedef unsigned long __kernel_ulong_t;
-typedef long __kernel_time_t;
-#define __kernel_long_t __kernel_long_t
+#ifdef __SIZEOF_INT128__
+typedef __signed__ __int128 __s128 __attribute__((aligned(16)));
+typedef unsigned __int128 __u128 __attribute__((aligned(16)));
+#endif
+#define __bitwise
+#define __bitwise__ __bitwise
+typedef uint16_t __bitwise __le16;
+typedef uint16_t __bitwise __be16;
+typedef uint32_t __bitwise __le32;
+typedef uint32_t __bitwise __be32;
+typedef uint64_t __bitwise __le64;
+typedef uint64_t __bitwise __be64;
+typedef uint16_t __bitwise __sum16;
+typedef uint32_t __bitwise __wsum;
+typedef unsigned __bitwise __poll_t;
+#define __aligned_u64 __u64 __attribute__((aligned(8)))
+#define __aligned_s64 __s64 __attribute__((aligned(8)))
+#define __aligned_be64 __be64 __attribute__((aligned(8)))
+#define __aligned_le64 __le64 __attribute__((aligned(8)))
+#include <linux/posix_types.h>
 #endif
 """, encoding="utf-8")
 
@@ -1033,6 +1061,8 @@ def _stage_sassc(silt_source: Path, silt_build: Path, bin_dir: Path) -> None:
 
 
 def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
+    silt_source = silt_source.resolve()
+    silt_build = silt_build.resolve()
     sdk = silt_build / "sdk"
     usr_inc = sdk / "usr" / "include"
     lib_dir = sdk / "lib"
@@ -1079,11 +1109,46 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
 
     # Freestanding Khronos KHR/khrplatform.h + EGL/eglplatform.h (for libepoxy EGL headers)
     _stage_khronos_headers(usr_inc)
-    for hdr_name in ("input.h", "input-event-codes.h", "dma-buf.h", "random.h", "ioctl.h", "irqnr.h"):
+    for asm_name in ("bitsperlong.h", "sockios.h", "posix_types.h"):
+        host_asm = Path("/usr/include/asm-generic") / asm_name
+        if host_asm.is_file():
+            shutil.copy2(host_asm, usr_inc / "asm" / asm_name)
+    for hdr_name in (
+        "input.h",
+        "input-event-codes.h",
+        "dma-buf.h",
+        "random.h",
+        "ioctl.h",
+        "irqnr.h",
+        "libc-compat.h",
+        "const.h",
+        "stddef.h",
+        "socket.h",
+        "typelimits.h",
+        "limits.h",
+        "posix_types.h",
+        "netlink.h",
+        "rtnetlink.h",
+        "if.h",
+        "if_addr.h",
+        "if_link.h",
+        "if_ether.h",
+        "neighbour.h",
+        "sockios.h",
+        "ethtool.h",
+        "wireless.h",
+        "magic.h",
+        "videodev2.h",
+        "v4l2-common.h",
+        "v4l2-controls.h",
+        "hdlc/ioctl.h",
+    ):
         host_hdr = Path("/usr/include/linux") / hdr_name
         src_hdr = host_hdr if host_hdr.is_file() else (silt_source / "ports" / "weston" / "include" / "linux" / hdr_name)
         if src_hdr.is_file():
-            shutil.copy2(src_hdr, usr_inc / "linux" / hdr_name)
+            dst_hdr = usr_inc / "linux" / hdr_name
+            dst_hdr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_hdr, dst_hdr)
 
     # libxkbcommon
     _copy_tree_contents(silt_source / "vendor" / "libxkbcommon-1.7.0" / "include" / "xkbcommon", usr_inc / "xkbcommon")
