@@ -1,8 +1,8 @@
 {
   "name": "mesa",
   "version": "24.3.4",
-  "release": 11,
-  "summary": "Mesa 3D Graphics Library (virgl 3D, llvmpipe, and softpipe EGL, GLES2, and GBM)",
+  "release": 12,
+  "summary": "Mesa 3D Graphics Library (virgl 3D, llvmpipe, softpipe EGL/GLES2/GBM, and VirtIO Venus Vulkan)",
   "license": "MIT",
   "source_url": "https://archive.mesa3d.org/mesa-24.3.4.tar.xz",
   "sha256": "e641ae27191d387599219694560d221b7feaa91c900bcec46bf444218ed66025",
@@ -11,7 +11,8 @@
     "libcxx",
     "libdrm",
     "expat",
-    "wayland-protocols"
+    "wayland-protocols",
+    "libudev-zero"
   ],
   "requires": [
     "silt-musl",
@@ -19,12 +20,14 @@
     "libcxx",
     "libdrm",
     "expat",
-    "llvm"
+    "llvm",
+    "libudev-zero"
   ],
   "configure_args": [
     "-Dplatforms=wayland",
     "-Dgallium-drivers=virgl,llvmpipe,softpipe",
-    "-Dvulkan-drivers=",
+    "-Dvulkan-drivers=virtio",
+    "-Dvulkan-icd-dir=/usr/share/vulkan/icd.d",
     "-Dllvm=enabled",
     "-Dshared-llvm=enabled",
     "-Ddraw-use-llvm=true",

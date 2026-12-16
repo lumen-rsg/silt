@@ -4,6 +4,7 @@
 #include "logical_device.h"
 
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 
@@ -48,9 +49,17 @@
 #define VIRTGPU_PARAM_CONTEXT_INIT_ID        6ULL
 #define VIRTGPU_PARAM_SUPPORTED_CAPSETS_ID   7ULL
 #define VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME_ID 8ULL
+#define VIRTGPU_PARAM_GUEST_VRAM_ID          9ULL
 
 #define VIRTGPU_EXECBUF_FENCE_FD_IN_BIT  0x01U
 #define VIRTGPU_EXECBUF_FENCE_FD_OUT_BIT 0x02U
+#define VIRTGPU_EXECBUF_RING_IDX_BIT     0x04U
+
+#define VIRTGPU_CONTEXT_PARAM_CAPSET_ID_VAL       0x0001ULL
+#define VIRTGPU_CONTEXT_PARAM_NUM_RINGS_VAL       0x0002ULL
+#define VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK_VAL 0x0003ULL
+#define VIRTGPU_CONTEXT_PARAM_DEBUG_NAME_VAL      0x0004ULL
+#define VIRTGPU_CONTEXT_INIT_CAPSET_ID_MASK       0x000000FFU
 
 #define SILT_DRM_MAX_CLIENTS 8U
 #define SILT_DRM_MAX_BOS     128U
@@ -165,14 +174,39 @@ typedef struct {
 } SiltVirtgpuGetCaps;
 
 typedef struct {
+    uint32_t blob_mem;
+    uint32_t blob_flags;
+    uint32_t bo_handle;
+    uint32_t res_handle;
+    uint64_t size;
+    uint32_t pad;
+    uint32_t cmd_size;
+    uint64_t cmd;
+    uint64_t blob_id;
+} SiltVirtgpuResourceCreateBlob;
+
+typedef struct {
+    uint64_t param;
+    uint64_t value;
+} SiltVirtgpuContextSetParam;
+
+typedef struct {
+    uint32_t num_params;
+    uint32_t pad;
+    uint64_t ctx_set_params;
+} SiltVirtgpuContextInit;
+
+typedef struct {
     uint8_t in_use;
     uint8_t imported;
+    uint8_t is_blob;
     uint32_t refcount;
     uint32_t handle;
     uint32_t res_id;
     uint32_t target;
     uint32_t size;
     uint32_t stride;
+    uint32_t blob_mem;
     uint32_t vmo;
     uint8_t* cpu_map;
 } SiltDrmBo;
@@ -402,33 +436,50 @@ long silt_sys_drm_readlink(const char* norm, char* buf, size_t bufsiz) {
 
 static int alloc_drm_client(void) {
     int slot = -1;
+    uint32_t pid = (uint32_t)sys_getpid();
     silt_sys_lock(&g_drm_lock);
     for (uint32_t i = 0; i < SILT_DRM_MAX_CLIENTS; i++) {
         if (!g_drm_clients[i].in_use) {
-            g_drm_clients[i] = (SiltDrmClient){ .in_use = 1U };
+            g_drm_clients[i] = (SiltDrmClient){
+                .in_use = 1U,
+                .owner_pid = pid,
+            };
             slot = (int)i;
             break;
         }
     }
     silt_sys_unlock(&g_drm_lock);
     if (slot < 0) return -EMFILE;
+    return slot;
+}
+
+static int ensure_drm_ctx(SiltDrmClient* c, uint32_t context_init) {
+    silt_sys_lock(&g_drm_lock);
+    if (!c->in_use) {
+        silt_sys_unlock(&g_drm_lock);
+        return -EBADF;
+    }
+    if (c->ctx_id != 0U) {
+        silt_sys_unlock(&g_drm_lock);
+        return 0;
+    }
+    silt_sys_unlock(&g_drm_lock);
 
     NevaGpuCtxCreateV1 req = {
         .magic = NEVA_GPU_CTX_MAGIC,
         .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
         .size = sizeof(req),
-        .name_len = 10U,
+        .context_init = context_init,
     };
-    memcpy(req.name, "silt-virgl", 10U);
+    const char* dbg = (context_init != 0U) ? "silt-venus" : "silt-virgl";
+    req.name_len = 10U;
+    memcpy(req.name, dbg, 10U);
     NevaServiceResult res = silt_sys_service_call(
         g_gpu_handle, GPU_DRIVER_RPC_CTX_CREATE,
         (uint64_t)(uintptr_t)&req, 0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
     if (res.status != NEVA_STATUS_OK || !res.handle || req.ctx_id == 0U
         || req.cmd_vmo_bytes == 0U) {
         if (res.handle) (void)sys_handle_close(res.handle);
-        silt_sys_lock(&g_drm_lock);
-        g_drm_clients[slot] = (SiltDrmClient){ 0 };
-        silt_sys_unlock(&g_drm_lock);
         return -silt_sys_status_errno(res.status);
     }
 
@@ -448,20 +499,38 @@ static int alloc_drm_client(void) {
             (uint64_t)(uintptr_t)&destroy, 0, 0, sizeof(destroy),
             NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(res.handle);
-        silt_sys_lock(&g_drm_lock);
-        g_drm_clients[slot] = (SiltDrmClient){ 0 };
-        silt_sys_unlock(&g_drm_lock);
         return -ENOMEM;
     }
 
+    int winner = 0;
+    int alive = 0;
     silt_sys_lock(&g_drm_lock);
-    g_drm_clients[slot].owner_pid = (uint32_t)sys_getpid();
-    g_drm_clients[slot].ctx_id = req.ctx_id;
-    g_drm_clients[slot].cmd_vmo = res.handle;
-    g_drm_clients[slot].cmd_map = (uint8_t*)(uintptr_t)mapped;
-    g_drm_clients[slot].cmd_bytes = req.cmd_vmo_bytes;
+    alive = c->in_use;
+    if (alive && c->ctx_id == 0U) {
+        c->ctx_id = req.ctx_id;
+        c->cmd_vmo = res.handle;
+        c->cmd_map = (uint8_t*)(uintptr_t)mapped;
+        c->cmd_bytes = req.cmd_vmo_bytes;
+        winner = 1;
+    }
     silt_sys_unlock(&g_drm_lock);
-    return slot;
+
+    if (!winner) {
+        (void)sys_munmap((void*)(uintptr_t)mapped, req.cmd_vmo_bytes);
+        (void)sys_handle_close(res.handle);
+        NevaGpuCtxDestroyV1 destroy = {
+            .magic = NEVA_GPU_CTX_DESTROY_MAGIC,
+            .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
+            .size = sizeof(destroy),
+            .ctx_id = req.ctx_id,
+        };
+        (void)silt_sys_service_call(
+            g_gpu_handle, GPU_DRIVER_RPC_CTX_DESTROY,
+            (uint64_t)(uintptr_t)&destroy, 0, 0, sizeof(destroy),
+            NEVA_DEADLINE_INFINITE);
+        return alive ? 0 : -EBADF;
+    }
+    return 0;
 }
 
 long silt_sys_drm_open(const char* norm, int flags) {
@@ -627,6 +696,7 @@ static SiltDrmBo* find_bo_locked(SiltDrmClient* c, uint32_t handle) {
 
 static int ensure_bo_vmo_locked(SiltDrmBo* bo) {
     if (bo->vmo) return 0;
+    if (bo->is_blob) return -EINVAL;
     size_t sz = drm_page_align(bo->size ? bo->size : USER_PAGE_SIZE);
     int64_t vmo = sys_vmo_create_anonymous(
         sz, VM_PROT_READ | VM_PROT_WRITE, 0);
@@ -951,10 +1021,17 @@ static long ioctl_virtgpu_getparam(const void* user_arg, size_t user_size) {
             val = 1ULL;
             break;
         case VIRTGPU_PARAM_RESOURCE_BLOB_ID:
+            val = (g_gpu_info.flags & NEVA_GPU_INFO_FLAG_RESOURCE_BLOB) ? 1ULL : 0ULL;
+            break;
         case VIRTGPU_PARAM_HOST_VISIBLE_ID:
-        case VIRTGPU_PARAM_CROSS_DEVICE_ID:
+            val = (g_gpu_info.flags & NEVA_GPU_INFO_FLAG_HOST_VISIBLE) ? 1ULL : 0ULL;
+            break;
         case VIRTGPU_PARAM_CONTEXT_INIT_ID:
+            val = (g_gpu_info.flags & NEVA_GPU_INFO_FLAG_CONTEXT_INIT) ? 1ULL : 0ULL;
+            break;
+        case VIRTGPU_PARAM_CROSS_DEVICE_ID:
         case VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME_ID:
+        case VIRTGPU_PARAM_GUEST_VRAM_ID:
             val = 0ULL;
             break;
         case VIRTGPU_PARAM_SUPPORTED_CAPSETS_ID:
@@ -1025,6 +1102,9 @@ static long ioctl_virtgpu_resource_create(SiltDrmClient* c, void* user_arg,
     SiltVirtgpuResourceCreate req = { 0 };
     size_t sz = user_size < sizeof(req) ? user_size : sizeof(req);
     memcpy(&req, user_arg, sz);
+
+    int ctx_rc = ensure_drm_ctx(c, 0U);
+    if (ctx_rc < 0) return ctx_rc;
 
     silt_sys_lock(&g_drm_lock);
     int slot = -1;
@@ -1101,7 +1181,7 @@ static long ioctl_virtgpu_resource_info(SiltDrmClient* c, void* user_arg,
     }
     req.res_handle = bo->res_id;
     req.size = bo->size;
-    req.blob_mem = 0U;
+    req.blob_mem = bo->blob_mem;
     silt_sys_unlock(&g_drm_lock);
 
     memcpy(user_arg, &req, sz);
@@ -1134,6 +1214,9 @@ static long ioctl_virtgpu_transfer(SiltDrmClient* c, const void* user_arg,
     SiltVirtgpuTransfer3D req = { 0 };
     size_t sz = user_size < sizeof(req) ? user_size : sizeof(req);
     memcpy(&req, user_arg, sz);
+
+    int ctx_rc = ensure_drm_ctx(c, 0U);
+    if (ctx_rc < 0) return ctx_rc;
 
     silt_sys_lock(&g_drm_lock);
     SiltDrmBo* bo = find_bo_locked(c, req.bo_handle);
@@ -1223,39 +1306,200 @@ static long ioctl_virtgpu_transfer(SiltDrmClient* c, const void* user_arg,
     return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
 }
 
-static long ioctl_virtgpu_execbuffer(SiltDrmClient* c, const void* user_arg,
+static long ioctl_virtgpu_context_init(SiltDrmClient* c, const void* user_arg,
+                                       size_t user_size) {
+    SiltVirtgpuContextInit req = { 0 };
+    size_t sz = user_size < sizeof(req) ? user_size : sizeof(req);
+    memcpy(&req, user_arg, sz);
+
+    if (req.num_params > 16U) return -EINVAL;
+    if (req.num_params > 0U && !req.ctx_set_params) return -EFAULT;
+
+    uint32_t context_init = 0U;
+    const SiltVirtgpuContextSetParam* params =
+        (const SiltVirtgpuContextSetParam*)(uintptr_t)req.ctx_set_params;
+    for (uint32_t i = 0; i < req.num_params; i++) {
+        SiltVirtgpuContextSetParam p = params[i];
+        switch (p.param) {
+            case VIRTGPU_CONTEXT_PARAM_CAPSET_ID_VAL:
+                if (p.value > VIRTGPU_CONTEXT_INIT_CAPSET_ID_MASK) {
+                    return -EINVAL;
+                }
+                context_init = (uint32_t)p.value
+                             & VIRTGPU_CONTEXT_INIT_CAPSET_ID_MASK;
+                break;
+            case VIRTGPU_CONTEXT_PARAM_NUM_RINGS_VAL:
+                if (p.value == 0ULL || p.value > 64ULL) return -EINVAL;
+                break;
+            case VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK_VAL:
+            case VIRTGPU_CONTEXT_PARAM_DEBUG_NAME_VAL:
+                break;
+            default:
+                return -EINVAL;
+        }
+    }
+
+    silt_sys_lock(&g_drm_lock);
+    int already = (c->ctx_id != 0U);
+    silt_sys_unlock(&g_drm_lock);
+    if (already) return -EINVAL;
+
+    return ensure_drm_ctx(c, context_init);
+}
+
+static long ioctl_virtgpu_resource_create_blob(SiltDrmClient* c, void* user_arg,
+                                               size_t user_size) {
+    SiltVirtgpuResourceCreateBlob req = { 0 };
+    size_t sz = user_size < sizeof(req) ? user_size : sizeof(req);
+    memcpy(&req, user_arg, sz);
+
+    if (req.size == 0ULL || req.size > UINT32_MAX || req.blob_mem == 0U) {
+        return -EINVAL;
+    }
+
+    int ctx_rc = ensure_drm_ctx(c, 0U);
+    if (ctx_rc < 0) return ctx_rc;
+
+    if (req.cmd_size > 0U) {
+        if ((req.cmd_size & 3U) != 0U || !req.cmd) return -EINVAL;
+        silt_sys_lock(&g_drm_lock);
+        if (!c->in_use || !c->cmd_map || req.cmd_size > c->cmd_bytes) {
+            silt_sys_unlock(&g_drm_lock);
+            return -EINVAL;
+        }
+        memcpy(c->cmd_map, (const void*)(uintptr_t)req.cmd, req.cmd_size);
+        NevaGpuSubmit3DV1 cmd_rpc = {
+            .magic = NEVA_GPU_SUBMIT_MAGIC,
+            .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
+            .size = sizeof(cmd_rpc),
+            .ctx_id = c->ctx_id,
+            .cmd_offset = 0U,
+            .cmd_bytes = req.cmd_size,
+        };
+        NevaServiceResult cmd_res = silt_sys_service_call(
+            g_gpu_handle, GPU_DRIVER_RPC_SUBMIT_3D,
+            (uint64_t)(uintptr_t)&cmd_rpc, 0, 0, sizeof(cmd_rpc),
+            NEVA_DEADLINE_INFINITE);
+        silt_sys_unlock(&g_drm_lock);
+        if (cmd_res.status != NEVA_STATUS_OK) {
+            return -silt_sys_status_errno(cmd_res.status);
+        }
+    }
+
+    silt_sys_lock(&g_drm_lock);
+    int slot = -1;
+    for (uint32_t i = 0; i < SILT_DRM_MAX_BOS; i++) {
+        if (!c->bos[i].in_use) {
+            c->bos[i].in_use = 1U;
+            slot = (int)i;
+            break;
+        }
+    }
+    uint32_t ctx_id = c->ctx_id;
+    silt_sys_unlock(&g_drm_lock);
+    if (slot < 0) return -ENOMEM;
+
+    NevaGpuResourceCreateBlobV1 rpc = {
+        .magic = NEVA_GPU_BLOB_CREATE_MAGIC,
+        .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
+        .size = sizeof(rpc),
+        .ctx_id = ctx_id,
+        .blob_mem = req.blob_mem,
+        .blob_flags = req.blob_flags,
+        .blob_id = req.blob_id,
+        .byte_size = req.size,
+    };
+    NevaServiceResult res = silt_sys_service_call(
+        g_gpu_handle, GPU_DRIVER_RPC_RESOURCE_CREATE_BLOB,
+        (uint64_t)(uintptr_t)&rpc, 0, 0, sizeof(rpc), NEVA_DEADLINE_INFINITE);
+    if (res.status != NEVA_STATUS_OK || rpc.res_id == 0U) {
+        if (res.handle) (void)sys_handle_close(res.handle);
+        silt_sys_lock(&g_drm_lock);
+        c->bos[slot] = (SiltDrmBo){ 0 };
+        silt_sys_unlock(&g_drm_lock);
+        return -silt_sys_status_errno(res.status);
+    }
+
+    uint32_t alloc_bytes = rpc.allocated_bytes ? rpc.allocated_bytes
+                                               : (uint32_t)req.size;
+    uint32_t bo_vmo = res.handle;
+    if (bo_vmo != NEVA_INVALID_HANDLE) {
+        (void)sys_handle_set_flags(bo_vmo, HANDLE_FLAG_CLOEXEC);
+    }
+
+    uint32_t bo_handle = (uint32_t)(slot + 1);
+    silt_sys_lock(&g_drm_lock);
+    c->bos[slot] = (SiltDrmBo){
+        .in_use = 1U,
+        .is_blob = 1U,
+        .refcount = 1U,
+        .handle = bo_handle,
+        .res_id = rpc.res_id,
+        .size = alloc_bytes,
+        .blob_mem = req.blob_mem,
+        .vmo = bo_vmo,
+        .cpu_map = NULL,
+    };
+    silt_sys_unlock(&g_drm_lock);
+
+    req.bo_handle = bo_handle;
+    req.res_handle = rpc.res_id;
+    memcpy(user_arg, &req, sz);
+    return 0;
+}
+
+static long ioctl_virtgpu_execbuffer(SiltDrmClient* c, void* user_arg,
                                      size_t user_size) {
     SiltVirtgpuExecbuffer req = { 0 };
     size_t sz = user_size < sizeof(req) ? user_size : sizeof(req);
     memcpy(&req, user_arg, sz);
 
-    if ((req.flags & (VIRTGPU_EXECBUF_FENCE_FD_IN_BIT
-                      | VIRTGPU_EXECBUF_FENCE_FD_OUT_BIT)) != 0U) {
+    if ((req.flags & VIRTGPU_EXECBUF_FENCE_FD_IN_BIT) != 0U) {
         return -EINVAL;
     }
-    if (req.size == 0U) return 0;
-    if ((req.size & 3U) != 0U || !req.command) return -EINVAL;
+    if (req.size > 0U) {
+        if ((req.size & 3U) != 0U || !req.command) return -EINVAL;
 
-    silt_sys_lock(&g_drm_lock);
-    if (!c->in_use || !c->cmd_map || req.size > c->cmd_bytes) {
+        int ctx_rc = ensure_drm_ctx(c, 0U);
+        if (ctx_rc < 0) return ctx_rc;
+
+        silt_sys_lock(&g_drm_lock);
+        if (!c->in_use || !c->cmd_map || req.size > c->cmd_bytes) {
+            silt_sys_unlock(&g_drm_lock);
+            return -EINVAL;
+        }
+        memcpy(c->cmd_map, (const void*)(uintptr_t)req.command, req.size);
+        uint32_t rpc_flags = 0U;
+        if ((req.flags & VIRTGPU_EXECBUF_RING_IDX_BIT) != 0U) {
+            rpc_flags = NEVA_GPU_SUBMIT_FLAG_RING_IDX
+                      | ((req.ring_idx & NEVA_GPU_SUBMIT_RING_IDX_MASK)
+                         << NEVA_GPU_SUBMIT_RING_IDX_SHIFT);
+        }
+        NevaGpuSubmit3DV1 rpc = {
+            .magic = NEVA_GPU_SUBMIT_MAGIC,
+            .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
+            .size = sizeof(rpc),
+            .ctx_id = c->ctx_id,
+            .cmd_offset = 0U,
+            .cmd_bytes = req.size,
+            .flags = rpc_flags,
+        };
+        NevaServiceResult res = silt_sys_service_call(
+            g_gpu_handle, GPU_DRIVER_RPC_SUBMIT_3D,
+            (uint64_t)(uintptr_t)&rpc, 0, 0, sizeof(rpc), NEVA_DEADLINE_INFINITE);
         silt_sys_unlock(&g_drm_lock);
-        return -EINVAL;
+        if (res.status != NEVA_STATUS_OK) {
+            return -silt_sys_status_errno(res.status);
+        }
     }
-    memcpy(c->cmd_map, (const void*)(uintptr_t)req.command, req.size);
-    NevaGpuSubmit3DV1 rpc = {
-        .magic = NEVA_GPU_SUBMIT_MAGIC,
-        .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
-        .size = sizeof(rpc),
-        .ctx_id = c->ctx_id,
-        .cmd_offset = 0U,
-        .cmd_bytes = req.size,
-    };
-    NevaServiceResult res = silt_sys_service_call(
-        g_gpu_handle, GPU_DRIVER_RPC_SUBMIT_3D,
-        (uint64_t)(uintptr_t)&rpc, 0, 0, sizeof(rpc), NEVA_DEADLINE_INFINITE);
-    silt_sys_unlock(&g_drm_lock);
 
-    return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
+    if ((req.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT_BIT) != 0U) {
+        long ffd = silt_sys_eventfd2(1U, EFD_CLOEXEC);
+        if (ffd < 0) return ffd;
+        req.fence_fd = (int32_t)ffd;
+        memcpy(user_arg, &req, sz);
+    }
+    return 0;
 }
 
 static long ioctl_virtgpu_wait(SiltDrmClient* c, const void* user_arg,
@@ -1325,8 +1569,9 @@ long silt_sys_drm_ioctl(SiltSysDesc* d, unsigned long req, long arg) {
         case DRM_NR_VIRTGPU_WAIT:
             return ioctl_virtgpu_wait(c, user_arg, user_size);
         case DRM_NR_VIRTGPU_CREATE_BLOB:
+            return ioctl_virtgpu_resource_create_blob(c, user_arg, user_size);
         case DRM_NR_VIRTGPU_CONTEXT_INIT:
-            return -EINVAL;
+            return ioctl_virtgpu_context_init(c, user_arg, user_size);
         default:
             return -EINVAL;
     }
