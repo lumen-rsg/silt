@@ -1,0 +1,23 @@
+{
+  "name": "ffmpeg",
+  "version": "7.1.1",
+  "release": 1,
+  "summary": "FFmpeg multimedia framework with VA-API and NEON software codecs",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz",
+  "archive_name": "ffmpeg-7.1.1.tar.xz",
+  "sha256": "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "libva",
+    "libdrm",
+    "dav1d"
+  ],
+  "requires": [
+    "silt-musl",
+    "libva",
+    "libdrm",
+    "dav1d"
+  ]
+}

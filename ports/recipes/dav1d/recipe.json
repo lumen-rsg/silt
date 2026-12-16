@@ -1,0 +1,20 @@
+{
+  "name": "dav1d",
+  "version": "1.5.0",
+  "release": 1,
+  "summary": "Fast AArch64 NEON-optimized AV1 decoder library",
+  "license": "BSD-2-Clause",
+  "source_url": "https://code.videolan.org/videolan/dav1d/-/archive/1.5.0/dav1d-1.5.0.tar.bz2",
+  "archive_name": "dav1d-1.5.0.tar.bz2",
+  "sha256": "a6ca64e34cec56ae1c2d359e1da5c5386ecd7a3a62f931d026ac4f2ff72ade64",
+  "build_system": "meson",
+  "configure_args": [
+    "-Denable_tools=false",
+    "-Denable_tests=false",
+    "-Denable_examples=false",
+    "-Denable_docs=false",
+    "-Denable_asm=true"
+  ],
+  "depends": [],
+  "requires": ["silt-musl"]
+}

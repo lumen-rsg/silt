@@ -197,6 +197,13 @@ def _stage_runtime_pkg(
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             mod_dir = base_lib.joinpath(*mod_sub)
             if mod_dir.is_dir():
+                if mod_sub == ("dri",):
+                    for item in sorted(mod_dir.iterdir()):
+                        if not item.is_dir() and (item.name.endswith(".so") or ".so." in item.name):
+                            real = item.resolve()
+                            if real.is_file():
+                                copy_item(real, pkg_root.joinpath("lib", *mod_sub, item.name), "--strip-unneeded")
+                    continue
                 mod_seen: dict[Path, list[str]] = {}
                 for item in sorted(mod_dir.iterdir()):
                     if not item.is_dir() and (item.name.endswith(".so") or ".so." in item.name):
