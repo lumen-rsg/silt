@@ -86,6 +86,7 @@ silt_musl_sys_sources = [
   'silt_ext.c',
   'silt_musl_runtime.c',
   'sys_dispatch.c',
+  'sys_drm.c',
   'sys_event.c',
   'sys_fd.c',
   'sys_fs.c',

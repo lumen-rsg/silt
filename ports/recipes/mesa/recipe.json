@@ -1,8 +1,8 @@
 {
   "name": "mesa",
   "version": "24.3.4",
-  "release": 10,
-  "summary": "Mesa 3D Graphics Library (llvmpipe and softpipe software EGL, GLES2, and GBM)",
+  "release": 11,
+  "summary": "Mesa 3D Graphics Library (virgl 3D, llvmpipe, and softpipe EGL, GLES2, and GBM)",
   "license": "MIT",
   "source_url": "https://archive.mesa3d.org/mesa-24.3.4.tar.xz",
   "sha256": "e641ae27191d387599219694560d221b7feaa91c900bcec46bf444218ed66025",
@@ -23,7 +23,7 @@
   ],
   "configure_args": [
     "-Dplatforms=wayland",
-    "-Dgallium-drivers=llvmpipe,softpipe",
+    "-Dgallium-drivers=virgl,llvmpipe,softpipe",
     "-Dvulkan-drivers=",
     "-Dllvm=enabled",
     "-Dshared-llvm=enabled",

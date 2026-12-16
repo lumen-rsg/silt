@@ -105,6 +105,11 @@ typedef enum {
     SILT_SYS_PROC_FILE,
     SILT_SYS_PROC_DIR,
     SILT_SYS_ROOT_DIR,
+    SILT_SYS_DRM,
+    SILT_SYS_DRM_DIR,
+    SILT_SYS_DRM_PRIME,
+    SILT_SYS_SYSFS_DIR,
+    SILT_SYS_SYSFS_FILE,
 } SiltSysKind;
 
 typedef struct {
@@ -392,3 +397,19 @@ long silt_sys_sysinfo(struct sysinfo* info);
 long silt_sys_sched_getaffinity(pid_t pid, size_t cpusetsize, unsigned char* mask);
 long silt_sys_getrusage(int who, struct rusage* ru);
 long silt_sys_times(struct tms* buf);
+
+// DRM / Virgl render node capability bridge (sys_drm.c)
+int silt_sys_drm_is_path(const char* norm);
+size_t silt_sys_drm_uevent_size(void);
+long silt_sys_drm_open(const char* norm, int flags);
+long silt_sys_drm_stat(const char* norm, struct stat* st, int flags);
+long silt_sys_drm_fstat(SiltSysDesc* d, struct stat* st);
+long silt_sys_drm_access(const char* norm, int mode);
+long silt_sys_drm_readlink(const char* norm, char* buf, size_t bufsiz);
+long silt_sys_drm_read(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov);
+long silt_sys_drm_getdents(SiltSysDesc* d, void* dirp, unsigned int count);
+long silt_sys_drm_ioctl(SiltSysDesc* d, unsigned long req, long arg);
+long silt_sys_drm_mmap(SiltSysDesc* d, void* addr, size_t len, int prot,
+                       int flags, off_t offset);
+void silt_sys_drm_close(SiltSysDesc* d);
+void silt_sys_drm_after_fork_child(void);

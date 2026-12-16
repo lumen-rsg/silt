@@ -42,7 +42,7 @@
 +application/x-font-ttf=org.gnome.font-viewer.desktop
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,86 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +if [ -x /bin/zsh ]; then
@@ -61,7 +61,9 @@
 +export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"
 +export GSETTINGS_SCHEMA_DIR=/var/lib/shell
 +export GSETTINGS_BACKEND="${GSETTINGS_BACKEND:-dconf}"
-+export LIBGL_ALWAYS_SOFTWARE=1
++if [ -z "${LIBGL_ALWAYS_SOFTWARE:-}" ] && [ ! -e /dev/dri/renderD128 ]; then
++  export LIBGL_ALWAYS_SOFTWARE=1
++fi
 +export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 +export GTK_A11Y=none
 +export NO_AT_BRIDGE=1
@@ -69,6 +71,14 @@
 +export ASYNC_GLOBAL_EXECUTOR_THREADS=1
 +export MESA_SHADER_CACHE_DIR=/var/lib/shell/.cache
 +export SILT_PRESENT_WAYLAND="${SILT_PRESENT_WAYLAND:-/var/lib/wayland/wayland-0}"
++if [ -z "${GNOME_RES:-}" ] && [ -r /var/lib/wayland/display-active ]; then
++  _disp_res="$(tr -d ' \r\n' </var/lib/wayland/display-active 2>/dev/null || true)"
++  case "$_disp_res" in
++    [0-9]*x[0-9]*)
++      GNOME_RES="$_disp_res"
++      ;;
++  esac
++fi
 +GNOME_RES="${GNOME_RES:-1280x800}"
 +export MUTTER_DEBUG_DUMMY_MODE_SPECS="$GNOME_RES"
 +

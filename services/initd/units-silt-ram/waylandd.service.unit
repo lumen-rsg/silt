@@ -18,7 +18,7 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,tcpip=tcpip.service|write+rpc+transfer,display=devmgr.disp0|write+rpc+inspect+transfer|optional,input0=devmgr.input0|write+rpc+inspect+transfer|optional,input1=devmgr.input1|write+rpc+inspect+transfer|optional
+Require=console=bootstrap.console|write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,tcpip=tcpip.service|write+rpc+transfer,display=devmgr.disp0|write+rpc+inspect+transfer|optional,gpu=devmgr.gpu0|write+rpc+inspect+transfer|optional,input0=devmgr.input0|write+rpc+inspect+transfer|optional,input1=devmgr.input1|write+rpc+inspect+transfer|optional
 
 [Filesystem]
 Root=empty

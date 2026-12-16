@@ -224,8 +224,9 @@ int dlclose(void* handle) {
     if (obj->ref_count > 0) obj->ref_count--;
     if (!obj->is_main && !obj->is_ldso && obj->ref_count == 0) {
         ldso_run_fini_array(obj);
-        ldso_unmap_object(obj);
-        ld_memset(obj, 0, sizeof(*obj));
+        // Keep the mapping resident like musl because __cxa_finalize is a no-op
+        // and loaded libraries may leave atexit/__cxa_atexit callbacks armed.
+        obj->global = 0;
         ldso_invalidate_resolve_cache(state);
     }
     return 0;

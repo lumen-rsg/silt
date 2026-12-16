@@ -120,11 +120,11 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t system, uint32_t root,
                            uint32_t catalog, uint32_t tty, uint32_t ready,
                            uint32_t tcpip, uint32_t auth, uint32_t power,
-                           const char* argv0) {
+                           uint32_t gpu, const char* argv0) {
     uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     uint16_t count = 7U + (tcpip ? 1U : 0U) + (auth ? 1U : 0U)
-        + (power ? 1U : 0U);
+        + (power ? 1U : 0U) + (gpu ? 1U : 0U);
     uint16_t idx = 7U;
     size_t arg_bytes = (argv0 && argv0[0]) ? strlen(argv0) + 1U : 0U;
     if (arg_bytes > 64U) return NEVA_STATUS_INVALID_ARGUMENT;
@@ -184,7 +184,12 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
         || (power && append_binding(blob, idx++, power,
                                     HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                                         | HANDLE_RIGHT_TRANSFER,
-                                    "power", &cursor) < 0)) {
+                                    "power", &cursor) < 0)
+        || (gpu && append_binding(blob, idx++, gpu,
+                                  HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                                      | HANDLE_RIGHT_INSPECT
+                                      | HANDLE_RIGHT_TRANSFER,
+                                  "gpu", &cursor) < 0)) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;
@@ -196,11 +201,13 @@ int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
                                    uint32_t domain, uint32_t console,
                                    uint32_t system, uint32_t root,
                                    uint32_t catalog, uint32_t tcpip,
-                                   uint32_t auth, uint32_t power) {
+                                   uint32_t auth, uint32_t power,
+                                   uint32_t gpu) {
     static const char argv0[] = "sshd-launch";
     uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    uint16_t count = 7U + (power ? 1U : 0U);
+    uint16_t count = 7U + (power ? 1U : 0U) + (gpu ? 1U : 0U);
+    uint16_t idx = 7U;
     *spec = (NevaSpawnSpecV1){
         .magic = NEVA_SPAWN_SPEC_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -245,10 +252,15 @@ int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
         || append_binding(blob, 6, auth,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
                           "auth", &cursor) < 0
-        || (power && append_binding(blob, 7, power,
+        || (power && append_binding(blob, idx++, power,
                                     HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                                         | HANDLE_RIGHT_TRANSFER,
-                                    "power", &cursor) < 0)) {
+                                    "power", &cursor) < 0)
+        || (gpu && append_binding(blob, idx++, gpu,
+                                  HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                                      | HANDLE_RIGHT_INSPECT
+                                      | HANDLE_RIGHT_TRANSFER,
+                                  "gpu", &cursor) < 0)) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;

@@ -53,7 +53,6 @@ struct silt_head {
 struct silt_output {
     struct weston_output base;
     struct silt_backend *backend;
-    struct weston_mode mode;
     struct wl_event_source *finish_frame_timer;
     struct weston_renderbuffer *renderbuffer;
     bool first_repaint;
@@ -63,6 +62,7 @@ struct silt_backend {
     struct weston_backend base;
     struct weston_compositor *compositor;
     struct weston_seat seat;
+    struct silt_output *output;
     struct wl_event_source *input_timer;
     struct wl_event_source *input_fd_source;
     struct wl_event_source *ready_idle;
@@ -74,6 +74,7 @@ struct silt_backend {
     volatile uint32_t input_stop;
 
     uint32_t display_handle;
+    uint32_t display_event;
     uint32_t display_generation;
     uint32_t width;
     uint32_t height;
@@ -82,6 +83,7 @@ struct silt_backend {
     uint32_t *fb_pixels;
     bool is_virtio_gpu;
     bool had_client_frame;
+    bool resize_in_progress;
 
     uint32_t input_handles[SILT_MAX_INPUTS];
     uint32_t input_events[SILT_MAX_INPUTS];
@@ -159,6 +161,20 @@ to_silt_output(struct weston_output *base)
 }
 
 static void
+silt_write_active_display(struct silt_backend *b)
+{
+    if (b->is_virtio_gpu) {
+        FILE *f = fopen("/var/lib/wayland/display-active", "w");
+        if (f) {
+            fprintf(f, "%ux%u\n", b->width, b->height);
+            fclose(f);
+        }
+    } else {
+        (void)unlink("/var/lib/wayland/display-active");
+    }
+}
+
+static void
 silt_notify_ready(void *data)
 {
     struct silt_backend *b = data;
@@ -172,15 +188,7 @@ silt_notify_ready(void *data)
              b->input_count);
     silt_console_log_tag("[\033[1;32m  OK  \033[0m]  ::  ", banner);
 
-    if (b->is_virtio_gpu) {
-        FILE *f = fopen("/var/lib/wayland/display-active", "w");
-        if (f) {
-            fprintf(f, "%ux%u\n", b->width, b->height);
-            fclose(f);
-        }
-    } else {
-        (void)unlink("/var/lib/wayland/display-active");
-    }
+    silt_write_active_display(b);
 
     uint32_t control = silt_startup_handle("control",
                                            NEVA_OBJECT_TYPE_REMOTE_OBJECT);
@@ -191,6 +199,93 @@ silt_notify_ready(void *data)
                                startup->instance_generation, 0, 0,
                                NEVA_DEADLINE_INFINITE);
     }
+}
+
+static void
+silt_handle_display_resize(struct silt_backend *b)
+{
+    if (!b || !b->is_virtio_gpu || !b->display_handle || b->resize_in_progress)
+        return;
+
+    b->resize_in_progress = true;
+
+    NevaDisplayModesetV1 mode_req = {
+        .magic = NEVA_DISPLAY_MODESET_MAGIC,
+        .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
+        .size = sizeof(mode_req),
+        .width = 0U,
+        .height = 0U,
+        .flags = 0U,
+        .expected_generation = 0U,
+    };
+    NevaServiceResult mres = sys_service_call(
+        b->display_handle, DISPLAY_DRIVER_RPC_MODESET,
+        (uint64_t)(uintptr_t)&mode_req, 0, 0, sizeof(mode_req),
+        NEVA_DEADLINE_INFINITE);
+    if (mres.status != NEVA_STATUS_OK) {
+        b->resize_in_progress = false;
+        return;
+    }
+
+    NevaDisplayInfoV1 info = { 0 };
+    NevaServiceResult ores = sys_service_call(
+        b->display_handle, DISPLAY_DRIVER_RPC_OPEN_FB,
+        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+        NEVA_DEADLINE_INFINITE);
+    if (ores.status != NEVA_STATUS_OK || !ores.handle ||
+        info.magic != NEVA_DISPLAY_INFO_MAGIC ||
+        info.width == 0U || info.height == 0U || info.fb_bytes == 0U) {
+        if (ores.handle)
+            (void)sys_handle_close(ores.handle);
+        b->resize_in_progress = false;
+        return;
+    }
+
+    void *mapped = sys_mmap(
+        0, info.fb_bytes, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_SHARED | VM_MAP_DONTFORK, ores.handle, 0);
+    (void)sys_handle_close(ores.handle);
+    if (!mapped || mapped == (void *)(intptr_t)-1) {
+        b->resize_in_progress = false;
+        return;
+    }
+
+    uint32_t *old_pixels = b->fb_pixels;
+    uint64_t old_bytes = b->fb_bytes;
+
+    b->width = info.width;
+    b->height = info.height;
+    b->stride = info.stride;
+    b->fb_bytes = info.fb_bytes;
+    b->fb_pixels = (uint32_t *)mapped;
+    b->display_generation = info.generation;
+
+    if (b->abs_x >= (double)b->width)
+        b->abs_x = (double)(b->width - 1U);
+    if (b->abs_y >= (double)b->height)
+        b->abs_y = (double)(b->height - 1U);
+
+    silt_write_active_display(b);
+
+    char rbuf[96];
+    snprintf(rbuf, sizeof(rbuf), "WESTON_SILT_RESIZE: %ux%u",
+             b->width, b->height);
+    silt_console_log_tag("[\033[1;36m INFO \033[0m]  ::  ", rbuf);
+
+    if (b->output && b->output->base.enabled) {
+        struct weston_mode new_mode = {
+            .flags = WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+            .width = (int32_t)b->width,
+            .height = (int32_t)b->height,
+            .refresh = 60000,
+        };
+        (void)weston_output_mode_set_native(&b->output->base, &new_mode, 1);
+    }
+
+    if (old_pixels)
+        (void)sys_munmap(old_pixels, old_bytes);
+
+    b->resize_in_progress = false;
 }
 
 static void
@@ -210,9 +305,14 @@ silt_flush_display(struct silt_backend *b, uint32_t x, uint32_t y,
         .height = h,
         .generation = b->display_generation,
     };
-    (void)sys_service_call(b->display_handle, DISPLAY_DRIVER_RPC_FLUSH,
-                           (uint64_t)(uintptr_t)&req, 0, 0, sizeof(req),
-                           NEVA_DEADLINE_INFINITE);
+    NevaServiceResult res = sys_service_call(
+        b->display_handle, DISPLAY_DRIVER_RPC_FLUSH,
+        (uint64_t)(uintptr_t)&req, 0, 0, sizeof(req),
+        NEVA_DEADLINE_INFINITE);
+    if (res.status == NEVA_STATUS_STALE ||
+        res.status == NEVA_STATUS_INVALID_ARGUMENT) {
+        silt_handle_display_resize(b);
+    }
 }
 
 static void
@@ -370,10 +470,12 @@ static void *
 silt_input_thread_main(void *arg)
 {
     struct silt_backend *b = arg;
-    uint32_t handles[SILT_MAX_INPUTS + 1];
+    uint32_t handles[SILT_MAX_INPUTS + 2];
     uint32_t n = 0;
 
     handles[n++] = b->input_stop_event;
+    if (b->display_event)
+        handles[n++] = b->display_event;
     for (uint32_t i = 0; i < b->input_count && i < SILT_MAX_INPUTS; i++) {
         if (b->input_events[i])
             handles[n++] = b->input_events[i];
@@ -398,11 +500,17 @@ silt_input_thread_main(void *arg)
 static int
 silt_input_fd_handler(int fd, uint32_t mask, void *data)
 {
+    struct silt_backend *b = data;
     uint64_t val = 0;
     (void)mask;
 
     while (read(fd, &val, sizeof(val)) > 0) {}
-    (void)silt_drain_inputs((struct silt_backend *)data, true);
+    if (b->display_event &&
+        sys_event_wait(b->display_event, 0, EVENT_WAIT_NONBLOCK) ==
+            NEVA_STATUS_OK) {
+        silt_handle_display_resize(b);
+    }
+    (void)silt_drain_inputs(b, true);
     return 0;
 }
 
@@ -562,10 +670,54 @@ silt_output_disable(struct weston_output *base)
     return 0;
 }
 
+static int
+silt_output_switch_mode(struct weston_output *base,
+                        struct weston_mode *target_mode)
+{
+    struct silt_output *output = to_silt_output(base);
+    struct silt_backend *b = output->backend;
+    const struct pixman_renderer_interface *pixman =
+        b->compositor->renderer->pixman;
+    const struct pixel_format_info *fmt =
+        pixel_format_get_info(DRM_FORMAT_XRGB8888);
+    struct weston_size fb_size = {
+        .width = target_mode->width,
+        .height = target_mode->height,
+    };
+
+    weston_output_set_single_mode(base, target_mode);
+
+    if (output->renderbuffer) {
+        weston_renderbuffer_unref(output->renderbuffer);
+        output->renderbuffer = NULL;
+    }
+
+    weston_renderer_resize_output(base, &fb_size, NULL);
+
+    if (b->fb_pixels) {
+        output->renderbuffer = pixman->create_image_from_ptr(
+            base, fmt, (int)b->width, (int)b->height,
+            b->fb_pixels, (int)b->stride);
+    } else {
+        output->renderbuffer = pixman->create_image(
+            base, fmt, target_mode->width, target_mode->height);
+    }
+    if (!output->renderbuffer) {
+        silt_console_log("WESTON_SILT_ERR: resize_renderbuffer");
+        return -1;
+    }
+
+    output->first_repaint = true;
+    weston_output_damage(base);
+    return 0;
+}
+
 static void
 silt_output_destroy(struct weston_output *base)
 {
     struct silt_output *output = to_silt_output(base);
+    if (output->backend && output->backend->output == output)
+        output->backend->output = NULL;
     silt_output_disable(&output->base);
     weston_output_release(&output->base);
     free(output);
@@ -576,18 +728,19 @@ silt_output_create(struct weston_backend *backend, const char *name)
 {
     struct silt_backend *b = container_of(backend, struct silt_backend, base);
     struct silt_output *output = zalloc(sizeof *output);
+    struct weston_mode init_mode = {
+        .flags = WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+        .width = (int32_t)b->width,
+        .height = (int32_t)b->height,
+        .refresh = 60000,
+    };
     if (!output)
         return NULL;
 
     weston_output_init(&output->base, b->compositor, name);
     output->backend = b;
 
-    output->mode.flags = WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED;
-    output->mode.width = (int32_t)b->width;
-    output->mode.height = (int32_t)b->height;
-    output->mode.refresh = 60000;
-    wl_list_insert(&output->base.mode_list, &output->mode.link);
-    output->base.current_mode = &output->mode;
+    weston_output_set_single_mode(&output->base, &init_mode);
 
     output->base.destroy = silt_output_destroy;
     output->base.enable = silt_output_enable;
@@ -598,8 +751,9 @@ silt_output_create(struct weston_backend *backend, const char *name)
     output->base.assign_planes = NULL;
     output->base.set_backlight = NULL;
     output->base.set_dpms = NULL;
-    output->base.switch_mode = NULL;
+    output->base.switch_mode = silt_output_switch_mode;
 
+    b->output = output;
     weston_compositor_add_pending_output(&output->base, b->compositor);
     return &output->base;
 }
@@ -652,6 +806,14 @@ silt_destroy(struct weston_backend *backend)
         if (b->input_events[i])
             (void)sys_handle_close(b->input_events[i]);
     }
+    if (b->display_event) {
+        (void)sys_handle_close(b->display_event);
+        b->display_event = 0;
+    }
+    if (b->display_handle) {
+        (void)sys_handle_close(b->display_handle);
+        b->display_handle = 0;
+    }
     if (b->fb_pixels) {
         (void)sys_munmap(b->fb_pixels, b->fb_bytes);
         b->fb_pixels = NULL;
@@ -699,6 +861,11 @@ silt_backend_create(struct weston_compositor *compositor)
                 b->fb_pixels = (uint32_t *)mapped;
                 b->display_generation = info.generation;
                 b->is_virtio_gpu = true;
+                NevaServiceResult dev = sys_service_call(
+                    b->display_handle, DISPLAY_DRIVER_RPC_DUP_EVENT,
+                    0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+                if (dev.status == NEVA_STATUS_OK && dev.handle)
+                    b->display_event = dev.handle;
             }
         } else if (res.handle) {
             (void)sys_handle_close(res.handle);
@@ -767,7 +934,8 @@ silt_backend_create(struct weston_compositor *compositor)
         if (b->input_events[i])
             valid_events++;
     }
-    if (b->input_count > 0 && valid_events == b->input_count) {
+    if ((b->input_count > 0 && valid_events == b->input_count) ||
+        b->display_event) {
         b->input_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         b->input_stop_event = sys_event_create(0, UINT64_MAX);
         if (b->input_efd >= 0 && b->input_stop_event) {

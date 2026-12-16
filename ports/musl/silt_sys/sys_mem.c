@@ -369,7 +369,10 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
 
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if (d->kind == SILT_SYS_SHM && d->handle) {
+    if (d->kind == SILT_SYS_DRM) {
+        return silt_sys_drm_mmap(d, addr, len, prot, flags, offset);
+    }
+    if ((d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_DRM_PRIME) && d->handle) {
         int64_t mapped = sys_mmap_raw(
             addr, aligned, vprot, sharing | VM_MAP_INHERIT | fixed_flag,
             d->handle, (uint64_t)offset);

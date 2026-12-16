@@ -64,6 +64,9 @@ int initd_provider_handle(InitCapabilityBackend* context,
                    manifest, capability->provider, "devmgr.disp0")) {
         *handle = context->logical_display;
     } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "devmgr.gpu0")) {
+        *handle = context->logical_gpu;
+    } else if (init_manifest_string_equals(
                    manifest, capability->provider, "devmgr.input0")) {
         *handle = context->logical_input[0];
     } else if (init_manifest_string_equals(

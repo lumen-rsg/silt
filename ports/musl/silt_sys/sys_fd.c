@@ -71,7 +71,8 @@ static void fd_sync_cloexec_locked(int desc_idx) {
          && d->kind != SILT_SYS_PIPE_READ && d->kind != SILT_SYS_PIPE_WRITE
          && d->kind != SILT_SYS_PTY_SLAVE && d->kind != SILT_SYS_PTY_MASTER
          && d->kind != SILT_SYS_SOCKETPAIR && d->kind != SILT_SYS_SHM
-         && d->kind != SILT_SYS_UNIX_LISTEN && d->kind != SILT_SYS_EVENTFD)
+         && d->kind != SILT_SYS_UNIX_LISTEN && d->kind != SILT_SYS_EVENTFD
+         && d->kind != SILT_SYS_DRM_PRIME)
         || (!d->handle && !d->aux_handle)) {
         return;
     }
@@ -170,13 +171,16 @@ static void desc_close_detached(SiltSysDesc* d) {
         silt_sys_signalfd_release(d->handle);
     } else if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR) {
         silt_sys_proc_close(d);
+    } else if (d->kind == SILT_SYS_DRM) {
+        silt_sys_drm_close(d);
     } else if (d->kind == SILT_SYS_DIRECTORY) {
         if (d->aux_handle) (void)sys_shm_unmap(d->aux_handle);
         if (d->handle) (void)sys_handle_close(d->handle);
     } else if (d->kind == SILT_SYS_FILE || d->kind == SILT_SYS_PIPE_READ
                || d->kind == SILT_SYS_PIPE_WRITE || d->kind == SILT_SYS_PTY_SLAVE
                || d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_SOCKETPAIR
-               || d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_EVENTFD) {
+               || d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_EVENTFD
+               || d->kind == SILT_SYS_DRM_PRIME) {
         if (d->handle) (void)sys_handle_close(d->handle);
         if ((d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_EVENTFD)
             && d->aux_handle) {
@@ -257,6 +261,7 @@ void silt_sys_fd_after_fork_parent(void) {
 }
 
 void silt_sys_fd_after_fork_child(void) {
+    silt_sys_drm_after_fork_child();
     silt_sys_lock_reset(&g_file_io_shm_lock);
     if (g_file_io_shm_handle) {
         (void)sys_handle_close(g_file_io_shm_handle);
@@ -520,7 +525,8 @@ long silt_sys_lseek(int fd, off_t offset, int whence) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
     if ((d->kind == SILT_SYS_DIRECTORY || d->kind == SILT_SYS_PROC_DIR
-         || d->kind == SILT_SYS_ROOT_DIR)
+         || d->kind == SILT_SYS_ROOT_DIR || d->kind == SILT_SYS_DRM_DIR
+         || d->kind == SILT_SYS_SYSFS_DIR)
         && offset == 0 && whence == SEEK_SET) {
         if (d->kind == SILT_SYS_DIRECTORY && d->aux_handle) {
             (void)sys_shm_unmap(d->aux_handle);
@@ -538,13 +544,16 @@ long silt_sys_lseek(int fd, off_t offset, int whence) {
     }
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
         && d->kind != SILT_SYS_PROC_STATM
-        && d->kind != SILT_SYS_PROC_FILE) {
+        && d->kind != SILT_SYS_PROC_FILE
+        && d->kind != SILT_SYS_SYSFS_FILE) {
         return -ESPIPE;
     }
     uint64_t size = 0;
     if (whence == SEEK_END) {
         if (d->kind == SILT_SYS_PROC_FILE) {
             size = (uint64_t)d->proc_len;
+        } else if (d->kind == SILT_SYS_SYSFS_FILE) {
+            size = (uint64_t)silt_sys_drm_uevent_size();
         } else if (d->kind == SILT_SYS_SHM) {
             size = d->aux_value;
         } else if (d->kind == SILT_SYS_FILE) {
@@ -863,9 +872,13 @@ static long fd_read_impl(int fd, void* buf, size_t count, off_t* off_ov) {
             return proc_statm_io(d, buf, count, off_ov);
         case SILT_SYS_PROC_FILE:
             return silt_sys_proc_read(d, buf, count, off_ov);
+        case SILT_SYS_SYSFS_FILE:
+            return silt_sys_drm_read(d, buf, count, off_ov);
         case SILT_SYS_DIRECTORY:
         case SILT_SYS_PROC_DIR:
         case SILT_SYS_ROOT_DIR:
+        case SILT_SYS_DRM_DIR:
+        case SILT_SYS_SYSFS_DIR:
             return -EISDIR;
         default:
             return -EBADF;
@@ -923,7 +936,8 @@ long silt_sys_pread64(int fd, void* buf, size_t count, off_t offset) {
     if (!d) return -EBADF;
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
         && d->kind != SILT_SYS_PROC_STATM
-        && d->kind != SILT_SYS_PROC_FILE) return -ESPIPE;
+        && d->kind != SILT_SYS_PROC_FILE
+        && d->kind != SILT_SYS_SYSFS_FILE) return -ESPIPE;
     return fd_read_impl(fd, buf, count, &offset);
 }
 
@@ -933,7 +947,8 @@ long silt_sys_pwrite64(int fd, const void* buf, size_t count, off_t offset) {
     if (!d) return -EBADF;
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
         && d->kind != SILT_SYS_PROC_STATM
-        && d->kind != SILT_SYS_PROC_FILE) return -ESPIPE;
+        && d->kind != SILT_SYS_PROC_FILE
+        && d->kind != SILT_SYS_SYSFS_FILE) return -ESPIPE;
     return fd_write_impl(fd, buf, count, &offset);
 }
 
@@ -981,6 +996,7 @@ long silt_sys_ioctl(int fd, unsigned long req, long arg) {
         silt_sys_fd_sync_cloexec(desc);
         return 0;
     }
+    if (d->kind == SILT_SYS_DRM) return silt_sys_drm_ioctl(d, req, arg);
     return silt_sys_tty_ioctl(fd, d, req, arg);
 }
 
@@ -989,6 +1005,9 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
     if (!d) return -EBADF;
     if (d->kind == SILT_SYS_PROC_DIR) return silt_sys_proc_getdents(d, dirp, count);
     if (d->kind == SILT_SYS_ROOT_DIR) return silt_sys_root_getdents(d, dirp, count);
+    if (d->kind == SILT_SYS_DRM_DIR || d->kind == SILT_SYS_SYSFS_DIR) {
+        return silt_sys_drm_getdents(d, dirp, count);
+    }
     if (d->kind != SILT_SYS_DIRECTORY) return -ENOTDIR;
     if (!dirp && count > 0) return -EFAULT;
 
@@ -1078,7 +1097,7 @@ static uint32_t handle_for_export(const SiltSysDesc* d) {
         || d->kind == SILT_SYS_PTY_SLAVE || d->kind == SILT_SYS_PTY_MASTER
         || d->kind == SILT_SYS_SOCKET || d->kind == SILT_SYS_SOCKETPAIR
         || d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_UNIX_LISTEN
-        || d->kind == SILT_SYS_EVENTFD) {
+        || d->kind == SILT_SYS_EVENTFD || d->kind == SILT_SYS_DRM_PRIME) {
         return d->handle;
     }
     if (d->kind == SILT_SYS_TTY) return neva_tty_handle();
