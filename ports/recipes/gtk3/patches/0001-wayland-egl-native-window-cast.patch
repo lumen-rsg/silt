@@ -1,0 +1,20 @@
+--- a/gdk/wayland/gdkwindow-wayland.c
++++ b/gdk/wayland/gdkwindow-wayland.c
+@@ -5230,7 +5230,7 @@ gdk_wayland_window_get_egl_surface (GdkWindow *window,
+       egl_window = gdk_wayland_window_get_wl_egl_window (window);
+ 
+       impl->egl_surface =
+-        eglCreateWindowSurface (display->egl_display, config, egl_window, NULL);
++        eglCreateWindowSurface (display->egl_display, config, (EGLNativeWindowType) egl_window, NULL);
+     }
+ 
+   return impl->egl_surface;
+@@ -5253,7 +5253,7 @@ gdk_wayland_window_get_dummy_egl_surface (GdkWindow *window,
+         wl_egl_window_create (impl->display_server.wl_surface, 1, 1);
+ 
+       impl->dummy_egl_surface =
+-        eglCreateWindowSurface (display->egl_display, config, impl->display_server.dummy_egl_window, NULL);
++        eglCreateWindowSurface (display->egl_display, config, (EGLNativeWindowType) impl->display_server.dummy_egl_window, NULL);
+     }
+ 
+   return impl->dummy_egl_surface;

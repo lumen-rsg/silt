@@ -1,0 +1,59 @@
+{
+  "name": "gtk3",
+  "version": "3.24.43",
+  "release": 1,
+  "summary": "GTK+ 3 multi-platform GUI toolkit (Wayland + Cairo)",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/gtk+/3.24/gtk+-3.24.43.tar.xz",
+  "archive_name": "gtk+-3.24.43.tar.xz",
+  "sha256": "7e04f0648515034b806b74ae5d774d87cffb1a2a96c468cb5be476d51bf2f3c7",
+  "build_system": "meson",
+  "extra_env": {
+    "GDK_PIXBUF_PIXDATA": "/usr/bin/gdk-pixbuf-pixdata"
+  },
+  "depends": [
+    "glib2",
+    "cairo",
+    "pango",
+    "fribidi",
+    "harfbuzz",
+    "gdk-pixbuf",
+    "at-spi2-core",
+    "libepoxy",
+    "wayland-protocols",
+    "gsettings-desktop-schemas"
+  ],
+  "requires": [
+    "silt-musl",
+    "silt-wayland",
+    "glib2",
+    "cairo",
+    "pango",
+    "fribidi",
+    "harfbuzz",
+    "gdk-pixbuf",
+    "at-spi2-core",
+    "libepoxy",
+    "gsettings-desktop-schemas"
+  ],
+  "configure_args": [
+    "-Dwayland_backend=true",
+    "-Dx11_backend=false",
+    "-Dbroadway_backend=false",
+    "-Dwin32_backend=false",
+    "-Dquartz_backend=false",
+    "-Dxinerama=no",
+    "-Dcloudproviders=false",
+    "-Dprofiler=false",
+    "-Dtracker3=false",
+    "-Dprint_backends=file",
+    "-Dcolord=no",
+    "-Dgtk_doc=false",
+    "-Dman=false",
+    "-Dintrospection=false",
+    "-Ddemos=false",
+    "-Dexamples=false",
+    "-Dtests=false",
+    "-Dinstalled_tests=false"
+  ]
+}
