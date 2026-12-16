@@ -61,8 +61,8 @@
 #define VIRTGPU_CONTEXT_PARAM_DEBUG_NAME_VAL      0x0004ULL
 #define VIRTGPU_CONTEXT_INIT_CAPSET_ID_MASK       0x000000FFU
 
-#define SILT_DRM_MAX_CLIENTS 8U
-#define SILT_DRM_MAX_BOS     128U
+#define SILT_DRM_MAX_CLIENTS 16U
+#define SILT_DRM_MAX_BOS     512U
 
 typedef struct {
     int version_major;
@@ -915,7 +915,8 @@ static long ioctl_prime_handle_to_fd(SiltDrmClient* c, void* user_arg,
     if (!dup_vmo) return -ENOMEM;
 
     int d = silt_sys_desc_alloc(SILT_SYS_DRM_PRIME, dup_vmo,
-                                HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE,
+                                HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                                    | HANDLE_RIGHT_TRANSFER,
                                 O_RDWR, NULL);
     if (d < 0) {
         (void)sys_handle_close(dup_vmo);

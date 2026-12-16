@@ -336,10 +336,15 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     if (prot & PROT_EXEC) vprot |= VM_PROT_EXEC;
 
     uint32_t fixed_flag = (flags & MAP_FIXED_NOREPLACE) ? VM_MAP_FIXED_NOREPLACE : 0;
+    if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0) {
+        if (addr == NULL || ((uintptr_t)addr & (USER_PAGE_SIZE - 1U)) != 0) {
+            return -EINVAL;
+        }
+    }
 
     if ((flags & MAP_ANONYMOUS) != 0) {
         if ((flags & MAP_PRIVATE) == 0) return -ENOSYS;
-        if ((flags & MAP_FIXED) != 0 && addr != NULL) {
+        if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
             (void)sys_munmap(addr, aligned);
             fixed_flag = VM_MAP_FIXED_NOREPLACE;
         }
@@ -372,11 +377,16 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     if (d->kind == SILT_SYS_DRM) {
         return silt_sys_drm_mmap(d, addr, len, prot, flags, offset);
     }
+    if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
+        (void)sys_munmap(addr, aligned);
+        fixed_flag = VM_MAP_FIXED_NOREPLACE;
+    }
     if ((d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_DRM_PRIME) && d->handle) {
         int64_t mapped = sys_mmap_raw(
             addr, aligned, vprot, sharing | VM_MAP_INHERIT | fixed_flag,
             d->handle, (uint64_t)offset);
         if (mapped < (int64_t)USER_MMAP_BASE) {
+            if (mapped == NEVA_STATUS_ALREADY_EXISTS) return -EEXIST;
             return mapped == NEVA_STATUS_ACCESS_DENIED ? -EACCES : -ENOMEM;
         }
         return (long)mapped;

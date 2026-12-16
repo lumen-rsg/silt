@@ -5,9 +5,9 @@
 #include <sys/select.h>
 #include <sys/timerfd.h>
 
-#define SILT_EPOLL_MAX 32U
-#define SILT_TIMER_MAX 32U
-#define SILT_SFD_MAX   8U
+#define SILT_EPOLL_MAX 64U
+#define SILT_TIMER_MAX 64U
+#define SILT_SFD_MAX   16U
 
 typedef struct {
     int in_use;

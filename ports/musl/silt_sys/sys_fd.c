@@ -78,7 +78,7 @@ static void fd_sync_cloexec_locked(int desc_idx) {
     }
     int all_cloexec = 1;
     for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
-        if (g_silt_sys_fds[fd].desc_idx != (uint8_t)(desc_idx + 1)) continue;
+        if (g_silt_sys_fds[fd].desc_idx != (uint16_t)(desc_idx + 1)) continue;
         if ((g_silt_sys_fds[fd].fd_flags & FD_CLOEXEC) == 0) {
             all_cloexec = 0;
             break;
@@ -102,13 +102,13 @@ static void fd_init_locked(void) {
     int out = desc_alloc_locked(kind, tty, rights, O_WRONLY, NULL);
     int err = desc_alloc_locked(kind, tty, rights, O_WRONLY, NULL);
     if (in >= 0) {
-        g_silt_sys_fds[STDIN_FILENO] = (SiltSysFd){ .desc_idx = (uint8_t)(in + 1) };
+        g_silt_sys_fds[STDIN_FILENO] = (SiltSysFd){ .desc_idx = (uint16_t)(in + 1) };
     }
     if (out >= 0) {
-        g_silt_sys_fds[STDOUT_FILENO] = (SiltSysFd){ .desc_idx = (uint8_t)(out + 1) };
+        g_silt_sys_fds[STDOUT_FILENO] = (SiltSysFd){ .desc_idx = (uint16_t)(out + 1) };
     }
     if (err >= 0) {
-        g_silt_sys_fds[STDERR_FILENO] = (SiltSysFd){ .desc_idx = (uint8_t)(err + 1) };
+        g_silt_sys_fds[STDERR_FILENO] = (SiltSysFd){ .desc_idx = (uint16_t)(err + 1) };
     }
 }
 
@@ -118,7 +118,7 @@ static int fd_alloc_from_locked(int desc_idx, int min_fd, int fd_flags) {
     for (int fd = min_fd; fd < SILT_SYS_FD_MAX; fd++) {
         if (g_silt_sys_fds[fd].desc_idx != 0) continue;
         g_silt_sys_fds[fd] = (SiltSysFd){
-            .desc_idx = (uint8_t)(desc_idx + 1),
+            .desc_idx = (uint16_t)(desc_idx + 1),
             .fd_flags = (uint8_t)fd_flags,
         };
         return fd;
@@ -369,7 +369,7 @@ long silt_sys_dup3(int oldfd, int newfd, int flags) {
     }
     int desc = (int)g_silt_sys_fds[oldfd].desc_idx - 1;
     g_silt_sys_fds[newfd] = (SiltSysFd){
-        .desc_idx = (uint8_t)(desc + 1),
+        .desc_idx = (uint16_t)(desc + 1),
         .fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0,
     };
     g_silt_sys_descs[desc].references++;
@@ -1115,10 +1115,10 @@ int silt_sys_fd_export(SiltExecInfoV3* info) {
         return -E2BIG;
     }
 
-    uint8_t desc_map[SILT_SYS_DESC_MAX];
+    uint16_t desc_map[SILT_SYS_DESC_MAX];
     memset(desc_map, 0, sizeof(desc_map));
     info->dyn_flags |= SILT_EXEC_DYN_FLAG_LINUX_FD_FLAGS;
-    for (int fd = 0; fd < SILT_SYS_FD_MAX && fd < (int)SILT_EXEC_DESCRIPTOR_MAX; fd++) {
+    for (int fd = 0; fd < SILT_SYS_FD_MAX && fd <= (int)UINT8_MAX; fd++) {
         if (!g_silt_sys_fds[fd].desc_idx) continue;
         if ((g_silt_sys_fds[fd].fd_flags & FD_CLOEXEC) != 0) continue;
         int d_idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
@@ -1147,7 +1147,7 @@ int silt_sys_fd_export(SiltExecInfoV3* info) {
                 }
                 target->path_length = (uint16_t)plen;
             }
-            desc_map[d_idx] = (uint8_t)(out_idx + 1U);
+            desc_map[d_idx] = (uint16_t)(out_idx + 1U);
         }
         if (info->descriptor_count >= SILT_EXEC_DESCRIPTOR_MAX) return -EMFILE;
         info->descriptors[info->descriptor_count++] = (SiltExecDescriptorV2){
@@ -1206,12 +1206,13 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
         if (info->description_count > 0
             && info->description_count <= SILT_EXEC_DESCRIPTION_MAX
             && info->descriptor_count <= SILT_EXEC_DESCRIPTOR_MAX) {
+            _Static_assert(SILT_SYS_DESC_MAX > UINT8_MAX && SILT_SYS_FD_MAX > UINT8_MAX,
+                           "fd tables exceed uint8 exec limits");
             memset(g_silt_sys_fds, 0, sizeof(g_silt_sys_fds));
             memset(g_silt_sys_descs, 0, sizeof(g_silt_sys_descs));
             for (uint16_t i = 0; i < info->description_count; i++) {
                 const SiltExecDescriptionV2* src = &info->descriptions[i];
-                if (src->identifier >= SILT_SYS_DESC_MAX
-                    || src->kind == SILT_SYS_FREE || src->kind > SILT_SYS_PROC_STATM) {
+                if (src->kind == SILT_SYS_FREE || src->kind > SILT_SYS_PROC_STATM) {
                     continue;
                 }
                 SiltSysDesc* dst = &g_silt_sys_descs[src->identifier];
@@ -1241,13 +1242,11 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
             }
             for (uint16_t i = 0; i < info->descriptor_count; i++) {
                 const SiltExecDescriptorV2* src = &info->descriptors[i];
-                if (src->descriptor >= SILT_SYS_FD_MAX
-                    || src->description >= SILT_SYS_DESC_MAX
-                    || g_silt_sys_descs[src->description].kind == SILT_SYS_FREE) {
+                if (g_silt_sys_descs[src->description].kind == SILT_SYS_FREE) {
                     continue;
                 }
                 g_silt_sys_fds[src->descriptor] = (SiltSysFd){
-                    .desc_idx = (uint8_t)(src->description + 1U),
+                    .desc_idx = (uint16_t)(src->description + 1U),
                     .fd_flags = src->flags,
                 };
                 g_silt_sys_descs[src->description].references++;

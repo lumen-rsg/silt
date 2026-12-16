@@ -4,8 +4,10 @@
 #include <sys/random.h>
 #include <sys/un.h>
 
-#define SILT_SCM_RIGHTS_MAX 4U
-#define SILT_UNIX_BIND_MAX  16U
+#define SILT_SCM_RIGHTS_MAX    16U
+#define SILT_UNIX_BIND_MAX     64U
+#define SILT_SCM_TAG_TWO_ITEMS (1ULL << 63)
+#define SILT_SCM_TAG_CONT_KIND 0x7FULL
 
 typedef struct {
     int active;
@@ -327,32 +329,74 @@ int silt_unix_connect(int sockfd, const void* addr, uint32_t addrlen) {
     return 0;
 }
 
-static uint64_t pack_fd_tag(const SiltOpenDescription* target) {
-    uint64_t kind = (uint64_t)(target->kind & 0xFFU);
+static int is_passable_desc(const SiltOpenDescription* t) {
+    if (!t || !t->handle) return 0;
+    if ((t->kind == SILT_DESCRIPTION_SOCKETPAIR || t->kind == SILT_DESCRIPTION_EVENTFD)
+        && !t->aux_handle) {
+        return 0;
+    }
+    return t->kind == SILT_DESCRIPTION_SHM
+        || t->kind == SILT_DESCRIPTION_FILE
+        || t->kind == SILT_DESCRIPTION_PIPE_READ
+        || t->kind == SILT_DESCRIPTION_PIPE_WRITE
+        || t->kind == SILT_DESCRIPTION_SOCKETPAIR
+        || t->kind == SILT_DESCRIPTION_EVENTFD;
+}
+
+static uint64_t pack_fd_tag(const SiltOpenDescription* target, uint64_t* out_tag2,
+                            uint32_t* out_h2) {
+    uint64_t kind = (uint64_t)(target->kind & 0x7FU);
     uint64_t st = (uint64_t)((uint32_t)target->status_flags & 0xFFFFU);
     uint64_t aux = target->aux_value & 0xFFFFFFFFFFULL;
+    if (target->kind == SILT_DESCRIPTION_SOCKETPAIR
+        || target->kind == SILT_DESCRIPTION_EVENTFD) {
+        *out_tag2 = (SILT_SCM_TAG_CONT_KIND << 56);
+        *out_h2 = target->aux_handle;
+        return SILT_SCM_TAG_TWO_ITEMS | (kind << 56) | (st << 40) | aux;
+    }
+    *out_tag2 = 0;
+    *out_h2 = 0;
     return (kind << 56) | (st << 40) | aux;
 }
 
-static int install_received_fd(uint32_t handle, uint64_t tag, int cloexec) {
-    SiltDescriptionKind kind = (SiltDescriptionKind)((tag >> 56) & 0xFFU);
-    int status_flags = (int)((tag >> 40) & 0xFFFFU);
-    uint64_t aux = tag & 0xFFFFFFFFFFULL;
+static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
+                               uint64_t tag2, int cloexec) {
+    SiltDescriptionKind kind = (SiltDescriptionKind)((tag1 >> 56) & 0x7FU);
+    int status_flags = (int)((tag1 >> 40) & 0xFFFFU);
+    uint64_t aux = tag1 & 0xFFFFFFFFFFULL;
+    int two_items = (tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0;
+    if (two_items && ((tag2 >> 56) & 0x7FU) != SILT_SCM_TAG_CONT_KIND) {
+        (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
+        return -1;
+    }
     if (kind != SILT_DESCRIPTION_SHM && kind != SILT_DESCRIPTION_FILE
         && kind != SILT_DESCRIPTION_PIPE_READ
-        && kind != SILT_DESCRIPTION_PIPE_WRITE) {
+        && kind != SILT_DESCRIPTION_PIPE_WRITE
+        && kind != SILT_DESCRIPTION_SOCKETPAIR
+        && kind != SILT_DESCRIPTION_EVENTFD) {
         (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
         return -1;
     }
-    int desc = silt_fd_description_alloc(
-        kind, handle,
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_TRANSFER,
-        status_flags, NULL);
+    if ((kind == SILT_DESCRIPTION_SOCKETPAIR || kind == SILT_DESCRIPTION_EVENTFD)
+        && (!two_items || !h2)) {
+        (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
+        return -1;
+    }
+    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+        | HANDLE_RIGHT_TRANSFER;
+    if (kind == SILT_DESCRIPTION_SOCKETPAIR || kind == SILT_DESCRIPTION_EVENTFD) {
+        rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+    }
+    int desc = silt_fd_description_alloc(kind, handle, rights, status_flags, NULL);
     if (desc < 0) {
         (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
         return -1;
     }
+    g_silt_descriptions[desc].aux_handle = h2;
     g_silt_descriptions[desc].aux_value = aux;
     int fd = silt_fd_alloc_from(desc, 0, cloexec ? FD_CLOEXEC : 0);
     if (fd < 0) {
@@ -390,11 +434,7 @@ ssize_t silt_unix_sendmsg(int sockfd, const void* msg_ptr, int flags) {
             memcpy(pass_fds, CMSG_DATA(cmsg), data_len);
             for (size_t i = 0; i < pass_count; i++) {
                 SiltOpenDescription* t = silt_fd_get(pass_fds[i]);
-                if (!t || !t->handle
-                    || (t->kind != SILT_DESCRIPTION_SHM
-                        && t->kind != SILT_DESCRIPTION_FILE
-                        && t->kind != SILT_DESCRIPTION_PIPE_READ
-                        && t->kind != SILT_DESCRIPTION_PIPE_WRITE)) {
+                if (!is_passable_desc(t)) {
                     errno = EBADF;
                     return -1;
                 }
@@ -404,13 +444,24 @@ ssize_t silt_unix_sendmsg(int sockfd, const void* msg_ptr, int flags) {
 
     for (size_t i = 0; i < pass_count; i++) {
         SiltOpenDescription* t = silt_fd_get(pass_fds[i]);
-        uint64_t tag = pack_fd_tag(t);
+        uint64_t tag2 = 0;
+        uint32_t h2 = 0;
+        uint64_t tag1 = pack_fd_tag(t, &tag2, &h2);
         int64_t rc = (int64_t)sys_rpc(
-            desc->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, t->handle, tag);
+            desc->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, t->handle, tag1);
         if (rc != NEVA_STATUS_OK) {
             errno = rc == NEVA_STATUS_PEER_CLOSED ? EPIPE
                 : rc == NEVA_STATUS_WOULD_BLOCK ? EAGAIN : EINVAL;
             return -1;
+        }
+        if ((tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0) {
+            rc = (int64_t)sys_rpc(
+                desc->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, h2, tag2);
+            if (rc != NEVA_STATUS_OK) {
+                errno = rc == NEVA_STATUS_PEER_CLOSED ? EPIPE
+                    : rc == NEVA_STATUS_WOULD_BLOCK ? EAGAIN : EINVAL;
+                return -1;
+            }
         }
     }
 
@@ -465,18 +516,31 @@ ssize_t silt_unix_recvmsg(int sockfd, void* msg_ptr, int flags) {
             if (max_fds > SILT_SCM_RIGHTS_MAX) max_fds = SILT_SCM_RIGHTS_MAX;
         }
         while (rcount < SILT_SCM_RIGHTS_MAX) {
-            uint64_t tag = 0;
-            int64_t h = (int64_t)sys_rpc(
+            uint64_t tag1 = 0;
+            int64_t h1 = (int64_t)sys_rpc(
                 desc->handle, BYTE_STREAM_RPC_RECV_HANDLE,
-                (uint64_t)(uintptr_t)&tag, 0);
-            if (h <= 0) break;
+                (uint64_t)(uintptr_t)&tag1, 0);
+            if (h1 <= 0) break;
+            uint32_t h2 = 0;
+            uint64_t tag2 = 0;
+            if ((tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0) {
+                int64_t r2 = (int64_t)sys_rpc(
+                    desc->handle, BYTE_STREAM_RPC_RECV_HANDLE,
+                    (uint64_t)(uintptr_t)&tag2, 0);
+                if (r2 <= 0) {
+                    (void)sys_handle_close((uint32_t)h1);
+                    break;
+                }
+                h2 = (uint32_t)r2;
+            }
             if (rcount >= max_fds) {
-                (void)sys_handle_close((uint32_t)h);
+                (void)sys_handle_close((uint32_t)h1);
+                if (h2) (void)sys_handle_close(h2);
                 msg->msg_flags |= MSG_CTRUNC;
                 continue;
             }
             int new_fd = install_received_fd(
-                (uint32_t)h, tag, (flags & MSG_CMSG_CLOEXEC) != 0);
+                (uint32_t)h1, tag1, h2, tag2, (flags & MSG_CMSG_CLOEXEC) != 0);
             if (new_fd >= 0) recvd[rcount++] = new_fd;
         }
         if (rcount > 0) {

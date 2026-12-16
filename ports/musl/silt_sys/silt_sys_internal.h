@@ -59,10 +59,10 @@ enum {
 #include <termios.h>
 #include <time.h>
 
-#define SILT_SYS_FD_MAX   128
-#define SILT_SYS_DESC_MAX 128
+#define SILT_SYS_FD_MAX   512
+#define SILT_SYS_DESC_MAX 512
 #define SILT_SYS_IO_BYTES 4096U
-#define SILT_SYS_SHM_MAX  16U
+#define SILT_SYS_SHM_MAX  128U
 
 static inline NevaServiceResult silt_sys_service_call(
         uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
@@ -133,8 +133,8 @@ typedef struct {
 } SiltSysDesc;
 
 typedef struct {
-    uint8_t desc_idx; // 1-based index into g_silt_sys_descs, 0 = closed
-    uint8_t fd_flags; // FD_CLOEXEC
+    uint16_t desc_idx; // 1-based index into g_silt_sys_descs, 0 = closed
+    uint8_t fd_flags;  // FD_CLOEXEC
 } SiltSysFd;
 
 extern SiltSysFd g_silt_sys_fds[SILT_SYS_FD_MAX];

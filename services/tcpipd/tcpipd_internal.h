@@ -43,12 +43,12 @@
 #define TCP_CLOSE_WAIT   TCPIP_TCP_CLOSE_WAIT
 #define TCP_LAST_ACK     TCPIP_TCP_LAST_ACK
 
-#define MAX_SOCKETS       16
+#define MAX_SOCKETS       64
 #define SOCK_BUF_CAP      131072U
-#define MAX_UDP_PACKETS   32
+#define MAX_UDP_PACKETS   64
 #define UDP_PAYLOAD_MAX   1500U
-#define MAX_PENDING_CONNS 8
-#define ARP_CACHE_SIZE    8
+#define MAX_PENDING_CONNS 16
+#define ARP_CACHE_SIZE    32
 #define ARP_PENDING_PKTS  4
 #define LO_QUEUE_CAP      16
 #define TCP_WINDOW        65535U

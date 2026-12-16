@@ -241,6 +241,7 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
 
     char* prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char*)"";
     __init_libc((char**)envp_and_auxv, prog);
+    __default_stacksize = 2U * 1024U * 1024U;
     {
         volatile uintptr_t stack_probe = (uintptr_t)&stack_probe;
         uintptr_t stack_top = (stack_probe + USER_PAGE_SIZE - 1U)

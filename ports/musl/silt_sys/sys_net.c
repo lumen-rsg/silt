@@ -6,8 +6,10 @@
 #include <sys/un.h>
 
 #define TCPIP_IPC_CHUNK 4000U
-#define SILT_SCM_RIGHTS_MAX 4U
-#define SILT_UNIX_BIND_MAX  16U
+#define SILT_SCM_RIGHTS_MAX    16U
+#define SILT_UNIX_BIND_MAX     64U
+#define SILT_SCM_TAG_TWO_ITEMS (1ULL << 63)
+#define SILT_SCM_TAG_CONT_KIND 0x7FULL
 
 typedef struct {
     int active;
@@ -843,34 +845,91 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
     return (long)got;
 }
 
-static uint64_t pack_fd_tag(const SiltSysDesc* target) {
-    uint64_t kind = (uint64_t)(target->kind & 0xFFU);
+static int is_passable_fd(const SiltSysDesc* t) {
+    if (!t || !t->handle) return 0;
+    if ((t->kind == SILT_SYS_SOCKETPAIR || t->kind == SILT_SYS_EVENTFD)
+        && !t->aux_handle) {
+        return 0;
+    }
+    return t->kind == SILT_SYS_SHM
+        || t->kind == SILT_SYS_FILE
+        || t->kind == SILT_SYS_PIPE_READ
+        || t->kind == SILT_SYS_PIPE_WRITE
+        || t->kind == SILT_SYS_PTY_MASTER
+        || t->kind == SILT_SYS_PTY_SLAVE
+        || t->kind == SILT_SYS_SOCKETPAIR
+        || t->kind == SILT_SYS_EVENTFD
+        || t->kind == SILT_SYS_DRM_PRIME;
+}
+
+static uint64_t pack_fd_tag(const SiltSysDesc* target, uint64_t* out_tag2,
+                            uint32_t* out_h2) {
+    uint64_t kind = (uint64_t)(target->kind & 0x7FU);
     uint64_t st = (uint64_t)((uint32_t)target->status_flags & 0xFFFFU);
+    if (target->kind == SILT_SYS_DRM_PRIME) {
+        *out_tag2 = (SILT_SCM_TAG_CONT_KIND << 56)
+            | (((uint64_t)target->cached_size & 0xFFFFFFULL) << 32)
+            | (target->aux_value & 0xFFFFFFFFULL);
+        *out_h2 = target->handle;
+        return SILT_SCM_TAG_TWO_ITEMS | (kind << 56) | (st << 40)
+            | (uint64_t)target->aux_handle;
+    }
+    if (target->kind == SILT_SYS_SOCKETPAIR || target->kind == SILT_SYS_EVENTFD) {
+        *out_tag2 = (SILT_SCM_TAG_CONT_KIND << 56);
+        *out_h2 = target->aux_handle;
+        return SILT_SCM_TAG_TWO_ITEMS | (kind << 56) | (st << 40)
+            | (target->aux_value & 0xFFFFFFFFFFULL);
+    }
+    *out_tag2 = 0;
+    *out_h2 = 0;
     uint64_t aux = target->aux_value & 0xFFFFFFFFFFULL;
     return (kind << 56) | (st << 40) | aux;
 }
 
-static int install_received_fd(uint32_t handle, uint64_t tag, int cloexec) {
-    SiltSysKind kind = (SiltSysKind)((tag >> 56) & 0xFFU);
-    int status_flags = (int)((tag >> 40) & 0xFFFFU);
-    uint64_t aux = tag & 0xFFFFFFFFFFULL;
-    if (kind != SILT_SYS_SHM && kind != SILT_SYS_FILE
-        && kind != SILT_SYS_PIPE_READ && kind != SILT_SYS_PIPE_WRITE
-        && kind != SILT_SYS_PTY_MASTER && kind != SILT_SYS_PTY_SLAVE) {
+static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
+                               uint64_t tag2, int cloexec) {
+    SiltSysKind kind = (SiltSysKind)((tag1 >> 56) & 0x7FU);
+    int status_flags = (int)((tag1 >> 40) & 0xFFFFU);
+    uint64_t aux = tag1 & 0xFFFFFFFFFFULL;
+    int two_items = (tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0;
+    if (two_items && ((tag2 >> 56) & 0x7FU) != SILT_SCM_TAG_CONT_KIND) {
         (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
         return -1;
     }
-    int d = silt_sys_desc_alloc(
-        kind, handle,
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_TRANSFER,
-        status_flags, NULL);
-    if (d < 0) { (void)sys_handle_close(handle); return -1; }
+    if (kind != SILT_SYS_SHM && kind != SILT_SYS_FILE
+        && kind != SILT_SYS_PIPE_READ && kind != SILT_SYS_PIPE_WRITE
+        && kind != SILT_SYS_PTY_MASTER && kind != SILT_SYS_PTY_SLAVE
+        && kind != SILT_SYS_SOCKETPAIR && kind != SILT_SYS_EVENTFD
+        && kind != SILT_SYS_DRM_PRIME) {
+        (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
+        return -1;
+    }
+    if ((kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD
+         || kind == SILT_SYS_DRM_PRIME)
+        && (!two_items || !h2)) {
+        (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
+        return -1;
+    }
+    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+        | HANDLE_RIGHT_TRANSFER;
+    if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
+        rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+    }
+    int d = silt_sys_desc_alloc(kind, handle, rights, status_flags, NULL);
+    if (d < 0) {
+        (void)sys_handle_close(handle);
+        if (h2) (void)sys_handle_close(h2);
+        return -1;
+    }
     if (kind == SILT_SYS_PTY_MASTER) {
         NevaServiceResult sres = sys_service_call(
             handle, PTY_MASTER_RPC_GET_SLAVE_ID, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
         if ((int64_t)sres.value > 0) aux = sres.value;
         silt_sys_pty_record_identity(aux);
+        g_silt_sys_descs[d].aux_value = aux;
     } else if (kind == SILT_SYS_PTY_SLAVE) {
         NevaTtyMetadataV1 meta = { 0 };
         if (sys_service_call(
@@ -879,8 +938,18 @@ static int install_received_fd(uint32_t handle, uint64_t tag, int cloexec) {
             aux = meta.terminal_id;
             silt_sys_pty_record_identity(aux);
         }
+        g_silt_sys_descs[d].aux_value = aux;
+    } else if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
+        g_silt_sys_descs[d].aux_handle = h2;
+        g_silt_sys_descs[d].aux_value = aux;
+    } else if (kind == SILT_SYS_DRM_PRIME) {
+        if (h2) (void)sys_handle_close(h2);
+        g_silt_sys_descs[d].aux_handle = (uint32_t)(tag1 & 0xFFFFFFFFULL);
+        g_silt_sys_descs[d].aux_value = tag2 & 0xFFFFFFFFULL;
+        g_silt_sys_descs[d].cached_size = (tag2 >> 32) & 0xFFFFFFULL;
+    } else {
+        g_silt_sys_descs[d].aux_value = aux;
     }
-    g_silt_sys_descs[d].aux_value = aux;
     int fd = silt_sys_fd_alloc_from(d, 0, cloexec ? FD_CLOEXEC : 0);
     if (fd < 0) { silt_sys_desc_release(d); return -1; }
     silt_sys_fd_sync_cloexec(d);
@@ -951,19 +1020,21 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
 
     for (size_t i = 0; i < pass_count; i++) {
         SiltSysDesc* t = silt_sys_fd_get(pass_fds[i], NULL);
-        if (!t || !t->handle
-            || (t->kind != SILT_SYS_SHM && t->kind != SILT_SYS_FILE
-                && t->kind != SILT_SYS_PIPE_READ && t->kind != SILT_SYS_PIPE_WRITE
-                && t->kind != SILT_SYS_PTY_MASTER && t->kind != SILT_SYS_PTY_SLAVE)) {
-            return -EBADF;
-        }
+        if (!is_passable_fd(t)) return -EBADF;
     }
     for (size_t i = 0; i < pass_count; i++) {
         SiltSysDesc* t = silt_sys_fd_get(pass_fds[i], NULL);
-        uint64_t tag = pack_fd_tag(t);
+        uint64_t tag2 = 0;
+        uint32_t h2 = 0;
+        uint64_t tag1 = pack_fd_tag(t, &tag2, &h2);
         int64_t rc = (int64_t)sys_rpc(
-            d->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, t->handle, tag);
+            d->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, t->handle, tag1);
         if (rc != NEVA_STATUS_OK) return -silt_sys_status_errno((NevaStatus)rc);
+        if ((tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0) {
+            rc = (int64_t)sys_rpc(
+                d->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, h2, tag2);
+            if (rc != NEVA_STATUS_OK) return -silt_sys_status_errno((NevaStatus)rc);
+        }
     }
 
     long total = 0;
@@ -1041,34 +1112,51 @@ long silt_sys_recvmsg(int fd, struct msghdr* msg, int flags) {
         if (n == 0 || (size_t)n < msg->msg_iov[i].iov_len) break;
     }
 
-    if (msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)) {
+    int64_t q = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+    if (q >= 0 && ((uint64_t)q & NEVA_BYTE_STREAM_HANDLE_READY) != 0) {
         int recvd[SILT_SCM_RIGHTS_MAX];
         size_t rcount = 0;
-        size_t max_fds = (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int);
-        if (max_fds > SILT_SCM_RIGHTS_MAX) max_fds = SILT_SCM_RIGHTS_MAX;
+        size_t max_fds = 0;
+        if (msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)) {
+            max_fds = (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int);
+            if (max_fds > SILT_SCM_RIGHTS_MAX) max_fds = SILT_SCM_RIGHTS_MAX;
+        }
         while (rcount < SILT_SCM_RIGHTS_MAX) {
-            uint64_t tag = 0;
-            int64_t h = (int64_t)sys_rpc(
+            uint64_t tag1 = 0;
+            int64_t h1 = (int64_t)sys_rpc(
                 d->handle, BYTE_STREAM_RPC_RECV_HANDLE,
-                (uint64_t)(uintptr_t)&tag, 0);
-            if (h <= 0) break;
+                (uint64_t)(uintptr_t)&tag1, 0);
+            if (h1 <= 0) break;
+            uint32_t h2 = 0;
+            uint64_t tag2 = 0;
+            if ((tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0) {
+                int64_t r2 = (int64_t)sys_rpc(
+                    d->handle, BYTE_STREAM_RPC_RECV_HANDLE,
+                    (uint64_t)(uintptr_t)&tag2, 0);
+                if (r2 <= 0) {
+                    (void)sys_handle_close((uint32_t)h1);
+                    break;
+                }
+                h2 = (uint32_t)r2;
+            }
             if (rcount >= max_fds) {
-                (void)sys_handle_close((uint32_t)h);
+                (void)sys_handle_close((uint32_t)h1);
+                if (h2) (void)sys_handle_close(h2);
                 msg->msg_flags |= MSG_CTRUNC;
                 continue;
             }
             int nfd = install_received_fd(
-                (uint32_t)h, tag, (flags & MSG_CMSG_CLOEXEC) != 0);
+                (uint32_t)h1, tag1, h2, tag2, (flags & MSG_CMSG_CLOEXEC) != 0);
             if (nfd >= 0) recvd[rcount++] = nfd;
         }
-        if (rcount > 0) {
+        if (rcount > 0 && msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)) {
             struct cmsghdr* cmsg = CMSG_FIRSTHDR(msg);
             cmsg->cmsg_level = SOL_SOCKET;
             cmsg->cmsg_type = SCM_RIGHTS;
             cmsg->cmsg_len = CMSG_LEN(rcount * sizeof(int));
             memcpy(CMSG_DATA(cmsg), recvd, rcount * sizeof(int));
             msg->msg_controllen = (socklen_t)CMSG_SPACE(rcount * sizeof(int));
-        } else {
+        } else if (msg->msg_control) {
             msg->msg_controllen = 0;
         }
     } else if (msg->msg_control) {

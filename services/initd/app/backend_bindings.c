@@ -12,7 +12,7 @@ static uint32_t create_user_factory(uint32_t factory) {
             .version = NEVA_SERVICE_ABI_VERSION,
             .size = sizeof(NevaDomainLimitsV1),
             .max_processes = 512,
-            .max_handles = 8192,
+            .max_handles = NEVA_DOMAIN_MAX_HANDLES,
             .max_reserved_pages = VM_DOMAIN_LIMIT_RESERVED_PAGES,
             .max_committed_private_pages = VM_DOMAIN_LIMIT_COMMITTED_PRIVATE_PAGES,
             .max_resident_pages = VM_DOMAIN_LIMIT_RESIDENT_PAGES,

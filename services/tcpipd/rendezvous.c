@@ -1,7 +1,7 @@
 #include "tcpipd_internal.h"
 #include "byte_stream.h"
 
-#define TCPIP_RENDEZVOUS_MAX 32U
+#define TCPIP_RENDEZVOUS_MAX 128U
 
 typedef struct {
     int active;
