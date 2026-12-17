@@ -166,6 +166,7 @@ void sessiond_run_sshd_service(void) {
     uint32_t tcpip = sessiond_startup_handle("tcpip", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t power = sessiond_startup_handle("power", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t gpu = sessiond_startup_handle("gpu", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t audio = sessiond_startup_handle("audio", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t control = sessiond_startup_handle("control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     NevaStartupHandleV1 forbidden;
     NevaDomainLimitsV1 limits = sessiond_limits(0);
@@ -213,7 +214,7 @@ void sessiond_run_sshd_service(void) {
     uint32_t empty_event = (uint32_t)empty_result;
     int64_t process_result = sessiond_spawn_sshd_launcher(
         factory, executable, domain, console, system, root, catalog,
-        tcpip, auth, power, gpu);
+        tcpip, auth, power, gpu, audio);
     if (process_result <= 0 || process_result > UINT32_MAX) {
         neva_log_err("sshd.service: FAIL launcher spawn");
         sys_exit(1);

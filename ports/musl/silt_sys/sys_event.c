@@ -633,6 +633,11 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
             }
             waitable = 1;
             break;
+        case SILT_SYS_SND_DSP:
+        case SILT_SYS_SND_MIXER:
+        case SILT_SYS_SND_STAT:
+            (void)silt_sys_snd_poll_ready(d, events, &rev, &waitable);
+            break;
         case SILT_SYS_EPOLL:
             if (depth < 2 && d->handle >= 1U && d->handle <= SILT_EPOLL_MAX
                 && (events & (POLLIN | POLLRDNORM)) != 0) {
@@ -709,6 +714,9 @@ uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
         uint32_t ev = g_sfds[d->handle - 1U].event_handle;
         silt_sys_unlock(&g_event_lock);
         return ev ? sys_handle_dup(ev, HANDLE_RIGHT_READ) : NEVA_INVALID_HANDLE;
+    }
+    if (d->kind == SILT_SYS_SND_DSP) {
+        return silt_sys_snd_dup_wait_event();
     }
     return NEVA_INVALID_HANDLE;
 }

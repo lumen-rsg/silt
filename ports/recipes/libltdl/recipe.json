@@ -1,0 +1,14 @@
+{
+  "name": "libltdl",
+  "version": "2.5.4",
+  "release": 1,
+  "summary": "System independent dlopen wrapper from GNU Libtool",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://ftp.gnu.org/gnu/libtool/libtool-2.5.4.tar.xz",
+  "sha256": "f81f5860666b0bc7d84baddefa60d1cb9fa6fceb2398cc3baca6afaa60266675",
+  "build_system": "script",
+  "build_script": "build.py",
+  "source_subdir": "libltdl",
+  "depends": [],
+  "requires": ["silt-musl"]
+}

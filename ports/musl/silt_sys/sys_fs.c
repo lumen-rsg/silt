@@ -309,6 +309,9 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
     if (silt_sys_drm_is_path(norm)) {
         return silt_sys_drm_open(norm, flags);
     }
+    if (silt_sys_snd_is_path(norm)) {
+        return silt_sys_snd_open(norm, flags);
+    }
     if (silt_sys_proc_is_path(norm)) {
         return silt_sys_proc_open(norm, flags);
     }
@@ -530,6 +533,10 @@ long silt_sys_fstat(int fd, struct stat* st) {
         || d->kind == SILT_SYS_SYSFS_FILE) {
         return silt_sys_drm_fstat(d, st);
     }
+    if (d->kind == SILT_SYS_SND_DSP || d->kind == SILT_SYS_SND_MIXER
+        || d->kind == SILT_SYS_SND_STAT) {
+        return silt_sys_snd_fstat(d, st);
+    }
     if (d->kind == SILT_SYS_ROOT_DIR) {
         memset(st, 0, sizeof(*st));
         st->st_ino = 1;
@@ -586,6 +593,9 @@ long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags
     if (silt_sys_drm_is_path(norm)) {
         return silt_sys_drm_stat(norm, st, flags);
     }
+    if (silt_sys_snd_is_path(norm)) {
+        return silt_sys_snd_stat(norm, st, flags);
+    }
     if (silt_sys_proc_is_path(norm)) {
         return silt_sys_proc_stat(norm, st, flags);
     }
@@ -638,6 +648,9 @@ long silt_sys_faccessat(int dirfd, const char* path, int mode, int flags) {
     }
     if (silt_sys_drm_is_path(norm)) {
         return silt_sys_drm_access(norm, mode);
+    }
+    if (silt_sys_snd_is_path(norm)) {
+        return silt_sys_snd_access(norm, mode);
     }
     if (silt_sys_proc_is_path(norm)) {
         return silt_sys_proc_access(norm, mode);

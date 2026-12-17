@@ -110,6 +110,9 @@ typedef enum {
     SILT_SYS_DRM_PRIME,
     SILT_SYS_SYSFS_DIR,
     SILT_SYS_SYSFS_FILE,
+    SILT_SYS_SND_DSP,
+    SILT_SYS_SND_MIXER,
+    SILT_SYS_SND_STAT,
 } SiltSysKind;
 
 typedef struct {
@@ -423,3 +426,19 @@ long silt_sys_drm_mmap(SiltSysDesc* d, void* addr, size_t len, int prot,
                        int flags, off_t offset);
 void silt_sys_drm_close(SiltSysDesc* d);
 void silt_sys_drm_after_fork_child(void);
+
+// Audio / OSS capability bridge (sys_snd.c)
+int silt_sys_snd_is_path(const char* norm);
+size_t silt_sys_snd_stat_size(void);
+long silt_sys_snd_open(const char* norm, int flags);
+long silt_sys_snd_stat(const char* norm, struct stat* st, int flags);
+long silt_sys_snd_fstat(SiltSysDesc* d, struct stat* st);
+long silt_sys_snd_access(const char* norm, int mode);
+long silt_sys_snd_read(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov);
+long silt_sys_snd_write(SiltSysDesc* d, const void* buf, size_t count);
+long silt_sys_snd_ioctl(SiltSysDesc* d, unsigned long req, long arg);
+void silt_sys_snd_close(SiltSysDesc* d);
+void silt_sys_snd_after_fork_child(void);
+int silt_sys_snd_poll_ready(SiltSysDesc* d, short events, short* revents_out,
+                            int* waitable_out);
+uint32_t silt_sys_snd_dup_wait_event(void);

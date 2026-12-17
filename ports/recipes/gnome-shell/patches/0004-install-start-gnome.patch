@@ -44,7 +44,7 @@
 +application/x-font-ttf=org.gnome.font-viewer.desktop
 --- /dev/null
 +++ b/src/start-gnome
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,98 @@
 +#!/bin/sh
 +export HOME=/var/lib/shell
 +if [ -x /bin/zsh ]; then
@@ -94,11 +94,20 @@
 +if ! dbus_probe /var/lib/shell/dbus.sock; then
 +  rm -rf /var/lib/shell/run
 +fi
-+mkdir -p /var/lib/shell/run /var/lib/shell/.cache /var/lib/shell/tmp /var/lib/shell/.config/dconf
-+chmod 700 /var/lib/shell/run
++mkdir -p /var/lib/shell/run /var/lib/shell/run/pulse /var/lib/shell/.cache /var/lib/shell/tmp /var/lib/shell/.config/dconf
++chmod 700 /var/lib/shell/run /var/lib/shell/run/pulse
 +rm -f /var/lib/shell/run/gnome-shell-disable-extensions \
 +  /var/lib/shell/run/wayland-0 /var/lib/shell/run/wayland-0.lock
 +rm -rf /var/lib/shell/.config/ibus
++
++if [ -x /bin/pulseaudio ] && [ ! -e /var/lib/shell/run/pulse/native ]; then
++  /bin/pulseaudio --daemonize=no --exit-idle-time=-1 >/var/lib/shell/pa.log 2>&1 &
++  _pw=0
++  while [ "$_pw" -lt 30 ] && [ ! -e /var/lib/shell/run/pulse/native ]; do
++    _pw=$((_pw + 1))
++    sleep 0.1 2>/dev/null || usleep 100000 2>/dev/null || true
++  done
++fi
 +
 +PERF_OV="/usr/share/glib-2.0/schemas/10_silt-perf.gschema.override"
 +ZSH_OV="/usr/share/glib-2.0/schemas/20_silt-zsh.gschema.override"

@@ -1141,6 +1141,8 @@ def stage_sdk(silt_source: Path, silt_build: Path) -> Path:
         "videodev2.h",
         "v4l2-common.h",
         "v4l2-controls.h",
+        "soundcard.h",
+        "patchkey.h",
         "hdlc/ioctl.h",
     ):
         host_hdr = Path("/usr/include/linux") / hdr_name

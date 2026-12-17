@@ -46,9 +46,12 @@ NevaServiceResult silt_fd_mutate_path(const char* path, uint32_t rights,
         .name_offset = sizeof(*request),
         .name_length = (uint16_t)name_length,
         .kind = kind,
+        .flags = (method == DIRECTORY_RPC_CREATE) ? NEVA_MUTATION_FLAG_SET_OWNER : 0U,
         .requested_rights = rights,
         .mode = mode & 0777U & ~(uint32_t)silt_creation_mask(),
         .expected_directory_generation = info.directory_generation,
+        .owner_uid = (method == DIRECTORY_RPC_CREATE) ? (uint16_t)neva_geteuid() : 0U,
+        .owner_gid = (method == DIRECTORY_RPC_CREATE) ? (uint16_t)neva_getegid() : 0U,
     };
     memcpy(payload + sizeof(*request), leaf, name_length);
     NevaServiceResult created = sys_service_call(

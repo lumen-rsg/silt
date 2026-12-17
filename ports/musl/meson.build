@@ -94,6 +94,7 @@ silt_musl_sys_sources = [
   'sys_net.c',
   'sys_proc.c',
   'sys_procfs.c',
+  'sys_snd.c',
   'sys_time_misc.c',
   'sys_tty.c',
 ]

@@ -35,6 +35,7 @@ typedef struct {
     uint32_t logical_block_count;
     uint32_t logical_display;
     uint32_t logical_gpu;
+    uint32_t logical_audio;
     uint32_t logical_input[4];
     uint32_t logical_input_count;
     uint32_t rescue_process;

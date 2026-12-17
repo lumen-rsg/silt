@@ -54,6 +54,7 @@ neva_drv_virtio_blk = neva_build_root / 'adapters/drivers/drv-virtio-blk.elf'
 neva_drv_ram_blk = neva_build_root / 'adapters/drivers/drv-ram-blk.elf'
 neva_drv_virtio_gpu = neva_build_root / 'adapters/drivers/drv-virtio-gpu.elf'
 neva_drv_virtio_input = neva_build_root / 'adapters/drivers/drv-virtio-input.elf'
+neva_drv_virtio_snd = neva_build_root / 'adapters/drivers/drv-virtio-snd.elf'
 foreach required : [
   neva_crt0,
   neva_libneva,
@@ -67,6 +68,7 @@ foreach required : [
   neva_drv_ram_blk,
   neva_drv_virtio_gpu,
   neva_drv_virtio_input,
+  neva_drv_virtio_snd,
 ]
   if not fs.is_file(required)
     error('required Neva SDK artifact is missing: ' + required)

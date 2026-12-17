@@ -521,7 +521,7 @@ long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen) {
         if (!ep) return -EACCES;
 
         int mfd = (int)silt_sys_openat(AT_FDCWD, norm, O_RDONLY, 0);
-        if (mfd < 0) return mfd == -ENOENT ? -ECONNREFUSED : mfd;
+        if (mfd < 0) return mfd;
         uint64_t cookie[2] = { 0, 0 };
         long rlen = silt_sys_read(mfd, cookie, sizeof(cookie));
         (void)silt_sys_close(mfd);

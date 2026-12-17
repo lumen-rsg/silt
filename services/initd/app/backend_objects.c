@@ -158,7 +158,7 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
 
     struct {
         NevaDeviceManagerListV1 header;
-        NevaLogicalDeviceEntryV1 entries[16];
+        NevaLogicalDeviceEntryV1 entries[NEVA_LOGICAL_DEVICE_MAX];
     } listing = {
         .header = {
             .magic = NEVA_DEVMGR_LIST_MAGIC,
@@ -166,7 +166,7 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
             .size = sizeof(NevaDeviceManagerListV1),
             .expected_generation = info.generation,
             .filter_class = NEVA_DEVICE_OTHER,
-            .entry_capacity = 16,
+            .entry_capacity = NEVA_LOGICAL_DEVICE_MAX,
         },
     };
     NevaServiceResult l_res = sys_service_call(
@@ -185,9 +185,12 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
             && !context->logical_display;
         int want_gpu = entry->device_class == NEVA_DEVICE_GPU
             && !context->logical_gpu;
+        int want_audio = entry->device_class == NEVA_DEVICE_AUDIO
+            && !context->logical_audio;
         int want_inp = entry->device_class == NEVA_DEVICE_INPUT
             && context->logical_input_count < 4U;
-        if (!want_net && !want_blk && !want_disp && !want_gpu && !want_inp) {
+        if (!want_net && !want_blk && !want_disp && !want_gpu
+            && !want_audio && !want_inp) {
             continue;
         }
 
@@ -216,6 +219,8 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
             context->logical_display = opened.handle;
         } else if (want_gpu) {
             context->logical_gpu = opened.handle;
+        } else if (want_audio) {
+            context->logical_audio = opened.handle;
         } else {
             context->logical_input[context->logical_input_count++] =
                 opened.handle;

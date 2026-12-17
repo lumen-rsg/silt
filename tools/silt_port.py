@@ -192,12 +192,12 @@ def _stage_runtime_pkg(
                 continue
         copy_item(real, pkg_root / "lib" / chosen, "--strip-unneeded")
 
-    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-51/..., /lib/pulseaudio/..., /lib/gnome-shell/..., /lib/gnome-settings-daemon-51/...)
-    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-51",), ("mutter-51", "plugins"), ("pulseaudio",), ("gnome-shell",), ("gnome-settings-daemon-51",)):
+    # 2b. Loadable runtime modules (/lib/gio/modules/*.so, /lib/dri/*.so, /lib/gbm/*.so, /lib/mutter-51/..., /lib/pulseaudio/..., /lib/pulseaudio/modules/*.so, /lib/gnome-shell/..., /lib/gnome-settings-daemon-51/...)
+    for mod_sub in (("gio", "modules"), ("dri",), ("gbm",), ("mutter-51",), ("mutter-51", "plugins"), ("pulseaudio",), ("pulseaudio", "modules"), ("pulse-17.0", "modules"), ("gnome-shell",), ("gnome-settings-daemon-51",)):
         for base_lib in (staging / "lib", staging / "usr" / "lib"):
             mod_dir = base_lib.joinpath(*mod_sub)
             if mod_dir.is_dir():
-                if mod_sub == ("dri",):
+                if mod_sub in (("dri",), ("pulseaudio", "modules"), ("pulse-17.0", "modules")):
                     for item in sorted(mod_dir.iterdir()):
                         if not item.is_dir() and (item.name.endswith(".so") or ".so." in item.name):
                             real = item.resolve()
@@ -308,7 +308,7 @@ def _stage_runtime_pkg(
                     dst_d = pkg_root / "usr" / "share" / rel_cur / dn
                     copy_item(src_d, dst_d, None)
 
-    # 4. /etc/conf.d
+    # 4. /etc/conf.d and /etc/pulse
     conf_dir = staging / "etc" / "conf.d"
     if conf_dir.is_dir():
         for root_str, _, files in os.walk(conf_dir, followlinks=False):
@@ -316,6 +316,13 @@ def _stage_runtime_pkg(
             rel_cur = cur.relative_to(conf_dir)
             for fn in files:
                 copy_item(cur / fn, pkg_root / "etc" / "conf.d" / rel_cur / fn, None)
+    pulse_etc = staging / "etc" / "pulse"
+    if pulse_etc.is_dir():
+        for root_str, _, files in os.walk(pulse_etc, followlinks=False):
+            cur = Path(root_str)
+            rel_cur = cur.relative_to(pulse_etc)
+            for fn in files:
+                copy_item(cur / fn, pkg_root / "etc" / "pulse" / rel_cur / fn, None)
 
     return sonames
 

@@ -176,6 +176,8 @@ static void desc_close_detached(SiltSysDesc* d) {
         silt_sys_proc_close(d);
     } else if (d->kind == SILT_SYS_DRM) {
         silt_sys_drm_close(d);
+    } else if (d->kind == SILT_SYS_SND_DSP) {
+        silt_sys_snd_close(d);
     } else if (d->kind == SILT_SYS_DIRECTORY) {
         if (d->aux_handle) (void)sys_shm_unmap(d->aux_handle);
         if (d->handle) (void)sys_handle_close(d->handle);
@@ -265,6 +267,7 @@ void silt_sys_fd_after_fork_parent(void) {
 
 void silt_sys_fd_after_fork_child(void) {
     silt_sys_drm_after_fork_child();
+    silt_sys_snd_after_fork_child();
     silt_sys_lock_reset(&g_file_io_shm_lock);
     if (g_file_io_shm_handle) {
         (void)sys_handle_close(g_file_io_shm_handle);
@@ -582,7 +585,8 @@ long silt_sys_lseek(int fd, off_t offset, int whence) {
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
         && d->kind != SILT_SYS_PROC_STATM
         && d->kind != SILT_SYS_PROC_FILE
-        && d->kind != SILT_SYS_SYSFS_FILE) {
+        && d->kind != SILT_SYS_SYSFS_FILE
+        && d->kind != SILT_SYS_SND_STAT) {
         return -ESPIPE;
     }
     uint64_t size = 0;
@@ -591,6 +595,8 @@ long silt_sys_lseek(int fd, off_t offset, int whence) {
             size = (uint64_t)d->proc_len;
         } else if (d->kind == SILT_SYS_SYSFS_FILE) {
             size = (uint64_t)silt_sys_drm_uevent_size();
+        } else if (d->kind == SILT_SYS_SND_STAT) {
+            size = (uint64_t)silt_sys_snd_stat_size();
         } else if (d->kind == SILT_SYS_SHM) {
             size = d->aux_value;
         } else if (d->kind == SILT_SYS_FILE) {
@@ -911,6 +917,9 @@ static long fd_read_impl(int fd, void* buf, size_t count, off_t* off_ov) {
             return silt_sys_proc_read(d, buf, count, off_ov);
         case SILT_SYS_SYSFS_FILE:
             return silt_sys_drm_read(d, buf, count, off_ov);
+        case SILT_SYS_SND_DSP:
+        case SILT_SYS_SND_STAT:
+            return silt_sys_snd_read(d, buf, count, off_ov);
         case SILT_SYS_DIRECTORY:
         case SILT_SYS_PROC_DIR:
         case SILT_SYS_ROOT_DIR:
@@ -954,6 +963,8 @@ static long fd_write_impl(int fd, const void* buf, size_t count, off_t* off_ov) 
             return silt_sys_eventfd_io(d, (void*)(uintptr_t)buf, count, 1);
         case SILT_SYS_FILE:
             return file_io(d, (void*)(uintptr_t)buf, count, 1, off_ov);
+        case SILT_SYS_SND_DSP:
+            return silt_sys_snd_write(d, buf, count);
         default:
             return -EBADF;
     }
@@ -974,7 +985,8 @@ long silt_sys_pread64(int fd, void* buf, size_t count, off_t offset) {
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
         && d->kind != SILT_SYS_PROC_STATM
         && d->kind != SILT_SYS_PROC_FILE
-        && d->kind != SILT_SYS_SYSFS_FILE) return -ESPIPE;
+        && d->kind != SILT_SYS_SYSFS_FILE
+        && d->kind != SILT_SYS_SND_STAT) return -ESPIPE;
     return fd_read_impl(fd, buf, count, &offset);
 }
 
@@ -985,7 +997,8 @@ long silt_sys_pwrite64(int fd, const void* buf, size_t count, off_t offset) {
     if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_SHM
         && d->kind != SILT_SYS_PROC_STATM
         && d->kind != SILT_SYS_PROC_FILE
-        && d->kind != SILT_SYS_SYSFS_FILE) return -ESPIPE;
+        && d->kind != SILT_SYS_SYSFS_FILE
+        && d->kind != SILT_SYS_SND_STAT) return -ESPIPE;
     return fd_write_impl(fd, buf, count, &offset);
 }
 
@@ -1093,6 +1106,10 @@ long silt_sys_ioctl(int fd, unsigned long req, long arg) {
         }
     }
     if (d->kind == SILT_SYS_DRM) return silt_sys_drm_ioctl(d, req, arg);
+    if (d->kind == SILT_SYS_SND_DSP || d->kind == SILT_SYS_SND_MIXER
+        || d->kind == SILT_SYS_SND_STAT) {
+        return silt_sys_snd_ioctl(d, req, arg);
+    }
     return silt_sys_tty_ioctl(fd, d, req, arg);
 }
 
