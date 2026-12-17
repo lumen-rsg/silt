@@ -1,7 +1,7 @@
 {
   "name": "gtk3",
   "version": "3.24.43",
-  "release": 1,
+  "release": 2,
   "summary": "GTK+ 3 multi-platform GUI toolkit (Wayland + Cairo)",
   "license": "LGPL-2.1-or-later",
   "source_url": "https://download.gnome.org/sources/gtk+/3.24/gtk+-3.24.43.tar.xz",
@@ -20,12 +20,14 @@
     "gdk-pixbuf",
     "at-spi2-core",
     "libepoxy",
+    "wayland-cursor",
     "wayland-protocols",
     "gsettings-desktop-schemas"
   ],
   "requires": [
     "silt-musl",
     "silt-wayland",
+    "wayland-cursor",
     "glib2",
     "cairo",
     "pango",

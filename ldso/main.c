@@ -11,7 +11,8 @@ static void extract_ld_library_path(const SiltExecInfoV3* info,
     if (!info) return;
     for (uint16_t i = 0; i < info->environment_count; i++) {
         const SiltExecStringV2* s = &info->environment[i];
-        if ((size_t)s->offset + (size_t)s->length >= sizeof(info->strings)) {
+        if ((size_t)s->offset >= info->string_bytes
+            || (size_t)s->length >= (size_t)info->string_bytes - (size_t)s->offset) {
             continue;
         }
         const char* entry = info->strings + s->offset;
@@ -51,9 +52,7 @@ LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
     }
 
     const SiltExecInfoV3* info = (const SiltExecInfoV3*)exec_info_addr;
-    if (!info || info->magic != SILT_EXEC_INFO_MAGIC
-        || info->version != SILT_EXEC_INFO_VERSION
-        || info->total_size != sizeof(*info)
+    if (!silt_exec_info_v3_valid(info)
         || (info->dyn_flags & SILT_EXEC_DYN_FLAG_PRESENT) == 0
         || !info->dyn_exec_vmo) {
         ld_die(g_ldso.console, "missing dynamic executable handoff");

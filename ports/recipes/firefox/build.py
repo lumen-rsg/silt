@@ -135,11 +135,75 @@ def main() -> int:
     wrapper = bin_dir / "firefox"
     wrapper.write_text(
         "#!/bin/sh\n"
+        'export HOME="${HOME:-/var/lib/shell}"\n'
         'export MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"\n'
+        'if [ -z "${TMPDIR:-}" ]; then\n'
+        '  _ff_tmp="$HOME/.cache/tmp"\n'
+        '  mkdir -p "$_ff_tmp" 2>/dev/null && export TMPDIR="$_ff_tmp"\n'
+        "fi\n"
+        'if [ -z "${WAYLAND_DISPLAY:-}" ]; then\n'
+        '  _xdg="${XDG_RUNTIME_DIR:-$HOME/run}"\n'
+        '  if [ -S "$_xdg/wayland-0" ]; then\n'
+        '    export XDG_RUNTIME_DIR="$_xdg"\n'
+        "    export WAYLAND_DISPLAY=wayland-0\n"
+        '  elif [ -S /var/lib/wayland/wayland-0 ]; then\n'
+        '    mkdir -p "$_xdg" 2>/dev/null && chmod 700 "$_xdg" 2>/dev/null\n'
+        '    export XDG_RUNTIME_DIR="$_xdg"\n'
+        "    export WAYLAND_DISPLAY=/var/lib/wayland/wayland-0\n"
+        "  fi\n"
+        "fi\n"
         'exec /lib/firefox/firefox "$@"\n',
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
+
+    pref_dir = stg_dir / "lib" / "firefox" / "defaults" / "pref"
+    pref_dir.mkdir(parents=True, exist_ok=True)
+    (pref_dir / "silt-prefs.js").write_text(
+        "// Silt OS enforces strict W^X in EL1; keep content-process JIT code W^X.\n"
+        'pref("javascript.options.content_process_write_protect_code", true);\n'
+        'pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+        'pref("browser.shell.checkDefaultBrowser", false);\n'
+        'pref("trailhead.firstrun.didSeeAboutWelcome", true);\n'
+        'pref("browser.aboutwelcome.enabled", false);\n',
+        encoding="utf-8",
+    )
+
+    branding_dir = src_dir / "browser" / "branding" / "official"
+    pixmaps_dir = stg_dir / "usr" / "share" / "pixmaps"
+    pixmaps_dir.mkdir(parents=True, exist_ok=True)
+    icon_128 = branding_dir / "default128.png"
+    if icon_128.is_file():
+        (pixmaps_dir / "firefox.png").write_bytes(icon_128.read_bytes())
+        (pixmaps_dir / "firefox.png").chmod(0o644)
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        src_icon = branding_dir / f"default{sz}.png"
+        if src_icon.is_file():
+            dst_dir = stg_dir / "usr" / "share" / "icons" / "hicolor" / f"{sz}x{sz}" / "apps"
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            (dst_dir / "firefox.png").write_bytes(src_icon.read_bytes())
+            (dst_dir / "firefox.png").chmod(0o644)
+
+    apps_dir = stg_dir / "usr" / "share" / "applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    desktop = apps_dir / "firefox.desktop"
+    desktop.write_text(
+        "[Desktop Entry]\n"
+        "Version=1.0\n"
+        "Name=Firefox\n"
+        "GenericName=Web Browser\n"
+        "Comment=Browse the World Wide Web\n"
+        "Exec=/bin/firefox %u\n"
+        "Icon=/usr/share/pixmaps/firefox.png\n"
+        "Terminal=false\n"
+        "Type=Application\n"
+        "MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n"
+        "StartupNotify=true\n"
+        "StartupWMClass=firefox\n"
+        "Categories=Network;WebBrowser;\n",
+        encoding="utf-8",
+    )
+    desktop.chmod(0o644)
     return 0
 
 

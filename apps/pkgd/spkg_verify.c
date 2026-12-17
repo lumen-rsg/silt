@@ -844,7 +844,7 @@ int spkg_load_and_verify_file(const char* spkg_path,
         snprintf(err, err_sz, "invalid manifest size");
         return -1;
     }
-    if (payload_raw_size > 128ULL * 1024ULL * 1024ULL || payload_comp_size > 128ULL * 1024ULL * 1024ULL) {
+    if (payload_raw_size > 512ULL * 1024ULL * 1024ULL || payload_comp_size > 512ULL * 1024ULL * 1024ULL) {
         close(fd);
         snprintf(err, err_sz, "payload too large");
         return -1;

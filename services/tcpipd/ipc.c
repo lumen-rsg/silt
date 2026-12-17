@@ -4,6 +4,23 @@ static int socket_alloc(void) {
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (!g_sockets[i].active) return i;
     }
+    int victim = -1;
+    uint64_t earliest = UINT64_MAX;
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        const Socket* s = &g_sockets[i];
+        if (s->active && s->type == SOCK_STREAM && s->refcount == 0
+            && s->tcp_state == TCP_TIME_WAIT
+            && s->retransmit_time < earliest) {
+            earliest = s->retransmit_time;
+            victim = i;
+        }
+    }
+    if (victim >= 0) {
+        tcpip_free_ooo_queue(&g_sockets[victim]);
+        g_sockets[victim].tcp_state = TCP_CLOSED;
+        g_sockets[victim].active = 0;
+        return victim;
+    }
     return -1;
 }
 
@@ -33,6 +50,7 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->type = type;
         s->udp_head = -1;
         s->udp_tail = -1;
+        s->ooo_head = -1;
         s->tcp_state = (type == SOCK_STREAM) ? TCP_CLOSED : 0;
         sys_ipc_reply((uint64_t)idx, 0);
         break;
@@ -125,10 +143,17 @@ void tcpip_handle_request(IpcMessage* msg) {
             return;
         }
         Socket* s = &g_sockets[idx];
+        if (s->type == SOCK_DGRAM && dst_ip == 0 && dst_port == 0) {
+            s->remote_ip = 0;
+            s->remote_port = 0;
+            sys_ipc_reply(0, 0);
+            return;
+        }
         if (dst_port == 0) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
             return;
         }
+        if (dst_ip == 0) dst_ip = pack_ip(127, 0, 0, 1);
         if (s->type == SOCK_DGRAM) {
             s->remote_ip = dst_ip;
             s->remote_port = dst_port;
@@ -145,6 +170,7 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->last_error = 0;
         s->send_buf_len = 0;
         s->recv_buf_len = 0;
+        tcpip_free_ooo_queue(s);
         s->retransmit_count = 0;
         uint32_t isn = (uint32_t)(tcpip_uptime_ms() ^ ((uint32_t)g_my_pid << 16)
                                   ^ ((uint32_t)s->local_port << 8) ^ (uint32_t)idx);
@@ -253,9 +279,9 @@ void tcpip_handle_request(IpcMessage* msg) {
                 if ((s->tcp_state == TCP_ESTABLISHED
                      || s->tcp_state == TCP_FIN_WAIT_1
                      || s->tcp_state == TCP_FIN_WAIT_2)
-                    && ((old_win < 16384U && new_win >= 32768U)
-                        || (old_win < 4096U && new_win >= 4096U)
-                        || (s->recv_buf_len == 0 && old_win < 49152U))) {
+                    && ((old_win < (TCP_WINDOW / 2U) && new_win >= (TCP_WINDOW / 2U))
+                        || (old_win < TCP_MSS && new_win >= TCP_MSS)
+                        || (s->recv_buf_len == 0 && old_win < (TCP_WINDOW - TCP_MSS)))) {
                     s->ack_pending = 0;
                     s->ack_packets = 0;
                     tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
@@ -294,6 +320,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             return;
         }
         s->refcount = 0;
+        tcpip_free_ooo_queue(s);
         if (s->type == SOCK_DGRAM) {
             tcpip_free_udp_queue(s);
             s->active = 0;
@@ -311,6 +338,7 @@ void tcpip_handle_request(IpcMessage* msg) {
                 s->shut_wr = 1;
             }
             s->tcp_state = TCP_FIN_WAIT_1;
+            s->retransmit_time = tcpip_uptime_ms() + 3000U;
         } else if (s->tcp_state == TCP_CLOSE_WAIT) {
             if (!s->shut_wr) {
                 tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
@@ -321,6 +349,10 @@ void tcpip_handle_request(IpcMessage* msg) {
                 s->shut_wr = 1;
             }
             s->tcp_state = TCP_LAST_ACK;
+            s->retransmit_time = tcpip_uptime_ms() + 3000U;
+        } else if (s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_FIN_WAIT_2
+                   || s->tcp_state == TCP_CLOSING || s->tcp_state == TCP_LAST_ACK) {
+            s->retransmit_time = tcpip_uptime_ms() + 3000U;
         } else if (s->tcp_state != TCP_TIME_WAIT) {
             s->tcp_state = TCP_CLOSED;
             s->active = 0;
@@ -470,6 +502,16 @@ void tcpip_handle_request(IpcMessage* msg) {
         uint64_t val = ((uint64_t)(uint32_t)s->last_error << 32)
                      | (uint32_t)s->tcp_state;
         sys_ipc_reply(val, 0);
+        break;
+    }
+
+    case TCPIP_GETTYPE: {
+        int idx = (int)msg->arg0;
+        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        sys_ipc_reply((uint64_t)g_sockets[idx].type, 0);
         break;
     }
 

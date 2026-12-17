@@ -6,7 +6,7 @@
 #include <sys/un.h>
 
 #define TCPIP_IPC_CHUNK 4000U
-#define SILT_SCM_RIGHTS_MAX    16U
+#define SILT_SCM_RIGHTS_MAX    28U
 #define SILT_UNIX_BIND_MAX     64U
 #define SILT_SCM_TAG_TWO_ITEMS (1ULL << 63)
 #define SILT_SCM_TAG_CONT_KIND 0x7FULL
@@ -44,12 +44,18 @@ static int tcpip_errno(int64_t status) {
         case NEVA_STATUS_OK: return 0;
         case NEVA_STATUS_INVALID_ARGUMENT: return -EINVAL;
         case NEVA_STATUS_NO_MEMORY: return -ENOMEM;
-        case NEVA_STATUS_ACCESS_DENIED: return -EACCES;
+        case NEVA_STATUS_BAD_HANDLE: return -EBADF;
+        case NEVA_STATUS_ACCESS_DENIED: return -ECONNREFUSED;
         case NEVA_STATUS_ALREADY_EXISTS: return -EADDRINUSE;
-        case NEVA_STATUS_NOT_FOUND: return -ENOENT;
+        case NEVA_STATUS_NOT_FOUND: return -ENOTCONN;
+        case NEVA_STATUS_BUSY: return -EBUSY;
         case NEVA_STATUS_WOULD_BLOCK: return -EAGAIN;
+        case NEVA_STATUS_INTERRUPTED: return -EINTR;
         case NEVA_STATUS_TIMED_OUT: return -ETIMEDOUT;
+        case NEVA_STATUS_NOT_SUPPORTED: return -EOPNOTSUPP;
         case NEVA_STATUS_PEER_CLOSED: return -ECONNRESET;
+        case NEVA_STATUS_BAD_STATE: return -ENOTCONN;
+        case NEVA_STATUS_LIMIT_REACHED: return -EMFILE;
         default: return -EIO;
     }
 }
@@ -488,7 +494,7 @@ long silt_sys_accept4(int fd, struct sockaddr* addr, socklen_t* addrlen, int fla
             if (addr && addrlen) {
                 int64_t peer = (int64_t)sys_ipc_call(
                     ep, TCPIP_GETPEERNAME, (uint64_t)rc, 0, 0);
-                if (peer >= 0) {
+                if (!tcpip_packed_is_error(peer)) {
                     fill_sockaddr_in(addr, addrlen,
                                      (uint32_t)((uint64_t)peer >> 32),
                                      (uint16_t)((uint64_t)peer & 0xFFFFU));
@@ -570,9 +576,13 @@ long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen) {
     if (rc < 0) return tcpip_errno(rc);
 
     int64_t state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)d->handle, 0, 0);
-    if (state < 0) return tcpip_errno(state);
+    if (tcpip_packed_is_error(state)) return tcpip_errno(state);
     int tcp_state = (int)((uint64_t)state & 0xFFFFFFFFU);
-    if (tcp_state == 0) return 0; // UDP
+    if (tcp_state == 0) {
+        int64_t stype = (int64_t)sys_ipc_call(
+            ep, TCPIP_GETTYPE, (uint64_t)d->handle, 0, 0);
+        if (stype == SOCK_DGRAM) return 0;
+    }
 
     if (d->status_flags & O_NONBLOCK) {
         return tcp_state == TCPIP_TCP_ESTABLISHED ? 0 : -EINPROGRESS;
@@ -582,7 +592,7 @@ long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen) {
     uint32_t ev = silt_sys_socket_dup_wait_event();
     for (;;) {
         state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)d->handle, 0, 0);
-        if (state < 0) {
+        if (tcpip_packed_is_error(state)) {
             if (ev) (void)sys_handle_close(ev);
             return tcpip_errno(state);
         }
@@ -628,7 +638,7 @@ static long sock_name_query(int fd, struct sockaddr* addr, socklen_t* addrlen,
     uint32_t ep = tcpip_endpoint();
     if (!ep) return -EACCES;
     int64_t rc = (int64_t)sys_ipc_call(ep, method, (uint64_t)d->handle, 0, 0);
-    if (rc < 0) return tcpip_errno(rc);
+    if (tcpip_packed_is_error(rc)) return tcpip_errno(rc);
     fill_sockaddr_in(addr, addrlen,
                      (uint32_t)((uint64_t)rc >> 32),
                      (uint16_t)((uint64_t)rc & 0xFFFFU));
@@ -645,8 +655,31 @@ long silt_sys_getpeername(int fd, struct sockaddr* addr, socklen_t* addrlen) {
 
 long silt_sys_setsockopt(int fd, int level, int optname, const void* optval,
                          socklen_t optlen) {
-    (void)level; (void)optname; (void)optval; (void)optlen;
-    if (!silt_sys_fd_get(fd, NULL)) return -EBADF;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (d->kind != SILT_SYS_SOCKET && d->kind != SILT_SYS_SOCKETPAIR
+        && d->kind != SILT_SYS_UNIX_UNBOUND && d->kind != SILT_SYS_UNIX_LISTEN) {
+        return -ENOTSOCK;
+    }
+    if (level == IPPROTO_TCP
+        && (optname == TCP_FASTOPEN || optname == TCP_FASTOPEN_CONNECT)) {
+        return -ENOPROTOOPT;
+    }
+    if (d->kind == SILT_SYS_SOCKET && optval && optlen >= sizeof(int)) {
+        uint32_t ep = tcpip_endpoint();
+        int val = 0;
+        memcpy(&val, optval, sizeof(val));
+        if (ep && level == SOL_SOCKET
+            && (optname == SO_REUSEADDR || optname == SO_REUSEPORT)) {
+            uint64_t packed = ((uint64_t)TCPIP_OPT_REUSEADDR << 32)
+                | (val ? 1ULL : 0ULL);
+            (void)sys_ipc_call(ep, TCPIP_SETOPT, d->handle, packed, 0);
+        } else if (ep && level == IPPROTO_TCP && optname == TCP_NODELAY) {
+            uint64_t packed = ((uint64_t)TCPIP_OPT_NODELAY << 32)
+                | (val ? 1ULL : 0ULL);
+            (void)sys_ipc_call(ep, TCPIP_SETOPT, d->handle, packed, 0);
+        }
+    }
     return 0;
 }
 
@@ -674,7 +707,7 @@ long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
         if (ep) {
             int64_t st = (int64_t)sys_ipc_call(
                 ep, TCPIP_GETSTATE, (uint64_t)d->handle, 0, 0);
-            if (st < 0) {
+            if (tcpip_packed_is_error(st)) {
                 err_val = -tcpip_errno(st);
             } else {
                 int32_t raw_err = (int32_t)((uint64_t)st >> 32);
@@ -692,7 +725,30 @@ long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
     }
     if (level == SOL_SOCKET || level == IPPROTO_TCP) {
         if (optval && optlen && *optlen >= sizeof(int)) {
-            int val = (level == SOL_SOCKET && optname == SO_TYPE) ? SOCK_STREAM : 0;
+            int val = 0;
+            if (level == SOL_SOCKET) {
+                if (d->kind == SILT_SYS_SOCKET && optname == SO_TYPE) {
+                    uint32_t ep = tcpip_endpoint();
+                    int64_t stype = ep ? (int64_t)sys_ipc_call(
+                        ep, TCPIP_GETTYPE, (uint64_t)d->handle, 0, 0) : -1;
+                    val = (stype == SOCK_DGRAM) ? SOCK_DGRAM : SOCK_STREAM;
+                } else if (d->kind == SILT_SYS_SOCKET && optname == SO_ACCEPTCONN) {
+                    uint32_t ep = tcpip_endpoint();
+                    int64_t st = ep ? (int64_t)sys_ipc_call(
+                        ep, TCPIP_GETSTATE, (uint64_t)d->handle, 0, 0) : -1;
+                    val = (!tcpip_packed_is_error(st)
+                           && ((uint64_t)st & 0xFFFFFFFFU) == TCPIP_TCP_LISTEN)
+                        ? 1 : 0;
+                } else if (optname == SO_TYPE) {
+                    val = SOCK_STREAM;
+                } else if (optname == SO_SNDBUF || optname == SO_RCVBUF) {
+                    val = (int)NEVA_BYTE_STREAM_CAPACITY;
+                } else if (optname == SO_DOMAIN) {
+                    val = (d->kind == SILT_SYS_SOCKET) ? AF_INET : AF_UNIX;
+                } else if (optname == SO_ACCEPTCONN) {
+                    val = (d->kind == SILT_SYS_UNIX_LISTEN) ? 1 : 0;
+                }
+            }
             memcpy(optval, &val, sizeof(int));
             *optlen = sizeof(int);
         }
@@ -915,7 +971,21 @@ static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
     }
     uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
         | HANDLE_RIGHT_TRANSFER;
-    if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
+    if (kind == SILT_SYS_SHM) {
+        rights = ((status_flags & O_ACCMODE) == O_RDONLY)
+            ? (HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER
+               | HANDLE_RIGHT_INSPECT)
+            : (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+               | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT);
+        if (aux == 0) {
+            NevaVmObjectInfoV1 vinfo = { 0 };
+            if ((int64_t)sys_rpc(handle, VM_OBJECT_RPC_QUERY,
+                                 (uint64_t)(uintptr_t)&vinfo,
+                                 sizeof(vinfo)) == NEVA_STATUS_OK) {
+                aux = vinfo.size_bytes;
+            }
+        }
+    } else if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
         rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
     }
     int d = silt_sys_desc_alloc(kind, handle, rights, status_flags, NULL);
@@ -1018,24 +1088,50 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
         }
     }
 
+    size_t total_iov_len = 0;
+    if (msg->msg_iovlen > 0) {
+        if (!msg->msg_iov) return -EFAULT;
+        for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
+            total_iov_len += msg->msg_iov[i].iov_len;
+        }
+    }
     for (size_t i = 0; i < pass_count; i++) {
         SiltSysDesc* t = silt_sys_fd_get(pass_fds[i], NULL);
         if (!is_passable_fd(t)) return -EBADF;
     }
+    uint32_t handle_rpc = total_iov_len > 0
+        ? BYTE_STREAM_RPC_STAGE_HANDLE : BYTE_STREAM_RPC_SEND_HANDLE;
     for (size_t i = 0; i < pass_count; i++) {
         SiltSysDesc* t = silt_sys_fd_get(pass_fds[i], NULL);
         uint64_t tag2 = 0;
         uint32_t h2 = 0;
         uint64_t tag1 = pack_fd_tag(t, &tag2, &h2);
         int64_t rc = (int64_t)sys_rpc(
-            d->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, t->handle, tag1);
-        if (rc != NEVA_STATUS_OK) return -silt_sys_status_errno((NevaStatus)rc);
+            d->aux_handle, handle_rpc, t->handle, tag1);
+        if (rc != NEVA_STATUS_OK) {
+            if (handle_rpc == BYTE_STREAM_RPC_STAGE_HANDLE) {
+                (void)sys_rpc(d->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
+            }
+            if (rc == NEVA_STATUS_PEER_CLOSED && (flags & MSG_NOSIGNAL) == 0) {
+                (void)silt_sys_kill((pid_t)sys_getpid(), SIGPIPE);
+            }
+            return -silt_sys_status_errno((NevaStatus)rc);
+        }
         if ((tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0) {
             rc = (int64_t)sys_rpc(
-                d->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, h2, tag2);
-            if (rc != NEVA_STATUS_OK) return -silt_sys_status_errno((NevaStatus)rc);
+                d->aux_handle, handle_rpc, h2, tag2);
+            if (rc != NEVA_STATUS_OK) {
+                if (handle_rpc == BYTE_STREAM_RPC_STAGE_HANDLE) {
+                    (void)sys_rpc(d->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
+                }
+                if (rc == NEVA_STATUS_PEER_CLOSED && (flags & MSG_NOSIGNAL) == 0) {
+                    (void)silt_sys_kill((pid_t)sys_getpid(), SIGPIPE);
+                }
+                return -silt_sys_status_errno((NevaStatus)rc);
+            }
         }
     }
+    if (total_iov_len == 0) return 0;
 
     long total = 0;
     int st_flags = d->status_flags | ((flags & MSG_DONTWAIT) ? O_NONBLOCK : 0);
@@ -1044,9 +1140,18 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
         long n = silt_sys_stream_io(
             d->aux_handle, st_flags, msg->msg_iov[i].iov_base,
             msg->msg_iov[i].iov_len, (flags & MSG_NOSIGNAL) ? 2 : 1);
-        if (n < 0) return total > 0 ? total : n;
+        if (n < 0) {
+            if (total > 0) return total;
+            if (pass_count > 0) {
+                (void)sys_rpc(d->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
+            }
+            return n;
+        }
         total += n;
         if ((size_t)n < msg->msg_iov[i].iov_len) break;
+    }
+    if (total <= 0 && pass_count > 0) {
+        (void)sys_rpc(d->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
     }
     return total;
 }
@@ -1104,12 +1209,21 @@ long silt_sys_recvmsg(int fd, struct msghdr* msg, int flags) {
     int st_flags = d->status_flags | ((flags & MSG_DONTWAIT) ? O_NONBLOCK : 0);
     for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
         if (msg->msg_iov[i].iov_len == 0) continue;
+        int io_flags = total > 0 ? (st_flags | O_NONBLOCK) : st_flags;
         long n = silt_sys_stream_io(
-            d->handle, st_flags, msg->msg_iov[i].iov_base,
+            d->handle, io_flags, msg->msg_iov[i].iov_base,
             msg->msg_iov[i].iov_len, 0);
-        if (n < 0) return total > 0 ? total : n;
+        if (n < 0) {
+            if (total > 0) break;
+            return n;
+        }
         total += n;
         if (n == 0 || (size_t)n < msg->msg_iov[i].iov_len) break;
+        int64_t mid_q = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+        if (mid_q >= 0
+            && ((uint64_t)mid_q & NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY) != 0) {
+            break;
+        }
     }
 
     int64_t q = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);

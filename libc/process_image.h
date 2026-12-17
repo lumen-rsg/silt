@@ -11,7 +11,8 @@
 #define SILT_EXEC_ENVIRONMENT_MAX 64U
 #define SILT_EXEC_DESCRIPTOR_MAX 32U
 #define SILT_EXEC_DESCRIPTION_MAX 32U
-#define SILT_EXEC_STRING_BYTES 2048U
+#define SILT_EXEC_STRING_BYTES_MIN 2048U
+#define SILT_EXEC_STRING_BYTES 2512U
 
 
 typedef struct {
@@ -61,6 +62,19 @@ typedef struct {
 
 _Static_assert(sizeof(SiltExecInfoV3) <= 4096U,
                "Silt exec handoff must fit one Neva page");
+
+static inline int silt_exec_info_v3_valid(const SiltExecInfoV3* info) {
+    if (!info || info->magic != SILT_EXEC_INFO_MAGIC
+        || info->version != SILT_EXEC_INFO_VERSION) {
+        return 0;
+    }
+    size_t header_bytes = offsetof(SiltExecInfoV3, strings);
+    if ((size_t)info->total_size < header_bytes + SILT_EXEC_STRING_BYTES_MIN
+        || (size_t)info->total_size > sizeof(SiltExecInfoV3)) {
+        return 0;
+    }
+    return (size_t)info->string_bytes <= (size_t)info->total_size - header_bytes;
+}
 
 static inline int silt_exec_string_append(SiltExecInfoV3* info,
                                           const char* value, size_t length,

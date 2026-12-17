@@ -127,8 +127,10 @@ typedef struct {
     uint64_t aux_value;
     uint64_t cached_size;
     uint64_t cached_change_gen;
+    uint16_t shm_seals;
     char* proc_buf;
     size_t proc_len;
+    size_t proc_cap;
     char path[NEVA_FS_PATH_MAX + 1U];
 } SiltSysDesc;
 
@@ -141,11 +143,13 @@ extern SiltSysFd g_silt_sys_fds[SILT_SYS_FD_MAX];
 extern SiltSysDesc g_silt_sys_descs[SILT_SYS_DESC_MAX];
 extern int g_silt_sys_fd_ready;
 extern char g_silt_sys_cwd[NEVA_FS_PATH_MAX + 1U];
+extern char g_silt_sys_exe[NEVA_FS_PATH_MAX + 1U];
 extern mode_t g_silt_sys_umask;
 
 // Startup & exec handoff
 void silt_sys_startup_init(uintptr_t exec_info_addr,
                            char*** envp_out, size_t* envc_out);
+void silt_sys_init_self_exe(const char* argv0);
 int silt_sys_fd_export(SiltExecInfoV3* info);
 void silt_sys_fd_exit(void);
 void silt_sys_fd_after_fork_parent(void);
@@ -227,12 +231,15 @@ int silt_sys_shm_unlink_path(const char* path);
 long silt_sys_shm_ftruncate(SiltSysDesc* desc, off_t length);
 long silt_sys_shm_io(SiltSysDesc* desc, void* buf, size_t len, int writing,
                      off_t* offset_override);
+void silt_sys_file_shared_invalidate(uint64_t volume_id, uint64_t object_id);
 
 // Memory syscalls (sys_mem.c)
 long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                    off_t offset);
 long silt_sys_munmap(void* addr, size_t len);
 long silt_sys_mprotect(void* addr, size_t len, int prot);
+long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
+                     int flags, void* new_addr);
 long silt_sys_msync(void* addr, size_t len, int flags);
 long silt_sys_mem_estimated_pages(void);
 long silt_sys_madvise(void* addr, size_t len, int advice);
@@ -332,6 +339,8 @@ long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
 long silt_sys_execve(const char* pathname, char* const argv[],
                      char* const envp[]);
 long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage);
+long silt_sys_waitid(int which, pid_t upid, siginfo_t* infop,
+                     int options, void* rusage);
 long silt_sys_kill(pid_t pid, int sig);
 long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
                            size_t sigsetsize);
@@ -361,6 +370,7 @@ void silt_sys_unlock(SiltSysLock* lock);
 void silt_sys_lock_reset(SiltSysLock* lock);
 void silt_sys_event_reset_locks_in_child(void);
 void silt_sys_mem_reset_locks_in_child(void);
+void silt_sys_procfs_reset_locks_in_child(void);
 extern SiltSysLock g_silt_fd_lock;
 
 // Time, RNG, & misc syscalls (sys_time_misc.c)

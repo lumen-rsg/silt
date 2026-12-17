@@ -495,6 +495,18 @@ long silt_sys_fstat(int fd, struct stat* st) {
         return 0;
     }
     if (d->kind == SILT_SYS_SHM) {
+        NevaVmObjectInfoV1 vinfo = { 0 };
+        if (d->handle
+            && (int64_t)sys_rpc(d->handle, VM_OBJECT_RPC_QUERY,
+                                (uint64_t)(uintptr_t)&vinfo,
+                                sizeof(vinfo)) == NEVA_STATUS_OK) {
+            uint64_t aligned_aux = (d->aux_value + 4095ULL) & ~4095ULL;
+            if (vinfo.size_bytes > aligned_aux
+                || (d->aux_value == 0 && vinfo.size_bytes > USER_PAGE_SIZE)
+                || vinfo.size_bytes < d->aux_value) {
+                d->aux_value = vinfo.size_bytes;
+            }
+        }
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFREG | 0600;
         st->st_nlink = 1;
@@ -692,6 +704,9 @@ long silt_sys_unlinkat(int dirfd, const char* path, int flags) {
     if (res.status != NEVA_STATUS_OK) {
         return (flags & AT_REMOVEDIR) && res.status == NEVA_STATUS_BUSY
             ? -ENOTEMPTY : -silt_sys_status_errno(res.status);
+    }
+    if (!(flags & AT_REMOVEDIR)) {
+        silt_sys_file_shared_invalidate((uint64_t)st.st_dev, (uint64_t)st.st_ino);
     }
     return 0;
 }

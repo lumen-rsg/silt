@@ -7,7 +7,7 @@ int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     uint32_t ep = silt_tcpip_endpoint();
     if (ep == NEVA_INVALID_HANDLE) { errno = EACCES; return -1; }
     int64_t rc = (int64_t)sys_ipc_call(ep, TCPIP_GETSOCKNAME, (uint64_t)sock_id, 0, 0);
-    if (rc < 0) { errno = silt_tcpip_errno(rc); return -1; }
+    if (tcpip_packed_is_error(rc)) { errno = silt_tcpip_errno(rc); return -1; }
     silt_fill_sockaddr_in(addr, addrlen,
                           (uint32_t)((uint64_t)rc >> 32),
                           (uint16_t)((uint64_t)rc & 0xFFFFU));
@@ -21,7 +21,7 @@ int getpeername(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     uint32_t ep = silt_tcpip_endpoint();
     if (ep == NEVA_INVALID_HANDLE) { errno = EACCES; return -1; }
     int64_t rc = (int64_t)sys_ipc_call(ep, TCPIP_GETPEERNAME, (uint64_t)sock_id, 0, 0);
-    if (rc < 0) { errno = silt_tcpip_errno(rc); return -1; }
+    if (tcpip_packed_is_error(rc)) { errno = silt_tcpip_errno(rc); return -1; }
     silt_fill_sockaddr_in(addr, addrlen,
                           (uint32_t)((uint64_t)rc >> 32),
                           (uint16_t)((uint64_t)rc & 0xFFFFU));
@@ -83,13 +83,16 @@ int getsockopt(int sockfd, int level, int optname,
     if (ep == NEVA_INVALID_HANDLE) { errno = EACCES; return -1; }
     if (level == SOL_SOCKET && optname == SO_ERROR) {
         int64_t state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)sock_id, 0, 0);
-        int32_t err = state >= 0 ? (int32_t)((uint64_t)state >> 32) : 0;
+        int32_t err = !tcpip_packed_is_error(state)
+            ? (int32_t)((uint64_t)state >> 32) : 0;
         *(int*)optval = err ? silt_tcpip_errno(err) : 0;
         *optlen = sizeof(int);
         return 0;
     }
     if (level == SOL_SOCKET && optname == SO_TYPE) {
-        *(int*)optval = SOCK_STREAM;
+        int64_t stype = (int64_t)sys_ipc_call(
+            ep, TCPIP_GETTYPE, (uint64_t)sock_id, 0, 0);
+        *(int*)optval = (stype == SOCK_DGRAM) ? SOCK_DGRAM : SOCK_STREAM;
         *optlen = sizeof(int);
         return 0;
     }

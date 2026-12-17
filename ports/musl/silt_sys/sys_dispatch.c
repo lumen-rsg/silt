@@ -117,6 +117,9 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_munmap((void*)(uintptr_t)a1, (size_t)a2);
         case SYS_mprotect:
             return silt_sys_mprotect((void*)(uintptr_t)a1, (size_t)a2, (int)a3);
+        case SYS_mremap:
+            return silt_sys_mremap((void*)(uintptr_t)a1, (size_t)a2, (size_t)a3,
+                                   (int)a4, (void*)(uintptr_t)a5);
         case SYS_msync:
             return silt_sys_msync((void*)(uintptr_t)a1, (size_t)a2, (int)a3);
         case SYS_madvise:
@@ -260,6 +263,10 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_wait4:
             return silt_sys_wait4((pid_t)a1, (int*)(uintptr_t)a2, (int)a3,
                                   (void*)(uintptr_t)a4);
+        case SYS_waitid:
+            return silt_sys_waitid((int)a1, (pid_t)a2,
+                                   (siginfo_t*)(uintptr_t)a3,
+                                   (int)a4, (void*)(uintptr_t)a5);
         case SYS_exit:
             sys_thread_exit((int)a1, 0, 0);
         case SYS_exit_group:

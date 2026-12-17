@@ -34,6 +34,95 @@ void tcpip_free_udp_queue(Socket* s) {
     s->udp_count = 0;
 }
 
+void tcpip_free_ooo_queue(Socket* s) {
+    int cur = s->ooo_head;
+    while (cur >= 0) {
+        int next = g_tcp_ooo_pool[cur].next;
+        g_tcp_ooo_pool[cur].used = 0;
+        g_tcp_ooo_pool[cur].next = -1;
+        cur = next;
+    }
+    s->ooo_head = -1;
+}
+
+static void tcp_ooo_store(Socket* s, uint32_t seq, const uint8_t* data, uint16_t len) {
+    if (!data || len == 0 || len > TCP_OOO_DATA_MAX) return;
+    int cur = s->ooo_head;
+    while (cur >= 0) {
+        if (g_tcp_ooo_pool[cur].seq == seq) {
+            if (len > g_tcp_ooo_pool[cur].len) {
+                memcpy(g_tcp_ooo_pool[cur].data, data, len);
+                g_tcp_ooo_pool[cur].len = len;
+            }
+            return;
+        }
+        cur = g_tcp_ooo_pool[cur].next;
+    }
+    int slot = -1;
+    for (int i = 0; i < MAX_TCP_OOO_SEGS; i++) {
+        if (!g_tcp_ooo_pool[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return;
+    g_tcp_ooo_pool[slot].used = 1;
+    g_tcp_ooo_pool[slot].seq = seq;
+    g_tcp_ooo_pool[slot].len = len;
+    memcpy(g_tcp_ooo_pool[slot].data, data, len);
+    g_tcp_ooo_pool[slot].next = s->ooo_head;
+    s->ooo_head = slot;
+}
+
+static uint32_t tcp_ooo_drain(Socket* s, int sidx) {
+    uint32_t drained = 0;
+    int progress = 1;
+    while (progress && s->ooo_head >= 0) {
+        progress = 0;
+        int prev = -1;
+        int cur = s->ooo_head;
+        while (cur >= 0) {
+            TcpOooSlot* node = &g_tcp_ooo_pool[cur];
+            int next = node->next;
+            int32_t rel = (int32_t)(node->seq - s->ack_num);
+            if (rel <= 0) {
+                uint32_t trim = (uint32_t)(s->ack_num - node->seq);
+                if (trim >= node->len) {
+                    if (prev < 0) s->ooo_head = next;
+                    else g_tcp_ooo_pool[prev].next = next;
+                    node->used = 0;
+                    node->next = -1;
+                    progress = 1;
+                    cur = next;
+                    continue;
+                }
+                uint32_t rem_len = node->len - trim;
+                uint32_t space = SOCK_BUF_CAP - s->recv_buf_len;
+                uint32_t copy = rem_len <= space ? rem_len : space;
+                if (copy == 0) return drained;
+                memcpy(g_sock_recv_bufs[sidx] + s->recv_buf_len,
+                       node->data + trim, copy);
+                s->recv_buf_len += copy;
+                s->ack_num += copy;
+                drained += copy;
+                progress = 1;
+                if (copy == rem_len) {
+                    if (prev < 0) s->ooo_head = next;
+                    else g_tcp_ooo_pool[prev].next = next;
+                    node->used = 0;
+                    node->next = -1;
+                    cur = next;
+                    continue;
+                }
+                return drained;
+            }
+            prev = cur;
+            cur = next;
+        }
+    }
+    return drained;
+}
+
 
 static Socket* tcp_find_socket(uint32_t dst_ip, uint16_t local_port,
                                uint32_t remote_ip, uint16_t remote_port) {
@@ -95,6 +184,8 @@ void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip, uint16_t src_p
                                 uint16_t data_len, uint16_t window) {
     uint8_t buf[FRAME_BUF_SIZE];
     uint32_t hdr_len = (uint32_t)sizeof(TcpHeader);
+    int with_mss = ((flags & TCP_SYN) != 0 && data_len == 0);
+    if (with_mss) hdr_len += 4U;
     uint32_t total = hdr_len + data_len;
     if (total > sizeof(buf) - sizeof(Ipv4Header)) return;
 
@@ -108,6 +199,12 @@ void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip, uint16_t src_p
     tcp->window = htons(window);
     tcp->checksum = 0;
     tcp->urgent_ptr = 0;
+    if (with_mss) {
+        buf[sizeof(TcpHeader) + 0] = 2U;
+        buf[sizeof(TcpHeader) + 1] = 4U;
+        buf[sizeof(TcpHeader) + 2] = (uint8_t)(TCP_MSS >> 8);
+        buf[sizeof(TcpHeader) + 3] = (uint8_t)(TCP_MSS & 0xFFU);
+    }
     if (data && data_len > 0) memcpy(buf + hdr_len, data, data_len);
 
     uint32_t eff_src = src_ip ? src_ip : (is_loopback_ip(dst_ip) ? dst_ip : g_ip);
@@ -178,6 +275,7 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
     if (flags & TCP_RST) {
         Socket* s = tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
         if (s && s->tcp_state != TCP_LISTEN) {
+            tcpip_free_ooo_queue(s);
             s->last_error = (s->tcp_state == TCP_SYN_SENT)
                 ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_PEER_CLOSED;
             s->tcp_state = TCP_CLOSED;
@@ -212,6 +310,7 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         ns->type = SOCK_STREAM;
         ns->udp_head = -1;
         ns->udp_tail = -1;
+        ns->ooo_head = -1;
         ns->local_ip = dst_ip;
         ns->local_port = dst_port;
         ns->remote_ip = src_ip;
@@ -275,7 +374,24 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 s->send_buf_len = rem;
                 s->send_una_seq += acked;
                 s->retransmit_count = 0;
+                s->retransmit_time = s->send_buf_len > 0
+                    ? (tcpip_uptime_ms() + TCP_RETRANSMIT_MS) : 0;
                 state_changed = 1;
+            }
+        }
+
+        if (payload_len > 0) {
+            int32_t behind = (int32_t)(s->ack_num - seq);
+            if (behind > 0) {
+                uint32_t trim = (uint32_t)behind;
+                if (trim >= payload_len) {
+                    payload_len = 0;
+                    send_ack = 1;
+                } else {
+                    payload += trim;
+                    payload_len -= trim;
+                    seq = s->ack_num;
+                }
             }
         }
 
@@ -288,12 +404,22 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 s->ack_num += copy;
                 state_changed = 1;
             }
+            if (tcp_ooo_drain(s, sidx) > 0) {
+                state_changed = 1;
+                send_ack = 1;
+            }
             s->ack_pending = 1;
             s->ack_packets++;
-            if (s->ack_packets >= 8U || (SOCK_BUF_CAP - s->recv_buf_len) < 8192U) {
+            if (s->ack_packets >= 4U || (SOCK_BUF_CAP - s->recv_buf_len) < (TCP_WINDOW / 2U)) {
                 send_ack = 1;
             }
         } else if (payload_len > 0) {
+            uint32_t ahead = seq - s->ack_num;
+            uint32_t space = SOCK_BUF_CAP - s->recv_buf_len;
+            if ((int32_t)ahead > 0 && ahead + payload_len <= space
+                && payload_len <= TCP_OOO_DATA_MAX) {
+                tcp_ooo_store(s, seq, payload, (uint16_t)payload_len);
+            }
             send_ack = 1;
         }
 
@@ -307,6 +433,7 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 } else if (s->tcp_state == TCP_FIN_WAIT_1) {
                     s->tcp_state = (flags & TCP_ACK) ? TCP_TIME_WAIT : TCP_CLOSING;
                     if (s->tcp_state == TCP_TIME_WAIT) s->retransmit_time = tcpip_uptime_ms() + 1000U;
+                    else if (s->refcount == 0) s->retransmit_time = tcpip_uptime_ms() + 3000U;
                 } else if (s->tcp_state == TCP_FIN_WAIT_2) {
                     s->tcp_state = TCP_TIME_WAIT;
                     s->retransmit_time = tcpip_uptime_ms() + 1000U;
@@ -317,6 +444,7 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         } else if (s->tcp_state == TCP_FIN_WAIT_1 && (flags & TCP_ACK)
                    && s->send_buf_len == 0) {
             s->tcp_state = TCP_FIN_WAIT_2;
+            if (s->refcount == 0) s->retransmit_time = tcpip_uptime_ms() + 3000U;
             state_changed = 1;
         }
 

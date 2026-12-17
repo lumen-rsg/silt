@@ -245,7 +245,7 @@ int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
             if (addr && addrlen) {
                 int64_t peer = (int64_t)sys_ipc_call(
                     ep, TCPIP_GETPEERNAME, (uint64_t)child_id, 0, 0);
-                if (peer >= 0) {
+                if (!tcpip_packed_is_error(peer)) {
                     silt_fill_sockaddr_in(addr, addrlen,
                                           (uint32_t)((uint64_t)peer >> 32),
                                           (uint16_t)((uint64_t)peer & 0xFFFFU));
@@ -289,9 +289,13 @@ int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
     if (rc < 0) { errno = silt_tcpip_errno(rc); return -1; }
 
     int64_t state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)sock_id, 0, 0);
-    if (state < 0) { errno = silt_tcpip_errno(state); return -1; }
+    if (tcpip_packed_is_error(state)) { errno = silt_tcpip_errno(state); return -1; }
     int tcp_state = (int)((uint64_t)state & 0xFFFFFFFFU);
-    if (tcp_state == 0) return 0; // UDP
+    if (tcp_state == 0) {
+        if (sys_ipc_call(ep, TCPIP_GETTYPE, (uint64_t)sock_id, 0, 0) == SOCK_DGRAM) {
+            return 0;
+        }
+    }
 
     if (status_flags & O_NONBLOCK) {
         if (tcp_state == TCPIP_TCP_ESTABLISHED) return 0;
@@ -303,7 +307,7 @@ int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
     uint64_t deadline = silt_socket_now_ns() + 10000000000ULL;
     for (;;) {
         state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)sock_id, 0, 0);
-        if (state < 0) { errno = silt_tcpip_errno(state); return -1; }
+        if (tcpip_packed_is_error(state)) { errno = silt_tcpip_errno(state); return -1; }
         tcp_state = (int)((uint64_t)state & 0xFFFFFFFFU);
         int32_t err = (int32_t)((uint64_t)state >> 32);
         if (tcp_state == TCPIP_TCP_ESTABLISHED || tcp_state == TCPIP_TCP_CLOSE_WAIT) return 0;

@@ -32,6 +32,7 @@ Socket        g_sockets[MAX_SOCKETS];
 uint8_t       g_sock_send_bufs[MAX_SOCKETS][SOCK_BUF_CAP];
 uint8_t       g_sock_recv_bufs[MAX_SOCKETS][SOCK_BUF_CAP];
 UdpPacketSlot g_udp_pool[MAX_UDP_PACKETS];
+TcpOooSlot    g_tcp_ooo_pool[MAX_TCP_OOO_SEGS];
 
 ArpEntry      g_arp_cache[ARP_CACHE_SIZE];
 ArpPendingPkt g_arp_pending[ARP_PENDING_PKTS];
@@ -104,6 +105,12 @@ static void update_timers_active(void) {
             const Socket* s = &g_sockets[i];
             if (!s->active || s->type != SOCK_STREAM) continue;
             if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_TIME_WAIT
+                || (s->refcount == 0
+                    && (s->tcp_state == TCP_FIN_WAIT_1
+                        || s->tcp_state == TCP_FIN_WAIT_2
+                        || s->tcp_state == TCP_CLOSING
+                        || s->tcp_state == TCP_LAST_ACK)
+                    && s->retransmit_time > 0)
                 || ((s->tcp_state == TCP_ESTABLISHED
                      || s->tcp_state == TCP_CLOSE_WAIT)
                     && s->send_buf_len > 0 && s->retransmit_time > 0)) {
@@ -222,7 +229,14 @@ static void process_timers(void) {
             }
         }
 
-        if (s->tcp_state == TCP_TIME_WAIT && now >= s->retransmit_time) {
+        if ((s->tcp_state == TCP_TIME_WAIT
+             || (s->refcount == 0
+                 && (s->tcp_state == TCP_FIN_WAIT_1
+                     || s->tcp_state == TCP_FIN_WAIT_2
+                     || s->tcp_state == TCP_CLOSING
+                     || s->tcp_state == TCP_LAST_ACK)))
+            && s->retransmit_time > 0 && now >= s->retransmit_time) {
+            tcpip_free_ooo_queue(s);
             s->tcp_state = TCP_CLOSED;
             if (s->refcount == 0) s->active = 0;
             tcpip_notify_state();

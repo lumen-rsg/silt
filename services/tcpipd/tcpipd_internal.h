@@ -43,15 +43,17 @@
 #define TCP_CLOSE_WAIT   TCPIP_TCP_CLOSE_WAIT
 #define TCP_LAST_ACK     TCPIP_TCP_LAST_ACK
 
-#define MAX_SOCKETS       64
-#define SOCK_BUF_CAP      131072U
-#define MAX_UDP_PACKETS   64
+#define MAX_SOCKETS       128
+#define SOCK_BUF_CAP      65536U
+#define MAX_UDP_PACKETS   128
 #define UDP_PAYLOAD_MAX   1500U
 #define MAX_PENDING_CONNS 16
+#define MAX_TCP_OOO_SEGS  32
+#define TCP_OOO_DATA_MAX  1460U
 #define ARP_CACHE_SIZE    32
 #define ARP_PENDING_PKTS  4
 #define LO_QUEUE_CAP      16
-#define TCP_WINDOW        65535U
+#define TCP_WINDOW        16384U
 #define TCP_MSS           1400U
 #define TCP_RETRANSMIT_MS 500U
 #define TCP_MAX_RETRIES   5
@@ -129,6 +131,14 @@ typedef struct {
 } UdpPacketSlot;
 
 typedef struct {
+    uint8_t  used;
+    int      next;
+    uint32_t seq;
+    uint16_t len;
+    uint8_t  data[TCP_OOO_DATA_MAX];
+} TcpOooSlot;
+
+typedef struct {
     uint8_t  active;
     uint8_t  type;
     uint8_t  shut_rd;
@@ -152,6 +162,7 @@ typedef struct {
     uint32_t ack_num;
     uint32_t send_buf_len;
     uint32_t recv_buf_len;
+    int      ooo_head;
     uint64_t retransmit_time;
     int      retransmit_count;
     uint8_t  ack_pending;
@@ -195,6 +206,7 @@ extern Socket        g_sockets[MAX_SOCKETS];
 extern uint8_t       g_sock_send_bufs[MAX_SOCKETS][SOCK_BUF_CAP];
 extern uint8_t       g_sock_recv_bufs[MAX_SOCKETS][SOCK_BUF_CAP];
 extern UdpPacketSlot g_udp_pool[MAX_UDP_PACKETS];
+extern TcpOooSlot    g_tcp_ooo_pool[MAX_TCP_OOO_SEGS];
 
 extern ArpEntry      g_arp_cache[ARP_CACHE_SIZE];
 extern ArpPendingPkt g_arp_pending[ARP_PENDING_PKTS];
@@ -283,6 +295,7 @@ void tcpip_dhcp_start(void);
 uint16_t tcpip_alloc_ephemeral_port(void);
 int tcpip_socket_index(const Socket* s);
 void tcpip_free_udp_queue(Socket* s);
+void tcpip_free_ooo_queue(Socket* s);
 uint16_t tcpip_socket_window(const Socket* s);
 void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip,
                                 uint16_t src_port, uint16_t dst_port,

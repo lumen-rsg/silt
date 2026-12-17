@@ -2,6 +2,7 @@
 
 #include <sched.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -15,7 +16,7 @@
 #define WCONTINUED 8
 #endif
 
-#define SILT_CHILD_MAX 32U
+#define SILT_CHILD_MAX 64U
 
 typedef struct {
     int in_use;
@@ -25,6 +26,8 @@ typedef struct {
     pid_t pgid;
     uint8_t suspended;
     uint8_t constructing;
+    uint8_t wait_cached;
+    NevaWaitResult cached_res;
 } SiltSysChild;
 
 static SiltSysChild g_children[SILT_CHILD_MAX];
@@ -88,6 +91,7 @@ void silt_sys_children_clear_in_child(void) {
     silt_sys_lock_reset(&g_silt_fd_lock);
     silt_sys_event_reset_locks_in_child();
     silt_sys_mem_reset_locks_in_child();
+    silt_sys_procfs_reset_locks_in_child();
     silt_sys_fd_after_fork_child();
     memset(g_thread_names, 0, sizeof(g_thread_names));
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
@@ -594,6 +598,40 @@ static int encode_wait_status(const NevaWaitResult* res) {
     return ((int)(res->exit_status & 0xFF)) << 8;
 }
 
+static int wait_result_matches_options(int options, const NevaWaitResult* res) {
+    if (res->kind == WAIT_KIND_STOPPED) return (options & (WUNTRACED | WCONTINUED)) != 0;
+    if (res->kind == WAIT_KIND_CONTINUED) return (options & WCONTINUED) != 0;
+    return res->kind == WAIT_KIND_EXITED;
+}
+
+static int waitid_result_matches(int options, const NevaWaitResult* res) {
+    if (res->kind == WAIT_KIND_STOPPED) return (options & WSTOPPED) != 0;
+    if (res->kind == WAIT_KIND_CONTINUED) return (options & WCONTINUED) != 0;
+    return res->kind == WAIT_KIND_EXITED && (options & WEXITED) != 0;
+}
+
+static void fill_waitid_siginfo(siginfo_t* infop, pid_t cpid,
+                                const NevaWaitResult* res) {
+    if (!infop) return;
+    memset(infop, 0, sizeof(*infop));
+    infop->si_signo = SIGCHLD;
+    infop->si_pid = cpid;
+    infop->si_uid = neva_getuid();
+    if (res->kind == WAIT_KIND_STOPPED) {
+        infop->si_code = CLD_STOPPED;
+        infop->si_status = silt_neva_to_linux_sig((int)(res->exit_status & 0x7FU));
+    } else if (res->kind == WAIT_KIND_CONTINUED) {
+        infop->si_code = CLD_CONTINUED;
+        infop->si_status = SIGCONT;
+    } else if (res->termination_signal != 0) {
+        infop->si_code = CLD_KILLED;
+        infop->si_status = silt_neva_to_linux_sig((int)(res->termination_signal & 0x7FU));
+    } else {
+        infop->si_code = CLD_EXITED;
+        infop->si_status = (int)(res->exit_status & 0xFFU);
+    }
+}
+
 long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
     (void)rusage;
     if ((options & ~(WNOHANG | WUNTRACED | WCONTINUED)) != 0 || pid == 0 || pid < -1) {
@@ -608,6 +646,15 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
     if (pid > 0) {
         silt_sys_lock(&g_proc_lock);
         int idx = child_find(pid);
+        if (idx >= 0 && g_children[idx].wait_cached
+            && wait_result_matches_options(options, &g_children[idx].cached_res)) {
+            NevaWaitResult cached = g_children[idx].cached_res;
+            g_children[idx].wait_cached = 0;
+            if (cached.kind == WAIT_KIND_EXITED) child_remove(idx);
+            silt_sys_unlock(&g_proc_lock);
+            if (wstatus) *wstatus = encode_wait_status(&cached);
+            return (long)pid;
+        }
         uint32_t handle = idx >= 0 ? g_children[idx].handle : 0;
         silt_sys_unlock(&g_proc_lock);
         if (handle) {
@@ -634,7 +681,18 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
     int n = 0;
     silt_sys_lock(&g_proc_lock);
     for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
-        if (g_children[i].in_use && g_children[i].handle) {
+        if (!g_children[i].in_use) continue;
+        if (g_children[i].wait_cached
+            && wait_result_matches_options(options, &g_children[i].cached_res)) {
+            pid_t cpid = g_children[i].pid;
+            NevaWaitResult cached = g_children[i].cached_res;
+            g_children[i].wait_cached = 0;
+            if (cached.kind == WAIT_KIND_EXITED) child_remove((int)i);
+            silt_sys_unlock(&g_proc_lock);
+            if (wstatus) *wstatus = encode_wait_status(&cached);
+            return (long)cpid;
+        }
+        if (g_children[i].handle) {
             handles[n++] = g_children[i].handle;
         }
     }
@@ -670,6 +728,169 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
         silt_sys_unlock(&g_proc_lock);
     }
     return (long)res.child_pid;
+}
+
+long silt_sys_waitid(int which, pid_t upid, siginfo_t* infop,
+                     int options, void* rusage) {
+    (void)rusage;
+    if ((options & ~(WNOHANG | WNOWAIT | WEXITED | WSTOPPED | WCONTINUED)) != 0
+        || (options & (WEXITED | WSTOPPED | WCONTINUED)) == 0) {
+        return -EINVAL;
+    }
+    if (which != P_PID && which != P_ALL && which != P_PGID) return -EINVAL;
+    if ((which == P_PID || which == P_PGID) && upid < 0) return -EINVAL;
+    if (which == P_PID && upid == 0) return -EINVAL;
+
+    uint32_t flags = 0;
+    if (options & WEXITED) flags |= WAIT_REPORT_EXITED;
+    if (options & WSTOPPED) flags |= WAIT_REPORT_STOPPED;
+    if (options & WCONTINUED) flags |= WAIT_REPORT_CONTINUED;
+    if (options & WNOHANG) flags |= WAIT_NOHANG;
+
+    if (which == P_PID) {
+        silt_sys_lock(&g_proc_lock);
+        int idx = child_find(upid);
+        if (idx < 0 || !g_children[idx].handle) {
+            silt_sys_unlock(&g_proc_lock);
+            return -ECHILD;
+        }
+        if (g_children[idx].wait_cached
+            && waitid_result_matches(options, &g_children[idx].cached_res)) {
+            NevaWaitResult cached = g_children[idx].cached_res;
+            if ((options & WNOWAIT) == 0) {
+                g_children[idx].wait_cached = 0;
+                if (cached.kind == WAIT_KIND_EXITED) child_remove(idx);
+            }
+            silt_sys_unlock(&g_proc_lock);
+            fill_waitid_siginfo(infop, upid, &cached);
+            return 0;
+        }
+        uint32_t handle = g_children[idx].handle;
+        silt_sys_unlock(&g_proc_lock);
+
+        uint64_t deadline = (options & WNOHANG) ? 0 : NEVA_DEADLINE_INFINITE;
+        NevaWaitResult res = sys_wait_capability(handle, flags, deadline);
+        if (res.status == NEVA_STATUS_WOULD_BLOCK
+            || res.status == NEVA_STATUS_TIMED_OUT) {
+            if (infop) memset(infop, 0, sizeof(*infop));
+            return 0;
+        }
+        if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
+        if (res.status != NEVA_STATUS_OK) return -ECHILD;
+        fill_waitid_siginfo(infop, upid, &res);
+        silt_sys_lock(&g_proc_lock);
+        idx = child_find(upid);
+        if (idx >= 0) {
+            if ((options & WNOWAIT) != 0) {
+                g_children[idx].cached_res = res;
+                g_children[idx].wait_cached = 1;
+            } else if (res.kind == WAIT_KIND_EXITED) {
+                child_remove(idx);
+            }
+        }
+        silt_sys_unlock(&g_proc_lock);
+        return 0;
+    }
+
+    pid_t target_pgid = upid;
+    if (which == P_PGID && target_pgid == 0) {
+        long self_pgid = silt_sys_getpgid(0);
+        target_pgid = self_pgid > 0 ? (pid_t)self_pgid : 0;
+    }
+
+    uint32_t handles[SILT_CHILD_MAX];
+    int n = 0;
+    silt_sys_lock(&g_proc_lock);
+    for (uint32_t i = 0; i < SILT_CHILD_MAX; i++) {
+        if (!g_children[i].in_use) continue;
+        if (which == P_PGID && target_pgid != 0 && g_children[i].pgid != target_pgid) {
+            continue;
+        }
+        if (g_children[i].wait_cached
+            && waitid_result_matches(options, &g_children[i].cached_res)) {
+            pid_t cpid = g_children[i].pid;
+            NevaWaitResult cached = g_children[i].cached_res;
+            if ((options & WNOWAIT) == 0) {
+                g_children[i].wait_cached = 0;
+                if (cached.kind == WAIT_KIND_EXITED) child_remove((int)i);
+            }
+            silt_sys_unlock(&g_proc_lock);
+            fill_waitid_siginfo(infop, cpid, &cached);
+            return 0;
+        }
+        if (g_children[i].handle) handles[n++] = g_children[i].handle;
+    }
+    silt_sys_unlock(&g_proc_lock);
+    if (n == 0) return -ECHILD;
+
+    for (;;) {
+        for (int i = 0; i < n; i++) {
+            NevaWaitResult res = sys_wait_capability(
+                handles[i], flags | WAIT_NOHANG, 0);
+            if (res.status == NEVA_STATUS_OK) {
+                pid_t cpid = (pid_t)res.child_pid;
+                fill_waitid_siginfo(infop, cpid, &res);
+                silt_sys_lock(&g_proc_lock);
+                int idx = child_find(cpid);
+                if (idx >= 0) {
+                    if ((options & WNOWAIT) != 0) {
+                        g_children[idx].cached_res = res;
+                        g_children[idx].wait_cached = 1;
+                    } else if (res.kind == WAIT_KIND_EXITED) {
+                        child_remove(idx);
+                    }
+                }
+                silt_sys_unlock(&g_proc_lock);
+                return 0;
+            }
+            if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
+        }
+        if (options & WNOHANG) {
+            if (infop) memset(infop, 0, sizeof(*infop));
+            return 0;
+        }
+        if (which == P_ALL) {
+            NevaWaitResult res = sys_wait_raw(
+                0, flags & ~WAIT_NOHANG, NEVA_DEADLINE_INFINITE);
+            if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
+            if (res.status != NEVA_STATUS_OK) return -ECHILD;
+            pid_t cpid = (pid_t)res.child_pid;
+            fill_waitid_siginfo(infop, cpid, &res);
+            silt_sys_lock(&g_proc_lock);
+            int idx = child_find(cpid);
+            if (idx >= 0) {
+                if ((options & WNOWAIT) != 0) {
+                    g_children[idx].cached_res = res;
+                    g_children[idx].wait_cached = 1;
+                } else if (res.kind == WAIT_KIND_EXITED) {
+                    child_remove(idx);
+                }
+            }
+            silt_sys_unlock(&g_proc_lock);
+            return 0;
+        }
+        if (n == 1) {
+            NevaWaitResult res = sys_wait_capability(
+                handles[0], flags & ~WAIT_NOHANG, NEVA_DEADLINE_INFINITE);
+            if (res.status == NEVA_STATUS_INTERRUPTED) return -EINTR;
+            if (res.status != NEVA_STATUS_OK) return -ECHILD;
+            pid_t cpid = (pid_t)res.child_pid;
+            fill_waitid_siginfo(infop, cpid, &res);
+            silt_sys_lock(&g_proc_lock);
+            int idx = child_find(cpid);
+            if (idx >= 0) {
+                if ((options & WNOWAIT) != 0) {
+                    g_children[idx].cached_res = res;
+                    g_children[idx].wait_cached = 1;
+                } else if (res.kind == WAIT_KIND_EXITED) {
+                    child_remove(idx);
+                }
+            }
+            silt_sys_unlock(&g_proc_lock);
+            return 0;
+        }
+        sys_sleep(5);
+    }
 }
 
 int silt_linux_to_neva_sig(int sig) {

@@ -35,11 +35,26 @@ typedef struct {
     uint64_t used_bits[2];
     uint64_t dirty_bits[2];
     uint64_t prot_dirty_bits[2];
+    uint64_t external_bits[2];
 } SiltAnonChunk;
 
 static SiltAnonChunk g_anon_pool[ANON_POOL_MAX_CHUNKS];
 static SiltSysLock g_anon_pool_lock;
 static size_t g_silt_mapped_pages;
+
+#define SILT_FILE_SHM_MAX 64U
+
+typedef struct {
+    int in_use;
+    uint64_t volume_id;
+    uint64_t object_id;
+    uint32_t object_generation;
+    uint32_t vmo_handle;
+    size_t capacity_bytes;
+} SiltFileSharedVmo;
+
+static SiltFileSharedVmo g_file_shared_vmos[SILT_FILE_SHM_MAX];
+static SiltSysLock g_file_shared_lock;
 
 long silt_sys_mem_estimated_pages(void) {
     silt_sys_lock(&g_anon_pool_lock);
@@ -51,6 +66,25 @@ long silt_sys_mem_estimated_pages(void) {
 
 void silt_sys_mem_reset_locks_in_child(void) {
     silt_sys_lock_reset(&g_anon_pool_lock);
+    silt_sys_lock_reset(&g_file_shared_lock);
+}
+
+void silt_sys_file_shared_invalidate(uint64_t volume_id, uint64_t object_id) {
+    uint32_t to_close[SILT_FILE_SHM_MAX];
+    size_t n = 0;
+    silt_sys_lock(&g_file_shared_lock);
+    for (uint32_t i = 0; i < SILT_FILE_SHM_MAX; i++) {
+        SiltFileSharedVmo* e = &g_file_shared_vmos[i];
+        if (!e->in_use) continue;
+        if (e->volume_id == volume_id && e->object_id == object_id) {
+            if (e->vmo_handle) to_close[n++] = e->vmo_handle;
+            *e = (SiltFileSharedVmo){ 0 };
+        }
+    }
+    silt_sys_unlock(&g_file_shared_lock);
+    for (size_t i = 0; i < n; i++) {
+        (void)sys_handle_close(to_close[i]);
+    }
 }
 
 static int pool_bit_get(const uint64_t bits[2], size_t idx) {
@@ -162,6 +196,8 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
     c->dirty_bits[1] = 0;
     c->prot_dirty_bits[0] = 0;
     c->prot_dirty_bits[1] = 0;
+    c->external_bits[0] = 0;
+    c->external_bits[1] = 0;
     for (size_t p = 0; p < need_pages; p++) {
         pool_bit_set(c->used_bits, p, 1);
     }
@@ -170,6 +206,10 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
     return (uintptr_t)mapped;
 }
 
+#define SHM_VMO_DUP_RIGHTS \
+    (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC \
+     | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT)
+
 int silt_sys_shm_open_path(const char* path, int flags) {
     if (!path || strlen(path) > NEVA_FS_PATH_MAX) return -ENAMETOOLONG;
     if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
@@ -177,12 +217,15 @@ int silt_sys_shm_open_path(const char* path, int flags) {
     int existing = find_shm_entry(path);
     if (existing >= 0) {
         if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
+        uint32_t dup_rights = SHM_VMO_DUP_RIGHTS;
+        if ((flags & O_ACCMODE) == O_RDONLY) {
+            dup_rights &= ~(uint32_t)HANDLE_RIGHT_WRITE;
+        }
         uint32_t dup_h = sys_handle_dup(
-            g_shm_entries[existing].handle,
-            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+            g_shm_entries[existing].handle, dup_rights);
         if (!dup_h) return -ENOMEM;
         int d = silt_sys_desc_alloc(
-            SILT_SYS_SHM, dup_h, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE,
+            SILT_SYS_SHM, dup_h, dup_rights,
             flags & (O_ACCMODE | O_APPEND | O_NONBLOCK), path);
         if (d < 0) { (void)sys_handle_close(dup_h); return d; }
         g_silt_sys_descs[d].aux_value = g_shm_entries[existing].size_bytes;
@@ -199,11 +242,11 @@ int silt_sys_shm_open_path(const char* path, int flags) {
     }
     if (slot < 0) return -ENOSPC;
 
-    int64_t vmo_res = sys_vmo_create_anonymous(USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, 0);
+    int64_t vmo_res = sys_vmo_create_anonymous(
+        USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, VM_OBJECT_FLAG_RESIZABLE);
     if (vmo_res <= 0) return -ENOMEM;
     uint32_t vmo = (uint32_t)vmo_res;
-    uint32_t fd_h = sys_handle_dup(
-        vmo, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+    uint32_t fd_h = sys_handle_dup(vmo, SHM_VMO_DUP_RIGHTS);
     if (!fd_h) { (void)sys_handle_close(vmo); return -ENOMEM; }
 
     g_shm_entries[slot] = (SiltSysShmEntry){
@@ -214,7 +257,7 @@ int silt_sys_shm_open_path(const char* path, int flags) {
     strcpy(g_shm_entries[slot].name, path);
 
     int d = silt_sys_desc_alloc(
-        SILT_SYS_SHM, fd_h, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE,
+        SILT_SYS_SHM, fd_h, SHM_VMO_DUP_RIGHTS,
         flags & (O_ACCMODE | O_APPEND | O_NONBLOCK), path);
     if (d < 0) {
         (void)sys_handle_close(fd_h);
@@ -238,43 +281,18 @@ int silt_sys_shm_unlink_path(const char* path) {
 }
 
 long silt_sys_shm_ftruncate(SiltSysDesc* d, off_t length) {
-    if (!d || d->kind != SILT_SYS_SHM || length < 0) return -EINVAL;
+    if (!d || d->kind != SILT_SYS_SHM || !d->handle || length < 0) return -EINVAL;
     size_t backing = length == 0 ? USER_PAGE_SIZE : page_align((size_t)length);
-    int64_t new_vmo_res = sys_vmo_create_anonymous(backing, VM_PROT_READ | VM_PROT_WRITE, 0);
-    if (new_vmo_res <= 0) return -ENOMEM;
-    uint32_t new_vmo = (uint32_t)new_vmo_res;
-
-    size_t copy_len = d->aux_value < (uint64_t)length
-        ? (size_t)d->aux_value : (size_t)length;
-    if (copy_len > 0 && d->handle) {
-        size_t old_span = page_align((size_t)d->aux_value);
-        int64_t src = sys_mmap_raw(
-            NULL, old_span, VM_PROT_READ, VM_MAP_SHARED | VM_MAP_DONTFORK,
-            d->handle, 0);
-        int64_t dst = sys_mmap_raw(
-            NULL, backing, VM_PROT_READ | VM_PROT_WRITE,
-            VM_MAP_SHARED | VM_MAP_DONTFORK, new_vmo, 0);
-        if (src >= (int64_t)USER_MMAP_BASE && dst >= (int64_t)USER_MMAP_BASE) {
-            memcpy((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, copy_len);
-        }
-        if (dst >= (int64_t)USER_MMAP_BASE) (void)sys_munmap((void*)(uintptr_t)dst, backing);
-        if (src >= (int64_t)USER_MMAP_BASE) (void)sys_munmap((void*)(uintptr_t)src, old_span);
+    int64_t rrc = (int64_t)sys_rpc(d->handle, VM_OBJECT_RPC_RESIZE, backing, 0);
+    if (rrc != NEVA_STATUS_OK && rrc != NEVA_STATUS_BUSY) {
+        return -silt_sys_status_errno((NevaStatus)rrc);
     }
-
     if (d->path[0]) {
         int slot = find_shm_entry(d->path);
         if (slot >= 0) {
-            uint32_t reg_dup = sys_handle_dup(
-                new_vmo, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
-            if (reg_dup) {
-                (void)sys_handle_close(g_shm_entries[slot].handle);
-                g_shm_entries[slot].handle = reg_dup;
-                g_shm_entries[slot].size_bytes = (uint64_t)length;
-            }
+            g_shm_entries[slot].size_bytes = (uint64_t)length;
         }
     }
-    if (d->handle) (void)sys_handle_close(d->handle);
-    d->handle = new_vmo;
     d->aux_value = (uint64_t)length;
     return 0;
 }
@@ -283,6 +301,15 @@ long silt_sys_shm_io(SiltSysDesc* d, void* buf, size_t len, int writing,
                      off_t* offset_override) {
     if (!d || d->kind != SILT_SYS_SHM || !d->handle) return -EBADF;
     uint64_t offset = offset_override ? (uint64_t)*offset_override : d->offset;
+    if (!writing && offset >= d->aux_value) {
+        NevaVmObjectInfoV1 vinfo = { 0 };
+        if ((int64_t)sys_rpc(d->handle, VM_OBJECT_RPC_QUERY,
+                             (uint64_t)(uintptr_t)&vinfo,
+                             sizeof(vinfo)) == NEVA_STATUS_OK
+            && vinfo.size_bytes > d->aux_value) {
+            d->aux_value = vinfo.size_bytes;
+        }
+    }
     if (!writing && offset >= d->aux_value) return 0;
     if (!writing && len > d->aux_value - offset) len = (size_t)(d->aux_value - offset);
     if (len == 0) return 0;
@@ -310,20 +337,188 @@ long silt_sys_shm_io(SiltSysDesc* d, void* buf, size_t len, int writing,
 
 long silt_sys_memfd_create(const char* name, unsigned int flags) {
     (void)name;
-    if ((flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING)) != 0) return -EINVAL;
+    if ((flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING | 0x0008U | 0x0010U)) != 0) {
+        return -EINVAL;
+    }
     if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
     int64_t vmo_res = sys_vmo_create_anonymous(
-        USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, 0);
+        USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, VM_OBJECT_FLAG_RESIZABLE);
     if (vmo_res <= 0) return -ENOMEM;
     uint32_t vmo = (uint32_t)vmo_res;
     int d = silt_sys_desc_alloc(
-        SILT_SYS_SHM, vmo, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE, O_RDWR, NULL);
+        SILT_SYS_SHM, vmo, SHM_VMO_DUP_RIGHTS, O_RDWR, NULL);
     if (d < 0) { (void)sys_handle_close(vmo); return d; }
     g_silt_sys_descs[d].aux_value = 0;
     int fd = silt_sys_fd_alloc_from(d, 0, (flags & MFD_CLOEXEC) ? FD_CLOEXEC : 0);
     if (fd < 0) { silt_sys_desc_release(d); return fd; }
     silt_sys_fd_sync_cloexec(d);
     return fd;
+}
+
+static SiltFileSharedVmo* find_file_shared_locked(uint64_t volume_id,
+                                                  uint64_t object_id,
+                                                  uint32_t gen) {
+    for (uint32_t i = 0; i < SILT_FILE_SHM_MAX; i++) {
+        SiltFileSharedVmo* e = &g_file_shared_vmos[i];
+        if (e->in_use && e->volume_id == volume_id
+            && e->object_id == object_id && e->object_generation == gen) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static long mmap_shared_writable_file(int fd, SiltSysDesc* d, void* addr,
+                                      size_t aligned, VmProt vprot,
+                                      uint32_t fixed_flag, off_t offset) {
+    if ((d->status_flags & O_ACCMODE) != O_RDWR) return -EACCES;
+    if ((uint64_t)offset > SIZE_MAX - aligned) return -EINVAL;
+    NevaRemoteFileInfoV1 finfo = { 0 };
+    if (silt_sys_query_file(d->handle, &finfo) < 0) return -EACCES;
+
+    size_t need_cap = page_align((size_t)offset + aligned);
+    if (finfo.byte_size > need_cap && finfo.byte_size <= (64ULL << 20)) {
+        need_cap = page_align((size_t)finfo.byte_size);
+    }
+
+    silt_sys_lock(&g_file_shared_lock);
+    SiltFileSharedVmo* existing = find_file_shared_locked(
+        finfo.volume_id, finfo.object_id, finfo.object_generation);
+    if (existing) {
+        if (need_cap > existing->capacity_bytes) {
+            int64_t rrc = (int64_t)sys_rpc(
+                existing->vmo_handle, VM_OBJECT_RPC_RESIZE, need_cap, 0);
+            if (rrc == NEVA_STATUS_OK || rrc == NEVA_STATUS_BUSY) {
+                existing->capacity_bytes = need_cap;
+            }
+        }
+        uint32_t dup_vmo = sys_handle_dup(existing->vmo_handle, SHM_VMO_DUP_RIGHTS);
+        silt_sys_unlock(&g_file_shared_lock);
+        if (!dup_vmo) return -ENOMEM;
+        int64_t mapped = sys_mmap_raw(
+            addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT | fixed_flag,
+            dup_vmo, (uint64_t)offset);
+        (void)sys_handle_close(dup_vmo);
+        if (mapped >= (int64_t)USER_MMAP_BASE) return (long)mapped;
+        return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
+    }
+    silt_sys_unlock(&g_file_shared_lock);
+
+    int64_t created = sys_vmo_create_anonymous(
+        need_cap, VM_PROT_READ | VM_PROT_WRITE, VM_OBJECT_FLAG_RESIZABLE);
+    if (created <= 0) return -ENOMEM;
+    uint32_t vmo = (uint32_t)created;
+    (void)sys_handle_set_flags(vmo, HANDLE_FLAG_CLOEXEC);
+
+    if (finfo.byte_size > 0) {
+        int64_t tmp = sys_mmap_raw(
+            NULL, need_cap, VM_PROT_READ | VM_PROT_WRITE,
+            VM_MAP_SHARED | VM_MAP_DONTFORK, vmo, 0);
+        if (tmp >= (int64_t)USER_MMAP_BASE) {
+            size_t to_read = finfo.byte_size < need_cap
+                ? (size_t)finfo.byte_size : need_cap;
+            size_t got = 0;
+            while (got < to_read) {
+                long r = silt_sys_pread64(
+                    fd, (uint8_t*)(uintptr_t)tmp + got, to_read - got,
+                    (off_t)got);
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+            (void)sys_munmap((void*)(uintptr_t)tmp, need_cap);
+        }
+    }
+
+    uint32_t dup_vmo = 0;
+    uint32_t evicted_handle = 0;
+    silt_sys_lock(&g_file_shared_lock);
+    existing = find_file_shared_locked(
+        finfo.volume_id, finfo.object_id, finfo.object_generation);
+    if (existing) {
+        if (need_cap > existing->capacity_bytes) {
+            int64_t rrc = (int64_t)sys_rpc(
+                existing->vmo_handle, VM_OBJECT_RPC_RESIZE, need_cap, 0);
+            if (rrc == NEVA_STATUS_OK || rrc == NEVA_STATUS_BUSY) {
+                existing->capacity_bytes = need_cap;
+            }
+        }
+        dup_vmo = sys_handle_dup(existing->vmo_handle, SHM_VMO_DUP_RIGHTS);
+        silt_sys_unlock(&g_file_shared_lock);
+        (void)sys_handle_close(vmo);
+    } else {
+        int slot = -1;
+        for (uint32_t i = 0; i < SILT_FILE_SHM_MAX; i++) {
+            if (!g_file_shared_vmos[i].in_use) { slot = (int)i; break; }
+        }
+        if (slot < 0) {
+            slot = 0;
+            evicted_handle = g_file_shared_vmos[0].vmo_handle;
+        }
+        g_file_shared_vmos[slot] = (SiltFileSharedVmo){
+            .in_use = 1,
+            .volume_id = finfo.volume_id,
+            .object_id = finfo.object_id,
+            .object_generation = finfo.object_generation,
+            .vmo_handle = vmo,
+            .capacity_bytes = need_cap,
+        };
+        dup_vmo = sys_handle_dup(vmo, SHM_VMO_DUP_RIGHTS);
+        silt_sys_unlock(&g_file_shared_lock);
+        if (evicted_handle) (void)sys_handle_close(evicted_handle);
+    }
+    if (!dup_vmo) return -ENOMEM;
+
+    int64_t mapped = sys_mmap_raw(
+        addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT | fixed_flag,
+        dup_vmo, (uint64_t)offset);
+    (void)sys_handle_close(dup_vmo);
+    if (mapped >= (int64_t)USER_MMAP_BASE) return (long)mapped;
+    return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
+}
+
+static void anon_pool_detach_overlap(uintptr_t uaddr, size_t aligned) {
+    if (aligned == 0 || aligned > UINTPTR_MAX - uaddr) return;
+    uintptr_t uend = uaddr + aligned;
+    silt_sys_lock(&g_anon_pool_lock);
+    for (uint32_t i = 0; i < ANON_POOL_MAX_CHUNKS; i++) {
+        SiltAnonChunk* c = &g_anon_pool[i];
+        if (!c->in_use) continue;
+        uintptr_t c_end = c->base + c->npages * USER_PAGE_SIZE;
+        if (uend <= c->base || uaddr >= c_end) continue;
+        uintptr_t ov_start = uaddr > c->base ? uaddr : c->base;
+        uintptr_t ov_end = uend < c_end ? uend : c_end;
+        size_t p_start = (ov_start - c->base) / USER_PAGE_SIZE;
+        size_t p_end = (ov_end - c->base) / USER_PAGE_SIZE;
+        for (size_t p = p_start; p < p_end; p++) {
+            if (!pool_bit_get(c->external_bits, p)
+                && pool_bit_get(c->used_bits, p)) {
+                if (g_silt_mapped_pages > 0) g_silt_mapped_pages--;
+            }
+            pool_bit_set(c->external_bits, p, 1);
+            pool_bit_set(c->used_bits, p, 1);
+            pool_bit_set(c->dirty_bits, p, 0);
+            pool_bit_set(c->prot_dirty_bits, p, 0);
+        }
+        int all_external = 1;
+        for (size_t p = 0; p < c->npages; p++) {
+            if (!pool_bit_get(c->external_bits, p)) {
+                all_external = 0;
+                break;
+            }
+        }
+        if (all_external) {
+            *c = (SiltAnonChunk){ 0 };
+        }
+    }
+    silt_sys_unlock(&g_anon_pool_lock);
+}
+
+static int chunk_range_clean_in_pool_locked(const SiltAnonChunk* c,
+                                            size_t first, size_t count) {
+    for (size_t p = first; p < first + count; p++) {
+        if (pool_bit_get(c->external_bits, p)) return 0;
+    }
+    return 1;
 }
 
 long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
@@ -343,11 +538,29 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     }
 
     if ((flags & MAP_ANONYMOUS) != 0) {
-        if ((flags & MAP_PRIVATE) == 0) return -ENOSYS;
         if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
+            anon_pool_detach_overlap((uintptr_t)addr, aligned);
             (void)sys_munmap(addr, aligned);
             fixed_flag = VM_MAP_FIXED_NOREPLACE;
         }
+        if ((flags & MAP_SHARED) != 0) {
+            int64_t vmo_res = sys_vmo_create_anonymous(
+                aligned, VM_PROT_READ | VM_PROT_WRITE, 0);
+            if (vmo_res <= 0) return -ENOMEM;
+            uint32_t vmo = (uint32_t)vmo_res;
+            int64_t mapped = sys_mmap_raw(
+                addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT | fixed_flag,
+                vmo, 0);
+            (void)sys_handle_close(vmo);
+            if (mapped < (int64_t)USER_MMAP_BASE) {
+                return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
+            }
+            silt_sys_lock(&g_anon_pool_lock);
+            g_silt_mapped_pages += aligned / USER_PAGE_SIZE;
+            silt_sys_unlock(&g_anon_pool_lock);
+            return (long)mapped;
+        }
+        if ((flags & MAP_PRIVATE) == 0) return -EINVAL;
         if (addr == NULL && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == 0
             && vprot == (VM_PROT_READ | VM_PROT_WRITE)
             && aligned <= 512U * 1024U) {
@@ -378,6 +591,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         return silt_sys_drm_mmap(d, addr, len, prot, flags, offset);
     }
     if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
+        anon_pool_detach_overlap((uintptr_t)addr, aligned);
         (void)sys_munmap(addr, aligned);
         fixed_flag = VM_MAP_FIXED_NOREPLACE;
     }
@@ -392,6 +606,11 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         return (long)mapped;
     }
 
+    if (d->kind == SILT_SYS_FILE && d->handle
+        && sharing == VM_MAP_SHARED && (vprot & VM_PROT_WRITE) != 0) {
+        return mmap_shared_writable_file(
+            fd, d, addr, aligned, vprot, fixed_flag, offset);
+    }
     if (d->kind == SILT_SYS_FILE && d->handle
         && (sharing == VM_MAP_PRIVATE || (vprot & VM_PROT_WRITE) == 0)) {
         if (addr == NULL && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == 0
@@ -478,6 +697,7 @@ static int anon_chunk_should_unmap_locked(const SiltAnonChunk* c,
                                           size_t freed_first,
                                           size_t freed_count) {
     for (size_t p = 0; p < c->npages; p++) {
+        if (pool_bit_get(c->external_bits, p)) return 0;
         if (p >= freed_first && p < freed_first + freed_count) continue;
         if (pool_bit_get(c->used_bits, p)) return 0;
     }
@@ -486,6 +706,23 @@ static int anon_chunk_should_unmap_locked(const SiltAnonChunk* c,
         if (g_anon_pool[j].in_use) active_chunks++;
     }
     return active_chunks > 1U || c->npages >= 32U;
+}
+
+static void anon_chunk_unmap_nonexternal_locked(SiltAnonChunk* c) {
+    uintptr_t base = c->base;
+    size_t npages = c->npages;
+    uint64_t ext[2] = { c->external_bits[0], c->external_bits[1] };
+    *c = (SiltAnonChunk){ 0 };
+    silt_sys_unlock(&g_anon_pool_lock);
+    size_t p = 0;
+    while (p < npages) {
+        while (p < npages && pool_bit_get(ext, p)) p++;
+        if (p >= npages) break;
+        size_t run_start = p;
+        while (p < npages && !pool_bit_get(ext, p)) p++;
+        (void)sys_munmap((void*)(base + run_start * USER_PAGE_SIZE),
+                         (p - run_start) * USER_PAGE_SIZE);
+    }
 }
 
 long silt_sys_munmap(void* addr, size_t len) {
@@ -498,6 +735,10 @@ long silt_sys_munmap(void* addr, size_t len) {
         if (c) {
             size_t first = (uaddr - c->base) / USER_PAGE_SIZE;
             size_t count = aligned / USER_PAGE_SIZE;
+            if (!chunk_range_clean_in_pool_locked(c, first, count)) {
+                silt_sys_unlock(&g_anon_pool_lock);
+                goto unmap_raw;
+            }
             int has_prot_dirty = 0;
             for (size_t p = first; p < first + count; p++) {
                 if (pool_bit_get(c->prot_dirty_bits, p)) {
@@ -550,10 +791,20 @@ long silt_sys_munmap(void* addr, size_t len) {
                 (void)sys_munmap((void*)unmap_base, unmap_len);
                 return 0;
             }
+            if ((c->external_bits[0] | c->external_bits[1]) != 0
+                && c->used_bits[0] == c->external_bits[0]
+                && c->used_bits[1] == c->external_bits[1]) {
+                anon_chunk_unmap_nonexternal_locked(c);
+                return 0;
+            }
             silt_sys_unlock(&g_anon_pool_lock);
             return 0;
         }
         silt_sys_unlock(&g_anon_pool_lock);
+    }
+unmap_raw:
+    if ((uaddr & (USER_PAGE_SIZE - 1U)) == 0) {
+        anon_pool_detach_overlap(uaddr, aligned);
     }
     if (sys_munmap(addr, aligned) == NEVA_STATUS_OK) {
         size_t pages = aligned / USER_PAGE_SIZE;
@@ -581,6 +832,11 @@ long silt_sys_mprotect(void* addr, size_t len, int prot) {
             uintptr_t chunk_base = c->base;
             size_t first = (uaddr - chunk_base) / USER_PAGE_SIZE;
             size_t count = aligned / USER_PAGE_SIZE;
+            if (!chunk_range_clean_in_pool_locked(c, first, count)) {
+                silt_sys_unlock(&g_anon_pool_lock);
+                return sys_mprotect(addr, aligned, vprot) == NEVA_STATUS_OK
+                    ? 0 : -EACCES;
+            }
             if (vprot == (VM_PROT_READ | VM_PROT_WRITE)) {
                 int has_prot_dirty = 0;
                 for (size_t p = first; p < first + count; p++) {
@@ -612,6 +868,90 @@ long silt_sys_mprotect(void* addr, size_t len, int prot) {
         silt_sys_unlock(&g_anon_pool_lock);
     }
     return sys_mprotect(addr, aligned, vprot) == NEVA_STATUS_OK ? 0 : -EACCES;
+}
+
+static long mremap_move_anon(void* old_addr, size_t old_aligned,
+                             size_t new_aligned, int flags, void* new_addr) {
+    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS
+        | ((flags & MREMAP_FIXED) ? MAP_FIXED : 0);
+    long dst = silt_sys_mmap(
+        (flags & MREMAP_FIXED) ? new_addr : NULL,
+        new_aligned, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (dst < 0) return dst;
+    size_t copy_bytes = old_aligned < new_aligned ? old_aligned : new_aligned;
+    memcpy((void*)(uintptr_t)dst, old_addr, copy_bytes);
+    (void)silt_sys_munmap(old_addr, old_aligned);
+    return dst;
+}
+
+long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
+                     int flags, void* new_addr) {
+    if ((flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED)) != 0
+        || ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE))
+        || !old_addr
+        || ((uintptr_t)old_addr & (USER_PAGE_SIZE - 1U)) != 0
+        || old_size == 0 || new_size == 0) {
+        return -EINVAL;
+    }
+    if (old_size > SIZE_MAX - (USER_PAGE_SIZE - 1U)
+        || new_size > SIZE_MAX - (USER_PAGE_SIZE - 1U)) {
+        return -ENOMEM;
+    }
+    size_t old_aligned = page_align(old_size);
+    size_t new_aligned = page_align(new_size);
+    uintptr_t old_u = (uintptr_t)old_addr;
+    if (old_aligned > UINTPTR_MAX - old_u) return -EINVAL;
+
+    if ((flags & MREMAP_FIXED) != 0) {
+        uintptr_t new_u = (uintptr_t)new_addr;
+        if (!new_addr || (new_u & (USER_PAGE_SIZE - 1U)) != 0
+            || new_aligned > UINTPTR_MAX - new_u) {
+            return -EINVAL;
+        }
+        if (new_u + new_aligned > old_u && new_u < old_u + old_aligned) {
+            return -EINVAL;
+        }
+    }
+
+    silt_sys_lock(&g_anon_pool_lock);
+    SiltAnonChunk* c = find_anon_chunk_locked(old_u, old_aligned);
+    int in_pool = c != NULL && chunk_range_clean_in_pool_locked(
+        c, (old_u - c->base) / USER_PAGE_SIZE, old_aligned / USER_PAGE_SIZE);
+    silt_sys_unlock(&g_anon_pool_lock);
+    if (in_pool) {
+        if ((flags & MREMAP_FIXED) == 0 && new_aligned <= old_aligned) {
+            if (new_aligned < old_aligned) {
+                (void)silt_sys_munmap(
+                    (uint8_t*)old_addr + new_aligned, old_aligned - new_aligned);
+            }
+            return (long)old_u;
+        }
+        if ((flags & MREMAP_MAYMOVE) == 0) return -ENOMEM;
+        return mremap_move_anon(old_addr, old_aligned, new_aligned, flags, new_addr);
+    }
+
+    uint32_t kflags = ((flags & MREMAP_MAYMOVE) ? NEVA_MREMAP_MAYMOVE : 0U)
+        | ((flags & MREMAP_FIXED) ? NEVA_MREMAP_FIXED : 0U);
+    int64_t kres = sys_mremap_raw(
+        old_addr, old_aligned, new_aligned, kflags, new_addr);
+    if (kres >= (int64_t)USER_MMAP_BASE) {
+        size_t old_pages = old_aligned / USER_PAGE_SIZE;
+        size_t new_pages = new_aligned / USER_PAGE_SIZE;
+        silt_sys_lock(&g_anon_pool_lock);
+        if (new_pages >= old_pages) {
+            g_silt_mapped_pages += (new_pages - old_pages);
+        } else {
+            size_t delta = old_pages - new_pages;
+            g_silt_mapped_pages = g_silt_mapped_pages >= delta
+                ? (g_silt_mapped_pages - delta) : 0;
+        }
+        silt_sys_unlock(&g_anon_pool_lock);
+        return (long)kres;
+    }
+    if (kres == NEVA_STATUS_NOT_SUPPORTED && (flags & MREMAP_MAYMOVE) != 0) {
+        return mremap_move_anon(old_addr, old_aligned, new_aligned, flags, new_addr);
+    }
+    return -silt_sys_status_errno((NevaStatus)kres);
 }
 
 long silt_sys_msync(void* addr, size_t len, int flags) {

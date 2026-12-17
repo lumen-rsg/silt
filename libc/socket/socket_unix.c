@@ -442,39 +442,73 @@ ssize_t silt_unix_sendmsg(int sockfd, const void* msg_ptr, int flags) {
         }
     }
 
+    size_t total_iov_len = 0;
+    if (msg->msg_iovlen > 0) {
+        if (!msg->msg_iov) { errno = EFAULT; return -1; }
+        for (int i = 0; i < msg->msg_iovlen; i++) {
+            total_iov_len += msg->msg_iov[i].iov_len;
+        }
+    }
+    uint32_t handle_rpc = total_iov_len > 0
+        ? BYTE_STREAM_RPC_STAGE_HANDLE : BYTE_STREAM_RPC_SEND_HANDLE;
     for (size_t i = 0; i < pass_count; i++) {
         SiltOpenDescription* t = silt_fd_get(pass_fds[i]);
         uint64_t tag2 = 0;
         uint32_t h2 = 0;
         uint64_t tag1 = pack_fd_tag(t, &tag2, &h2);
         int64_t rc = (int64_t)sys_rpc(
-            desc->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, t->handle, tag1);
+            desc->aux_handle, handle_rpc, t->handle, tag1);
         if (rc != NEVA_STATUS_OK) {
+            if (handle_rpc == BYTE_STREAM_RPC_STAGE_HANDLE) {
+                (void)sys_rpc(desc->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
+            }
+            if (rc == NEVA_STATUS_PEER_CLOSED && (flags & MSG_NOSIGNAL) == 0) {
+                (void)raise(SIGPIPE);
+            }
             errno = rc == NEVA_STATUS_PEER_CLOSED ? EPIPE
                 : rc == NEVA_STATUS_WOULD_BLOCK ? EAGAIN : EINVAL;
             return -1;
         }
         if ((tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0) {
             rc = (int64_t)sys_rpc(
-                desc->aux_handle, BYTE_STREAM_RPC_SEND_HANDLE, h2, tag2);
+                desc->aux_handle, handle_rpc, h2, tag2);
             if (rc != NEVA_STATUS_OK) {
+                if (handle_rpc == BYTE_STREAM_RPC_STAGE_HANDLE) {
+                    (void)sys_rpc(desc->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
+                }
+                if (rc == NEVA_STATUS_PEER_CLOSED && (flags & MSG_NOSIGNAL) == 0) {
+                    (void)raise(SIGPIPE);
+                }
                 errno = rc == NEVA_STATUS_PEER_CLOSED ? EPIPE
                     : rc == NEVA_STATUS_WOULD_BLOCK ? EAGAIN : EINVAL;
                 return -1;
             }
         }
     }
+    if (total_iov_len == 0) return 0;
 
     ssize_t total = 0;
+    int st_flags = desc->status_flags
+        | ((flags & MSG_DONTWAIT) ? O_NONBLOCK : 0);
     for (int i = 0; i < msg->msg_iovlen; i++) {
         if (msg->msg_iov[i].iov_len == 0) continue;
         ssize_t n = silt_fd_stream_io(
-            desc->aux_handle,
-            desc->status_flags | ((flags & MSG_DONTWAIT) ? O_NONBLOCK : 0),
+            desc->aux_handle, st_flags,
             msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, 1);
-        if (n < 0) return total > 0 ? total : -1;
+        if (n < 0) {
+            if (total > 0) return total;
+            int saved = errno;
+            if (pass_count > 0) {
+                (void)sys_rpc(desc->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
+            }
+            errno = saved;
+            return -1;
+        }
         total += n;
         if ((size_t)n < msg->msg_iov[i].iov_len) break;
+    }
+    if (total <= 0 && pass_count > 0) {
+        (void)sys_rpc(desc->aux_handle, BYTE_STREAM_RPC_DISCARD_STAGED, 0, 0);
     }
     return total;
 }
@@ -495,8 +529,9 @@ ssize_t silt_unix_recvmsg(int sockfd, void* msg_ptr, int flags) {
         | ((flags & MSG_DONTWAIT) ? O_NONBLOCK : 0);
     for (int i = 0; i < msg->msg_iovlen; i++) {
         if (msg->msg_iov[i].iov_len == 0) continue;
+        int io_flags = total > 0 ? (st_flags | O_NONBLOCK) : st_flags;
         ssize_t n = silt_fd_stream_io(
-            desc->handle, st_flags,
+            desc->handle, io_flags,
             msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, 0);
         if (n < 0) {
             if (total > 0) break;
@@ -504,6 +539,11 @@ ssize_t silt_unix_recvmsg(int sockfd, void* msg_ptr, int flags) {
         }
         total += n;
         if (n == 0 || (size_t)n < msg->msg_iov[i].iov_len) break;
+        int64_t mid_q = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+        if (mid_q >= 0
+            && ((uint64_t)mid_q & NEVA_BYTE_STREAM_AT_HANDLE_BOUNDARY) != 0) {
+            break;
+        }
     }
 
     int64_t q = (int64_t)sys_rpc(desc->handle, BYTE_STREAM_RPC_QUERY, 0, 0);

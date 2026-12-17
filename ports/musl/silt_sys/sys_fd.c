@@ -1,5 +1,7 @@
 #include "silt_sys_internal.h"
 
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -11,6 +13,7 @@ SiltSysFd g_silt_sys_fds[SILT_SYS_FD_MAX];
 SiltSysDesc g_silt_sys_descs[SILT_SYS_DESC_MAX];
 int g_silt_sys_fd_ready;
 char g_silt_sys_cwd[NEVA_FS_PATH_MAX + 1U] = "/";
+char g_silt_sys_exe[NEVA_FS_PATH_MAX + 1U];
 mode_t g_silt_sys_umask = 022;
 
 static SiltSysLock g_file_io_shm_lock;
@@ -454,7 +457,8 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
             silt_sys_unlock(&g_silt_fd_lock);
             return 0;
         }
-        case F_GETLK: {
+        case F_GETLK:
+        case 36: /* F_OFD_GETLK */ {
             struct flock* fl = (struct flock*)(uintptr_t)arg;
             silt_sys_unlock(&g_silt_fd_lock);
             if (!fl) return -EFAULT;
@@ -462,7 +466,9 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
             return 0;
         }
         case F_SETLK:
-        case F_SETLKW: {
+        case F_SETLKW:
+        case 37: /* F_OFD_SETLK */
+        case 38: /* F_OFD_SETLKW */ {
             const struct flock* fl = (const struct flock*)(uintptr_t)arg;
             silt_sys_unlock(&g_silt_fd_lock);
             if (!fl) return -EFAULT;
@@ -472,6 +478,37 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
             }
             return 0;
         }
+        case 1033: /* F_ADD_SEALS */ {
+            if (d->kind != SILT_SYS_SHM) {
+                silt_sys_unlock(&g_silt_fd_lock);
+                return -EINVAL;
+            }
+            if ((d->shm_seals & 0x0001U) != 0
+                || (d->rights & HANDLE_RIGHT_WRITE) == 0) {
+                silt_sys_unlock(&g_silt_fd_lock);
+                return -EPERM;
+            }
+            if ((arg & ~0x001FL) != 0) {
+                silt_sys_unlock(&g_silt_fd_lock);
+                return -EINVAL;
+            }
+            d->shm_seals |= (uint16_t)arg;
+            silt_sys_unlock(&g_silt_fd_lock);
+            return 0;
+        }
+        case 1034: /* F_GET_SEALS */ {
+            if (d->kind != SILT_SYS_SHM) {
+                silt_sys_unlock(&g_silt_fd_lock);
+                return -EINVAL;
+            }
+            long seals = (long)d->shm_seals;
+            silt_sys_unlock(&g_silt_fd_lock);
+            return seals;
+        }
+        case 1035: /* F_GET_RW_HINT */
+        case 1036: /* F_SET_RW_HINT */
+            silt_sys_unlock(&g_silt_fd_lock);
+            return 0;
         default:
             silt_sys_unlock(&g_silt_fd_lock);
             return -EINVAL;
@@ -996,6 +1033,65 @@ long silt_sys_ioctl(int fd, unsigned long req, long arg) {
         silt_sys_fd_sync_cloexec(desc);
         return 0;
     }
+    if (req == FIONREAD) {
+        int* out = (int*)(uintptr_t)arg;
+        if (!out) return -EFAULT;
+        switch (d->kind) {
+            case SILT_SYS_PIPE_READ:
+            case SILT_SYS_SOCKETPAIR: {
+                if (!d->handle) {
+                    *out = 0;
+                    return 0;
+                }
+                int64_t n = (int64_t)sys_rpc(
+                    d->handle, BYTE_STREAM_RPC_READABLE_BYTES, 0, 0);
+                if (n < 0) return -silt_sys_status_errno((NevaStatus)n);
+                *out = (n > (int64_t)INT_MAX) ? INT_MAX : (int)n;
+                return 0;
+            }
+            case SILT_SYS_PIPE_WRITE:
+                *out = 0;
+                return 0;
+            case SILT_SYS_SOCKET: {
+                short rev = 0;
+                int rc = silt_sys_socket_poll_ready((int)d->handle, POLLIN, &rev, NULL);
+                if (rc < 0) return rc;
+                *out = (rev & POLLIN) ? 1 : 0;
+                return 0;
+            }
+            case SILT_SYS_FILE: {
+                uint64_t byte_size = 0;
+                if (d->meta_cached) {
+                    byte_size = d->cached_size;
+                } else {
+                    NevaRemoteFileInfoV1 info = { 0 };
+                    int rc = silt_sys_query_file(d->handle, &info);
+                    if (rc < 0) return rc;
+                    byte_size = info.byte_size;
+                }
+                uint64_t rem = byte_size > d->offset ? byte_size - d->offset : 0;
+                *out = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+                return 0;
+            }
+            case SILT_SYS_TTY:
+            case SILT_SYS_PTY_SLAVE:
+            case SILT_SYS_PTY_MASTER: {
+                uint32_t method = d->kind == SILT_SYS_PTY_MASTER
+                    ? PTY_MASTER_RPC_QUERY : PTY_SLAVE_RPC_QUERY;
+                NevaServiceResult res = sys_service_call(
+                    d->handle, method, NEVA_TTY_QUERY_READINESS,
+                    0, 0, 0, NEVA_DEADLINE_INFINITE);
+                if (res.status != NEVA_STATUS_OK || (int64_t)res.value < 0) {
+                    *out = 0;
+                    return 0;
+                }
+                *out = (res.value & NEVA_TTY_READY_READABLE) ? 1 : 0;
+                return 0;
+            }
+            default:
+                return -ENOTTY;
+        }
+    }
     if (d->kind == SILT_SYS_DRM) return silt_sys_drm_ioctl(d, req, arg);
     return silt_sys_tty_ioctl(fd, d, req, arg);
 }
@@ -1091,6 +1187,31 @@ long silt_sys_getdents64(int fd, void* dirp, unsigned int count) {
     return (long)written;
 }
 
+static int is_exec_inheritable_kind(SiltSysKind kind) {
+    switch (kind) {
+        case SILT_SYS_TTY:
+        case SILT_SYS_NULL:
+        case SILT_SYS_FILE:
+        case SILT_SYS_DIRECTORY:
+        case SILT_SYS_PIPE_READ:
+        case SILT_SYS_PIPE_WRITE:
+        case SILT_SYS_PTY_SLAVE:
+        case SILT_SYS_PTY_MASTER:
+        case SILT_SYS_URANDOM:
+        case SILT_SYS_ZERO:
+        case SILT_SYS_SOCKET:
+        case SILT_SYS_SOCKETPAIR:
+        case SILT_SYS_SHM:
+        case SILT_SYS_UNIX_UNBOUND:
+        case SILT_SYS_UNIX_LISTEN:
+        case SILT_SYS_EVENTFD:
+        case SILT_SYS_DRM_PRIME:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static uint32_t handle_for_export(const SiltSysDesc* d) {
     if (d->kind == SILT_SYS_FILE || d->kind == SILT_SYS_DIRECTORY
         || d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE
@@ -1123,7 +1244,7 @@ int silt_sys_fd_export(SiltExecInfoV3* info) {
         if ((g_silt_sys_fds[fd].fd_flags & FD_CLOEXEC) != 0) continue;
         int d_idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
         SiltSysDesc* d = &g_silt_sys_descs[d_idx];
-        if (d->kind == SILT_SYS_FREE || d->kind > SILT_SYS_EPOLL) continue;
+        if (!is_exec_inheritable_kind(d->kind)) continue;
         if (desc_map[d_idx] == 0) {
             if (info->description_count >= SILT_EXEC_DESCRIPTION_MAX) return -EMFILE;
             uint16_t out_idx = info->description_count++;
@@ -1168,9 +1289,7 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
     size_t envc = 0;
     const SiltExecInfoV3* info = (const SiltExecInfoV3*)exec_info_addr;
 
-    if (info && info->magic == SILT_EXEC_INFO_MAGIC
-        && info->version == SILT_EXEC_INFO_VERSION
-        && info->total_size == sizeof(*info)
+    if (silt_exec_info_v3_valid(info)
         && (info->dyn_flags & SILT_EXEC_DYN_FLAG_NO_POSIX_STATE) == 0) {
         if (info->environment_count <= 64U
             && info->string_bytes <= SILT_EXEC_STRING_BYTES) {
@@ -1212,7 +1331,7 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
             memset(g_silt_sys_descs, 0, sizeof(g_silt_sys_descs));
             for (uint16_t i = 0; i < info->description_count; i++) {
                 const SiltExecDescriptionV2* src = &info->descriptions[i];
-                if (src->kind == SILT_SYS_FREE || src->kind > SILT_SYS_PROC_STATM) {
+                if (!is_exec_inheritable_kind((SiltSysKind)src->kind)) {
                     continue;
                 }
                 SiltSysDesc* dst = &g_silt_sys_descs[src->identifier];
@@ -1232,6 +1351,15 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
                     .status_flags = sf,
                     .offset = src->offset,
                 };
+                if (dst->kind == SILT_SYS_SHM && dst->handle != 0) {
+                    NevaVmObjectInfoV1 vmo_info = { 0 };
+                    if ((NevaStatus)(int64_t)sys_rpc(
+                            dst->handle, VM_OBJECT_RPC_QUERY,
+                            (uint64_t)(uintptr_t)&vmo_info, sizeof(vmo_info))
+                        == NEVA_STATUS_OK) {
+                        dst->aux_value = vmo_info.size_bytes;
+                    }
+                }
                 if (src->path_length > 0 && src->path_length <= NEVA_FS_PATH_MAX
                     && src->path_offset < info->string_bytes
                     && src->path_length < info->string_bytes - src->path_offset
@@ -1258,4 +1386,44 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
     silt_sys_fd_init();
     if (envp_out) *envp_out = g_restored_envp;
     if (envc_out) *envc_out = envc;
+}
+
+void silt_sys_init_self_exe(const char* argv0) {
+    if (!argv0 || !argv0[0]) return;
+    if (strchr(argv0, '/') != NULL) {
+        if (silt_sys_resolve_at_path(AT_FDCWD, argv0, g_silt_sys_exe) < 0) {
+            g_silt_sys_exe[0] = '\0';
+        }
+        return;
+    }
+
+    size_t alen = strlen(argv0);
+    const char* path_env = getenv("PATH");
+    if (!path_env || !path_env[0]) path_env = "/bin:/usr/bin";
+    const char* cursor = path_env;
+    while (*cursor) {
+        const char* colon = strchr(cursor, ':');
+        size_t dlen = colon ? (size_t)(colon - cursor) : strlen(cursor);
+        if (dlen > 0 && dlen + 1U + alen <= NEVA_FS_PATH_MAX) {
+            char cand[NEVA_FS_PATH_MAX + 1U];
+            memcpy(cand, cursor, dlen);
+            if (cand[dlen - 1U] != '/') cand[dlen++] = '/';
+            if (dlen + alen <= NEVA_FS_PATH_MAX) {
+                memcpy(cand + dlen, argv0, alen);
+                cand[dlen + alen] = '\0';
+                if (silt_sys_faccessat(AT_FDCWD, cand, X_OK, 0) == 0
+                    && silt_sys_resolve_at_path(AT_FDCWD, cand,
+                                                g_silt_sys_exe) == 0) {
+                    return;
+                }
+            }
+        }
+        if (!colon) break;
+        cursor = colon + 1;
+    }
+
+    if (5U + alen <= NEVA_FS_PATH_MAX) {
+        memcpy(g_silt_sys_exe, "/bin/", 5U);
+        memcpy(g_silt_sys_exe + 5U, argv0, alen + 1U);
+    }
 }

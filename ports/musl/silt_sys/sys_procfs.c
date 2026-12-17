@@ -7,7 +7,7 @@
 #include <sys/times.h>
 #include <unistd.h>
 
-#define PROC_BUF_INIT_CAP 512U
+#define PROC_BUF_INIT_CAP USER_PAGE_SIZE
 #define PROC_LIST_CAP     256U
 
 typedef struct {
@@ -33,6 +33,13 @@ static uint32_t proc_system_handle(void) {
     return g_sys;
 }
 
+static void sb_free(ProcStrBuf* sb) {
+    if (sb && sb->data && sb->cap) {
+        (void)sys_munmap(sb->data, sb->cap);
+    }
+    if (sb) *sb = (ProcStrBuf){ 0 };
+}
+
 static int sb_reserve(ProcStrBuf* sb, size_t extra) {
     if (sb->len + extra + 1U <= sb->cap) return 0;
     size_t next = sb->cap ? sb->cap : PROC_BUF_INIT_CAP;
@@ -40,8 +47,19 @@ static int sb_reserve(ProcStrBuf* sb, size_t extra) {
         if (next > (1U << 20)) return -ENOMEM;
         next *= 2U;
     }
-    char* p = (char*)realloc(sb->data, next);
-    if (!p) return -ENOMEM;
+    int64_t mapped = sys_mmap_raw(
+        NULL, next, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+        NEVA_INVALID_HANDLE, 0);
+    if (mapped < (int64_t)USER_MMAP_BASE) return -ENOMEM;
+    char* p = (char*)(uintptr_t)mapped;
+    if (sb->data && sb->len > 0) {
+        size_t copy_len = sb->len + 1U <= next ? sb->len + 1U : sb->len;
+        memcpy(p, sb->data, copy_len);
+    } else {
+        p[0] = '\0';
+    }
+    if (sb->data && sb->cap) (void)sys_munmap(sb->data, sb->cap);
     sb->data = p;
     sb->cap = next;
     return 0;
@@ -138,6 +156,10 @@ static NevaProcInfoExV1 g_proc_cache[PROC_LIST_CAP];
 static size_t g_proc_cache_count;
 static uint64_t g_proc_cache_ns;
 static uint64_t g_proc_cache_pid;
+
+void silt_sys_procfs_reset_locks_in_child(void) {
+    silt_sys_lock_reset(&g_proc_cache_lock);
+}
 
 static int fetch_proc_list(NevaProcInfoExV1** out_entries, size_t* out_count) {
     *out_entries = NULL;
@@ -692,8 +714,11 @@ static int parse_proc_target(const char* norm, ProcTarget* out) {
         return 0;
     }
     if (strncmp(sub, "fd/", 3U) == 0 && sub[3] != '\0') {
+        uint32_t fd_num = 0;
+        if (parse_u32(sub + 3U, strlen(sub + 3U), &fd_num) < 0) return -ENOENT;
         out->kind = PROC_NODE_SYMLINK;
         out->pid = pid;
+        out->tid = fd_num;
         out->leaf = "fd_item";
         return 0;
     }
@@ -934,9 +959,6 @@ static int generate_proc_dir(const ProcTarget* pt, ProcStrBuf* sb) {
         return found ? 0 : -ENOENT;
     }
     if (strcmp(pt->leaf, "fd") == 0) {
-        NevaProcInfoExV1 entry = { 0 };
-        int rc = find_proc_entry(pt->pid, &entry, NULL);
-        if (rc < 0) return rc;
         if (pt->pid == (uint32_t)sys_getpid()) {
             for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
                 if (!silt_sys_fd_get(fd, NULL)) continue;
@@ -945,7 +967,11 @@ static int generate_proc_dir(const ProcTarget* pt, ProcStrBuf* sb) {
                     return -ENOMEM;
                 }
             }
+            return 0;
         }
+        NevaProcInfoExV1 entry = { 0 };
+        int rc = find_proc_entry(pt->pid, &entry, NULL);
+        if (rc < 0) return rc;
         return 0;
     }
     return -ENOTDIR;
@@ -959,11 +985,60 @@ int silt_sys_proc_is_path(const char* norm) {
 long silt_sys_proc_open(const char* norm, int flags) {
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
     int acc = flags & O_ACCMODE;
-    if (acc != O_RDONLY || (flags & O_TRUNC) != 0) return -EACCES;
+    if ((flags & O_TRUNC) != 0) return -EACCES;
 
     ProcTarget pt;
     int rc = parse_proc_target(norm, &pt);
     if (rc < 0) return rc;
+
+    if (pt.kind == PROC_NODE_SYMLINK && strcmp(pt.leaf, "fd_item") == 0) {
+        if ((flags & O_DIRECTORY) != 0) return -ENOTDIR;
+        if (pt.pid != (uint32_t)sys_getpid() || pt.tid >= SILT_SYS_FD_MAX) {
+            return -ENOENT;
+        }
+        SiltSysDesc* src = silt_sys_fd_get((int)pt.tid, NULL);
+        if (!src) return -ENOENT;
+        SiltSysKind src_kind = src->kind;
+        uint32_t src_handle = src->handle;
+        uint32_t src_rights = src->rights;
+        uint64_t src_aux = src->aux_value;
+        uint16_t src_seals = src->shm_seals;
+        char src_path[NEVA_FS_PATH_MAX + 1U];
+        strcpy(src_path, src->path);
+
+        if (src_kind == SILT_SYS_SHM && src_handle != 0) {
+            if (acc != O_RDONLY && (src_rights & HANDLE_RIGHT_WRITE) == 0) {
+                return -EACCES;
+            }
+            uint32_t new_rights = (acc == O_RDONLY)
+                ? (src_rights & ~(uint32_t)HANDLE_RIGHT_WRITE) : src_rights;
+            uint32_t dup_h = sys_handle_dup(src_handle, new_rights);
+            if (!dup_h) return -ENOMEM;
+            int status_flags = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
+            int d = silt_sys_desc_alloc(
+                SILT_SYS_SHM, dup_h, new_rights, status_flags, src_path);
+            if (d < 0) {
+                (void)sys_handle_close(dup_h);
+                return d;
+            }
+            g_silt_sys_descs[d].aux_value = src_aux;
+            g_silt_sys_descs[d].shm_seals = src_seals;
+            int fd = silt_sys_fd_alloc_from(
+                d, 0, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
+            if (fd < 0) {
+                silt_sys_desc_release(d);
+                return fd;
+            }
+            silt_sys_fd_sync_cloexec(d);
+            return fd;
+        }
+        if (src_kind == SILT_SYS_FILE && src_path[0] != '\0') {
+            return silt_sys_openat(AT_FDCWD, src_path, flags, 0);
+        }
+        return -ENOENT;
+    }
+
+    if (acc != O_RDONLY) return -EACCES;
 
     int is_dir = (pt.kind == PROC_NODE_DIR)
         || (pt.kind == PROC_NODE_SYMLINK && strcmp(pt.leaf, "self") == 0);
@@ -972,17 +1047,14 @@ long silt_sys_proc_open(const char* norm, int flags) {
     ProcStrBuf sb = { 0 };
     if (is_dir) {
         rc = generate_proc_dir(&pt, &sb);
-    } else if (pt.kind == PROC_NODE_SYMLINK && strcmp(pt.leaf, "fd_item") == 0) {
-        free(sb.data);
-        return -ENOENT;
     } else if (pt.kind == PROC_NODE_SYMLINK && strcmp(pt.leaf, "exe") == 0) {
-        free(sb.data);
+        sb_free(&sb);
         return -EACCES;
     } else {
         rc = generate_proc_file(&pt, &sb);
     }
     if (rc < 0) {
-        free(sb.data);
+        sb_free(&sb);
         return rc;
     }
 
@@ -993,11 +1065,12 @@ long silt_sys_proc_open(const char* norm, int flags) {
         0, HANDLE_RIGHT_READ, status_flags,
         is_dir ? pt.norm_dir : norm);
     if (d < 0) {
-        free(sb.data);
+        sb_free(&sb);
         return d;
     }
     g_silt_sys_descs[d].proc_buf = sb.data;
     g_silt_sys_descs[d].proc_len = sb.len;
+    g_silt_sys_descs[d].proc_cap = sb.cap;
     int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
     if (fd < 0) {
         silt_sys_desc_release(d);
@@ -1050,7 +1123,7 @@ long silt_sys_proc_stat(const char* norm, struct stat* st, int flags) {
     ProcStrBuf sb = { 0 };
     rc = generate_proc_file(&pt, &sb);
     size_t len = sb.len;
-    free(sb.data);
+    sb_free(&sb);
     if (rc < 0) return rc;
 
     st->st_ino = 20000ULL + pt.pid;
@@ -1091,26 +1164,32 @@ long silt_sys_proc_readlink(const char* norm, char* buf, size_t bufsiz) {
     if (rc < 0) return rc;
     if (pt.kind != PROC_NODE_SYMLINK) return -EINVAL;
 
-    char target[64];
+    char target[NEVA_FS_PATH_MAX + 1U];
     if (strcmp(pt.leaf, "self") == 0) {
         ProcStrBuf sb = { 0 };
         if (sb_append_u64(&sb, pt.pid) < 0) {
-            free(sb.data);
+            sb_free(&sb);
             return -ENOMEM;
         }
         size_t len = sb.len < sizeof(target) - 1U ? sb.len : sizeof(target) - 1U;
         memcpy(target, sb.data, len);
         target[len] = '\0';
-        free(sb.data);
+        sb_free(&sb);
     } else if (strcmp(pt.leaf, "exe") == 0) {
-        NevaProcInfoExV1 e = { 0 };
-        rc = find_proc_entry(pt.pid, &e, NULL);
-        if (rc < 0) return rc;
-        const char* comm = e.comm[0] ? e.comm : "neva";
-        memcpy(target, "/bin/", 5U);
-        size_t clen = strnlen(comm, sizeof(target) - 6U);
-        memcpy(target + 5U, comm, clen);
-        target[5U + clen] = '\0';
+        if (pt.pid == (uint32_t)sys_getpid() && g_silt_sys_exe[0] == '/') {
+            size_t len = strnlen(g_silt_sys_exe, sizeof(target) - 1U);
+            memcpy(target, g_silt_sys_exe, len);
+            target[len] = '\0';
+        } else {
+            NevaProcInfoExV1 e = { 0 };
+            rc = find_proc_entry(pt.pid, &e, NULL);
+            if (rc < 0) return rc;
+            const char* comm = e.comm[0] ? e.comm : "neva";
+            memcpy(target, "/bin/", 5U);
+            size_t clen = strnlen(comm, sizeof(target) - 6U);
+            memcpy(target + 5U, comm, clen);
+            target[5U + clen] = '\0';
+        }
     } else {
         return -EINVAL;
     }
@@ -1167,9 +1246,10 @@ long silt_sys_proc_getdents(SiltSysDesc* d, void* dirp, unsigned int count) {
 
 void silt_sys_proc_close(SiltSysDesc* d) {
     if (d && d->proc_buf) {
-        free(d->proc_buf);
+        if (d->proc_cap) (void)sys_munmap(d->proc_buf, d->proc_cap);
         d->proc_buf = NULL;
         d->proc_len = 0;
+        d->proc_cap = 0;
     }
 }
 
