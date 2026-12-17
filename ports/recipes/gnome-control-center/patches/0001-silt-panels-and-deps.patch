@@ -81,34 +81,29 @@
               description: 'Define to 1 to build the WWan panel')
  config_h.set('HAVE_WWAN', host_is_linux,
               description: 'Define to 1 if WWan is available')
-+config_h.set('BUILD_COLOR', false)
++config_h.set('BUILD_COLOR', true)
 +config_h.set('BUILD_ONLINE_ACCOUNTS', false)
 +config_h.set('BUILD_PRINTERS', false)
-+config_h.set('BUILD_PRIVACY', false)
-+config_h.set('BUILD_SOUND', false)
-+config_h.set('BUILD_SYSTEM', false)
++config_h.set('BUILD_PRIVACY', true)
++config_h.set('BUILD_SOUND', true)
++config_h.set('BUILD_SYSTEM', true)
  
  if host_is_linux_not_s390
    # gnome-bluetooth
 --- a/panels/meson.build
 +++ b/panels/meson.build
-@@ -7,22 +7,15 @@
- panels = [
-   'applications',
-   'background',
--  'color',
-   'display',
+@@ -12,9 +12,7 @@
    'mouse',
    'multitasking',
    'notifications',
 -  'online-accounts',
    'power',
 -  'printers',
--  'privacy',
+   'privacy',
    'search',
    'sharing',
--  'sound',
--  'system',
+@@ -22,7 +20,6 @@
+   'system',
    'universal-access',
    'wellbeing',
 -  'wwan',

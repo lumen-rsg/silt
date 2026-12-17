@@ -1,0 +1,31 @@
+{
+  "name": "gnome-mahjongg",
+  "version": "51.2",
+  "release": 1,
+  "summary": "GNOME Mahjongg solitaire tile game",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://download.gnome.org/sources/gnome-mahjongg/51/gnome-mahjongg-51.2.tar.xz",
+  "sha256": "35edf82b955041537ebc6abffc2bccd23780a5d34fc50bc4b8c2d135357921e4",
+  "build_system": "script",
+  "build_script": "build.py",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "librsvg",
+    "cairo",
+    "gdk-pixbuf",
+    "pango"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "librsvg",
+    "cairo",
+    "gdk-pixbuf",
+    "pango",
+    "hicolor-icon-theme"
+  ]
+}

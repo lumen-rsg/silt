@@ -151,7 +151,7 @@ def create_valac_wrapper(bld_dir: Path, silt_source: Path, silt_build: Path) -> 
     wrap = host_bin / "valac"
     wrap.write_text(
         "#!/bin/sh\n"
-        f'exec "{valac_bin}" "$@" --vapidir="{sdk_vapi_dir}" --vapidir="{extra_vapi_dir}" --vapidir="{std_vapi_dir}"\n',
+        f'exec "{valac_bin}" "$@" --vapidir="{sdk_vapi_dir}" --vapidir="{extra_vapi_dir}" --vapidir="{std_vapi_dir}" --vapidir="/usr/share/vala/vapi"\n',
         encoding="utf-8",
     )
     wrap.chmod(0o755)

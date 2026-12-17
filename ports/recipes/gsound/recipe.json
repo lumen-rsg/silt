@@ -1,0 +1,24 @@
+{
+  "name": "gsound",
+  "version": "1.0.3",
+  "release": 1,
+  "summary": "GObject library for playing system sounds via libcanberra",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://download.gnome.org/sources/gsound/1.0/gsound-1.0.3.tar.xz",
+  "sha256": "ca2d039e1ebd148647017a7f548862350bc9af01986d39f10cfdc8e95f07881a",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "libcanberra"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "libcanberra"
+  ],
+  "configure_args": [
+    "-Dintrospection=false",
+    "-Denable_vala=false",
+    "-Dgtk_doc=false"
+  ]
+}

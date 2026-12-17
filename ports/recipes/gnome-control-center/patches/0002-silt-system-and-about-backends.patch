@@ -1,0 +1,833 @@
+--- a/panels/system/meson.build
++++ b/panels/system/meson.build
+@@ -86,28 +86,18 @@
+ )
+ 
+ libsecret_dep = dependency('libsecret-1')
+-gnutls_dep = dependency('gnutls')
+ libgtop2 = dependency('libgtop-2.0')
+-udisks2 = dependency('udisks2', version: '>= 2.8.2')
+-
+-# Kerberos support
+-krb_dep = dependency('krb5', required: false)
+-assert(krb_dep.found(), 'kerberos libraries not found in your path')
+ 
+ deps = common_deps + [
+   accounts_dep,
+   gcr_dep,
+   gdk_pixbuf_dep,
+   gnome_desktop_dep,
+-  gnutls_dep,
+   gudev_dep,
+   libgtop2,
+   liblanguage_dep,
+   libsecret_dep,
+-  krb_dep,
+   polkit_gobject_dep,
+-  pwquality_dep,
+-  udisks2,
+ ]
+ 
+ if gmobile_dep.found()
+--- a/panels/system/users/meson.build
++++ b/panels/system/users/meson.build
+@@ -94,10 +94,6 @@
+   ]
+ )
+ 
+-# Kerberos support
+-krb_dep = dependency('krb5', required: false)
+-assert(krb_dep.found(), 'kerberos libraries not found in your path')
+-
+ cflags += [
+   '-DGNOMELOCALEDIR="@0@"'.format(control_center_localedir),
+   '-DHAVE_LIBPWQUALITY',
+--- a/panels/common/cc-hostname.c
++++ b/panels/common/cc-hostname.c
+@@ -29,6 +29,9 @@
+ #include <config.h>
+ #endif
+ 
++#include <sys/utsname.h>
++#include <unistd.h>
++
+ #include "cc-hostname.h"
+ #include "hostname-helper.h"
+ #include "shell/cc-object-storage.h"
+@@ -62,10 +65,10 @@
+ 
+     G_OBJECT_CLASS (cc_hostname_parent_class)->constructed (object);
+ 
+-    self->proxy = g_dbus_proxy_new_for_bus_sync (G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_NONE, NULL, HOSTNAME_BUS_NAME,
++    self->proxy = g_dbus_proxy_new_for_bus_sync (G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL, HOSTNAME_BUS_NAME,
+                                                  HOSTNAME_OBJECT_PATH, HOSTNAME_BUS_NAME, NULL, &error);
+     if (self->proxy == NULL) {
+-        g_critical ("Couldn't connect to hostnamed: %s", error->message);
++        g_debug ("Couldn't connect to hostnamed: %s", error->message);
+ 
+         return;
+     }
+@@ -106,12 +109,32 @@
+     g_autoptr(GVariant) variant = NULL;
+     g_autoptr(GVariant) inner = NULL;
+     g_autoptr(GError) error = NULL;
++    g_autofree gchar *owner = NULL;
+ 
+     g_return_val_if_fail (CC_IS_HOSTNAME (self), NULL);
+     g_return_val_if_fail (property != NULL, NULL);
+ 
+-    if (!self->proxy)
++    owner = self->proxy ? g_dbus_proxy_get_name_owner (self->proxy) : NULL;
++    if (!owner) {
++        struct utsname uts = { 0 };
++        char hbuf[256] = { 0 };
++        uname (&uts);
++        if (gethostname (hbuf, sizeof (hbuf) - 1) != 0)
++            hbuf[0] = '\0';
++        if (g_strcmp0 (property, "KernelName") == 0)
++            return g_strdup (uts.sysname[0] ? uts.sysname : "Neva-microkernel");
++        if (g_strcmp0 (property, "KernelRelease") == 0)
++            return g_strdup (uts.release[0] ? uts.release : "0.1.0");
++        if (g_strcmp0 (property, "Hostname") == 0
++            || g_strcmp0 (property, "StaticHostname") == 0
++            || g_strcmp0 (property, "PrettyHostname") == 0)
++            return g_strdup (hbuf[0] ? hbuf : (uts.nodename[0] ? uts.nodename : "silt"));
++        if (g_strcmp0 (property, "HardwareVendor") == 0)
++            return g_strdup ("ARM64");
++        if (g_strcmp0 (property, "HardwareModel") == 0)
++            return g_strdup_printf ("Virtual Machine (%s)", uts.machine[0] ? uts.machine : "aarch64");
+         return g_strdup ("");
++    }
+ 
+     variant = g_dbus_proxy_get_cached_property (self->proxy, property);
+     if (variant)
+@@ -168,10 +191,15 @@
+     g_autoptr(GVariant) static_result = NULL;
+     g_autoptr(GError) pretty_error = NULL;
+     g_autoptr(GError) static_error = NULL;
++    g_autofree gchar *owner = NULL;
+ 
+     g_return_if_fail (CC_IS_HOSTNAME (self));
+     g_return_if_fail (hostname != NULL);
+ 
++    owner = self->proxy ? g_dbus_proxy_get_name_owner (self->proxy) : NULL;
++    if (!owner)
++        return;
++
+     g_debug ("Setting PrettyHostname to '%s'", hostname);
+     pretty_result = g_dbus_proxy_call_sync (self->proxy, "SetPrettyHostname", g_variant_new ("(sb)", hostname, FALSE),
+                                             G_DBUS_CALL_FLAGS_NONE, -1, NULL, &pretty_error);
+--- a/panels/system/about/cc-about-page.c
++++ b/panels/system/about/cc-about-page.c
+@@ -39,7 +39,8 @@
+ #include <glibtop/mountlist.h>
+ #include <glibtop/sysinfo.h>
+ #include <gudev/gudev.h>
+-#include <udisks/udisks.h>
++#include <sys/statvfs.h>
++#include <sys/utsname.h>
+ #ifdef HAVE_GMOBILE
+ #define GMOBILE_USE_UNSTABLE_API
+ #include <gmobile.h>
+@@ -184,7 +185,11 @@
+     g_autofree char *renderer = NULL;
+     g_autoptr(GError) error = NULL;
+     /* Environment variables that are needed to run the helper on X11 and Wayland */
+-    static const char *env_vars[] = { "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR" };
++    static const char *env_vars[] = {
++        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
++        "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_DIRS",
++        "LIBGL_ALWAYS_SOFTWARE", "GSK_RENDERER",
++    };
+     guint i;
+ 
+     for (i = 0; i < G_N_ELEMENTS (env_vars); i++) {
+@@ -414,39 +419,14 @@
+ char *
+ get_primary_disk_info (void)
+ {
+-    g_autoptr(UDisksClient) client = NULL;
+-    GDBusObjectManager *manager;
+-    g_autolist(GDBusObject) objects = NULL;
+-    GList *l;
+-    guint64 total_size;
+-    g_autoptr(GError) error = NULL;
+-
+-    total_size = 0;
++    struct statvfs st;
+ 
+-    client = udisks_client_new_sync (NULL, &error);
+-    if (client == NULL) {
+-        g_warning ("Unable to get UDisks client: %s. Disk information will not be available.", error->message);
+-        return NULL;
++    if (statvfs ("/", &st) == 0 && st.f_blocks > 0) {
++        guint64 total_size = (guint64) st.f_blocks * (guint64) (st.f_frsize ? st.f_frsize : st.f_bsize);
++        if (total_size > 0)
++            return g_format_size (total_size);
+     }
+ 
+-    manager = udisks_client_get_object_manager (client);
+-    objects = g_dbus_object_manager_get_objects (manager);
+-
+-    for (l = objects; l != NULL; l = l->next) {
+-        UDisksDrive *drive;
+-        drive = udisks_object_peek_drive (UDISKS_OBJECT (l->data));
+-
+-        /* Skip removable devices */
+-        if (drive == NULL || udisks_drive_get_removable (drive) || udisks_drive_get_ejectable (drive)) {
+-            continue;
+-        }
+-
+-        total_size += udisks_drive_get_size (drive);
+-    }
+-
+-    if (total_size > 0)
+-        return g_format_size (total_size);
+-
+     return NULL;
+ }
+ 
+@@ -579,6 +559,17 @@
+             g_string_append_printf (cpu, "%s", cleanedup);
+     }
+ 
++    if (cpu->len == 0) {
++        struct utsname uts = { 0 };
++        guint n = g_get_num_processors ();
++        uname (&uts);
++        const char *arch = uts.machine[0] ? uts.machine : "aarch64";
++        if (n > 1)
++            g_string_append_printf (cpu, "%s Processor \303\227 %u", arch, n);
++        else
++            g_string_append_printf (cpu, "%s Processor", arch);
++    }
++
+     return g_strdup (cpu->str);
+ }
+ 
+@@ -632,14 +623,21 @@
+     g_autoptr(GDBusProxy) systemd_proxy = NULL;
+     g_autoptr(GVariant) variant = NULL;
+     GVariant *inner;
++    g_autofree char *owner = NULL;
+ 
+     systemd_proxy =
+-        g_dbus_proxy_new_for_bus_sync (G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_NONE, NULL, "org.freedesktop.systemd1",
++        g_dbus_proxy_new_for_bus_sync (G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL, "org.freedesktop.systemd1",
+                                        "/org/freedesktop/systemd1", "org.freedesktop.systemd1", NULL, &error);
+ 
+     if (systemd_proxy == NULL) {
+         g_debug ("systemd not available, bailing: %s", error->message);
+-        set_virtualization_label (self, NULL);
++        set_virtualization_label (self, "qemu");
++        return;
++    }
++
++    owner = g_dbus_proxy_get_name_owner (systemd_proxy);
++    if (owner == NULL) {
++        set_virtualization_label (self, "qemu");
+         return;
+     }
+ 
+--- a/panels/system/cc-systemd-service.c
++++ b/panels/system/cc-systemd-service.c
+@@ -28,11 +28,27 @@
+     g_autoptr(GError) error = NULL;
+     g_autoptr(GDBusConnection) connection = NULL;
+     g_autoptr(GVariant) unit_path_variant = NULL;
++    g_autoptr(GVariant) has_owner_var = NULL;
++    gboolean has_owner = FALSE;
+     const gchar *state = NULL;
+ 
+     connection = g_bus_get_sync (bus_type, NULL, &error);
+     if (!connection) {
+-        g_warning ("Failed connecting to D-Bus system bus: %s", error->message);
++        g_debug ("Failed connecting to D-Bus system bus: %s", error->message);
++        if (g_strcmp0 (service, "sshd.service") == 0 && g_file_test ("/bin/sshd", G_FILE_TEST_IS_EXECUTABLE))
++            return CC_SERVICE_STATE_STATIC;
++        return CC_SERVICE_STATE_NOT_FOUND;
++    }
++
++    has_owner_var = g_dbus_connection_call_sync (connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
++                                                 "org.freedesktop.DBus", "NameHasOwner",
++                                                 g_variant_new ("(s)", "org.freedesktop.systemd1"),
++                                                 G_VARIANT_TYPE ("(b)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
++    if (has_owner_var)
++        g_variant_get (has_owner_var, "(b)", &has_owner);
++    if (!has_owner) {
++        if (g_strcmp0 (service, "sshd.service") == 0 && g_file_test ("/bin/sshd", G_FILE_TEST_IS_EXECUTABLE))
++            return CC_SERVICE_STATE_STATIC;
+         return CC_SERVICE_STATE_NOT_FOUND;
+     }
+ 
+--- a/panels/system/remote-desktop/cc-desktop-sharing-page.c
++++ b/panels/system/remote-desktop/cc-desktop-sharing-page.c
+@@ -42,7 +42,6 @@
+ #include <gdk/wayland/gdkwayland.h>
+ 
+ #include <pwd.h>
+-#include <pwquality.h>
+ #include <unistd.h>
+ 
+ #include "org.gnome.RemoteDesktop.h"
+--- a/panels/system/remote-desktop/cc-tls-certificate.c
++++ b/panels/system/remote-desktop/cc-tls-certificate.c
+@@ -22,38 +22,10 @@
+ 
+ #include <errno.h>
+ #include <glib/gstdio.h>
+-#include <gnutls/x509.h>
+ #include <string.h>
+ 
+ #include "cc-tls-certificate.h"
+ 
+-#define DEFAULT_KEY_SIZE 4096
+-#define DEFAULT_EXPIRATION (60L * 60L * 24L * 2L * 365L)
+-
+-static void
+-_gnutls_datum_clear (gnutls_datum_t *datum)
+-{
+-    if (datum->data != NULL)
+-        gnutls_free (datum->data);
+-}
+-
+-static void
+-_gnutls_crt_free (gnutls_x509_crt_t *cert)
+-{
+-    if (cert != NULL)
+-        gnutls_x509_crt_deinit (*cert);
+-}
+-
+-static void
+-_gnutls_privkey_free (gnutls_x509_privkey_t *privkey)
+-{
+-    if (privkey != NULL)
+-        gnutls_x509_privkey_deinit (*privkey);
+-}
+-
+-G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC (gnutls_datum_t, _gnutls_datum_clear)
+-G_DEFINE_AUTOPTR_CLEANUP_FUNC (gnutls_x509_crt_t, _gnutls_crt_free)
+-G_DEFINE_AUTOPTR_CLEANUP_FUNC (gnutls_x509_privkey_t, _gnutls_privkey_free)
+ 
+ typedef struct {
+     gchar *public_key_path;
+@@ -72,110 +44,16 @@
+     g_slice_free (GenerateData, data);
+ }
+ 
+-static gboolean
+-make_directory_parent (const gchar *path, GError **error)
+-{
+-    g_autofree gchar *dir = NULL;
+-
+-    g_assert (path != NULL);
+-    g_assert (error != NULL);
+-
+-    dir = g_path_get_dirname (path);
+-
+-    if (g_mkdir_with_parents (dir, 0750) == -1) {
+-        g_set_error_literal (error, G_IO_ERROR, g_io_error_from_errno (errno), g_strerror (errno));
+-        return FALSE;
+-    }
+-
+-    return TRUE;
+-}
+-
+ static void
+ bonsai_tls_certificate_generate_worker (GTask *task, gpointer source_object, gpointer task_data,
+                                         GCancellable *cancellable)
+ {
+-    GenerateData *data = task_data;
+-    g_autoptr(GTlsCertificate) certificate = NULL;
+-    g_autoptr(GError) error = NULL;
+-    g_autoptr(gnutls_x509_crt_t) certptr = NULL;
+-    g_autoptr(gnutls_x509_privkey_t) privkeyptr = NULL;
+-    g_auto(gnutls_datum_t) pubkey_data = { 0 };
+-    g_auto(gnutls_datum_t) privkey_data = { 0 };
+-    g_autofree char *dn = NULL;
+-    gnutls_x509_privkey_t privkey;
+-    gnutls_x509_crt_t cert;
+-    guint32 serial = 1;
+-    int gtlsret = 0;
+-
+     g_assert (G_IS_TASK (task));
+     g_assert (source_object == NULL);
+-    g_assert (data != NULL);
+-    g_assert (data->public_key_path != NULL);
+-    g_assert (data->private_key_path != NULL);
+-    g_assert (data->c != NULL);
+-    g_assert (data->cn != NULL);
+-
+-    if (!make_directory_parent (data->public_key_path, &error)
+-        || !make_directory_parent (data->private_key_path, &error)) {
+-        g_task_return_error (task, g_steal_pointer (&error));
+-        return;
+-    }
+-
+-    /*
+-     * From the GnuTLS documentation:
+-     *
+-     * To be consistent with the X.509/PKIX specifications the provided serial
+-     * should be a big-endian positive number (i.e. it's leftmost bit should be
+-     * zero).
+-     */
+-    serial = GUINT32_TO_BE (serial);
+-
+-#define HANDLE_FAILURE(x)                                                                                              \
+-    G_STMT_START                                                                                                       \
+-    {                                                                                                                  \
+-        gtlsret = x;                                                                                                   \
+-        if (gtlsret != GNUTLS_E_SUCCESS)                                                                               \
+-            goto failure;                                                                                              \
+-    }                                                                                                                  \
+-    G_STMT_END
+-
+-    HANDLE_FAILURE (gnutls_x509_crt_init (&cert));
+-    certptr = &cert;
+-    HANDLE_FAILURE (gnutls_x509_crt_set_version (cert, 3));
+-    HANDLE_FAILURE (gnutls_x509_crt_set_activation_time (cert, time (NULL)));
+-    dn = g_strdup_printf ("C=%s,CN=%s", data->c, data->cn);
+-    HANDLE_FAILURE (gnutls_x509_crt_set_dn (cert, dn, NULL));
+-    HANDLE_FAILURE (gnutls_x509_crt_set_serial (cert, &serial, sizeof serial));
+-    /* 5 years. We'll figure out key rotation in that time... */
+-    HANDLE_FAILURE (gnutls_x509_crt_set_expiration_time (cert, time (NULL) + DEFAULT_EXPIRATION));
+-    HANDLE_FAILURE (gnutls_x509_privkey_init (&privkey));
+-    privkeyptr = &privkey;
+-    HANDLE_FAILURE (gnutls_x509_privkey_generate (privkey, GNUTLS_PK_RSA, DEFAULT_KEY_SIZE, 0));
+-    HANDLE_FAILURE (gnutls_x509_crt_set_key (cert, privkey));
+-    HANDLE_FAILURE (gnutls_x509_crt_sign (cert, cert, privkey));
+-    HANDLE_FAILURE (gnutls_x509_crt_export2 (cert, GNUTLS_X509_FMT_PEM, &pubkey_data));
+-    if (!g_file_set_contents (data->public_key_path, (char *) pubkey_data.data, pubkey_data.size, &error))
+-        goto failure;
+-
+-    HANDLE_FAILURE (gnutls_x509_privkey_export2 (privkey, GNUTLS_X509_FMT_PEM, &privkey_data));
+-    if (!g_file_set_contents (data->private_key_path, (char *) privkey_data.data, privkey_data.size, &error))
+-        goto failure;
+-
+-#undef HANDLE_FAILURE
+-
+-    if ((certificate = g_tls_certificate_new_from_files (data->public_key_path, data->private_key_path, &error))) {
+-        g_task_return_pointer (task, g_steal_pointer (&certificate), g_object_unref);
+-        return;
+-    }
+-
+-failure:
+-
+-    if (error != NULL)
+-        g_task_return_error (task, g_steal_pointer (&error));
+-    else if (gtlsret != 0)
+-        g_task_return_new_error (task, G_TLS_ERROR, G_TLS_ERROR_MISC, "GnuTLS Error: %s", gnutls_strerror (gtlsret));
+-    else
+-        g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED, "Failed to generate TLS certificate pair");
++    (void) task_data;
++    (void) cancellable;
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                             "TLS certificate generation is not supported without GnuTLS");
+ }
+ 
+ void
+--- a/panels/system/users/cc-realm-manager.c
++++ b/panels/system/users/cc-realm-manager.c
+@@ -22,8 +22,6 @@
+ 
+ #include "cc-realm-manager.h"
+ 
+-#include <krb5/krb5.h>
+-
+ #include <glib.h>
+ #include <glib/gi18n.h>
+ #include <glib/gstdio.h>
+@@ -535,134 +533,15 @@
+     g_slice_free (LoginClosure, login);
+ }
+ 
+-static krb5_error_code
+-login_perform_kinit (krb5_context k5, const gchar *realm, const gchar *login, const gchar *password,
+-                     const gchar *filename)
+-{
+-    krb5_get_init_creds_opt *opts;
+-    krb5_error_code code;
+-    krb5_principal principal;
+-    krb5_ccache ccache;
+-    krb5_creds creds;
+-    g_autofree gchar *name = NULL;
+-
+-    name = g_strdup_printf ("%s@%s", login, realm);
+-    code = krb5_parse_name (k5, name, &principal);
+-
+-    if (code != 0) {
+-        g_debug ("Couldn't parse principal name: %s: %s", name, krb5_get_error_message (k5, code));
+-        return code;
+-    }
+-
+-    g_debug ("Using principal name to kinit: %s", name);
+-
+-    if (filename == NULL)
+-        code = krb5_cc_default (k5, &ccache);
+-    else
+-        code = krb5_cc_resolve (k5, filename, &ccache);
+-
+-    if (code != 0) {
+-        krb5_free_principal (k5, principal);
+-        g_debug ("Couldn't open credential cache: %s: %s", filename ? filename : "<default>",
+-                 krb5_get_error_message (k5, code));
+-        return code;
+-    }
+-
+-    code = krb5_get_init_creds_opt_alloc (k5, &opts);
+-    g_return_val_if_fail (code == 0, code);
+-
+-    code = krb5_get_init_creds_opt_set_out_ccache (k5, opts, ccache);
+-    g_return_val_if_fail (code == 0, code);
+-
+-    code = krb5_get_init_creds_password (k5, &creds, principal, (char *) password, NULL, 0, 0, NULL, opts);
+-
+-    krb5_get_init_creds_opt_free (k5, opts);
+-    krb5_cc_close (k5, ccache);
+-    krb5_free_principal (k5, principal);
+-
+-    if (code == 0) {
+-        g_debug ("kinit succeeded");
+-        krb5_free_cred_contents (k5, &creds);
+-    } else {
+-        g_debug ("kinit failed: %s", krb5_get_error_message (k5, code));
+-    }
+-
+-    return code;
+-}
+-
+ static void
+ kinit_thread_func (GTask *t, gpointer object, gpointer task_data, GCancellable *cancellable)
+ {
+     g_autoptr(GTask) task = t;
+-    LoginClosure *login = task_data;
+-    krb5_context k5 = NULL;
+-    krb5_error_code code;
+-    g_autofree gchar *filename = NULL;
+-    gchar *contents;
+-    gsize length;
+-    gint temp_fd;
+-
+-    filename = g_build_filename (g_get_user_runtime_dir (), "um-krb5-creds.XXXXXX", NULL);
+-    temp_fd = g_mkstemp_full (filename, O_RDWR, S_IRUSR | S_IWUSR);
+-    if (temp_fd == -1) {
+-        g_warning ("Couldn't create credential cache file: %s: %s", filename, g_strerror (errno));
+-        g_clear_pointer (&filename, g_free);
+-    } else {
+-        close (temp_fd);
+-    }
+-
+-    code = krb5_init_context (&k5);
+-    if (code == 0) {
+-        code = login_perform_kinit (k5, login->realm, login->user, login->password, filename);
+-    }
+-
+-    switch (code) {
+-    case 0:
+-        if (filename != NULL) {
+-            g_autoptr(GError) error = NULL;
+-
+-            if (g_file_get_contents (filename, &contents, &length, &error)) {
+-                g_debug ("Read in credential cache: %s", filename);
+-            } else {
+-                g_warning ("Couldn't read credential cache: %s: %s", filename, error->message);
+-            }
+-
+-            g_task_return_pointer (task, g_bytes_new_take (contents, length), (GDestroyNotify) g_bytes_unref);
+-        }
+-        break;
+-
+-    case KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN:
+-    case KRB5KDC_ERR_POLICY:
+-        g_task_return_new_error (task, CC_REALM_ERROR, CC_REALM_ERROR_BAD_LOGIN,
+-                                 _("Cannot log in as %s at the %s domain"), login->user, login->domain);
+-        break;
+-    case KRB5KDC_ERR_PREAUTH_FAILED:
+-    case KRB5KRB_AP_ERR_BAD_INTEGRITY:
+-        g_task_return_new_error (task, CC_REALM_ERROR, CC_REALM_ERROR_BAD_PASSWORD,
+-                                 _("Invalid password, please try again"));
+-        break;
+-    case KRB5_PREAUTH_FAILED:
+-    case KRB5KDC_ERR_KEY_EXP:
+-    case KRB5KDC_ERR_CLIENT_REVOKED:
+-    case KRB5KDC_ERR_ETYPE_NOSUPP:
+-    case KRB5_PROG_ETYPE_NOSUPP:
+-        g_task_return_new_error (task, CC_REALM_ERROR, CC_REALM_ERROR_CANNOT_AUTH,
+-                                 _("Cannot log in as %s at the %s domain"), login->user, login->domain);
+-        break;
+-    default:
+-        g_task_return_new_error (task, CC_REALM_ERROR, CC_REALM_ERROR_GENERIC,
+-                                 _("Couldn’t connect to the %s domain: %s"), login->domain,
+-                                   krb5_get_error_message (k5, code));
+-        break;
+-    }
+-
+-    if (filename) {
+-        g_unlink (filename);
+-        g_debug ("Deleted credential cache: %s", filename);
+-    }
+-
+-    if (k5)
+-        krb5_free_context (k5);
++    (void) object;
++    (void) task_data;
++    (void) cancellable;
++    g_task_return_new_error (task, CC_REALM_ERROR, CC_REALM_ERROR_GENERIC,
++                             _("Kerberos domain login is not supported on Silt"));
+ }
+ 
+ void
+--- a/panels/system/users/pw-utils.c
++++ b/panels/system/users/pw-utils.c
+@@ -1,188 +1,74 @@
+-/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
+- *
+- * Copyright 2012  Red Hat, Inc,
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2 of the License, or
+- * (at your option) any later version.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- *
+- * You should have received a copy of the GNU General Public License
+- * along with this program; if not, see <http://www.gnu.org/licenses/>.
+- *
+- * Written by: Matthias Clasen <mclasen@redhat.com>
+- */
+-
+ #include "config.h"
+ 
+ #include "pw-utils.h"
+ 
+ #include <glib.h>
+ #include <glib/gi18n.h>
+-
+-#include <pwquality.h>
+-
+-#include "shell/cc-object-storage.h"
+-
+-static pwquality_settings_t *
+-get_pwq (void)
+-{
+-    g_autoptr(GObject) wrapper = NULL;
+-    pwquality_settings_t *settings = NULL;
+-
+-    if (cc_object_storage_has_object (CC_OBJECT_PWQ_SETTINGS)) {
+-        wrapper = cc_object_storage_get_object (CC_OBJECT_PWQ_SETTINGS);
+-        settings = g_object_get_data (wrapper, CC_OBJECT_PWQ_SETTINGS);
+-    } else {
+-        gchar *err = NULL;
+-        gint rv = 0;
+-
+-        settings = pwquality_default_settings ();
+-        pwquality_set_int_value (settings, PWQ_SETTING_MAX_SEQUENCE, 4);
+-
+-        rv = pwquality_read_config (settings, NULL, (gpointer) &err);
+-        if (rv < 0) {
+-            g_warning ("failed to read pwquality configuration: %s\n", pwquality_strerror (NULL, 0, rv, err));
+-            pwquality_free_settings (settings);
+-
+-            /* Load just default settings in case of failure. */
+-            settings = pwquality_default_settings ();
+-            pwquality_set_int_value (settings, PWQ_SETTING_MAX_SEQUENCE, 4);
+-        }
+-
+-        wrapper = g_object_new (G_TYPE_OBJECT, NULL);
+-        g_object_set_data_full (wrapper, CC_OBJECT_PWQ_SETTINGS, settings, (GDestroyNotify) pwquality_free_settings);
+-        cc_object_storage_add_object (CC_OBJECT_PWQ_SETTINGS, wrapper);
+-    }
+-
+-    return settings;
+-}
++#include <string.h>
+ 
+ gint
+ pw_min_length (void)
+ {
+-    gint value = 0;
+-    gint rv;
+-
+-    rv = pwquality_get_int_value (get_pwq (), PWQ_SETTING_MIN_LENGTH, &value);
+-    if (rv < 0) {
+-        g_warning ("Failed to read pwquality setting: %s\n", pwquality_strerror (NULL, 0, rv, NULL));
+-    }
+-
+-    return value;
++    return 8;
+ }
+ 
+ gchar *
+ pw_generate (void)
+ {
+-    gchar *res;
+-    gint rv;
+-
+-    rv = pwquality_generate (get_pwq (), 0, &res);
+-
+-    if (rv < 0) {
+-        g_warning ("Password generation failed: %s\n", pwquality_strerror (NULL, 0, rv, NULL));
+-        return NULL;
+-    }
+-
+-    return res;
+-}
+-
+-static const gchar *
+-pw_error_hint (gint error)
+-{
+-    switch (error) {
+-    case PWQ_ERROR_SAME_PASSWORD:
+-        return C_("Password hint", "The new password needs to be different from the old one");
+-    case PWQ_ERROR_CASE_CHANGES_ONLY:
+-        return C_("Password hint", "Try changing some letters and numbers");
+-    case PWQ_ERROR_TOO_SIMILAR:
+-        return C_("Password hint", "Try changing the password a bit more");
+-    case PWQ_ERROR_USER_CHECK:
+-        return C_("Password hint", "A password without your user name would be stronger");
+-    case PWQ_ERROR_GECOS_CHECK:
+-        return C_("Password hint", "Try to avoid using your name in the password");
+-    case PWQ_ERROR_BAD_WORDS:
+-        return C_("Password hint", "Try to avoid some of the words included in the password");
+-    case PWQ_ERROR_ROTATED:
+-        return C_("Password hint", "Try changing the password a bit more");
+-    case PWQ_ERROR_CRACKLIB_CHECK:
+-        return C_("Password hint", "Avoid common words");
+-    case PWQ_ERROR_PALINDROME:
+-        return C_("Password hint", "Try to avoid reordering existing words");
+-    case PWQ_ERROR_MIN_DIGITS:
+-        return C_("Password hint", "Try to use more numbers");
+-    case PWQ_ERROR_MIN_UPPERS:
+-        return C_("Password hint", "Try to use more uppercase letters");
+-    case PWQ_ERROR_MIN_LOWERS:
+-        return C_("Password hint", "Try to use more lowercase letters");
+-    case PWQ_ERROR_MIN_OTHERS:
+-        return C_("Password hint", "Try to use more special characters, like punctuation");
+-    case PWQ_ERROR_MIN_CLASSES:
+-        return C_("Password hint", "Try to use a mixture of letters, numbers and punctuation");
+-    case PWQ_ERROR_MAX_CONSECUTIVE:
+-        return C_("Password hint", "Try to avoid repeating the same character");
+-    case PWQ_ERROR_MAX_CLASS_REPEAT:
+-        return C_("Password hint", "Try to avoid repeating the same type of character: you need to mix up letters, numbers and punctuation");
+-    case PWQ_ERROR_MAX_SEQUENCE:
+-        return C_("Password hint", "Try to avoid sequences like 1234 or abcd");
+-    case PWQ_ERROR_MIN_LENGTH:
+-        return C_("Password hint", "Password needs to be longer");
+-    case PWQ_ERROR_EMPTY_PASSWORD:
+-        return C_("Password hint", "Mix uppercase and lowercase and try to use a number or two");
+-    default:
+-        return C_("Password hint", "Valid password. Try adding more letters, numbers and punctuation");
+-    }
++    static const char charset[] =
++        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%+-_=";
++    GString *out = g_string_sized_new (14);
++    for (int i = 0; i < 14; i++)
++        g_string_append_c (out, charset[g_random_int_range (0, (gint) (sizeof (charset) - 1))]);
++    return g_string_free (out, FALSE);
+ }
+ 
+ gdouble
+ pw_strength (const gchar *password, const gchar *old_password, const gchar *username, const gchar **hint,
+              gint *strength_level, gboolean *enforcing)
+ {
+-    gint rv, level, length = 0;
++    gint length = password ? (gint) strlen (password) : 0;
++    gboolean has_upper = FALSE, has_lower = FALSE, has_digit = FALSE, has_other = FALSE;
++    gint classes = 0, level = 0;
+     gdouble strength = 0.0;
++    const gchar *msg = C_("Password hint", "Mix uppercase and lowercase and try to use a number or two");
+ 
+-    rv = pwquality_check (get_pwq (), password, old_password, username, NULL);
+-
+-    if (password != NULL)
+-        length = strlen (password);
+-
+-    strength = CLAMP (0.01 * rv, 0.0, 1.0);
+-    if (rv < 0) {
+-        level = (length > 0) ? 1 : 0;
+-    } else if (strength < 0.50) {
+-        level = 2;
+-    } else if (strength < 0.75) {
+-        level = 3;
+-    } else if (strength < 0.90) {
+-        level = 4;
++    for (gint i = 0; i < length; i++) {
++        guchar c = (guchar) password[i];
++        if (g_ascii_isupper (c)) has_upper = TRUE;
++        else if (g_ascii_islower (c)) has_lower = TRUE;
++        else if (g_ascii_isdigit (c)) has_digit = TRUE;
++        else has_other = TRUE;
++    }
++    classes = (int) has_upper + (int) has_lower + (int) has_digit + (int) has_other;
++
++    if (length == 0) {
++        level = 0;
++        strength = 0.0;
++    } else if (old_password && *old_password && g_strcmp0 (password, old_password) == 0) {
++        level = 1;
++        strength = 0.1;
++        msg = C_("Password hint", "The new password needs to be different from the old one");
++    } else if (username && *username && g_ascii_strcasecmp (password, username) == 0) {
++        level = 1;
++        strength = 0.15;
++        msg = C_("Password hint", "A password without your user name would be stronger");
++    } else if (length < pw_min_length ()) {
++        level = 1;
++        strength = 0.25;
++        msg = C_("Password hint", "Password needs to be longer");
+     } else {
+-        level = 5;
+-    }
+-
+-    if (hint) {
+-        if (length && length < pw_min_length ())
+-            *hint = pw_error_hint (PWQ_ERROR_MIN_LENGTH);
+-        else if (level == 5)
+-            *hint = _("Great password!");
+-        else
+-            *hint = pw_error_hint (rv);
++        strength = CLAMP (0.35 + 0.15 * classes + (length >= 12 ? 0.15 : 0.0), 0.0, 1.0);
++        level = classes >= 4 ? 5 : (classes >= 3 ? 4 : (classes >= 2 ? 3 : 2));
++        msg = level == 5 ? _("Great password!") : C_("Password hint", "Valid password. Try adding more letters, numbers and punctuation");
+     }
+ 
++    if (hint)
++        *hint = msg;
+     if (strength_level)
+         *strength_level = level;
+-
+-    if (enforcing) {
+-        gint enforcing_val;
+-
+-        pwquality_get_int_value (get_pwq (), PWQ_SETTING_ENFORCING, &enforcing_val);
+-        *enforcing = enforcing_val != 0;
+-    }
++    if (enforcing)
++        *enforcing = FALSE;
+ 
+     return strength;
+ }
+--- a/panels/sound/cc-device-combo-row.c
++++ b/panels/sound/cc-device-combo-row.c
+@@ -15,6 +15,8 @@
+  * along with this program; if not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <gvc-mixer-ui-device.h>
++
+ #include "cc-device-combo-row.h"
+ #include "cc-sound-resources.h"
+ 
+@@ -252,6 +254,8 @@
+ 
+     object_class->dispose = cc_device_combo_row_dispose;
+ 
++    g_type_ensure (GVC_TYPE_MIXER_UI_DEVICE);
++
+     gtk_widget_class_set_template_from_resource (widget_class,
+                                                  "/org/gnome/control-center/sound/cc-device-combo-row.ui");
+ 

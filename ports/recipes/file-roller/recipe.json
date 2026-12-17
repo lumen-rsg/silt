@@ -1,0 +1,46 @@
+{
+  "name": "file-roller",
+  "version": "44.8",
+  "release": 1,
+  "summary": "GNOME archive manager",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://download.gnome.org/sources/file-roller/44/file-roller-44.8.tar.xz",
+  "sha256": "40a560efe9fff957376fd92358580839acc79e2065addbf8491f7a14438c5755",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "libarchive",
+    "json-glib",
+    "nautilus",
+    "libportal",
+    "cairo",
+    "pango",
+    "gdk-pixbuf"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "libadwaita",
+    "libarchive",
+    "json-glib",
+    "nautilus",
+    "libportal",
+    "cairo",
+    "pango",
+    "gdk-pixbuf",
+    "hicolor-icon-theme",
+    "shared-mime-info"
+  ],
+  "configure_args": [
+    "-Dpackagekit=false",
+    "-Dintrospection=disabled",
+    "-Dapi_docs=disabled",
+    "-Dnautilus-actions=enabled",
+    "-Dlibarchive=enabled",
+    "-Dnotification=disabled",
+    "-Dcpio=/bin/cpio"
+  ]
+}

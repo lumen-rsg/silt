@@ -1,0 +1,10 @@
+--- a/meson.build
++++ b/meson.build
+@@ -39,7 +39,6 @@
+ subdir('po')
+ subdir('data')
+ subdir('src')
+-subdir('tests')
+ 
+ gnome.post_install(
+   gtk_update_icon_cache: true,

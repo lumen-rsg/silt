@@ -1,0 +1,33 @@
+{
+  "name": "colord-gtk",
+  "version": "0.3.1",
+  "release": 1,
+  "summary": "GTK4 helper library for colord color management",
+  "license": "LGPL-2.1-or-later",
+  "source_url": "https://www.freedesktop.org/software/colord/releases/colord-gtk-0.3.1.tar.xz",
+  "sha256": "c176b889b75630a17f4e3d7ef24c09a3e12368e633496087459c8b53ac3a122d",
+  "build_system": "meson",
+  "depends": [
+    "glib2",
+    "gtk4",
+    "colord",
+    "lcms2"
+  ],
+  "requires": [
+    "silt-musl",
+    "glib2",
+    "gtk4",
+    "colord",
+    "lcms2"
+  ],
+  "configure_args": [
+    "-Dgtk4=true",
+    "-Dgtk3=false",
+    "-Dgtk2=false",
+    "-Dintrospection=false",
+    "-Dvapi=false",
+    "-Dtests=false",
+    "-Dman=false",
+    "-Ddocs=false"
+  ]
+}

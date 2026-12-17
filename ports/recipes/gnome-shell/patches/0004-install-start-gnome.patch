@@ -17,7 +17,7 @@
 +favorite-apps=['firefox.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Loupe.desktop', 'org.gnome.Characters.desktop', 'org.gnome.Weather.desktop', 'org.gnome.Settings.desktop', 'org.gnome.font-viewer.desktop']
 --- /dev/null
 +++ b/src/mimeapps.list
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,32 @@
 +[Default Applications]
 +text/html=firefox.desktop
 +application/xhtml+xml=firefox.desktop
@@ -42,6 +42,14 @@
 +font/ttf=org.gnome.font-viewer.desktop
 +font/otf=org.gnome.font-viewer.desktop
 +application/x-font-ttf=org.gnome.font-viewer.desktop
++application/zip=org.gnome.FileRoller.desktop
++application/x-tar=org.gnome.FileRoller.desktop
++application/x-compressed-tar=org.gnome.FileRoller.desktop
++application/x-xz-compressed-tar=org.gnome.FileRoller.desktop
++application/x-bzip-compressed-tar=org.gnome.FileRoller.desktop
++application/gzip=org.gnome.FileRoller.desktop
++application/x-xz=org.gnome.FileRoller.desktop
++application/zstd=org.gnome.FileRoller.desktop
 --- /dev/null
 +++ b/src/start-gnome
 @@ -0,0 +1,98 @@

@@ -1,0 +1,10 @@
+--- a/meson.build
++++ b/meson.build
+@@ -136,7 +136,6 @@
+ # Subdirectories
+ 
+ subdir('data')
+-subdir('help')
+ if build_nautilus_actions
+   subdir('nautilus')
+ endif
