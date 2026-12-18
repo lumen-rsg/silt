@@ -1,0 +1,28 @@
+{
+  "name": "nano",
+  "version": "9.4",
+  "release": 1,
+  "summary": "Enhanced clone of the Pico text editor",
+  "license": "GPL-3.0-or-later",
+  "source_url": "https://www.nano-editor.org/dist/v9/nano-9.4.tar.xz",
+  "sha256": "f3b688f50d7458cd6cfcea1200a8dad7405fe92da7036200eb7ecf42480c99be",
+  "build_system": "autotools",
+  "configure_args": [
+    "--enable-utf8",
+    "--enable-color",
+    "--enable-nanorc",
+    "--enable-multibuffer",
+    "--disable-nls",
+    "--disable-dependency-tracking",
+    "--disable-maintainer-mode",
+    "--disable-libmagic"
+  ],
+  "depends": [
+    "ncurses"
+  ],
+  "requires": [
+    "silt-musl",
+    "ncurses"
+  ],
+  "smoke_cmd": "case \"$(/bin/nano --version)\" in *nano*) ;; *) exit 1;; esac"
+}

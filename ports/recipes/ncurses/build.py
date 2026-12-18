@@ -46,12 +46,15 @@ def main() -> int:
     bld_dir.mkdir(parents=True, exist_ok=True)
     stg_dir.mkdir(parents=True, exist_ok=True)
 
-    tic_path = shutil.which("tic") or "/home/cv2/miniconda3/bin/tic"
+    path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and Path(p).resolve() != (sdk / "bin").resolve()]
+    host_path = os.pathsep.join(path_parts)
+    tic_path = shutil.which("tic", path=host_path) or "/home/cv2/miniconda3/bin/tic"
+    infocmp_path = shutil.which("infocmp", path=host_path) or str(Path(tic_path).parent / "infocmp")
     if not Path(tic_path).is_file():
         raise FileNotFoundError(f"host tic not found (checked {tic_path})")
 
     env = os.environ.copy()
-    env["PATH"] = f"{Path(tic_path).parent}:{env.get('PATH', '')}"
+    env["PATH"] = f"{Path(tic_path).parent}{os.pathsep}{env.get('PATH', '')}"
     env["CC"] = str(sdk / "bin" / "silt-cc")
     env["BUILD_CC"] = "/usr/bin/gcc"
     env["CC_FOR_BUILD"] = "/usr/bin/gcc"
@@ -63,6 +66,7 @@ def main() -> int:
     env["CPPFLAGS"] = f"-I{sdk / 'usr' / 'include'}"
     env["LDFLAGS"] = f"-L{sdk / 'lib'}"
     env["TIC_PATH"] = tic_path
+    env["INFOCMP_PATH"] = infocmp_path
 
     subprocess.run(
         [

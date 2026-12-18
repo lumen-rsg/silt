@@ -1,0 +1,26 @@
+{
+  "name": "htop",
+  "version": "3.5.3",
+  "release": 1,
+  "summary": "Interactive process viewer",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://github.com/htop-dev/htop/releases/download/3.5.3/htop-3.5.3.tar.xz",
+  "sha256": "a8b164386494cb85bb255a415a3f5f80afe7a0c4491da5d113b3a0f951087e65",
+  "build_system": "autotools",
+  "configure_args": [
+    "--disable-dependency-tracking",
+    "--enable-unicode",
+    "--disable-delayacct",
+    "--disable-capabilities",
+    "--disable-sensors",
+    "--disable-hwloc"
+  ],
+  "depends": [
+    "ncurses"
+  ],
+  "requires": [
+    "silt-musl",
+    "ncurses"
+  ],
+  "smoke_cmd": "case \"$(/bin/htop --version)\" in *htop*) ;; *) exit 1;; esac"
+}

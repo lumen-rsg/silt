@@ -1,0 +1,28 @@
+{
+  "name": "tree",
+  "version": "2.3.2",
+  "release": 1,
+  "summary": "Recursive directory indented listing of files",
+  "license": "GPL-2.0-or-later",
+  "source_url": "https://gitlab.com/OldManProgrammer/unix-tree/-/archive/2.3.2/unix-tree-2.3.2.tar.gz",
+  "sha256": "513a53cbc42ca1f4ea06af2bab1f5283524a3848266b1d162416f8033afc4985",
+  "build_system": "make",
+  "build_args": [
+    "CC={CC}",
+    "CFLAGS={CFLAGS} -O2 -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64",
+    "LDFLAGS={LDFLAGS}"
+  ],
+  "skip_make_install": true,
+  "install_files": [
+    {
+      "src": "tree",
+      "dst": "bin/tree",
+      "mode": "0755"
+    }
+  ],
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "smoke_cmd": "/bin/tree --version && /bin/tree -L 1 /etc >/dev/null"
+}

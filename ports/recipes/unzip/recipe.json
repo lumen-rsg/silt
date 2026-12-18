@@ -1,0 +1,39 @@
+{
+  "name": "unzip",
+  "version": "6.0",
+  "release": 1,
+  "summary": "Extract PKZIP-compatible .zip files",
+  "license": "custom",
+  "source_url": "https://dev.alpinelinux.org/archive/unzip/unzip60.tgz",
+  "sha256": "036d96991646d0449ed0aa952e4fbe21b476ce994abc276e49d30e686708bd37",
+  "build_system": "make",
+  "makefile": "unix/Makefile",
+  "build_args": [
+    "CC={CC} -std=gnu89 -Wno-implicit-function-declaration -Wno-implicit-int -DUNIX -DLARGE_FILE_SUPPORT -DUNICODE_SUPPORT -DUNICODE_WCHAR -DUTF8_MAYBE_NATIVE -DNO_LCHMOD",
+    "LD={CC}",
+    "unzips"
+  ],
+  "skip_make_install": true,
+  "install_files": [
+    {
+      "src": "unzip",
+      "dst": "bin/unzip",
+      "mode": "0755"
+    },
+    {
+      "src": "funzip",
+      "dst": "bin/funzip",
+      "mode": "0755"
+    },
+    {
+      "src": "unzipsfx",
+      "dst": "bin/unzipsfx",
+      "mode": "0755"
+    }
+  ],
+  "depends": [],
+  "requires": [
+    "silt-musl"
+  ],
+  "smoke_cmd": "/bin/zip -q /tmp/ci-zip-test.zip /etc/os-release && case \"$(/bin/unzip -p /tmp/ci-zip-test.zip etc/os-release)\" in *Silt*|*silt*) rm -f /tmp/ci-zip-test.zip;; *) rm -f /tmp/ci-zip-test.zip; exit 1;; esac"
+}

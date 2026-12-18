@@ -1,0 +1,26 @@
+--- a/fileio.c
++++ b/fileio.c
+@@ -1228,22 +1228,7 @@
+ #ifndef CMS_MVS
+   if (!copy) {
+       if (rename(s, d)) {               /* Just move s on top of d */
+-          copy = 1;                     /* failed ? */
+-#if !defined(VMS) && !defined(ATARI) && !defined(AZTEC_C)
+-#if !defined(CMS_MVS) && !defined(RISCOS) && !defined(QDOS)
+-    /* For VMS, ATARI, AMIGA Aztec, VM_CMS, MVS, RISCOS,
+-       always assume that failure is EXDEV */
+-          if (errno != EXDEV
+-#  ifdef THEOS
+-           && errno != EEXIST
+-#  else
+-#    ifdef ENOTSAM
+-           && errno != ENOTSAM /* Used at least on Turbo C */
+-#    endif
+-#  endif
+-              ) return ZE_CREAT;
+-#endif /* !CMS_MVS && !RISCOS */
+-#endif /* !VMS && !ATARI && !AZTEC_C */
++          copy = 1;                     /* fall back to stream copy if rename fails */
+       }
+   }
+ #endif /* !CMS_MVS */

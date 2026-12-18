@@ -1,0 +1,29 @@
+--- a/linux/LinuxProcessTable.c
++++ b/linux/LinuxProcessTable.c
+@@ -24,7 +24,6 @@
+ #include <string.h>
+ #include <syscall.h>
+ #include <unistd.h>
+-#include <linux/capability.h> // raw syscall, no libcap  // IWYU pragma: keep // IWYU pragma: no_include <sys/capability.h>
+ #include <sys/stat.h>
+ 
+ #include "GPUMeter.h"
+@@ -1701,17 +1700,8 @@
+        * each other.
+        */
+ 
+-      /* Gather permitted capabilities (thread-specific data) for non-root process. */
+       if (proc->st_uid != 0 && proc->elevated_priv != TRI_OFF) {
+-         struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3, .pid = Process_getPid(proc) };
+-         struct __user_cap_data_struct data;
+-
+-         long res = syscall(SYS_capget, &header, &data);
+-         if (res == 0) {
+-            proc->elevated_priv = (data.permitted != 0) ? TRI_ON : TRI_OFF;
+-         } else {
+-            proc->elevated_priv = TRI_OFF;
+-         }
++         proc->elevated_priv = TRI_OFF;
+       }
+ 
+       if (ss->flags & PROCESS_FLAG_LINUX_CGROUP)

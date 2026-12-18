@@ -1,0 +1,95 @@
+name: Silt Ports CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ports/recipes/**"
+      - "tools/silt_port.py"
+      - "tools/silt_sdk.py"
+      - "tools/silt_autoport.py"
+      - "tools/silt_ci.py"
+      - "tools/mkpkg.py"
+      - "tools/publish_repo.py"
+      - ".github/workflows/ports-ci.yml"
+  pull_request:
+    paths:
+      - "ports/recipes/**"
+      - "tools/silt_port.py"
+      - "tools/silt_sdk.py"
+      - "tools/silt_autoport.py"
+      - "tools/silt_ci.py"
+      - "tools/mkpkg.py"
+      - "tools/publish_repo.py"
+      - ".github/workflows/ports-ci.yml"
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated port names (empty builds git-changed recipes)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish verified packages to silt.lumenlabs.click"
+        type: boolean
+        required: false
+        default: false
+      jobs:
+        description: "Parallel build jobs per dependency wave"
+        required: false
+        default: "4"
+
+jobs:
+  build-verify-publish:
+    runs-on: [self-hosted, linux]
+    steps:
+      - name: Checkout Silt OS
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Link host caches if running in Actions runner workspace
+        run: |
+          HOST_SILT="${SILT_HOST_SOURCE:-/home/cv2/CLionProjects/silt-os}"
+          if [ "$PWD" != "$HOST_SILT" ]; then
+            if [ -d "$HOST_SILT/subprojects/packagecache" ] && [ ! -e subprojects/packagecache ]; then
+              mkdir -p subprojects
+              ln -s "$HOST_SILT/subprojects/packagecache" subprojects/packagecache
+            fi
+            if [ -d "$HOST_SILT/build" ] && [ ! -e build ]; then
+              ln -s "$HOST_SILT/build" build
+            fi
+          fi
+
+      - name: Run Silt Ports CI pipeline
+        env:
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_JOBS: ${{ inputs.jobs || '4' }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          PUBLISH_FLAG=""
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            PUBLISH_FLAG="--publish"
+          elif [ "${INPUT_PUBLISH}" = "true" ]; then
+            PUBLISH_FLAG="--publish"
+          fi
+
+          JOBS="${INPUT_JOBS:-4}"
+          if [ -n "${INPUT_PACKAGES}" ]; then
+            # shellcheck disable=SC2086
+            python3 tools/silt_ci.py run ${INPUT_PACKAGES} --jobs "${JOBS}" ${PUBLISH_FLAG}
+          else
+            BASE_REF="${PR_BASE:-${PUSH_BEFORE:-HEAD~1}}"
+            python3 tools/silt_ci.py run --changed --base "${BASE_REF}" --jobs "${JOBS}" ${PUBLISH_FLAG}
+          fi
+
+      - name: Upload CI reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: silt-ports-ci-report
+          path: |
+            build/ci-report.json
+            build/ci-report.md
+          if-no-files-found: ignore

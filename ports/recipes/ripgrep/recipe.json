@@ -1,0 +1,25 @@
+{
+  "name": "ripgrep",
+  "version": "16.0.0",
+  "release": 1,
+  "summary": "ripgrep combines the usability of The Silver Searcher with the raw speed of grep",
+  "license": "MIT OR Unlicense",
+  "source_url": "https://github.com/BurntSushi/ripgrep/archive/16.0.0/ripgrep-16.0.0.tar.gz",
+  "sha256": "17e7a1a0db80ed9618a0963c7ae4aecb8fce25c70cf7ebed514daf2b38a0d153",
+  "build_system": "cargo",
+  "configure_args": [
+    "--features",
+    "pcre2"
+  ],
+  "cargo_bins": [
+    "rg"
+  ],
+  "depends": [
+    "pcre2"
+  ],
+  "requires": [
+    "silt-musl",
+    "pcre2"
+  ],
+  "smoke_cmd": "printf 'alpha\\nsilt-rg-pass\\n' | /bin/rg -q silt-rg-pass"
+}

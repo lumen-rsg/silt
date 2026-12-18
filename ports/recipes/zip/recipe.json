@@ -1,0 +1,47 @@
+{
+  "name": "zip",
+  "version": "3.0",
+  "release": 1,
+  "summary": "Creates PKZIP-compatible .zip files",
+  "license": "Info-ZIP",
+  "source_url": "https://downloads.sourceforge.net/infozip/zip30.tar.gz",
+  "sha256": "f0e8bb1f9b7eb0b01285495a2699df3a4b766784c1765a8f1aeedf63c0806369",
+  "build_system": "make",
+  "makefile": "unix/Makefile",
+  "build_args": [
+    "CC={CC} -std=gnu89 -Wno-implicit-function-declaration -Wno-implicit-int",
+    "CPP={CC} -E",
+    "generic"
+  ],
+  "skip_make_install": true,
+  "install_files": [
+    {
+      "src": "zip",
+      "dst": "bin/zip",
+      "mode": "0755"
+    },
+    {
+      "src": "zipnote",
+      "dst": "bin/zipnote",
+      "mode": "0755"
+    },
+    {
+      "src": "zipcloak",
+      "dst": "bin/zipcloak",
+      "mode": "0755"
+    },
+    {
+      "src": "zipsplit",
+      "dst": "bin/zipsplit",
+      "mode": "0755"
+    }
+  ],
+  "depends": [
+    "unzip"
+  ],
+  "requires": [
+    "silt-musl",
+    "unzip"
+  ],
+  "smoke_cmd": "case \"$(/bin/zip -v)\" in *Info-ZIP*) ;; *) exit 1;; esac"
+}

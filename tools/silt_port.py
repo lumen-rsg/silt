@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 from silt_sdk import stage_sdk
@@ -149,8 +151,8 @@ def _stage_runtime_pkg(
             if m and m.group(1) not in sonames:
                 sonames.append(m.group(1))
 
-    # 1. /bin
-    for bin_dir in (staging / "bin", staging / "usr" / "bin"):
+    # 1. /bin and /sbin
+    for bin_dir in (staging / "bin", staging / "usr" / "bin", staging / "sbin", staging / "usr" / "sbin"):
         if bin_dir.is_dir():
             for item in sorted(bin_dir.iterdir()):
                 if not item.is_dir():
@@ -327,7 +329,297 @@ def _stage_runtime_pkg(
     return sonames
 
 
-def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_dir: Path) -> Path:
+def _expand_tokens(value: str, tokens: dict[str, str]) -> str:
+    out = str(value)
+    for k, v in tokens.items():
+        out = out.replace(f"{{{k}}}", v)
+    return out
+
+
+def _fix_config_sub(src_dir: Path) -> None:
+    for cfg_sub in src_dir.rglob("config.sub"):
+        if cfg_sub.is_symlink() or not cfg_sub.is_file():
+            continue
+        probe = subprocess.run(
+            ["sh", str(cfg_sub), "aarch64-unknown-linux-musl"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if probe.returncode == 0:
+            continue
+        orig = cfg_sub.with_name("config.sub.orig")
+        if not orig.exists():
+            cfg_sub.rename(orig)
+        cfg_sub.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  aarch64*linux-musl*) echo "aarch64-unknown-linux-musl"; exit 0 ;;\n'
+            '  x86_64*linux-gnu*) echo "x86_64-pc-linux-gnu"; exit 0 ;;\n'
+            'esac\n'
+            'exec "$(dirname "$0")/config.sub.orig" "$@"\n',
+            encoding="utf-8",
+        )
+        cfg_sub.chmod(0o755)
+
+
+def _touch_autotools_timestamps(src_dir: Path) -> None:
+    # Keep touched timestamps strictly monotonic yet safely in the past so AM_SANITY_CHECK
+    # does not think newly created configure files are older than distributed files.
+    base = time.time() - 60.0
+    groups = [
+        ("configure.ac", "configure.in"),
+        ("aclocal.m4",),
+        ("configure",),
+        ("config.h.in", "stamp-h.in"),
+        ("Makefile.in",),
+    ]
+    for offset, names in enumerate(groups, start=1):
+        ts = base + (offset * 2.0)
+        for name in names:
+            for p in src_dir.rglob(name):
+                if p.is_file() and not p.is_symlink():
+                    try:
+                        os.utime(p, (ts, ts))
+                    except OSError:
+                        pass
+
+
+def _infer_elf_requires(
+    pkg_dir: Path,
+    self_name: str,
+    self_sonames: list[str],
+    explicit_requires: list[str],
+    silt_source: Path,
+    silt_build: Path,
+    sdk: Path,
+    repo_dir: Path,
+) -> list[str]:
+    soname_map: dict[str, str] = {}
+
+    base_path = silt_source / "rootfs" / "etc" / "pkg" / "base-packages.json"
+    if base_path.is_file():
+        base_data = json.loads(base_path.read_text(encoding="utf-8"))
+        for entry in base_data.get("packages", []):
+            pname = entry.get("name", "")
+            for prov in entry.get("provides", []):
+                if pname and prov:
+                    soname_map[prov] = pname
+
+    idx_path = repo_dir / "index.json"
+    if idx_path.is_file():
+        try:
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+            for entry in idx_data.get("packages", []):
+                pname = entry.get("name", "")
+                for prov in entry.get("provides", []):
+                    if pname and prov:
+                        soname_map[prov] = pname
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    ports_build = silt_build / "ports-build"
+    if ports_build.is_dir():
+        for mf in sorted(ports_build.glob("*/manifest.json")):
+            try:
+                m = json.loads(mf.read_text(encoding="utf-8"))
+                pname = m.get("name", "")
+                for prov in m.get("provides", []):
+                    if pname and prov:
+                        soname_map[prov] = pname
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    local_libs = set(self_sonames)
+    lib_dir = pkg_dir / "lib"
+    if lib_dir.is_dir():
+        for item in lib_dir.rglob("*"):
+            if item.is_file() or item.is_symlink():
+                local_libs.add(item.name)
+
+    readelf_bin = str(sdk / "bin" / "silt-readelf")
+    needed: list[str] = []
+    for path in sorted(pkg_dir.rglob("*")):
+        if not _is_elf(path):
+            continue
+        out = subprocess.check_output([readelf_bin, "-d", str(path)], text=True, errors="replace")
+        for m in re.finditer(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", out):
+            so = m.group(1)
+            if so not in needed:
+                needed.append(so)
+
+    inferred = list(explicit_requires)
+    seen = set(inferred)
+    unknown: list[str] = []
+    for so in needed:
+        if so in local_libs:
+            continue
+        provider = soname_map.get(so)
+        if not provider:
+            unknown.append(so)
+            continue
+        if provider == self_name:
+            continue
+        if provider not in seen:
+            seen.add(provider)
+            inferred.append(provider)
+
+    if unknown:
+        raise RuntimeError(
+            f"{self_name}: unresolved DT_NEEDED library SONAME(s) not provided by any package: {', '.join(unknown)}"
+        )
+    return inferred
+
+
+def _compute_recipe_stamps(recipes_dir: Path, names: list[str]) -> dict[str, str]:
+    stamps: dict[str, str] = {}
+    visiting: set[str] = set()
+
+    def visit(name: str) -> str:
+        if name in stamps:
+            return stamps[name]
+        if name in visiting:
+            raise RuntimeError(f"dependency cycle involving {name}")
+        rdir = recipes_dir / name
+        rp = rdir / "recipe.json"
+        if not rp.is_file():
+            return ""
+        visiting.add(name)
+        meta = json.loads(rp.read_text(encoding="utf-8"))
+        h = hashlib.sha256()
+        h.update(b"recipe.json\0")
+        h.update(rp.read_bytes())
+        patches_dir = rdir / "patches"
+        if patches_dir.is_dir():
+            for p in sorted(patches_dir.glob("*.patch")):
+                h.update(f"patch:{p.name}\0".encode("utf-8"))
+                h.update(p.read_bytes())
+        script_name = meta.get("build_script", "build.py")
+        extra_files = set()
+        if (rdir / script_name).is_file():
+            extra_files.add(rdir / script_name)
+        for p in sorted(rdir.glob("*.py")) + sorted(rdir.glob("*.sh")):
+            extra_files.add(p)
+        for ef in sorted(extra_files):
+            h.update(f"script:{ef.name}\0".encode("utf-8"))
+            h.update(ef.read_bytes())
+        for dep in sorted(meta.get("depends", [])):
+            dep_stamp = visit(dep)
+            h.update(f"dep:{dep}={dep_stamp}\0".encode("utf-8"))
+        visiting.remove(name)
+        stamps[name] = h.hexdigest()
+        return stamps[name]
+
+    for n in names:
+        visit(n)
+    return stamps
+
+
+def _is_up_to_date(name: str, stamp: str, recipes_dir: Path, silt_build: Path, repo_dir: Path) -> bool:
+    work = silt_build / "ports-build" / name
+    stamp_file = work / ".build-stamp.json"
+    if stamp_file.is_file():
+        try:
+            data = json.loads(stamp_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if data.get("stamp") != stamp:
+            return False
+        spkg = data.get("spkg", "")
+        return bool(spkg and (repo_dir / spkg).is_file())
+
+    rdir = recipes_dir / name
+    rp = rdir / "recipe.json"
+    manifest_file = work / "manifest.json"
+    if not rp.is_file() or not manifest_file.is_file():
+        return False
+    try:
+        meta = json.loads(rp.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    spkg_name = f"{name}-{meta['version']}-{int(meta.get('release', 1))}.spkg"
+    spkg_path = repo_dir / spkg_name
+    if not spkg_path.is_file():
+        return False
+    if (
+        str(manifest.get("version")) != str(meta["version"])
+        or int(manifest.get("release", 1)) != int(meta.get("release", 1))
+    ):
+        return False
+
+    spkg_mtime = spkg_path.stat().st_mtime
+    recipe_inputs = [rp]
+    patches_dir = rdir / "patches"
+    if patches_dir.is_dir():
+        recipe_inputs.extend(patches_dir.glob("*.patch"))
+    recipe_inputs.extend(rdir.glob("*.py"))
+    recipe_inputs.extend(rdir.glob("*.sh"))
+    for inp in recipe_inputs:
+        if inp.is_file() and inp.stat().st_mtime > spkg_mtime:
+            return False
+
+    stamp_file.write_text(
+        json.dumps({"name": name, "stamp": stamp, "spkg": spkg_name}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return True
+
+
+def _find_changed_recipes(silt_source: Path, recipes_dir: Path, base_ref: str) -> list[str]:
+    changed: set[str] = set()
+    for cmd in (
+        ["git", "-C", str(silt_source), "diff", "--name-only", base_ref, "--", "ports/recipes"],
+        ["git", "-C", str(silt_source), "status", "--porcelain", "--", "ports/recipes"],
+    ):
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            continue
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "status" in cmd:
+                line = raw_line[3:].strip()
+                if " -> " in line:
+                    line = line.split(" -> ", 1)[1].strip()
+            parts = Path(line).parts
+            if len(parts) >= 3 and parts[0] == "ports" and parts[1] == "recipes":
+                rname = parts[2]
+                if (recipes_dir / rname / "recipe.json").is_file():
+                    changed.add(rname)
+
+    if not changed:
+        return []
+
+    rev_deps: dict[str, set[str]] = {}
+    for rdir in sorted(recipes_dir.iterdir()):
+        rp = rdir / "recipe.json"
+        if not rp.is_file():
+            continue
+        meta = json.loads(rp.read_text(encoding="utf-8"))
+        for dep in meta.get("depends", []):
+            rev_deps.setdefault(dep, set()).add(rdir.name)
+
+    queue = sorted(changed)
+    seen = set(changed)
+    while queue:
+        cur = queue.pop(0)
+        for rdep in sorted(rev_deps.get(cur, set())):
+            if rdep not in seen:
+                seen.add(rdep)
+                queue.append(rdep)
+    return sorted(seen)
+
+
+def build_port(
+    name: str,
+    silt_source: Path,
+    silt_build: Path,
+    sdk: Path,
+    repo_dir: Path,
+    stamp: str | None = None,
+) -> Path:
     recipe_dir = silt_source / "ports" / "recipes" / name
     recipe = json.loads((recipe_dir / "recipe.json").read_text(encoding="utf-8"))
     version = recipe["version"]
@@ -387,22 +679,67 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
             subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(p)], cwd=src_dir, check=True)
 
     env = os.environ.copy()
-    env["PATH"] = f"{sdk / 'bin'}:/usr/bin:/bin"
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    env["PATH"] = f"{sdk / 'bin'}:{cargo_bin}:/usr/bin:/bin"
     pylib = sdk / "pylib"
     if pylib.is_dir():
         prev_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{pylib}:{prev_pp}" if prev_pp else str(pylib)
     env["DESTDIR"] = str(stg_dir)
-    for ek, ev in recipe.get("extra_env", {}).items():
-        env[ek] = str(ev)
 
     bs = recipe["build_system"]
+    cfg_args = list(recipe.get("configure_args", []))
+    cfg_src_dir = src_dir / recipe["source_subdir"] if recipe.get("source_subdir") else src_dir
+
+    default_cflags = str(recipe.get("cflags", env.get("CFLAGS", "-O2")))
+    default_cppflags = (f"-I{sdk / 'usr' / 'include'} " + str(recipe.get("cppflags", env.get("CPPFLAGS", "")))).strip()
+    default_ldflags = (f"-L{sdk / 'lib'} " + str(recipe.get("ldflags", env.get("LDFLAGS", "")))).strip()
+    tokens = {
+        "CC": str(sdk / "bin" / "silt-cc"),
+        "CXX": str(sdk / "bin" / "silt-c++"),
+        "AR": str(sdk / "bin" / "silt-ar"),
+        "RANLIB": str(sdk / "bin" / "silt-ranlib"),
+        "NM": str(sdk / "bin" / "silt-nm"),
+        "STRIP": str(sdk / "bin" / "silt-strip"),
+        "SDK": str(sdk),
+        "SRC": str(cfg_src_dir),
+        "BLD": str(bld_dir),
+        "STAGING": str(stg_dir),
+        "CFLAGS": default_cflags,
+        "CPPFLAGS": default_cppflags,
+        "LDFLAGS": default_ldflags,
+    }
+
     if bs != "meson":
+        env["PKG_CONFIG"] = str(sdk / "bin" / "silt-pkg-config")
         env["PKG_CONFIG_DIR"] = ""
         env["PKG_CONFIG_LIBDIR"] = f"{sdk / 'lib' / 'pkgconfig'}:{sdk / 'usr' / 'share' / 'pkgconfig'}"
         env["PKG_CONFIG_SYSROOT_DIR"] = str(sdk)
-    cfg_args = list(recipe.get("configure_args", []))
-    cfg_src_dir = src_dir / recipe["source_subdir"] if recipe.get("source_subdir") else src_dir
+
+    if bs in ("autotools", "make"):
+        env["CC"] = tokens["CC"]
+        env["CXX"] = tokens["CXX"]
+        env["AR"] = tokens["AR"]
+        env["RANLIB"] = tokens["RANLIB"]
+        env["NM"] = tokens["NM"]
+        env["STRIP"] = tokens["STRIP"]
+        env["CFLAGS"] = default_cflags
+        env["CXXFLAGS"] = default_cflags
+        env["CPPFLAGS"] = default_cppflags
+        env["LDFLAGS"] = default_ldflags
+        env["AUTOCONF"] = ":"
+        env["AUTOMAKE"] = ":"
+        env["ACLOCAL"] = ":"
+        env["AUTOHEADER"] = ":"
+        env["MAKEINFO"] = "true"
+
+    for ek, ev in recipe.get("extra_env", {}).items():
+        env[ek] = _expand_tokens(str(ev), tokens)
+
+    cfg_args = [_expand_tokens(a, tokens) for a in cfg_args]
+    build_args = [_expand_tokens(a, tokens) for a in recipe.get("build_args", [])]
+    install_args = [_expand_tokens(a, tokens) for a in recipe.get("install_args", [])]
+    jobs = str(recipe.get("jobs") or os.cpu_count() or 4)
 
     print(f"[{name}] Configuring ({bs})...")
     if bs == "cmake":
@@ -415,6 +752,7 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
                 f"-DCMAKE_TOOLCHAIN_FILE={sdk / 'toolchain.cmake'}",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=ON",
+                "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                 *cfg_args,
             ],
             env=env,
@@ -446,6 +784,116 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         print(f"[{name}] Building...")
         subprocess.run(["ninja", "-C", str(bld_dir)], env=env, check=True)
         subprocess.run(["ninja", "-C", str(bld_dir), "install"], env=env, check=True)
+    elif bs == "autotools":
+        _fix_config_sub(src_dir)
+        _touch_autotools_timestamps(src_dir)
+        in_tree = bool(recipe.get("in_tree_build", False))
+        auto_cwd = cfg_src_dir if in_tree else bld_dir
+        bld_dir.mkdir(parents=True, exist_ok=True)
+        stg_dir.mkdir(parents=True, exist_ok=True)
+        configure_script = recipe.get("configure_script", "configure")
+        configure_cmd = [
+            str(cfg_src_dir / configure_script),
+            "--host=aarch64-unknown-linux-musl",
+            "--build=x86_64-pc-linux-gnu",
+            "--prefix=/usr",
+            "--bindir=/bin",
+            "--sbindir=/bin",
+            "--libdir=/lib",
+            "--libexecdir=/usr/libexec",
+            "--datadir=/usr/share",
+            "--sysconfdir=/etc/conf.d",
+            *cfg_args,
+        ]
+        subprocess.run(configure_cmd, cwd=auto_cwd, env=env, check=True)
+        print(f"[{name}] Building...")
+        subprocess.run(["make", f"-j{jobs}", *build_args], cwd=auto_cwd, env=env, check=True)
+        subprocess.run(
+            ["make", *(install_args or ["install"]), f"DESTDIR={stg_dir}"],
+            cwd=auto_cwd,
+            env=env,
+            check=True,
+        )
+    elif bs == "cargo":
+        bld_dir.mkdir(parents=True, exist_ok=True)
+        stg_dir.mkdir(parents=True, exist_ok=True)
+        cargo_target_dir = bld_dir / "cargo-target"
+        cargo_target_dir.mkdir(parents=True, exist_ok=True)
+        rust_linker = bld_dir / "rust-linker"
+        rust_linker.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import os, sys\n"
+            f"silt_cc = {str(sdk / 'bin' / 'silt-cc')!r}\n"
+            f"args = [a for a in sys.argv[1:] if a != '-lgcc_s']\n"
+            f"os.execv(silt_cc, [silt_cc] + args)\n",
+            encoding="utf-8",
+        )
+        rust_linker.chmod(0o755)
+        env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+        env["CARGO_PROFILE_RELEASE_LTO"] = str(recipe.get("cargo_lto", "false"))
+        env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"] = str(rust_linker)
+        base_rustflags = f"--cfg=rustix_use_libc -C target-feature=-crt-static -L native={sdk / 'lib'}"
+        extra_rustflags = recipe.get("rustflags", "")
+        env["RUSTFLAGS"] = f"{base_rustflags} {extra_rustflags}".strip()
+        env["PKG_CONFIG_ALLOW_CROSS"] = "1"
+        env["CC_aarch64_unknown_linux_musl"] = str(sdk / "bin" / "silt-cc")
+        env["CXX_aarch64_unknown_linux_musl"] = str(sdk / "bin" / "silt-c++")
+        env["AR_aarch64_unknown_linux_musl"] = str(sdk / "bin" / "silt-ar")
+        print(f"[{name}] Building...")
+        subprocess.run(
+            ["cargo", "build", "--release", "--target", "aarch64-unknown-linux-musl", *cfg_args],
+            cwd=cfg_src_dir,
+            env=env,
+            check=True,
+        )
+        rel_dir = cargo_target_dir / "aarch64-unknown-linux-musl" / "release"
+        bin_out = stg_dir / "bin"
+        bin_out.mkdir(parents=True, exist_ok=True)
+        cargo_bins = recipe.get("cargo_bins")
+        if cargo_bins:
+            for item in cargo_bins:
+                if isinstance(item, dict):
+                    src_bin = rel_dir / item["src"]
+                    dst_bin = stg_dir / item["dst"].lstrip("/")
+                else:
+                    src_bin = rel_dir / str(item)
+                    dst_bin = bin_out / str(item)
+                if not src_bin.is_file():
+                    raise FileNotFoundError(f"{name}: missing cargo binary {src_bin}")
+                dst_bin.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_bin, dst_bin)
+                dst_bin.chmod(0o755)
+        else:
+            found_any = False
+            for candidate in sorted(rel_dir.iterdir()):
+                if candidate.is_file() and not candidate.is_symlink() and _is_elf(candidate):
+                    if candidate.suffix in (".so", ".rlib", ".a", ".d"):
+                        continue
+                    dst_bin = bin_out / candidate.name
+                    shutil.copy2(candidate, dst_bin)
+                    dst_bin.chmod(0o755)
+                    found_any = True
+            if not found_any:
+                raise RuntimeError(f"{name}: cargo build produced no executable ELFs in {rel_dir}")
+    elif bs == "make":
+        bld_dir.mkdir(parents=True, exist_ok=True)
+        stg_dir.mkdir(parents=True, exist_ok=True)
+        mf_flags = ["-f", recipe["makefile"]] if recipe.get("makefile") else []
+        print(f"[{name}] Building...")
+        subprocess.run(
+            ["make", f"-j{jobs}", *mf_flags, *build_args],
+            cwd=cfg_src_dir,
+            env=env,
+            check=True,
+        )
+        if not recipe.get("skip_make_install", False):
+            make_inst = install_args or ["install", f"DESTDIR={stg_dir}", "PREFIX=/usr", "BINDIR=/bin"]
+            subprocess.run(
+                ["make", *mf_flags, *make_inst],
+                cwd=cfg_src_dir,
+                env=env,
+                check=True,
+            )
     elif bs == "script":
         script_path = recipe_dir / recipe.get("build_script", "build.py")
         if not script_path.is_file():
@@ -465,6 +913,22 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
         subprocess.run(cmd, cwd=cfg_src_dir, env=env, check=True)
     else:
         raise ValueError(f"unsupported build_system: {bs}")
+
+    for inst in recipe.get("install_files", []):
+        src_rel = str(inst["src"])
+        dst_rel = str(inst["dst"]).lstrip("/")
+        src_cand = cfg_src_dir / src_rel
+        if not src_cand.exists():
+            src_cand = bld_dir / src_rel
+        if not src_cand.exists():
+            raise FileNotFoundError(f"{name}: missing install_files source {src_rel}")
+        dst_cand = stg_dir / dst_rel
+        dst_cand.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_cand, dst_cand)
+        if "mode" in inst:
+            dst_cand.chmod(int(str(inst["mode"]), 8))
+        elif dst_rel.startswith("bin/"):
+            dst_cand.chmod(0o755)
 
     if recipe.get("gir_sources"):
         import silt_gir
@@ -504,42 +968,65 @@ def build_port(name: str, silt_source: Path, silt_build: Path, sdk: Path, repo_d
             mime_cache = mime_root / "mime.cache"
             if not mime_cache.is_file() or mime_cache.stat().st_size < 16:
                 raise RuntimeError(f"update-mime-database did not produce {mime_cache}")
+
     provides = list(dict.fromkeys([name, *recipe.get("provides", []), *sonames]))
-    manifest = {
-        "name": name,
-        "version": version,
-        "release": release,
-        "arch": "aarch64",
-        "summary": recipe.get("summary", f"{name} for Silt OS"),
-        "license": recipe.get("license", "MIT"),
-        "provides": provides,
-        "requires": list(recipe.get("requires", ["silt-musl"])),
-        "conflicts": list(recipe.get("conflicts", [])),
-    }
-    if "config_files" in recipe:
-        manifest["config_files"] = list(recipe["config_files"])
+    explicit_requires = list(recipe.get("requires", ["silt-musl"]))
+    with _flock(repo_dir / ".repo.lock"):
+        if recipe.get("auto_requires", True) is not False:
+            requires = _infer_elf_requires(
+                pkg_dir,
+                name,
+                sonames,
+                explicit_requires,
+                silt_source,
+                silt_build,
+                sdk,
+                repo_dir,
+            )
+        else:
+            requires = explicit_requires
 
-    manifest_path = work / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        manifest = {
+            "name": name,
+            "version": version,
+            "release": release,
+            "arch": "aarch64",
+            "summary": recipe.get("summary", f"{name} for Silt OS"),
+            "license": recipe.get("license", "MIT"),
+            "provides": provides,
+            "requires": requires,
+            "conflicts": list(recipe.get("conflicts", [])),
+        }
+        if "config_files" in recipe:
+            manifest["config_files"] = list(recipe["config_files"])
 
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    for old_spkg in repo_dir.glob(f"{name}-*.spkg"):
-        if re.match(rf"^{re.escape(name)}-[0-9]", old_spkg.name):
-            old_spkg.unlink()
-    out_spkg = repo_dir / f"{name}-{version}-{release}.spkg"
-    subprocess.run(
-        [
-            sys.executable,
-            str(silt_source / "tools" / "mkpkg.py"),
-            "build",
-            "--manifest", str(manifest_path),
-            "--root", str(pkg_dir),
-            "--key", str(silt_source / "tests" / "pkg" / "dev-signing-key.pem"),
-            "--out", str(out_spkg),
-        ],
-        check=True,
-    )
-    print(f"[{name}] Packaged {out_spkg.name} (provides: {', '.join(provides)})")
+        manifest_path = work / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        for old_spkg in repo_dir.glob(f"{name}-*.spkg"):
+            if re.match(rf"^{re.escape(name)}-[0-9]", old_spkg.name):
+                old_spkg.unlink()
+        out_spkg = repo_dir / f"{name}-{version}-{release}.spkg"
+        subprocess.run(
+            [
+                sys.executable,
+                str(silt_source / "tools" / "mkpkg.py"),
+                "build",
+                "--manifest", str(manifest_path),
+                "--root", str(pkg_dir),
+                "--key", str(silt_source / "tests" / "pkg" / "dev-signing-key.pem"),
+                "--out", str(out_spkg),
+            ],
+            check=True,
+        )
+
+    if stamp:
+        (work / ".build-stamp.json").write_text(
+            json.dumps({"name": name, "stamp": stamp, "spkg": out_spkg.name}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    print(f"[{name}] Packaged {out_spkg.name} (provides: {', '.join(provides)}; requires: {', '.join(requires)})")
     return out_spkg
 
 
@@ -554,10 +1041,34 @@ def _flock(lock_path: Path):
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
+def _build_waves(recipes_dir: Path, order: list[str]) -> list[list[str]]:
+    order_set = set(order)
+    deps_map: dict[str, set[str]] = {}
+    for name in order:
+        meta = json.loads((recipes_dir / name / "recipe.json").read_text(encoding="utf-8"))
+        deps_map[name] = {d for d in meta.get("depends", []) if d in order_set}
+    remaining = list(order)
+    done: set[str] = set()
+    waves: list[list[str]] = []
+    while remaining:
+        wave = [n for n in remaining if deps_map[n].issubset(done)]
+        if not wave:
+            raise RuntimeError(f"dependency cycle in remaining ports: {remaining}")
+        waves.append(wave)
+        done.update(wave)
+        remaining = [n for n in remaining if n not in done]
+    return waves
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ports", nargs="*", help="Port names to build")
     ap.add_argument("--all", action="store_true", help="Build all recipes under ports/recipes/")
+    ap.add_argument("--changed", action="store_true", help="Build git-changed recipes and their reverse dependents")
+    ap.add_argument("--base", default="HEAD", help="Git ref used with --changed (default: HEAD)")
+    ap.add_argument("--if-needed", action="store_true", help="Skip requested ports whose build stamp and .spkg are up to date")
+    ap.add_argument("--force", action="store_true", help="Rebuild all ports and dependencies even if up to date")
+    ap.add_argument("--jobs", type=int, default=1, help="Parallel jobs across independent dependency waves")
     ap.add_argument("--skip-sdk-stage", action="store_true", help="Reuse already-staged build/sdk/")
     ap.add_argument("--no-deps", action="store_true", help="Build only the requested port(s), assuming deps are already in build/sdk/")
     ap.add_argument("--silt-source", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -570,9 +1081,18 @@ def main() -> int:
     recipes_dir = silt_source / "ports" / "recipes"
     repo_dir = args.repo_dir or (silt_build / "ports-repo")
 
-    requested = sorted(p.name for p in recipes_dir.iterdir() if (p / "recipe.json").is_file()) if args.all else args.ports
+    if args.all:
+        requested = sorted(p.name for p in recipes_dir.iterdir() if (p / "recipe.json").is_file())
+    elif args.changed:
+        requested = _find_changed_recipes(silt_source, recipes_dir, args.base)
+        if not requested:
+            print("No changed recipes detected.")
+            return 0
+    else:
+        requested = list(args.ports)
+
     if not requested:
-        ap.error("specify at least one port name or --all")
+        ap.error("specify at least one port name, --all, or --changed")
 
     sdk = silt_build / "sdk"
     if not args.skip_sdk_stage or not (sdk / "meson-cross.ini").is_file():
@@ -580,8 +1100,32 @@ def main() -> int:
             sdk = stage_sdk(silt_source, silt_build)
 
     order = list(requested) if args.no_deps else _resolve_order(recipes_dir, requested)
+    stamps = _compute_recipe_stamps(recipes_dir, order)
+    requested_set = set(requested)
+
+    to_build: list[str] = []
     for name in order:
-        build_port(name, silt_source, silt_build, sdk, repo_dir)
+        is_req = name in requested_set
+        skip_allowed = args.if_needed if is_req else True
+        if not args.force and skip_allowed and _is_up_to_date(name, stamps[name], recipes_dir, silt_build, repo_dir):
+            print(f"[{name}] Up to date (stamp {stamps[name][:12]}), skipping.")
+            continue
+        to_build.append(name)
+
+    if to_build:
+        waves = [[n] for n in to_build] if args.jobs <= 1 else _build_waves(recipes_dir, to_build)
+        for wave in waves:
+            if args.jobs <= 1 or len(wave) == 1:
+                for name in wave:
+                    build_port(name, silt_source, silt_build, sdk, repo_dir, stamp=stamps.get(name))
+            else:
+                with ThreadPoolExecutor(max_workers=min(args.jobs, len(wave))) as pool:
+                    futs = {
+                        pool.submit(build_port, name, silt_source, silt_build, sdk, repo_dir, stamps.get(name)): name
+                        for name in wave
+                    }
+                    for fut in as_completed(futs):
+                        fut.result()
 
     with _flock(repo_dir / ".repo.lock"):
         subprocess.run(

@@ -1,0 +1,27 @@
+--- a/src/nano.c
++++ b/src/nano.c
+@@ -38,9 +38,7 @@
+ #include <termios.h>
+ #endif
+ #include <unistd.h>
+-#ifdef __linux__
+-#include <sys/vt.h>
+-#endif
++/* sys/vt.h skipped on Silt */
+ 
+ #ifdef ENABLE_MULTIBUFFER
+ #define read_them_all  TRUE
+@@ -1832,12 +1830,7 @@
+ 		{NULL, 0, NULL, 0}
+ 	};
+ 
+-#ifdef __linux__
+-	struct vt_stat dummy;
+-
+-	/* Check whether we're running on a Linux console. */
+-	on_a_vt = (ioctl(STDOUT_FILENO, VT_GETSTATE, &dummy) == 0);
+-#endif
++	on_a_vt = FALSE;
+ 
+ 	/* Back up the terminal settings so that they can be restored. */
+ 	tcgetattr(STDIN_FILENO, &original_state);

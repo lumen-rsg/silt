@@ -1,0 +1,23 @@
+{
+  "name": "libevent",
+  "version": "2.1.13",
+  "release": 1,
+  "summary": "Event notification library (libevent)",
+  "license": "BSD-3-Clause",
+  "source_url": "https://github.com/libevent/libevent/releases/download/release-2.1.13-stable/libevent-2.1.13-stable.tar.gz",
+  "sha256": "f7e9383b8c0baa81b687e5b5eecc01beefaf1b19b64151d95ed61647fe7a315c",
+  "build_system": "cmake",
+  "configure_args": [
+    "-DEVENT__LIBRARY_TYPE=SHARED",
+    "-DEVENT__DISABLE_TESTS=ON",
+    "-DEVENT__DISABLE_BENCHMARK=ON",
+    "-DEVENT__DISABLE_SAMPLES=ON",
+    "-DEVENT__DISABLE_REGRESS=ON"
+  ],
+  "depends": [],
+  "requires": [
+    "silt-musl",
+    "silt-libressl"
+  ],
+  "smoke_cmd": ""
+}

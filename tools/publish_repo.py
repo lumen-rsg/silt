@@ -173,6 +173,7 @@ def main() -> None:
     parser.add_argument("--no-ports", action="store_true")
     parser.add_argument("--host", default="cv2@192.168.1.100")
     parser.add_argument("--remote-dir", default="/srv/silt-repo/public")
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     mkpkg = args.silt_source / "tools/mkpkg.py"
@@ -252,6 +253,7 @@ def main() -> None:
             [
                 "rsync",
                 "-avz",
+                *(["--dry-run"] if args.dry_run else []),
                 "--delete",
                 "--exclude=assets/nunito-latin.woff2",
                 "--chmod=D755,F644",
