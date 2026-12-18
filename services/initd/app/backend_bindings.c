@@ -176,16 +176,16 @@ InitStatus initd_append_binding(uint8_t* blob, uint16_t* count,
         return INIT_STATUS_BOUNDS;
     }
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    NevaSpawnHandleV1* bindings =
-        (NevaSpawnHandleV1*)(blob + spec->bindings_offset);
-    memcpy(blob + *name_cursor, name, name_length);
-    bindings[*count] = (NevaSpawnHandleV1){
+    NevaSpawnHandleV1 entry = {
         .source_handle = source,
         .requested_rights = rights,
         .transfer = transfer,
         .name_length = (uint16_t)name_length,
         .name_offset = *name_cursor,
     };
+    memcpy(blob + *name_cursor, name, name_length);
+    memcpy(blob + spec->bindings_offset + (size_t)(*count) * sizeof(entry),
+           &entry, sizeof(entry));
     (*count)++;
     *name_cursor += (uint32_t)name_length;
     return INIT_STATUS_OK;

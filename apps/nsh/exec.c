@@ -4,7 +4,7 @@ uint32_t nsh_resolve(uint32_t root, const char* path,
                      uint32_t flags, uint32_t rights) {
     uint16_t length = (uint16_t)strlen(path);
     if (!root || length == 0 || length > NEVA_FS_PATH_MAX) return 0;
-    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
     NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
     *request = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,

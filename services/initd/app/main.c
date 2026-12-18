@@ -54,7 +54,7 @@ static int read_configured_target(char* out, size_t out_cap) {
 
     static const char path[] = "/etc/conf.d/default-target";
     size_t path_length = sizeof(path) - 1U;
-    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path)] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path)] = { 0 };
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,

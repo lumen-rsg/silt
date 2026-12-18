@@ -49,7 +49,7 @@ NevaServiceResult silt_fd_resolve_path(const char* path, uint32_t flags,
     if (!root || length == 0 || length > NEVA_FS_PATH_MAX) {
         return (NevaServiceResult){ .status = NEVA_STATUS_NOT_FOUND };
     }
-    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
     NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
     *request = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,

@@ -101,16 +101,16 @@ static int append_binding(uint8_t* blob, uint16_t index, uint32_t source,
     size_t length = strlen(name);
     if (length == 0 || length > NEVA_BOOTSTRAP_NAME_MAX) return -1;
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    NevaSpawnHandleV1* bindings =
-        (NevaSpawnHandleV1*)(blob + spec->bindings_offset);
     memcpy(blob + *name_cursor, name, length);
-    bindings[index] = (NevaSpawnHandleV1){
+    NevaSpawnHandleV1 entry = {
         .source_handle = source,
         .requested_rights = rights,
         .transfer = NEVA_SPAWN_TRANSFER_COPY,
         .name_length = (uint16_t)length,
         .name_offset = *name_cursor,
     };
+    memcpy(blob + spec->bindings_offset + (size_t)index * sizeof(entry),
+           &entry, sizeof(entry));
     *name_cursor += (uint32_t)length;
     return 0;
 }
@@ -121,7 +121,7 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t catalog, uint32_t tty, uint32_t ready,
                            uint32_t tcpip, uint32_t auth, uint32_t power,
                            uint32_t gpu, uint32_t audio, const char* argv0) {
-    uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
+    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     uint16_t count = 7U + (tcpip ? 1U : 0U) + (auth ? 1U : 0U)
         + (power ? 1U : 0U) + (gpu ? 1U : 0U) + (audio ? 1U : 0U);
@@ -209,7 +209,7 @@ int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
                                    uint32_t auth, uint32_t power,
                                    uint32_t gpu, uint32_t audio) {
     static const char argv0[] = "sshd-launch";
-    uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
+    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     uint16_t count = 7U + (power ? 1U : 0U) + (gpu ? 1U : 0U)
         + (audio ? 1U : 0U);

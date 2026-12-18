@@ -157,7 +157,7 @@ static NevaStatus provider_lookup(uint32_t directory,
                                   const VfsComponent* component,
                                   uint32_t requested_rights,
                                   uint32_t* result_handle) {
-    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_COMPONENT_MAX] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_COMPONENT_MAX] = { 0 };
     NevaFsResolveV1* lookup = (NevaFsResolveV1*)payload;
     *lookup = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,

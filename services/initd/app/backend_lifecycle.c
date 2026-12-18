@@ -48,7 +48,7 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         return INIT_STATUS_BACKEND;
     }
 
-    uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
+    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
     memset(blob, 0, sizeof(blob));
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     *spec = (NevaSpawnSpecV1){
@@ -243,10 +243,12 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     for (uint32_t index = 0; index < names_length; index++) {
         blob[final_names + index] = blob[temporary_names + index];
     }
-    NevaSpawnHandleV1* bindings =
-        (NevaSpawnHandleV1*)(blob + spec->bindings_offset);
     for (uint16_t index = 0; index < binding_count; index++) {
-        bindings[index].name_offset -= temporary_names - final_names;
+        NevaSpawnHandleV1 entry;
+        size_t off = spec->bindings_offset + (size_t)index * sizeof(entry);
+        memcpy(&entry, blob + off, sizeof(entry));
+        entry.name_offset -= temporary_names - final_names;
+        memcpy(blob + off, &entry, sizeof(entry));
     }
     spec->names_offset = final_names;
     spec->names_length = names_length;
@@ -338,7 +340,7 @@ static int capability_enter_rescue(InitCapabilityBackend* context) {
         return -1;
     }
 
-    uint8_t blob[sizeof(NevaSpawnSpecV1) + sizeof(NevaSpawnHandleV1) + 7U] = { 0 };
+    _Alignas(8) uint8_t blob[sizeof(NevaSpawnSpecV1) + sizeof(NevaSpawnHandleV1) + 7U] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
     uint32_t name_offset = sizeof(*spec) + sizeof(NevaSpawnHandleV1);
     *spec = (NevaSpawnSpecV1){
@@ -356,9 +358,7 @@ static int capability_enter_rescue(InitCapabilityBackend* context) {
         .unit_id = UINT32_MAX,
         .instance_generation = 1,
     };
-    NevaSpawnHandleV1* binding =
-        (NevaSpawnHandleV1*)(blob + spec->bindings_offset);
-    *binding = (NevaSpawnHandleV1){
+    NevaSpawnHandleV1 entry = {
         .source_handle = context->console,
         .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
             | HANDLE_RIGHT_RPC,
@@ -366,6 +366,7 @@ static int capability_enter_rescue(InitCapabilityBackend* context) {
         .name_length = 7,
         .name_offset = name_offset,
     };
+    memcpy(blob + spec->bindings_offset, &entry, sizeof(entry));
     memcpy(blob + name_offset, "console", 7);
     int64_t process = sys_factory_spawn(context->factory, blob, sizeof(blob));
     (void)sys_handle_close((uint32_t)executable);

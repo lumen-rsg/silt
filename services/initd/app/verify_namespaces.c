@@ -7,7 +7,7 @@ static int read_namespace_handle_path_at(uint32_t namespace_handle,
     size_t path_length = strlen(path);
     size_t expected_length = strlen(expected);
     if (path_length > 32 || expected_length > 64) return -1;
-    uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
@@ -81,7 +81,7 @@ static NevaStatus namespace_resolve_status(uint32_t namespace_handle,
     if (!namespace_handle || path_length == 0 || path_length > 32) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + 32] = { 0 };
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
@@ -132,7 +132,7 @@ int initd_verify_empty_namespace_restart(void) {
         return -1;
     }
     static const char path[] = "nevfs/test.txt";
-    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
@@ -178,7 +178,7 @@ int initd_verify_system_ro_namespace_restart(void) {
         return -1;
     }
     static const char path[] = "/test.txt";
-    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
@@ -219,7 +219,7 @@ int initd_verify_account_namespace_restart(void) {
         return -1;
     }
     static const char path[] = "/etc/passwd";
-    uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + sizeof(path) - 1U] = { 0 };
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,

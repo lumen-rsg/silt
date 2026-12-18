@@ -37,7 +37,7 @@ NevaServiceResult silt_fd_mutate_path(const char* path, uint32_t rights,
         (void)sys_handle_close(directory.handle);
         return queried;
     }
-    uint8_t payload[sizeof(NevaFsMutationV1) + NEVA_FS_COMPONENT_MAX] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsMutationV1) + NEVA_FS_COMPONENT_MAX] = { 0 };
     NevaFsMutationV1* request = (NevaFsMutationV1*)payload;
     *request = (NevaFsMutationV1){
         .magic = NEVA_MUTATION_MAGIC,
@@ -242,7 +242,7 @@ int renameat(int olddir, const char* oldpath, int newdir, const char* newpath) {
             return -1;
         }
     }
-    uint8_t payload[sizeof(NevaFsRenameV1) + 64U] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsRenameV1) + 64U] = { 0 };
     NevaFsRenameV1* req = (NevaFsRenameV1*)payload;
     *req = (NevaFsRenameV1){
         .magic = NEVA_RENAME_MAGIC,

@@ -154,7 +154,7 @@ static uint32_t resolve_account_path(uint32_t root, const char* path,
                                      uint32_t flags, uint32_t rights,
                                      NevaStatus* status) {
     size_t path_length = strlen(path);
-    uint8_t payload[sizeof(NevaFsResolveV1) + 64] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + 64] = { 0 };
     if (!root || path_length == 0 || path_length > 64 || !status) return 0;
     NevaFsResolveV1* resolve = (NevaFsResolveV1*)payload;
     *resolve = (NevaFsResolveV1){

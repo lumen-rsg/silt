@@ -85,7 +85,7 @@ ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
                   | ((flags & MSG_PEEK) ? (1ULL << 16) : 0ULL);
 
     if (src_addr) {
-        uint8_t tmp[sizeof(NevaTcpipUdpHeaderV1) + TCPIP_IPC_CHUNK];
+        _Alignas(8) uint8_t tmp[sizeof(NevaTcpipUdpHeaderV1) + TCPIP_IPC_CHUNK];
         uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
         uint32_t req_len = (uint32_t)sizeof(NevaTcpipUdpHeaderV1) + max_pay;
         for (;;) {

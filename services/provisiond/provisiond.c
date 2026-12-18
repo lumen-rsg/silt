@@ -23,7 +23,7 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
 static NevaServiceResult resolve_node(uint32_t root, const char* path,
                                       uint32_t flags, uint32_t rights) {
     uint16_t length = (uint16_t)strlen(path);
-    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
     if (length == 0 || length > NEVA_FS_PATH_MAX) {
         return (NevaServiceResult){ .status = NEVA_STATUS_INVALID_ARGUMENT };
     }
@@ -115,7 +115,7 @@ static void ensure_dir(uint32_t root, const char* path, uint32_t mode,
                             (uint64_t)(uintptr_t)&pinfo, 0, 0, sizeof(pinfo),
                             NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
                         uint16_t llen = (uint16_t)strlen(last_slash + 1);
-                        uint8_t mut[sizeof(NevaFsMutationV1)
+                        _Alignas(8) uint8_t mut[sizeof(NevaFsMutationV1)
                                     + NEVA_FS_COMPONENT_MAX] = { 0 };
                         NevaFsMutationV1* req = (NevaFsMutationV1*)mut;
                         *req = (NevaFsMutationV1){
