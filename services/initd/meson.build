@@ -65,30 +65,51 @@ silt_initd_app = custom_target(
   ],
 )
 
-initd_silt_ram_units = files(
-  'units/auth.endpoint.unit',
-  'units/auth.service.unit',
-  'units/nevfsfs.service.unit',
-  'units-silt-ram/provision.service.unit',
-  'units/root.mount.unit',
-  'units/tcpip.endpoint.unit',
-  'units/tcpip.service.unit',
-  'units/tty.endpoint.unit',
-  'units/ttyd.service.unit',
-  'units-silt-ram/default.target.unit',
-  'units-silt-ram/sysinit.target.unit',
-  'units-silt-ram/multi-user.target.unit',
-  'units-silt-ram/graphical.target.unit',
-  'units-silt-ram/login.target.unit',
-  'units-silt-ram/rescue.target.unit',
-  'units-silt-ram/vfsd.service.unit',
-  'units-silt-ram/named.service.unit',
-  'units-silt-ram/waylandd.service.unit',
-  'units-silt-ram/pkgd.service.unit',
-  'units-silt-ram/sshd.service.unit',
-  'units-silt-ram/ly.service.unit',
-  'units-silt-ram/shell.service.unit',
-)
+if silt_headless
+  initd_silt_ram_units = files(
+    'units/auth.endpoint.unit',
+    'units/auth.service.unit',
+    'units/nevfsfs.service.unit',
+    'units-silt-ram/provision.service.unit',
+    'units/root.mount.unit',
+    'units/tcpip.endpoint.unit',
+    'units/tcpip.service.unit',
+    'units/tty.endpoint.unit',
+    'units/ttyd.service.unit',
+    'units-silt-ram-headless/default.target.unit',
+    'units-silt-ram/sysinit.target.unit',
+    'units-silt-ram-headless/multi-user.target.unit',
+    'units-silt-ram/rescue.target.unit',
+    'units-silt-ram/vfsd.service.unit',
+    'units-silt-ram/named.service.unit',
+    'units-silt-ram-headless/shell.service.unit',
+  )
+else
+  initd_silt_ram_units = files(
+    'units/auth.endpoint.unit',
+    'units/auth.service.unit',
+    'units/nevfsfs.service.unit',
+    'units-silt-ram/provision.service.unit',
+    'units/root.mount.unit',
+    'units/tcpip.endpoint.unit',
+    'units/tcpip.service.unit',
+    'units/tty.endpoint.unit',
+    'units/ttyd.service.unit',
+    'units-silt-ram/default.target.unit',
+    'units-silt-ram/sysinit.target.unit',
+    'units-silt-ram/multi-user.target.unit',
+    'units-silt-ram/graphical.target.unit',
+    'units-silt-ram/login.target.unit',
+    'units-silt-ram/rescue.target.unit',
+    'units-silt-ram/vfsd.service.unit',
+    'units-silt-ram/named.service.unit',
+    'units-silt-ram/waylandd.service.unit',
+    'units-silt-ram/pkgd.service.unit',
+    'units-silt-ram/sshd.service.unit',
+    'units-silt-ram/ly.service.unit',
+    'units-silt-ram/shell.service.unit',
+  )
+endif
 
 silt_initd_unitc = files('tools/unitc.py')
 silt_initd_ram_manifest = custom_target(

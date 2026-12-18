@@ -11,3 +11,11 @@ option(
   value: '../neva-microkernel/build-meson',
   description: 'Path to a configured Neva build providing the transitional userspace SDK',
 )
+
+option(
+  'profile',
+  type: 'combo',
+  choices: ['full', 'headless'],
+  value: 'full',
+  description: 'Silt build profile (full GUI/dynamic or headless static)',
+)

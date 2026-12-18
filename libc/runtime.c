@@ -60,6 +60,16 @@ int* __errno(void) {
     return &g_errno;
 }
 
+int* __errno_location(void) {
+    return &g_errno;
+}
+
+long syscall(long number, ...) {
+    (void)number;
+    errno = ENOSYS;
+    return -1;
+}
+
 void _exit(int status) {
     silt_descriptors_process_exit();
     sys_exit(status);
@@ -423,7 +433,11 @@ int uname(struct utsname* buf) {
     strcpy(buf->nodename, "silt");
     strcpy(buf->release, "0.1");
     strcpy(buf->version, "Silt OS");
+#ifdef __mips__
+    strcpy(buf->machine, "mips32");
+#else
     strcpy(buf->machine, "aarch64");
+#endif
     return 0;
 }
 

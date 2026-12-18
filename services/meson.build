@@ -12,6 +12,28 @@ subdir('tcpipd')
 subdir('ttyd')
 subdir('vfsd')
 
+bundle_driver_deps = [neva_devd, neva_drv_ram_blk]
+bundle_driver_args = [
+  '--artifact', 'devd', 'executable', 'required,recovery', neva_devd,
+  '--artifact', 'drv-ram-blk', 'executable', 'required,recovery', neva_drv_ram_blk,
+]
+if not silt_headless
+  bundle_driver_deps += [
+    neva_drv_virtio_net,
+    neva_drv_virtio_blk,
+    neva_drv_virtio_gpu,
+    neva_drv_virtio_input,
+    neva_drv_virtio_snd,
+  ]
+  bundle_driver_args += [
+    '--artifact', 'drv-virtio-net', 'executable', 'required,recovery', neva_drv_virtio_net,
+    '--artifact', 'drv-virtio-blk', 'executable', 'required,recovery', neva_drv_virtio_blk,
+    '--artifact', 'drv-virtio-gpu', 'executable', 'required,recovery', neva_drv_virtio_gpu,
+    '--artifact', 'drv-virtio-input', 'executable', 'required,recovery', neva_drv_virtio_input,
+    '--artifact', 'drv-virtio-snd', 'executable', 'required,recovery', neva_drv_virtio_snd,
+  ]
+endif
+
 silt_ram_boot_bundle = custom_target(
   'silt-ram-boot-bundle',
   input: [
@@ -30,26 +52,12 @@ silt_ram_boot_bundle = custom_target(
     silt_rootfs,
   ],
   output: 'silt-ram-boot-bundle.bin',
-  depend_files: [
-    neva_devd,
-    neva_drv_virtio_net,
-    neva_drv_virtio_blk,
-    neva_drv_ram_blk,
-    neva_drv_virtio_gpu,
-    neva_drv_virtio_input,
-    neva_drv_virtio_snd,
-  ],
+  depend_files: bundle_driver_deps,
   command: [
     python,
     neva_source_root / 'tools/mkbootbundle.py',
     '--output', '@OUTPUT@',
-    '--artifact', 'devd', 'executable', 'required,recovery', neva_devd,
-    '--artifact', 'drv-virtio-net', 'executable', 'required,recovery', neva_drv_virtio_net,
-    '--artifact', 'drv-virtio-blk', 'executable', 'required,recovery', neva_drv_virtio_blk,
-    '--artifact', 'drv-ram-blk', 'executable', 'required,recovery', neva_drv_ram_blk,
-    '--artifact', 'drv-virtio-gpu', 'executable', 'required,recovery', neva_drv_virtio_gpu,
-    '--artifact', 'drv-virtio-input', 'executable', 'required,recovery', neva_drv_virtio_input,
-    '--artifact', 'drv-virtio-snd', 'executable', 'required,recovery', neva_drv_virtio_snd,
+  ] + bundle_driver_args + [
     '--artifact', 'rootfs.img', 'data', 'required,recovery', '@INPUT12@',
     '--artifact', 'init', 'executable', 'required,recovery', '@INPUT0@',
     '--artifact', 'manifest.base', 'manifest', 'required,recovery', '@INPUT1@',

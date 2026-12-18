@@ -29,3 +29,5 @@ int lchown(const char* path, uid_t owner, gid_t group);
 int fchownat(int directory, const char* path, uid_t owner, gid_t group, int flags);
 int gethostname(char* name, size_t length);
 char* getpass(const char* prompt);
+long syscall(long number, ...);
+extern char** environ;

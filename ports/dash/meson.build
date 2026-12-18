@@ -40,39 +40,82 @@ dash_includes = include_directories(
   '../../vendor/dash-0.5.13.5/src/bltin',
 )
 
-dash_c_args = [
-  '-march=armv8-a',
-  '-ffreestanding',
-  '-nostdlib',
-  '-O2',
-  '-fPIE',
-  '-DBSD=1',
-  '-DSHELL=1',
-  '-include', source_root / 'ports/dash/config.silt.h',
-  '-Wno-unused-parameter',
-  '-Wno-sign-compare',
-  '-Wno-discarded-qualifiers',
-] + musl_gcc_inc_flags
+if silt_headless
+  dash_c_args = silt_arch_c_args + [
+    '-ffreestanding',
+    '-nostdlib',
+    '-fno-builtin',
+    '-Os',
+    '-DBSD=1',
+    '-DSHELL=1',
+    '-include', 'stdbool.h',
+    '-include', source_root / 'ports/dash/config.silt.h',
+    '-I' + source_root / 'include/posix',
+    '-I' + neva_source_root / 'apps',
+    '-I' + neva_source_root / 'ports',
+    '-Wno-unused-parameter',
+    '-Wno-sign-compare',
+    '-Wno-ignored-qualifiers',
+    '-Wno-implicit-function-declaration',
+    '-Wno-error',
+  ]
 
-dash_port_archive = static_library(
-  'silt-dash-port',
-  dash_sources,
-  include_directories: dash_includes,
-  c_args: dash_c_args,
-  dependencies: [musl_headers_dep],
-  install: false,
-)
+  dash_port_archive = static_library(
+    'silt-dash-port',
+    dash_sources,
+    include_directories: dash_includes,
+    c_args: dash_c_args,
+    install: false,
+  )
 
-dash_app = custom_target(
-  'silt-dash-app',
-  output: 'dash.elf',
-  command: [cross_cc] + silt_dyn_pie_link_args + [
-    silt_musl_crt_objs, dash_port_archive,
-    silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
-  ],
-  depends: [silt_musl_crt_objs, dash_port_archive, silt_musl_so, ld_silt_so],
-)
+  dash_app = custom_target(
+    'silt-dash-app',
+    output: 'dash.elf',
+    command: [cross_ld] + silt_app_link_args + [
+      '--start-group',
+      dash_port_archive, silt_libc, neva_libneva,
+      '--end-group',
+      '-o', '@OUTPUT@',
+    ],
+    depends: [dash_port_archive, silt_libc],
+  )
+else
+  dash_c_args = [
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-O2',
+    '-fPIE',
+    '-DBSD=1',
+    '-DSHELL=1',
+    '-include', 'stdbool.h',
+    '-include', source_root / 'ports/dash/config.silt.h',
+    '-Wno-unused-parameter',
+    '-Wno-sign-compare',
+    '-Wno-ignored-qualifiers',
+  ] + musl_gcc_inc_flags
 
+  dash_port_archive = static_library(
+    'silt-dash-port',
+    dash_sources,
+    include_directories: dash_includes,
+    c_args: dash_c_args,
+    dependencies: [musl_headers_dep],
+    install: false,
+  )
+
+  dash_app = custom_target(
+    'silt-dash-app',
+    output: 'dash.elf',
+    command: [cross_cc] + silt_dyn_pie_link_args + [
+      silt_musl_crt_objs, dash_port_archive,
+      silt_musl_so, ld_silt_so, libgcc_path, '-o', '@OUTPUT@',
+    ],
+    depends: [silt_musl_crt_objs, dash_port_archive, silt_musl_so, ld_silt_so],
+  )
+endif
+
+if not silt_headless
 test(
   'dash-required-symbol-contract',
   find_program('../../tools/audit_dash_symbols.sh'),
@@ -125,3 +168,4 @@ test(
   python,
   args: [files('../../tools/test_dash_read_signal.py'), dash_src / 'dash'],
 )
+endif

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -231,4 +232,14 @@ char* ctime(const time_t* timep) {
              wdays[w], months[m], tm_val.tm_mday,
              tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, tm_val.tm_year + 1900);
     return buf;
+}
+
+clock_t times(struct tms* buf) {
+    if (buf) {
+        buf->tms_utime = 0;
+        buf->tms_stime = 0;
+        buf->tms_cutime = 0;
+        buf->tms_cstime = 0;
+    }
+    return (clock_t)0;
 }

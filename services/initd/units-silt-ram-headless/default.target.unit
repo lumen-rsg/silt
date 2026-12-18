@@ -1,0 +1,10 @@
+[Unit]
+Name=default.target
+Type=target
+Requires=sysinit.target,shell.service
+After=sysinit.target,shell.service
+CriticalAction=rescue
+
+[Filesystem]
+Root=empty
+PrivateTmp=no

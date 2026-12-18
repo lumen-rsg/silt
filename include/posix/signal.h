@@ -1,13 +1,20 @@
 #pragma once
 
 #include <stdint.h>
+#if defined(__NEWLIB__)
 #include <sys/_sigset.h>
-#include <sys/types.h>
+#else
+#ifndef __SILT_SIGSET_DEFINED
+#define __SILT_SIGSET_DEFINED
+typedef unsigned long __sigset_t;
+#endif
+#endif
 
 #if !defined(_SIGSET_T_DECLARED)
 #define _SIGSET_T_DECLARED
 typedef __sigset_t sigset_t;
 #endif
+#include <sys/types.h>
 
 // Signal values are the Neva userspace ABI. Values without a specialized
 // kernel action still have the default terminate behavior.

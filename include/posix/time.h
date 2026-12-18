@@ -11,6 +11,14 @@
 #pragma GCC diagnostic ignored "-Wpedantic"
 #include_next <time.h>
 #pragma GCC diagnostic pop
+#if !defined(__NEWLIB__) && !defined(_GNU_SOURCE) && !defined(_BSD_SOURCE)
+#ifndef tm_gmtoff
+#define tm_gmtoff __tm_gmtoff
+#endif
+#ifndef tm_zone
+#define tm_zone __tm_zone
+#endif
+#endif
 
 #ifndef CLOCK_REALTIME
 #define CLOCK_REALTIME 0

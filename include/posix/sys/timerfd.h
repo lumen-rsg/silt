@@ -1,7 +1,16 @@
 #pragma once
 
+#if defined(__NEWLIB__)
 #include <sys/timespec.h>
+#endif
 #include <time.h>
+#if !defined(__NEWLIB__) && !defined(_SILT_ITIMERSPEC_DEFINED)
+#define _SILT_ITIMERSPEC_DEFINED
+struct itimerspec {
+    struct timespec it_interval;
+    struct timespec it_value;
+};
+#endif
 
 #define TFD_CLOEXEC       0x80000
 #define TFD_NONBLOCK      0x00800

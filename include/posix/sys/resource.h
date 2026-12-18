@@ -7,6 +7,7 @@
 #include_next <sys/resource.h>
 #pragma GCC diagnostic pop
 
+#if !defined(_SYS_RESOURCE_H)
 typedef uint64_t rlim_t;
 
 #define RLIM_INFINITY (~(rlim_t)0)
@@ -31,3 +32,4 @@ struct rlimit {
 
 int getrlimit(int resource, struct rlimit* rlim);
 int setrlimit(int resource, const struct rlimit* rlim);
+#endif

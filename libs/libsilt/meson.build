@@ -18,7 +18,7 @@ libsilt_true_probes_object = custom_target(
   depfile: 'silt_libsilt_true_probes.o.d',
   command: [
     cross_cc,
-    '-march=armv8-a',
+  ] + silt_arch_c_args + [
     '-ffreestanding',
     '-nostdlib',
     '-Wall',

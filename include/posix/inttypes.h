@@ -10,5 +10,10 @@
 // checking and runtime formatting aligned with the actual target type.
 #undef PRIdMAX
 #undef PRIiMAX
+#if defined(__LP64__)
 #define PRIdMAX "ld"
 #define PRIiMAX "li"
+#else
+#define PRIdMAX "lld"
+#define PRIiMAX "lli"
+#endif

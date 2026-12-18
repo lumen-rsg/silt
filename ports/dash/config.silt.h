@@ -26,6 +26,10 @@
 #define HAVE_UNISTD_H 1
 #define HAVE_WCHAR_H 1
 
+#ifdef __clang__
+unsigned conv_escape(char *str0, char *out0, _Bool mbchar);
+#endif
+
 // libsilt already supplies these calls, although their full POSIX semantics
 // remain part of the dash port acceptance matrix.
 #define HAVE_ISALPHA 1

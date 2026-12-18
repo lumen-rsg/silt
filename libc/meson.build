@@ -50,8 +50,10 @@ silt_crt_sources = files(
   'arch/' + silt_arch + '/crt0.S',
 )
 silt_libc_sources = silt_libc_core_sources + silt_crt_sources
-silt_libc_c_args = [
-  '-march=armv8-a',
+if silt_arch == 'mips32'
+  silt_libc_sources += files('arch/mips32/softfloat.c')
+endif
+silt_libc_c_args = silt_arch_c_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fno-builtin',
@@ -61,7 +63,6 @@ silt_libc_c_args = [
   '-Wpedantic',
   '-Werror',
   '-std=c2x',
-  '-fstack-protector-strong',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
   '-I' + source_root / 'include/posix',
@@ -74,40 +75,42 @@ silt_libc = static_library(
   c_args: silt_libc_c_args,
   install: false,
 )
-silt_libc_pic_core = static_library(
-  'silt-libc-pic-core',
-  silt_libc_core_sources,
-  c_args: silt_libc_c_args + ['-fPIC'],
-  install: false,
-)
-silt_crt_pic = static_library(
-  'silt-crt-pic',
-  silt_crt_sources,
-  c_args: silt_libc_c_args + ['-fPIC'],
-  install: false,
-)
-silt_libc_pic = static_library(
-  'silt-libc-pic',
-  silt_libc_sources,
-  c_args: silt_libc_c_args + ['-fPIC'],
-  install: false,
-)
-silt_libc_so = custom_target(
-  'silt-libc-so',
-  output: 'libc.so.1',
-  command: [
-    cross_cc,
-  ] + silt_dyn_so_link_args + [
-    '-Wl,-soname,libc.so.1',
-    '-Wl,--no-undefined',
-    '-Wl,--exclude-libs,libgcc.a',
-    '-Wl,--whole-archive',
-    silt_libc_pic_core,
-    neva_libneva_pic,
-    '-Wl,--no-whole-archive',
-    libgcc_path,
-    '-o', '@OUTPUT@',
-  ],
-  depends: [silt_libc_pic_core],
-  build_by_default: true,
-)
+if not silt_headless
+  silt_libc_pic_core = static_library(
+    'silt-libc-pic-core',
+    silt_libc_core_sources,
+    c_args: silt_libc_c_args + ['-fPIC'],
+    install: false,
+  )
+  silt_crt_pic = static_library(
+    'silt-crt-pic',
+    silt_crt_sources,
+    c_args: silt_libc_c_args + ['-fPIC'],
+    install: false,
+  )
+  silt_libc_pic = static_library(
+    'silt-libc-pic',
+    silt_libc_sources,
+    c_args: silt_libc_c_args + ['-fPIC'],
+    install: false,
+  )
+  silt_libc_so = custom_target(
+    'silt-libc-so',
+    output: 'libc.so.1',
+    command: [
+      cross_cc,
+    ] + silt_dyn_so_link_args + [
+      '-Wl,-soname,libc.so.1',
+      '-Wl,--no-undefined',
+      '-Wl,--exclude-libs,libgcc.a',
+      '-Wl,--whole-archive',
+      silt_libc_pic_core,
+      neva_libneva_pic,
+      '-Wl,--no-whole-archive',
+      libgcc_path,
+      '-o', '@OUTPUT@',
+    ],
+    depends: [silt_libc_pic_core],
+    build_by_default: true,
+  )
+endif

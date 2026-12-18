@@ -17,12 +17,17 @@ python = find_program('python3')
 cross_cc = find_program('c', native: false)
 cross_ld = find_program('ld', native: false)
 cross_nm = find_program('nm', native: false)
-libgcc_path = run_command(cross_cc, '-print-libgcc-file-name', check: true).stdout().strip()
+libgcc_path = ''
+if host_machine.cpu_family() != 'mips'
+  libgcc_path = run_command(cross_cc, '-print-libgcc-file-name', check: true).stdout().strip()
+endif
 
 source_root = meson.current_source_dir()
+silt_headless = get_option('profile') == 'headless'
 silt_arch_map = {
   'aarch64': 'arm64',
   'arm': 'armhf',
+  'mips': 'mips32',
   'x86_64': 'x64',
   'riscv64': 'riscv',
 }
@@ -46,7 +51,65 @@ neva_crt0 = neva_build_root / 'apps/crt0.o'
 neva_libneva = neva_build_root / 'apps/libneva.a'
 neva_libneva_pic = neva_build_root / 'apps/libneva_pic.a'
 neva_libneva_arch_syscall_pic = neva_build_root / 'apps/libneva_arch_user_syscall_pic.o'
-neva_user_linker = neva_source_root / 'apps/user.ld'
+if host_machine.cpu_family() == 'mips'
+  neva_user_linker = neva_source_root / 'apps/user_mips32.ld'
+  mips_musl_dir = source_root / 'vendor/musl-1.2.5'
+  mips_sysinc_dir = meson.current_build_dir() / 'mips_sysinc'
+  run_command(
+    python,
+    source_root / 'ports/musl/tools/gen_headers.py',
+    '--musl-dir', mips_musl_dir,
+    '--out-dir', mips_sysinc_dir,
+    '--arch', 'mips',
+    check: true,
+  )
+  clang_builtin_inc = run_command(
+    cross_cc, '--target=mipsel-none-elf', '-print-file-name=include', check: true,
+  ).stdout().strip()
+  silt_arch_c_args = [
+    '--target=mipsel-none-elf',
+    '-march=mips32',
+    '-mabi=32',
+    '-msoft-float',
+    '-mno-abicalls',
+    '-G', '0',
+    '-fno-pic',
+    '-fno-pie',
+    '-ffunction-sections',
+    '-fdata-sections',
+    '-fno-stack-protector',
+    '-Wno-atomic-alignment',
+    '-D__DEFINED_sigset_t',
+    '-D_POSIX_C_SOURCE=200809L',
+    '-nostdinc',
+    '-isystem', mips_sysinc_dir,
+    '-isystem', mips_musl_dir / 'arch/mips',
+    '-isystem', mips_musl_dir / 'arch/generic',
+    '-isystem', mips_musl_dir / 'include',
+    '-idirafter', clang_builtin_inc,
+  ]
+  silt_link_arch_args = [
+    '-m', 'elf32ltsmip',
+    '--hash-style=sysv',
+    '-z', 'max-page-size=4096',
+    '-T', neva_user_linker,
+    '-nostdlib',
+    '-static',
+  ]
+else
+  neva_user_linker = neva_source_root / 'apps/user.ld'
+  silt_arch_c_args = [
+    '-march=armv8-a',
+    '-fstack-protector-strong',
+  ]
+  silt_link_arch_args = [
+    '-z', 'max-page-size=4096',
+    '-T', neva_user_linker,
+    '-nostdlib',
+    '-static',
+  ]
+endif
+
 neva_formatter = neva_source_root / 'tools/mknevfs.py'
 neva_devd = neva_build_root / 'adapters/drivers/devd.elf'
 neva_drv_virtio_net = neva_build_root / 'adapters/drivers/drv-virtio-net.elf'
@@ -55,34 +118,37 @@ neva_drv_ram_blk = neva_build_root / 'adapters/drivers/drv-ram-blk.elf'
 neva_drv_virtio_gpu = neva_build_root / 'adapters/drivers/drv-virtio-gpu.elf'
 neva_drv_virtio_input = neva_build_root / 'adapters/drivers/drv-virtio-input.elf'
 neva_drv_virtio_snd = neva_build_root / 'adapters/drivers/drv-virtio-snd.elf'
-foreach required : [
+required_neva_sdk = [
   neva_crt0,
   neva_libneva,
-  neva_libneva_pic,
-  neva_libneva_arch_syscall_pic,
   neva_user_linker,
   neva_formatter,
   neva_devd,
-  neva_drv_virtio_net,
-  neva_drv_virtio_blk,
   neva_drv_ram_blk,
-  neva_drv_virtio_gpu,
-  neva_drv_virtio_input,
-  neva_drv_virtio_snd,
 ]
+if not silt_headless
+  required_neva_sdk += [
+    neva_libneva_pic,
+    neva_libneva_arch_syscall_pic,
+    neva_drv_virtio_net,
+    neva_drv_virtio_blk,
+    neva_drv_virtio_gpu,
+    neva_drv_virtio_input,
+    neva_drv_virtio_snd,
+  ]
+endif
+foreach required : required_neva_sdk
   if not fs.is_file(required)
     error('required Neva SDK artifact is missing: ' + required)
   endif
 endforeach
 
-neva_service_c_args = [
-  '-march=armv8-a',
+neva_service_c_args = silt_arch_c_args + [
   '-ffreestanding',
   '-nostdlib',
   '-O2',
   '-Wall',
   '-std=c2x',
-  '-fstack-protector-strong',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + meson.current_build_dir() + '=build',
@@ -94,15 +160,9 @@ neva_service_c_args = [
   '-DNEVA_SILT_MINIMAL=1',
   '-DNEVA_USB_SERVICE=0',
 ]
-neva_service_link_args = [
-  '-z', 'max-page-size=4096',
-  '-T', neva_user_linker,
-  '-nostdlib',
-  '-static',
-]
+neva_service_link_args = silt_link_arch_args
 
-silt_app_c_args = [
-  '-march=armv8-a',
+silt_app_c_args = silt_arch_c_args + [
   '-ffreestanding',
   '-nostdlib',
   '-Os',
@@ -111,7 +171,6 @@ silt_app_c_args = [
   '-Wpedantic',
   '-Werror',
   '-std=c2x',
-  '-fstack-protector-strong',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
   '-I' + source_root / 'include/silt',
@@ -119,14 +178,8 @@ silt_app_c_args = [
   '-I' + neva_source_root / 'apps',
   '-I' + neva_source_root / 'ports',
 ]
-silt_app_link_args = [
-  '-S',
-  '-z', 'max-page-size=4096',
-  '-T', neva_user_linker,
-  '--gc-sections',
-  '-nostdlib',
-  '-static',
-]
+silt_app_strip_flag = silt_headless ? '-s' : '-S'
+silt_app_link_args = [silt_app_strip_flag, '--gc-sections'] + silt_link_arch_args
 silt_dyn_so_link_args = [
   '-shared',
   '-nostdlib',
@@ -157,90 +210,110 @@ silt_unique_app_targets = {}
 silt_lib_targets = {}
 silt_lib_names = []
 
-subdir('ldso')
-silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
-silt_lib_names += ['ld-silt.so.1']
-subdir('ports/musl')
-silt_musl_app_c_args = [
-  '-march=armv8-a',
-  '-ffreestanding',
-  '-nostdlib',
-  '-Os',
-  '-Wall',
-  '-Wextra',
-  '-Wpedantic',
-  '-Werror',
-  '-std=c2x',
-  '-D_GNU_SOURCE',
-  '-fstack-protector-strong',
-  '-ffile-prefix-map=' + source_root + '=.',
-  '-fdebug-prefix-map=' + source_root + '=.',
-] + musl_gcc_inc_flags + [
-  '-I' + source_root / 'include/silt',
-  '-idirafter', neva_source_root / 'apps',
-  '-idirafter', neva_source_root / 'ports',
-]
-subdir('libs/libsilt')
-subdir('ports/zlib')
-subdir('ports/sqlite3')
-subdir('ports/libsolv')
-subdir('ports/libffi')
-subdir('ports/wayland')
-subdir('ports/wayland-protocols')
-subdir('ports/libxkbcommon')
-subdir('ports/pixman')
-subdir('ports/weston')
-subdir('ports/libressl')
-subdir('ports/dash')
-subdir('ports/coreutils')
-subdir('ports/openssh')
-subdir('apps')
-subdir('tests/apps')
+if silt_headless
+  subdir('libc')
+  subdir('libs/libsilt')
+  subdir('ports/dash')
+  subdir('apps')
+else
+  subdir('ldso')
+  silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
+  silt_lib_names += ['ld-silt.so.1']
+  subdir('ports/musl')
+  silt_musl_app_c_args = [
+    '-march=armv8-a',
+    '-ffreestanding',
+    '-nostdlib',
+    '-Os',
+    '-Wall',
+    '-Wextra',
+    '-Wpedantic',
+    '-Werror',
+    '-std=c2x',
+    '-D_GNU_SOURCE',
+    '-fstack-protector-strong',
+    '-ffile-prefix-map=' + source_root + '=.',
+    '-fdebug-prefix-map=' + source_root + '=.',
+  ] + musl_gcc_inc_flags + [
+    '-I' + source_root / 'include/silt',
+    '-idirafter', neva_source_root / 'apps',
+    '-idirafter', neva_source_root / 'ports',
+  ]
+  subdir('libs/libsilt')
+  subdir('ports/zlib')
+  subdir('ports/sqlite3')
+  subdir('ports/libsolv')
+  subdir('ports/libffi')
+  subdir('ports/wayland')
+  subdir('ports/wayland-protocols')
+  subdir('ports/libxkbcommon')
+  subdir('ports/pixman')
+  subdir('ports/weston')
+  subdir('ports/libressl')
+  subdir('ports/dash')
+  subdir('ports/coreutils')
+  subdir('ports/openssh')
+  subdir('apps')
+  subdir('tests/apps')
+endif
 
-rootfs_manifest = files('rootfs/manifest.json')
-rootfs_sources = files(
-  'rootfs/boot/c1/lines',
-  'rootfs/boot/c1/binary',
-  'rootfs/boot/c1/long',
-  'rootfs/boot/c1/empty',
-  'rootfs/usr/share/licenses/coreutils/COPYING',
-  'rootfs/usr/share/licenses/libffi/LICENSE',
-  'rootfs/usr/share/licenses/libressl/COPYING',
-  'rootfs/usr/share/licenses/libsolv/LICENSE.BSD',
-  'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
-  'rootfs/usr/share/licenses/musl/COPYRIGHT',
-  'rootfs/usr/share/licenses/openssh/LICENCE',
-  'rootfs/usr/share/licenses/pixman/COPYING',
-  'rootfs/usr/share/licenses/sqlite3/LICENSE',
-  'rootfs/usr/share/licenses/wayland/COPYING',
-  'rootfs/usr/share/licenses/wayland-protocols/COPYING',
-  'rootfs/usr/share/licenses/weston/COPYING',
-  'rootfs/usr/share/licenses/zlib/LICENSE',
-  'rootfs/boot/dash-d2.sh',
-  'rootfs/boot/d5-conformance.sh',
-  'rootfs/boot/d5/bad',
-  'rootfs/boot/d5/long',
-  'rootfs/boot/d5/loop',
-  'rootfs/boot/d5/missing',
-  'rootfs/boot/d5/nested',
-  'rootfs/boot/d5/noexec',
-  'rootfs/boot/d5/optional',
-  'rootfs/boot/check-shebang.sh',
-  'rootfs/boot/session',
-  'rootfs/boot/session.sh',
-  'rootfs/etc/hosts',
-  'rootfs/etc/pkg/base-packages.json',
-  'rootfs/etc/pkg/keys.pub',
-  'rootfs/etc/pkg/repos.conf',
-  'rootfs/etc/profile',
-  'rootfs/etc/resolv.conf',
-  'rootfs/etc/motd',
-  'rootfs/etc/os-release',
-  'rootfs/etc/services',
-  'rootfs/etc/ssl/certs/ca-certificates.crt',
-  'rootfs/usr/share/X11/xkb/rules/evdev',
-  'rootfs/var/lib/pkg/.keep',
-)
+if silt_headless
+  rootfs_manifest = files('rootfs/manifest-headless.json')
+  rootfs_sources = files(
+    'rootfs/boot/session.sh',
+    'rootfs/etc/hosts',
+    'rootfs/etc/profile',
+    'rootfs/etc/resolv.conf',
+    'rootfs/etc/motd',
+    'rootfs/etc/os-release',
+    'rootfs/etc/services',
+  )
+else
+  rootfs_manifest = files('rootfs/manifest.json')
+  rootfs_sources = files(
+    'rootfs/boot/c1/lines',
+    'rootfs/boot/c1/binary',
+    'rootfs/boot/c1/long',
+    'rootfs/boot/c1/empty',
+    'rootfs/usr/share/licenses/coreutils/COPYING',
+    'rootfs/usr/share/licenses/libffi/LICENSE',
+    'rootfs/usr/share/licenses/libressl/COPYING',
+    'rootfs/usr/share/licenses/libsolv/LICENSE.BSD',
+    'rootfs/usr/share/licenses/libxkbcommon/LICENSE',
+    'rootfs/usr/share/licenses/musl/COPYRIGHT',
+    'rootfs/usr/share/licenses/openssh/LICENCE',
+    'rootfs/usr/share/licenses/pixman/COPYING',
+    'rootfs/usr/share/licenses/sqlite3/LICENSE',
+    'rootfs/usr/share/licenses/wayland/COPYING',
+    'rootfs/usr/share/licenses/wayland-protocols/COPYING',
+    'rootfs/usr/share/licenses/weston/COPYING',
+    'rootfs/usr/share/licenses/zlib/LICENSE',
+    'rootfs/boot/dash-d2.sh',
+    'rootfs/boot/d5-conformance.sh',
+    'rootfs/boot/d5/bad',
+    'rootfs/boot/d5/long',
+    'rootfs/boot/d5/loop',
+    'rootfs/boot/d5/missing',
+    'rootfs/boot/d5/nested',
+    'rootfs/boot/d5/noexec',
+    'rootfs/boot/d5/optional',
+    'rootfs/boot/check-shebang.sh',
+    'rootfs/boot/session',
+    'rootfs/boot/session.sh',
+    'rootfs/etc/hosts',
+    'rootfs/etc/pkg/base-packages.json',
+    'rootfs/etc/pkg/keys.pub',
+    'rootfs/etc/pkg/repos.conf',
+    'rootfs/etc/profile',
+    'rootfs/etc/resolv.conf',
+    'rootfs/etc/motd',
+    'rootfs/etc/os-release',
+    'rootfs/etc/services',
+    'rootfs/etc/ssl/certs/ca-certificates.crt',
+    'rootfs/usr/share/X11/xkb/rules/evdev',
+    'rootfs/var/lib/pkg/.keep',
+  )
+endif
 rootfs_command = [
   python,
   files('tools/build_rootfs.py'),
@@ -274,7 +347,9 @@ silt_rootfs = custom_target(
 )
 
 subdir('services')
-subdir('tests')
+if not silt_headless
+  subdir('tests')
+endif
 
 silt_no_app_asm_check = custom_target(
   'silt-no-app-asm-check',

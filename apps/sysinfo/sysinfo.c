@@ -11,7 +11,11 @@ int main(void) {
     }
     neva_println("OS: Silt 0.1.0");
     neva_println("Kernel: Neva 0.1.0");
+#ifdef __mips__
+    neva_println("Architecture: mips32");
+#else
     neva_println("Architecture: aarch64");
+#endif
     neva_print("CPU: ");
     neva_print_int(sys_rpc(system, SYSTEM_RPC_GET_CPU_ID, 0, 0));
     neva_println(" (current)");

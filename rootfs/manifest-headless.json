@@ -1,0 +1,49 @@
+{
+  "format": "nevfs-v1",
+  "size_mib": 4,
+  "applications": [
+    "dash",
+    "false",
+    "fileutils",
+    "id",
+    "meminfo",
+    "nsh",
+    "ps",
+    "shutdown",
+    "sysinfo",
+    "true",
+    "uname",
+    "vi",
+    "whoami"
+  ],
+  "libraries": [],
+  "required_paths": [
+    "boot/etc/hello.txt",
+    "boot/session.sh",
+    "etc/group",
+    "etc/hosts",
+    "etc/motd",
+    "etc/os-release",
+    "etc/passwd",
+    "etc/profile",
+    "etc/resolv.conf",
+    "etc/services",
+    "etc/shadow"
+  ],
+  "aliases": {
+    "sh": "dash",
+    "ls": "fileutils",
+    "cp": "fileutils",
+    "rm": "fileutils",
+    "mkdir": "fileutils",
+    "rmdir": "fileutils",
+    "touch": "fileutils",
+    "sync": "fileutils",
+    "reboot": "shutdown",
+    "poweroff": "shutdown",
+    "halt": "shutdown"
+  },
+  "executable_paths": [
+    "boot/session.sh"
+  ]
+}
