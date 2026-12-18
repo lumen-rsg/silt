@@ -73,7 +73,7 @@ if silt_headless
     'units-silt-ram/provision.service.unit',
     'units/root.mount.unit',
     'units/tcpip.endpoint.unit',
-    'units/tcpip.service.unit',
+    'units-silt-ram-headless/tcpip.service.unit',
     'units/tty.endpoint.unit',
     'units/ttyd.service.unit',
     'units-silt-ram-headless/default.target.unit',
