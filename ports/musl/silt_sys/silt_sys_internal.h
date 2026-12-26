@@ -8,8 +8,9 @@
 #include "tty.h"
 
 // Capture Neva's native signal numbers before undefining so musl's <signal.h>
-// defines Linux AArch64 signal numbers without macro redefinition warnings.
+// defines Linux architecture signal numbers without macro redefinition warnings.
 enum {
+    NEVA_NATIVE_SIGBUS = SIGBUS,
     NEVA_NATIVE_SIGUSR1 = SIGUSR1,
     NEVA_NATIVE_SIGUSR2 = SIGUSR2,
     NEVA_NATIVE_SIGCHLD = SIGCHLD,
@@ -18,6 +19,14 @@ enum {
     NEVA_NATIVE_SIGTSTP = SIGTSTP,
     NEVA_NATIVE_SIGTTIN = SIGTTIN,
     NEVA_NATIVE_SIGTTOU = SIGTTOU,
+    NEVA_NATIVE_SIGXCPU = 24,
+    NEVA_NATIVE_SIGXFSZ = 25,
+    NEVA_NATIVE_SIGVTALRM = 26,
+    NEVA_NATIVE_SIGPROF = 27,
+    NEVA_NATIVE_SIGWINCH = 28,
+    NEVA_NATIVE_SIGIO = 29,
+    NEVA_NATIVE_SIGPWR = 30,
+    NEVA_NATIVE_SIGSYS = 31,
 };
 
 #undef SIGHUP

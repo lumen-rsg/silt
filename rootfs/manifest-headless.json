@@ -1,6 +1,6 @@
 {
   "format": "nevfs-v1",
-  "size_mib": 4,
+  "size_mib": 6,
   "applications": [
     "dash",
     "false",
@@ -14,12 +14,15 @@
     "true",
     "uname",
     "vi",
-    "whoami"
+    "whoami",
+    "zsh"
   ],
   "libraries": [],
   "required_paths": [
     "boot/etc/hello.txt",
     "boot/session.sh",
+    "etc/conf.d/zsh/zshenv",
+    "etc/conf.d/zsh/zshrc",
     "etc/group",
     "etc/hosts",
     "etc/motd",

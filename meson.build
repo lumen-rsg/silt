@@ -214,6 +214,10 @@ if silt_headless
   subdir('libc')
   subdir('libs/libsilt')
   subdir('ports/dash')
+  if silt_arch == 'mips32'
+    subdir('ports/musl')
+    subdir('ports/zsh-static')
+  endif
   subdir('apps')
 else
   subdir('ldso')
@@ -261,6 +265,8 @@ if silt_headless
   rootfs_manifest = files('rootfs/manifest-headless.json')
   rootfs_sources = files(
     'rootfs/boot/session.sh',
+    'rootfs/etc/conf.d/zsh/zshenv',
+    'rootfs/etc/conf.d/zsh/zshrc',
     'rootfs/etc/hosts',
     'rootfs/etc/profile',
     'rootfs/etc/resolv.conf',
@@ -300,6 +306,8 @@ else
     'rootfs/boot/check-shebang.sh',
     'rootfs/boot/session',
     'rootfs/boot/session.sh',
+    'rootfs/etc/conf.d/zsh/zshenv',
+    'rootfs/etc/conf.d/zsh/zshrc',
     'rootfs/etc/hosts',
     'rootfs/etc/pkg/base-packages.json',
     'rootfs/etc/pkg/keys.pub',

@@ -98,6 +98,38 @@ typedef struct {
     uint64_t p_align;
 } SiltElf64Phdr;
 
+typedef struct {
+    uint8_t e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint32_t e_entry;
+    uint32_t e_phoff;
+    uint32_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} SiltElf32Ehdr;
+
+typedef struct {
+    uint32_t p_type;
+    uint32_t p_offset;
+    uint32_t p_vaddr;
+    uint32_t p_paddr;
+    uint32_t p_filesz;
+    uint32_t p_memsz;
+    uint32_t p_flags;
+    uint32_t p_align;
+} SiltElf32Phdr;
+
+#ifndef SILT_ELF_CLASS32
+#define SILT_ELF_CLASS32 1U
+#endif
+
 static int silt_elf_find_interp(uint32_t vmo, char* out, size_t cap) {
     if (!vmo || !out || cap < 2U) return -1;
     int64_t page0_raw = sys_mmap_raw(
@@ -106,17 +138,9 @@ static int silt_elf_find_interp(uint32_t vmo, char* out, size_t cap) {
     if (page0_raw < (int64_t)USER_MMAP_BASE) return -1;
     const uint8_t* page0 = (const uint8_t*)(uintptr_t)page0_raw;
 
-    SiltElf64Ehdr hdr;
-    memcpy(&hdr, page0, sizeof(hdr));
-    if (hdr.e_ident[0] != 0x7FU || hdr.e_ident[1] != 'E'
-        || hdr.e_ident[2] != 'L' || hdr.e_ident[3] != 'F'
-        || hdr.e_ident[4] != SILT_ELF_CLASS64
-        || hdr.e_ident[5] != SILT_ELF_DATA2LSB
-        || hdr.e_phentsize != sizeof(SiltElf64Phdr)
-        || hdr.e_phnum == 0 || hdr.e_phnum > SILT_ELF_MAX_PHDRS
-        || hdr.e_phoff > USER_PAGE_SIZE
-        || (uint64_t)hdr.e_phnum * sizeof(SiltElf64Phdr)
-               > USER_PAGE_SIZE - hdr.e_phoff) {
+    if (page0[0] != 0x7FU || page0[1] != 'E'
+        || page0[2] != 'L' || page0[3] != 'F'
+        || page0[5] != SILT_ELF_DATA2LSB) {
         (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
         return -1;
     }
@@ -124,18 +148,58 @@ static int silt_elf_find_interp(uint32_t vmo, char* out, size_t cap) {
     int found = 0;
     uint64_t interp_off = 0;
     uint64_t interp_sz = 0;
-    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
-        SiltElf64Phdr ph;
-        memcpy(&ph, page0 + hdr.e_phoff + (size_t)i * sizeof(ph), sizeof(ph));
-        if (ph.p_type == SILT_ELF_PT_INTERP) {
-            if (found || ph.p_filesz < 2U || ph.p_filesz >= cap) {
-                (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
-                return -1;
-            }
-            found = 1;
-            interp_off = ph.p_offset;
-            interp_sz = ph.p_filesz;
+    if (page0[4] == SILT_ELF_CLASS64) {
+        SiltElf64Ehdr hdr;
+        memcpy(&hdr, page0, sizeof(hdr));
+        if (hdr.e_phentsize != sizeof(SiltElf64Phdr)
+            || hdr.e_phnum == 0 || hdr.e_phnum > SILT_ELF_MAX_PHDRS
+            || hdr.e_phoff > USER_PAGE_SIZE
+            || (uint64_t)hdr.e_phnum * sizeof(SiltElf64Phdr)
+                   > USER_PAGE_SIZE - hdr.e_phoff) {
+            (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+            return -1;
         }
+        for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+            SiltElf64Phdr ph;
+            memcpy(&ph, page0 + hdr.e_phoff + (size_t)i * sizeof(ph), sizeof(ph));
+            if (ph.p_type == SILT_ELF_PT_INTERP) {
+                if (found || ph.p_filesz < 2U || ph.p_filesz >= cap) {
+                    (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+                    return -1;
+                }
+                found = 1;
+                interp_off = ph.p_offset;
+                interp_sz = ph.p_filesz;
+            }
+        }
+    } else if (page0[4] == SILT_ELF_CLASS32) {
+        SiltElf32Ehdr hdr32;
+        memcpy(&hdr32, page0, sizeof(hdr32));
+        if (hdr32.e_phentsize != sizeof(SiltElf32Phdr)
+            || hdr32.e_phnum == 0 || hdr32.e_phnum > SILT_ELF_MAX_PHDRS
+            || hdr32.e_phoff > USER_PAGE_SIZE
+            || (uint64_t)hdr32.e_phnum * sizeof(SiltElf32Phdr)
+                   > USER_PAGE_SIZE - hdr32.e_phoff) {
+            (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+            return -1;
+        }
+        for (uint16_t i = 0; i < hdr32.e_phnum; i++) {
+            SiltElf32Phdr ph32;
+            memcpy(&ph32, page0 + hdr32.e_phoff + (size_t)i * sizeof(ph32),
+                   sizeof(ph32));
+            if (ph32.p_type == SILT_ELF_PT_INTERP) {
+                if (found || ph32.p_filesz < 2U || ph32.p_filesz >= cap) {
+                    (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+                    return -1;
+                }
+                found = 1;
+                interp_off = ph32.p_offset;
+                interp_sz = ph32.p_filesz;
+            }
+        }
+    } else {
+        (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+        return -1;
     }
     if (!found) {
         (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);

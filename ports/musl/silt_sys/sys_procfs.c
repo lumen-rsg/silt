@@ -1307,12 +1307,25 @@ long silt_sys_sched_getaffinity(pid_t pid, size_t cpusetsize, unsigned char* mas
 long silt_sys_getrusage(int who, struct rusage* ru) {
     (void)who;
     if (!ru) return -EFAULT;
-    memset(ru, 0, sizeof(*ru));
     NevaProcInfoExV1 e = { 0 };
-    if (find_proc_entry((uint32_t)sys_getpid(), &e, NULL) == 0) {
-        uint64_t us = e.cpu_time_ns / 1000ULL;
-        uint64_t user_us = (us * 3ULL) / 4ULL;
-        uint64_t sys_us = us - user_us;
+    int have = find_proc_entry((uint32_t)sys_getpid(), &e, NULL) == 0;
+    uint64_t us = have ? (e.cpu_time_ns / 1000ULL) : 0ULL;
+    uint64_t user_us = (us * 3ULL) / 4ULL;
+    uint64_t sys_us = us - user_us;
+    if (sizeof(time_t) > sizeof(long)) {
+        long* kru = (long*)ru;
+        memset(kru, 0, 18U * sizeof(long));
+        if (have) {
+            kru[0] = (long)(user_us / 1000000ULL);
+            kru[1] = (long)(user_us % 1000000ULL);
+            kru[2] = (long)(sys_us / 1000000ULL);
+            kru[3] = (long)(sys_us % 1000000ULL);
+            kru[4] = (long)(e.rss_pages * 4ULL);
+        }
+        return 0;
+    }
+    memset(ru, 0, sizeof(*ru));
+    if (have) {
         ru->ru_utime.tv_sec = (time_t)(user_us / 1000000ULL);
         ru->ru_utime.tv_usec = (suseconds_t)(user_us % 1000000ULL);
         ru->ru_stime.tv_sec = (time_t)(sys_us / 1000000ULL);

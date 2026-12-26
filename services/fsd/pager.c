@@ -739,6 +739,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
             ? state->overlay.data_length : state->nodes[binding->node].size;
     }
     if (file_offset >= file_size) {
+        neva_println("fsd: pager fail eof");
         NevaStatus status = sys_pager_fail(
             binding->pager, fault->fault_cookie, NEVA_STATUS_STALE);
         (void)sys_handle_close(call->handle);
@@ -749,6 +750,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
     NevaStatus cache_status = page_cache_prepare_supply(
         state, binding, fault);
     if (cache_status != NEVA_STATUS_OK) {
+        neva_println("fsd: pager fail cache");
         (void)sys_pager_fail(
             binding->pager, fault->fault_cookie,
             cache_status == NEVA_STATUS_NO_MEMORY
@@ -760,6 +762,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
         call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
     if (mapping < (int64_t)USER_MMAP_BASE
         || mapping >= (int64_t)USER_MMAP_TOP) {
+        neva_println("fsd: pager fail map");
         (void)sys_pager_fail(
             binding->pager, fault->fault_cookie, NEVA_STATUS_IO);
         (void)sys_handle_close(call->handle);
@@ -838,6 +841,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
     NevaStatus status = sys_pager_supply(
         binding->pager, fault->fault_cookie, call->handle, valid_bytes);
     if (status != NEVA_STATUS_OK) {
+        neva_println("fsd: pager fail supply");
         (void)sys_pager_fail(
             binding->pager, fault->fault_cookie,
             status == NEVA_STATUS_NO_MEMORY

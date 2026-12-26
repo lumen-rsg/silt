@@ -90,9 +90,13 @@ void __init_tls(size_t* aux) {
             NULL, USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
             NEVA_INVALID_HANDLE, 0);
-        if (page < (int64_t)USER_MMAP_BASE) a_crash();
+        if (page < 0 || (uintptr_t)page < USER_MMAP_BASE) a_crash();
         tp = (uintptr_t)page + 1024U;
+#ifdef TP_OFFSET
+        __set_thread_area((void*)(tp + TP_OFFSET));
+#else
         __set_thread_area((void*)tp);
+#endif
     }
 
     struct pthread* td = (struct pthread*)(tp - sizeof(struct pthread));

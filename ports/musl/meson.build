@@ -7,12 +7,29 @@ musl_gen_inc_dir = meson.current_build_dir() / 'gen_inc'
 musl_override_dir = meson.current_source_dir() / 'override'
 musl_obj_dir = meson.current_build_dir() / 'objs'
 
+musl_is_mips32 = silt_headless and silt_arch == 'mips32'
+musl_arch_name = musl_is_mips32 ? 'mips' : 'aarch64'
+musl_target_triple = musl_is_mips32 ? 'mipsel-none-elf' : 'aarch64-linux-musl'
+musl_arch_c_flags = musl_is_mips32 ? [
+  '-march=mips32',
+  '-mabi=32',
+  '-msoft-float',
+  '-mno-abicalls',
+  '-G', '0',
+  '-fno-pic',
+  '-fno-pie',
+  '-Os',
+  '-ffunction-sections',
+  '-fdata-sections',
+  '-Wno-atomic-alignment',
+] : ['-fPIC', '-O2']
+
 musl_gen_headers = custom_target(
   'musl-gen-headers',
   input: [
-    musl_vendor_dir / 'arch/aarch64/bits/alltypes.h.in',
+    musl_vendor_dir / ('arch/' + musl_arch_name + '/bits/alltypes.h.in'),
     musl_vendor_dir / 'include/alltypes.h.in',
-    musl_vendor_dir / 'arch/aarch64/bits/syscall.h.in',
+    musl_vendor_dir / ('arch/' + musl_arch_name + '/bits/syscall.h.in'),
   ],
   output: 'musl_headers.stamp',
   command: [
@@ -20,6 +37,7 @@ musl_gen_headers = custom_target(
     meson.current_source_dir() / 'tools/gen_headers.py',
     '--musl-dir', musl_vendor_dir,
     '--out-dir', musl_gen_inc_dir,
+    '--arch', musl_arch_name,
     '--stamp', '@OUTPUT@',
   ],
   build_by_default: true,
@@ -29,7 +47,7 @@ musl_headers_dep = declare_dependency(sources: [musl_gen_headers])
 
 musl_public_inc_flags = [
   '-isystem', musl_gen_inc_dir,
-  '-isystem', musl_vendor_dir / 'arch/aarch64',
+  '-isystem', musl_vendor_dir / ('arch/' + musl_arch_name),
   '-isystem', musl_vendor_dir / 'arch/generic',
   '-isystem', musl_vendor_dir / 'include',
 ]
@@ -45,7 +63,6 @@ musl_gcc_inc_flags = [
 ]
 
 musl_app_c_args = [
-  '-march=armv8-a',
   '-ffreestanding',
   '-nostdlib',
   '-O2',
@@ -54,10 +71,28 @@ musl_app_c_args = [
   '-Werror',
   '-std=gnu11',
   '-D_GNU_SOURCE',
-  '-fstack-protector-strong',
   '-ffile-prefix-map=' + meson.project_source_root() + '=.',
   '-fdebug-prefix-map=' + meson.project_source_root() + '=.',
-] + musl_gcc_inc_flags
+] + (musl_is_mips32 ? musl_arch_c_flags : ['-march=armv8-a', '-fstack-protector-strong']) + musl_gcc_inc_flags
+
+musl_core_cmd = [
+  python3_prog,
+  meson.current_source_dir() / 'tools/build_musl_core.py',
+  '--musl-dir', musl_vendor_dir,
+  '--override-dir', musl_override_dir,
+  '--gen-inc-dir', musl_gen_inc_dir,
+  '--obj-dir', musl_obj_dir,
+  '--clang', clang_musl.full_path(),
+  '--ar', cross_ar.full_path(),
+  '--arch', musl_arch_name,
+  '--target', musl_target_triple,
+  '--output', '@OUTPUT@',
+]
+if musl_is_mips32
+  foreach f : musl_arch_c_flags
+    musl_core_cmd += ['--extra-cflag=' + f]
+  endforeach
+endif
 
 musl_core_lib = custom_target(
   'musl-core-lib',
@@ -67,17 +102,7 @@ musl_core_lib = custom_target(
     files('tools/build_musl_core.py'),
   ],
   output: 'libmusl_core.a',
-  command: [
-    python3_prog,
-    meson.current_source_dir() / 'tools/build_musl_core.py',
-    '--musl-dir', musl_vendor_dir,
-    '--override-dir', musl_override_dir,
-    '--gen-inc-dir', musl_gen_inc_dir,
-    '--obj-dir', musl_obj_dir,
-    '--clang', clang_musl.full_path(),
-    '--ar', cross_ar.full_path(),
-    '--output', '@OUTPUT@',
-  ],
+  command: musl_core_cmd,
   build_by_default: true,
 )
 
@@ -100,18 +125,16 @@ silt_musl_sys_sources = [
 ]
 
 silt_musl_sys_cflags = [
-  '--target=aarch64-linux-musl',
+  '--target=' + musl_target_triple,
   '-std=gnu11',
   '-D_GNU_SOURCE',
   '-ffreestanding',
   '-nostdinc',
-  '-fPIC',
-  '-O2',
   '-Wall',
   '-Wextra',
   '-Werror',
   '-isystem', musl_gen_inc_dir,
-  '-isystem', musl_vendor_dir / 'arch/aarch64',
+  '-isystem', musl_vendor_dir / ('arch/' + musl_arch_name),
   '-isystem', musl_vendor_dir / 'arch/generic',
   '-isystem', musl_vendor_dir / 'src/include',
   '-isystem', musl_vendor_dir / 'src/internal',
@@ -121,7 +144,7 @@ silt_musl_sys_cflags = [
   '-idirafter', meson.project_source_root() / 'libc',
   '-idirafter', neva_source_root / 'apps',
   '-idirafter', neva_source_root / 'ports',
-]
+] + musl_arch_c_flags
 
 silt_musl_sys_objs = []
 foreach src : silt_musl_sys_sources
@@ -145,13 +168,13 @@ endforeach
 
 silt_musl_setjmp_obj = custom_target(
   'silt-musl-setjmp',
-  input: 'arch/arm64/setjmp_silt.S',
+  input: musl_is_mips32 ? 'arch/mips32/setjmp_silt.S' : 'arch/arm64/setjmp_silt.S',
   output: 'setjmp_silt.o',
   command: [
     clang_musl,
-    '--target=aarch64-linux-musl',
-    '-fPIC',
+    '--target=' + musl_target_triple,
     '-Wa,--noexecstack',
+  ] + (musl_is_mips32 ? musl_arch_c_flags : ['-fPIC']) + [
     '-c', '@INPUT@',
     '-o', '@OUTPUT@',
   ],
@@ -160,12 +183,12 @@ silt_musl_setjmp_obj = custom_target(
 
 silt_musl_crt0_obj = custom_target(
   'silt-musl-crt0',
-  input: 'arch/arm64/crt0.S',
+  input: musl_is_mips32 ? 'arch/mips32/crt0.S' : 'arch/arm64/crt0.S',
   output: 'musl_crt0.o',
   command: [
     clang_musl,
-    '--target=aarch64-linux-musl',
-    '-fPIE',
+    '--target=' + musl_target_triple,
+  ] + (musl_is_mips32 ? musl_arch_c_flags : ['-fPIE']) + [
     '-c', '@INPUT@',
     '-o', '@OUTPUT@',
   ],
@@ -178,16 +201,15 @@ silt_musl_start_obj = custom_target(
   output: 'silt_musl_start.o',
   command: [
     clang_musl,
-    '--target=aarch64-linux-musl',
+    '--target=' + musl_target_triple,
     '-std=gnu11',
     '-ffreestanding',
     '-nostdinc',
-    '-fPIE',
     '-Os',
     '-Wall',
     '-Wextra',
     '-Werror',
-    musl_public_inc_flags,
+  ] + (musl_is_mips32 ? musl_arch_c_flags : ['-fPIE']) + musl_public_inc_flags + [
     '-c', '@INPUT0@',
     '-o', '@OUTPUT@',
   ],
@@ -196,36 +218,90 @@ silt_musl_start_obj = custom_target(
 
 silt_musl_crt_objs = [silt_musl_crt0_obj, silt_musl_start_obj]
 
-silt_musl_so = custom_target(
-  'libmusl_silt.so.1',
-  input: [
-    musl_core_lib,
-    silt_musl_sys_objs,
-    silt_musl_setjmp_obj,
-    ld_silt_so,
-    neva_libneva_arch_syscall_pic,
-    neva_libneva_pic,
-  ],
-  output: 'libmusl_silt.so.1',
-  command: [
-    cross_cc,
-    silt_dyn_so_link_args,
-    '-Wl,-soname,libmusl_silt.so.1',
-    '-Wl,--no-undefined',
-    '-Wl,--exclude-libs,libgcc.a',
-    '-Wl,--whole-archive',
-    musl_core_lib,
-    silt_musl_sys_objs,
-    silt_musl_setjmp_obj,
-    '-Wl,--no-whole-archive',
-    ld_silt_so,
-    neva_libneva_arch_syscall_pic,
-    neva_libneva_pic,
-    libgcc_path,
-    '-o', '@OUTPUT@',
-  ],
-  build_by_default: true,
-)
+if musl_is_mips32
+  silt_musl_static_dl_obj = custom_target(
+    'silt-musl-static-dl',
+    input: ['arch/mips32/static_dl_stubs.c', musl_gen_headers],
+    output: 'static_dl_stubs.o',
+    command: [
+      clang_musl,
+      '--target=' + musl_target_triple,
+      '-std=gnu11',
+      '-ffreestanding',
+      '-nostdinc',
+      '-Wall',
+      '-Wextra',
+      '-Werror',
+    ] + musl_arch_c_flags + musl_public_inc_flags + [
+      '-c', '@INPUT0@',
+      '-o', '@OUTPUT@',
+    ],
+    build_by_default: true,
+  )
 
-silt_lib_targets += {'libmusl_silt.so.1': silt_musl_so}
-silt_lib_names += ['libmusl_silt.so.1']
+  silt_musl_softfloat_obj = custom_target(
+    'silt-musl-softfloat',
+    input: ['../../libc/arch/mips32/softfloat.c', musl_gen_headers],
+    output: 'musl_softfloat.o',
+    command: [
+      clang_musl,
+      '--target=' + musl_target_triple,
+      '-std=gnu11',
+      '-ffreestanding',
+      '-nostdinc',
+      '-Wall',
+      '-Wextra',
+      '-Werror',
+    ] + musl_arch_c_flags + musl_public_inc_flags + [
+      '-c', '@INPUT0@',
+      '-o', '@OUTPUT@',
+    ],
+    build_by_default: true,
+  )
+
+  silt_musl_sys_lib = custom_target(
+    'silt-musl-sys-lib',
+    input: silt_musl_sys_objs + [
+      silt_musl_setjmp_obj,
+      silt_musl_static_dl_obj,
+      silt_musl_softfloat_obj,
+    ],
+    output: 'libsilt_musl_sys.a',
+    command: [cross_ar, 'rcs', '@OUTPUT@', '@INPUT@'],
+    build_by_default: true,
+  )
+else
+  silt_musl_so = custom_target(
+    'libmusl_silt.so.1',
+    input: [
+      musl_core_lib,
+      silt_musl_sys_objs,
+      silt_musl_setjmp_obj,
+      ld_silt_so,
+      neva_libneva_arch_syscall_pic,
+      neva_libneva_pic,
+    ],
+    output: 'libmusl_silt.so.1',
+    command: [
+      cross_cc,
+      silt_dyn_so_link_args,
+      '-Wl,-soname,libmusl_silt.so.1',
+      '-Wl,--no-undefined',
+      '-Wl,--exclude-libs,libgcc.a',
+      '-Wl,--whole-archive',
+      musl_core_lib,
+      silt_musl_sys_objs,
+      silt_musl_setjmp_obj,
+      '-Wl,--no-whole-archive',
+      ld_silt_so,
+      neva_libneva_arch_syscall_pic,
+      neva_libneva_pic,
+      libgcc_path,
+      '-o', '@OUTPUT@',
+    ],
+    build_by_default: true,
+  )
+
+  silt_lib_targets += {'libmusl_silt.so.1': silt_musl_so}
+  silt_lib_names += ['libmusl_silt.so.1']
+endif

@@ -2,7 +2,38 @@
 
 #include <bits/syscall.h>
 #include <errno.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
+
+#ifdef SYS_statx
+typedef struct {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t pad1;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct {
+        int64_t tv_sec;
+        uint32_t tv_nsec;
+        int32_t pad;
+    } stx_atime, stx_btime, stx_ctime, stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t spare[14];
+} SiltStatx;
+#endif
 
 __attribute__((visibility("hidden")))
 long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
@@ -13,14 +44,43 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_close((int)a1);
         case SYS_dup:
             return silt_sys_dup((int)a1);
+#ifdef SYS_dup2
+        case SYS_dup2: {
+            if ((int)a1 == (int)a2) {
+                long r = silt_sys_fcntl((int)a1, F_GETFD, 0);
+                return r < 0 ? -EBADF : (long)(int)a1;
+            }
+            return silt_sys_dup3((int)a1, (int)a2, 0);
+        }
+#endif
         case SYS_dup3:
             return silt_sys_dup3((int)a1, (int)a2, (int)a3);
         case SYS_fcntl:
             return silt_sys_fcntl((int)a1, (int)a2, a3);
+#ifdef SYS_fcntl64
+        case SYS_fcntl64:
+            return silt_sys_fcntl((int)a1, (int)a2, a3);
+#endif
+#ifdef SYS_pipe
+        case SYS_pipe:
+            return silt_sys_pipe2((int*)(uintptr_t)a1, 0);
+#endif
         case SYS_pipe2:
             return silt_sys_pipe2((int*)(uintptr_t)a1, (int)a2);
         case SYS_lseek:
             return silt_sys_lseek((int)a1, (off_t)a2, (int)a3);
+#ifdef SYS__llseek
+        case SYS__llseek: {
+            off_t off = (off_t)(((uint64_t)(uint32_t)a2 << 32) | (uint32_t)a3);
+            long res = silt_sys_lseek((int)a1, off, (int)a5);
+            if (res < 0) return res;
+            if (a4) {
+                off_t* out = (off_t*)(uintptr_t)a4;
+                *out = res;
+            }
+            return 0;
+        }
+#endif
         case SYS_read:
             return silt_sys_read((int)a1, (void*)(uintptr_t)a2, (size_t)a3);
         case SYS_write:
@@ -30,48 +90,149 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_writev:
             return silt_sys_writev((int)a1, (const struct iovec*)(uintptr_t)a2, (int)a3);
         case SYS_pread64:
+#if defined(__mips__)
+            return silt_sys_pread64(
+                (int)a1, (void*)(uintptr_t)a2, (size_t)a3,
+                (off_t)(((uint64_t)(uint32_t)a6 << 32) | (uint32_t)a5));
+#else
             return silt_sys_pread64((int)a1, (void*)(uintptr_t)a2, (size_t)a3, (off_t)a4);
+#endif
         case SYS_pwrite64:
+#if defined(__mips__)
+            return silt_sys_pwrite64(
+                (int)a1, (const void*)(uintptr_t)a2, (size_t)a3,
+                (off_t)(((uint64_t)(uint32_t)a6 << 32) | (uint32_t)a5));
+#else
             return silt_sys_pwrite64((int)a1, (const void*)(uintptr_t)a2, (size_t)a3, (off_t)a4);
+#endif
         case SYS_ioctl:
             return silt_sys_ioctl((int)a1, (unsigned long)a2, a3);
         case SYS_getdents64:
             return silt_sys_getdents64((int)a1, (void*)(uintptr_t)a2, (unsigned int)a3);
 
         // Filesystem
+#ifdef SYS_open
+        case SYS_open:
+            return silt_sys_openat(AT_FDCWD, (const char*)(uintptr_t)a1, (int)a2, (mode_t)a3);
+#endif
         case SYS_openat:
             return silt_sys_openat((int)a1, (const char*)(uintptr_t)a2, (int)a3, (mode_t)a4);
+#ifdef SYS_fstat
         case SYS_fstat:
             return silt_sys_fstat((int)a1, (struct stat*)(uintptr_t)a2);
+#endif
+#ifdef SYS_newfstatat
         case SYS_newfstatat:
             return silt_sys_newfstatat((int)a1, (const char*)(uintptr_t)a2,
                                        (struct stat*)(uintptr_t)a3, (int)a4);
+#endif
+#ifdef SYS_statx
+        case SYS_statx: {
+            struct stat st;
+            long rc = silt_sys_newfstatat(
+                (int)a1, (const char*)(uintptr_t)a2, &st, (int)a3);
+            if (rc < 0) return rc;
+            SiltStatx* stx = (SiltStatx*)(uintptr_t)a5;
+            if (!stx) return -EFAULT;
+            memset(stx, 0, sizeof(*stx));
+            stx->stx_mask = 0x7ffU;
+            stx->stx_blksize = (uint32_t)st.st_blksize;
+            stx->stx_nlink = (uint32_t)st.st_nlink;
+            stx->stx_uid = st.st_uid;
+            stx->stx_gid = st.st_gid;
+            stx->stx_mode = (uint16_t)st.st_mode;
+            stx->stx_ino = (uint64_t)st.st_ino;
+            stx->stx_size = (uint64_t)st.st_size;
+            stx->stx_blocks = (uint64_t)st.st_blocks;
+            stx->stx_atime.tv_sec = st.st_atim.tv_sec;
+            stx->stx_atime.tv_nsec = (uint32_t)st.st_atim.tv_nsec;
+            stx->stx_mtime.tv_sec = st.st_mtim.tv_sec;
+            stx->stx_mtime.tv_nsec = (uint32_t)st.st_mtim.tv_nsec;
+            stx->stx_ctime.tv_sec = st.st_ctim.tv_sec;
+            stx->stx_ctime.tv_nsec = (uint32_t)st.st_ctim.tv_nsec;
+            stx->stx_rdev_major = major(st.st_rdev);
+            stx->stx_rdev_minor = minor(st.st_rdev);
+            stx->stx_dev_major = major(st.st_dev);
+            stx->stx_dev_minor = minor(st.st_dev);
+            return 0;
+        }
+#endif
+#ifdef SYS_access
+        case SYS_access:
+            return silt_sys_faccessat(AT_FDCWD, (const char*)(uintptr_t)a1, (int)a2, 0);
+#endif
         case SYS_faccessat:
         case SYS_faccessat2:
             return silt_sys_faccessat((int)a1, (const char*)(uintptr_t)a2, (int)a3, (int)a4);
+#ifdef SYS_mkdir
+        case SYS_mkdir:
+            return silt_sys_mkdirat(AT_FDCWD, (const char*)(uintptr_t)a1, (mode_t)a2);
+#endif
         case SYS_mkdirat:
             return silt_sys_mkdirat((int)a1, (const char*)(uintptr_t)a2, (mode_t)a3);
+#ifdef SYS_unlink
+        case SYS_unlink:
+            return silt_sys_unlinkat(AT_FDCWD, (const char*)(uintptr_t)a1, 0);
+#endif
+#ifdef SYS_rmdir
+        case SYS_rmdir:
+            return silt_sys_unlinkat(AT_FDCWD, (const char*)(uintptr_t)a1, AT_REMOVEDIR);
+#endif
         case SYS_unlinkat:
             return silt_sys_unlinkat((int)a1, (const char*)(uintptr_t)a2, (int)a3);
+#ifdef SYS_rename
+        case SYS_rename:
+            return silt_sys_renameat2(AT_FDCWD, (const char*)(uintptr_t)a1,
+                                      AT_FDCWD, (const char*)(uintptr_t)a2, 0);
+#endif
         case SYS_renameat:
             return silt_sys_renameat2((int)a1, (const char*)(uintptr_t)a2,
                                       (int)a3, (const char*)(uintptr_t)a4, 0);
         case SYS_renameat2:
             return silt_sys_renameat2((int)a1, (const char*)(uintptr_t)a2,
                                       (int)a3, (const char*)(uintptr_t)a4, (unsigned int)a5);
+#ifdef SYS_link
+        case SYS_link:
+            return silt_sys_linkat(AT_FDCWD, (const char*)(uintptr_t)a1,
+                                   AT_FDCWD, (const char*)(uintptr_t)a2, 0);
+#endif
         case SYS_linkat:
             return silt_sys_linkat((int)a1, (const char*)(uintptr_t)a2,
                                    (int)a3, (const char*)(uintptr_t)a4, (int)a5);
+#ifdef SYS_symlink
+        case SYS_symlink:
+            return silt_sys_symlinkat((const char*)(uintptr_t)a1, AT_FDCWD,
+                                      (const char*)(uintptr_t)a2);
+#endif
         case SYS_symlinkat:
             return silt_sys_symlinkat((const char*)(uintptr_t)a1, (int)a2,
                                       (const char*)(uintptr_t)a3);
+#ifdef SYS_readlink
+        case SYS_readlink:
+            return silt_sys_readlinkat(AT_FDCWD, (const char*)(uintptr_t)a1,
+                                       (char*)(uintptr_t)a2, (size_t)a3);
+#endif
         case SYS_readlinkat:
             return silt_sys_readlinkat((int)a1, (const char*)(uintptr_t)a2,
                                        (char*)(uintptr_t)a3, (size_t)a4);
+#ifdef SYS_chmod
+        case SYS_chmod:
+            return silt_sys_fchmodat(AT_FDCWD, (const char*)(uintptr_t)a1, (mode_t)a2, 0);
+#endif
         case SYS_fchmod:
             return silt_sys_fchmod((int)a1, (mode_t)a2);
         case SYS_fchmodat:
             return silt_sys_fchmodat((int)a1, (const char*)(uintptr_t)a2, (mode_t)a3, (int)a4);
+#ifdef SYS_chown
+        case SYS_chown:
+            return silt_sys_fchownat(AT_FDCWD, (const char*)(uintptr_t)a1,
+                                     (uid_t)a2, (gid_t)a3, 0);
+#endif
+#ifdef SYS_lchown
+        case SYS_lchown:
+            return silt_sys_fchownat(AT_FDCWD, (const char*)(uintptr_t)a1,
+                                     (uid_t)a2, (gid_t)a3, AT_SYMLINK_NOFOLLOW);
+#endif
         case SYS_fchown:
             return silt_sys_fchown((int)a1, (uid_t)a2, (gid_t)a3);
         case SYS_fchownat:
@@ -81,6 +242,17 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_ftruncate((int)a1, (off_t)a2);
         case SYS_truncate:
             return silt_sys_truncate((const char*)(uintptr_t)a1, (off_t)a2);
+#ifdef SYS_ftruncate64
+        case SYS_ftruncate64:
+            return silt_sys_ftruncate(
+                (int)a1, (off_t)(((uint64_t)(uint32_t)a4 << 32) | (uint32_t)a3));
+#endif
+#ifdef SYS_truncate64
+        case SYS_truncate64:
+            return silt_sys_truncate(
+                (const char*)(uintptr_t)a1,
+                (off_t)(((uint64_t)(uint32_t)a4 << 32) | (uint32_t)a3));
+#endif
         case SYS_fallocate:
             return silt_sys_fallocate((int)a1, (int)a2, (off_t)a3, (off_t)a4);
         case SYS_fsync:
@@ -92,6 +264,14 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_fstatfs((int)a1, (struct statfs*)(uintptr_t)a2);
         case SYS_statfs:
             return silt_sys_statfs((const char*)(uintptr_t)a1, (struct statfs*)(uintptr_t)a2);
+#ifdef SYS_fstatfs64
+        case SYS_fstatfs64:
+            return silt_sys_fstatfs((int)a1, (struct statfs*)(uintptr_t)a3);
+#endif
+#ifdef SYS_statfs64
+        case SYS_statfs64:
+            return silt_sys_statfs((const char*)(uintptr_t)a1, (struct statfs*)(uintptr_t)a3);
+#endif
         case SYS_getcwd:
             return silt_sys_getcwd((char*)(uintptr_t)a1, (size_t)a2);
         case SYS_chdir:
@@ -103,6 +283,33 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_utimensat:
             return silt_sys_utimensat((int)a1, (const char*)(uintptr_t)a2,
                                       (const struct timespec*)(uintptr_t)a3, (int)a4);
+#ifdef SYS_utimes
+        case SYS_utimes: {
+            if (!a2) {
+                return silt_sys_utimensat(AT_FDCWD, (const char*)(uintptr_t)a1, NULL, 0);
+            }
+            struct timespec ts[2];
+            if (sizeof(time_t) > sizeof(long)) {
+                const long* tv32 = (const long*)(uintptr_t)a2;
+                ts[0].tv_sec = (time_t)tv32[0];
+                ts[0].tv_nsec = tv32[1] * 1000L;
+                ts[1].tv_sec = (time_t)tv32[2];
+                ts[1].tv_nsec = tv32[3] * 1000L;
+            } else {
+                const struct timeval* tv = (const struct timeval*)(uintptr_t)a2;
+                ts[0].tv_sec = tv[0].tv_sec;
+                ts[0].tv_nsec = tv[0].tv_usec * 1000L;
+                ts[1].tv_sec = tv[1].tv_sec;
+                ts[1].tv_nsec = tv[1].tv_usec * 1000L;
+            }
+            return silt_sys_utimensat(AT_FDCWD, (const char*)(uintptr_t)a1, ts, 0);
+        }
+#endif
+#ifdef SYS_utimensat_time64
+        case SYS_utimensat_time64:
+            return silt_sys_utimensat((int)a1, (const char*)(uintptr_t)a2,
+                                      (const struct timespec*)(uintptr_t)a3, (int)a4);
+#endif
         case SYS_flock:
             return silt_sys_flock((int)a1, (int)a2);
         case SYS_mknodat:
@@ -113,6 +320,12 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_mmap:
             return silt_sys_mmap((void*)(uintptr_t)a1, (size_t)a2, (int)a3,
                                  (int)a4, (int)a5, (off_t)a6);
+#ifdef SYS_mmap2
+        case SYS_mmap2:
+            return silt_sys_mmap((void*)(uintptr_t)a1, (size_t)a2, (int)a3,
+                                 (int)a4, (int)a5,
+                                 (off_t)((uint64_t)(uint32_t)a6 * 4096ULL));
+#endif
         case SYS_munmap:
             return silt_sys_munmap((void*)(uintptr_t)a1, (size_t)a2);
         case SYS_mprotect:
@@ -180,15 +393,40 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_shutdown((int)a1, (int)a2);
 
         // Events & multiplexing
+#ifdef SYS_poll
+        case SYS_poll: {
+            int timeout_ms = (int)a3;
+            struct timespec ts;
+            if (timeout_ms >= 0) {
+                ts.tv_sec = timeout_ms / 1000;
+                ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
+            }
+            return silt_sys_ppoll((struct pollfd*)(uintptr_t)a1, (nfds_t)a2,
+                                  timeout_ms >= 0 ? &ts : NULL, NULL, 0);
+        }
+#endif
         case SYS_ppoll:
             return silt_sys_ppoll((struct pollfd*)(uintptr_t)a1, (nfds_t)a2,
                                   (const struct timespec*)(uintptr_t)a3,
                                   (const sigset_t*)(uintptr_t)a4, (size_t)a5);
+#ifdef SYS_ppoll_time64
+        case SYS_ppoll_time64:
+            return silt_sys_ppoll((struct pollfd*)(uintptr_t)a1, (nfds_t)a2,
+                                  (const struct timespec*)(uintptr_t)a3,
+                                  (const sigset_t*)(uintptr_t)a4, (size_t)a5);
+#endif
         case SYS_pselect6:
             return silt_sys_pselect6((int)a1, (void*)(uintptr_t)a2,
                                      (void*)(uintptr_t)a3, (void*)(uintptr_t)a4,
                                      (const struct timespec*)(uintptr_t)a5,
                                      (const void*)(uintptr_t)a6);
+#ifdef SYS_pselect6_time64
+        case SYS_pselect6_time64:
+            return silt_sys_pselect6((int)a1, (void*)(uintptr_t)a2,
+                                     (void*)(uintptr_t)a3, (void*)(uintptr_t)a4,
+                                     (const struct timespec*)(uintptr_t)a5,
+                                     (const void*)(uintptr_t)a6);
+#endif
         case SYS_epoll_create1:
             return silt_sys_epoll_create1((int)a1);
         case SYS_epoll_ctl:
@@ -202,13 +440,28 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_eventfd2((unsigned int)a1, (int)a2);
         case SYS_timerfd_create:
             return silt_sys_timerfd_create((int)a1, (int)a2);
+#ifdef SYS_timerfd_settime
         case SYS_timerfd_settime:
             return silt_sys_timerfd_settime((int)a1, (int)a2,
                                             (const struct itimerspec*)(uintptr_t)a3,
                                             (struct itimerspec*)(uintptr_t)a4);
+#endif
+#ifdef SYS_timerfd_settime64
+        case SYS_timerfd_settime64:
+            return silt_sys_timerfd_settime((int)a1, (int)a2,
+                                            (const struct itimerspec*)(uintptr_t)a3,
+                                            (struct itimerspec*)(uintptr_t)a4);
+#endif
+#ifdef SYS_timerfd_gettime
         case SYS_timerfd_gettime:
             return silt_sys_timerfd_gettime((int)a1,
                                             (struct itimerspec*)(uintptr_t)a2);
+#endif
+#ifdef SYS_timerfd_gettime64
+        case SYS_timerfd_gettime64:
+            return silt_sys_timerfd_gettime((int)a1,
+                                            (struct itimerspec*)(uintptr_t)a2);
+#endif
         case SYS_signalfd4:
             return silt_sys_signalfd4((int)a1, (const sigset_t*)(uintptr_t)a2,
                                       (size_t)a3, (int)a4);
@@ -228,6 +481,20 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return (long)neva_getgid();
         case SYS_getegid:
             return (long)neva_getegid();
+#ifdef SYS_getresuid
+        case SYS_getresuid:
+            if (a1) *(uid_t*)(uintptr_t)a1 = neva_getuid();
+            if (a2) *(uid_t*)(uintptr_t)a2 = neva_geteuid();
+            if (a3) *(uid_t*)(uintptr_t)a3 = neva_geteuid();
+            return 0;
+#endif
+#ifdef SYS_getresgid
+        case SYS_getresgid:
+            if (a1) *(gid_t*)(uintptr_t)a1 = neva_getgid();
+            if (a2) *(gid_t*)(uintptr_t)a2 = neva_getegid();
+            if (a3) *(gid_t*)(uintptr_t)a3 = neva_getegid();
+            return 0;
+#endif
         case SYS_getgroups:
             return silt_sys_getgroups((int)a1, (gid_t*)(uintptr_t)a2);
         case SYS_setgroups:
@@ -252,6 +519,10 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_setsid();
         case SYS_getsid:
             return silt_sys_getsid((pid_t)a1);
+#ifdef SYS_fork
+        case SYS_fork:
+            return silt_sys_clone(SIGCHLD, NULL, NULL, NULL, NULL);
+#endif
         case SYS_clone:
             return silt_sys_clone((unsigned long)a1, (void*)(uintptr_t)a2,
                                   (int*)(uintptr_t)a3, (void*)(uintptr_t)a4,
@@ -285,14 +556,43 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
                                            (sigset_t*)(uintptr_t)a3, (size_t)a4);
         case SYS_rt_sigsuspend:
             return silt_sys_rt_sigsuspend((const sigset_t*)(uintptr_t)a1, (size_t)a2);
+#ifdef SYS_rt_sigpending
+        case SYS_rt_sigpending:
+            if (a1 && a2) memset((void*)(uintptr_t)a1, 0, (size_t)a2);
+            return 0;
+#endif
+#ifdef SYS_sigaltstack
+        case SYS_sigaltstack:
+            if (a2) {
+                stack_t* old_ss = (stack_t*)(uintptr_t)a2;
+                memset(old_ss, 0, sizeof(*old_ss));
+                old_ss->ss_flags = SS_DISABLE;
+            }
+            return 0;
+#endif
+#ifdef SYS_pause
+        case SYS_pause:
+            sys_sleep(1000);
+            return -EINTR;
+#endif
         case SYS_set_tid_address:
             return (long)sys_set_tid_address((uintptr_t)a1);
+#ifdef SYS_set_thread_area
+        case SYS_set_thread_area:
+            return sys_set_tls_base((uintptr_t)a1) == NEVA_STATUS_OK ? 0 : -EINVAL;
+#endif
         case SYS_set_robust_list:
             return 0;
         case SYS_futex:
             return silt_sys_futex((volatile int*)(uintptr_t)a1, (int)a2, (int)a3,
                                   (uintptr_t)a4, (volatile int*)(uintptr_t)a5,
                                   (int)a6);
+#ifdef SYS_futex_time64
+        case SYS_futex_time64:
+            return silt_sys_futex((volatile int*)(uintptr_t)a1, (int)a2, (int)a3,
+                                  (uintptr_t)a4, (volatile int*)(uintptr_t)a5,
+                                  (int)a6);
+#endif
         case SYS_sched_yield:
             sys_yield();
             return 0;
@@ -307,23 +607,54 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_sysinfo((struct sysinfo*)(uintptr_t)a1);
 
         // Time, RNG, & misc
+#ifdef SYS_clock_gettime
         case SYS_clock_gettime:
             return silt_sys_clock_gettime((clockid_t)a1, (struct timespec*)(uintptr_t)a2);
+#endif
+#ifdef SYS_clock_gettime64
+        case SYS_clock_gettime64:
+            return silt_sys_clock_gettime((clockid_t)a1, (struct timespec*)(uintptr_t)a2);
+#endif
+#ifdef SYS_clock_getres
         case SYS_clock_getres:
             return silt_sys_clock_getres((clockid_t)a1, (struct timespec*)(uintptr_t)a2);
+#endif
+#ifdef SYS_clock_getres_time64
+        case SYS_clock_getres_time64:
+            return silt_sys_clock_getres((clockid_t)a1, (struct timespec*)(uintptr_t)a2);
+#endif
+#ifdef SYS_clock_nanosleep
         case SYS_clock_nanosleep:
             return silt_sys_clock_nanosleep((clockid_t)a1, (int)a2,
                                             (const struct timespec*)(uintptr_t)a3,
                                             (struct timespec*)(uintptr_t)a4);
+#endif
+#ifdef SYS_clock_nanosleep_time64
+        case SYS_clock_nanosleep_time64:
+            return silt_sys_clock_nanosleep((clockid_t)a1, (int)a2,
+                                            (const struct timespec*)(uintptr_t)a3,
+                                            (struct timespec*)(uintptr_t)a4);
+#endif
         case SYS_nanosleep:
             return silt_sys_nanosleep((const struct timespec*)(uintptr_t)a1,
                                       (struct timespec*)(uintptr_t)a2);
+#ifdef SYS_gettimeofday
         case SYS_gettimeofday:
             return silt_sys_gettimeofday((struct timeval*)(uintptr_t)a1,
                                          (void*)(uintptr_t)a2);
+#endif
         case SYS_setitimer:
             return silt_sys_setitimer((int)a1, (const struct itimerval*)(uintptr_t)a2,
                                       (struct itimerval*)(uintptr_t)a3);
+#ifdef SYS_getitimer
+        case SYS_getitimer:
+            if (a2) {
+                size_t sz = sizeof(time_t) > sizeof(long)
+                    ? (4U * sizeof(long)) : sizeof(struct itimerval);
+                memset((void*)(uintptr_t)a2, 0, sz);
+            }
+            return 0;
+#endif
         case SYS_getrandom:
             return silt_sys_getrandom((void*)(uintptr_t)a1, (size_t)a2,
                                       (unsigned int)a3);
@@ -333,6 +664,24 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_prlimit64((pid_t)a1, (unsigned int)a2,
                                       (const void*)(uintptr_t)a3,
                                       (void*)(uintptr_t)a4);
+#ifdef SYS_getrlimit
+        case SYS_getrlimit: {
+            struct rlimit r;
+            long rc = silt_sys_prlimit64(0, (unsigned int)a1, NULL, &r);
+            if (rc < 0) return rc;
+            unsigned long* k_rlim = (unsigned long*)(uintptr_t)a2;
+            if (!k_rlim) return -EFAULT;
+            k_rlim[0] = (r.rlim_cur == RLIM_INFINITY || r.rlim_cur >= (rlim_t)~0UL)
+                ? ~0UL : (unsigned long)r.rlim_cur;
+            k_rlim[1] = (r.rlim_max == RLIM_INFINITY || r.rlim_max >= (rlim_t)~0UL)
+                ? ~0UL : (unsigned long)r.rlim_max;
+            return 0;
+        }
+#endif
+#ifdef SYS_setrlimit
+        case SYS_setrlimit:
+            return 0;
+#endif
         case SYS_prctl:
             return silt_sys_prctl((int)a1, (unsigned long)a2,
                                   (unsigned long)a3, (unsigned long)a4,

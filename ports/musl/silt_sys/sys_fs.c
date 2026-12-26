@@ -86,7 +86,7 @@ NevaServiceResult silt_sys_resolve_path(const char* path, uint32_t flags,
     if (len == 0 || len > NEVA_FS_PATH_MAX) {
         return (NevaServiceResult){ .status = NEVA_STATUS_INVALID_ARGUMENT };
     }
-    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX];
+    _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX];
     memset(payload, 0, sizeof(NevaFsResolveV1));
     NevaFsResolveV1* req = (NevaFsResolveV1*)payload;
     *req = (NevaFsResolveV1){
@@ -203,7 +203,7 @@ static NevaServiceResult mutate_path(const char* norm, uint32_t rights,
     }
 
     uint16_t llen = (uint16_t)strlen(leaf);
-    uint8_t payload[sizeof(NevaFsMutationV1) + NEVA_FS_COMPONENT_MAX];
+    _Alignas(8) uint8_t payload[sizeof(NevaFsMutationV1) + NEVA_FS_COMPONENT_MAX];
     memset(payload, 0, sizeof(NevaFsMutationV1));
     NevaFsMutationV1* req = (NevaFsMutationV1*)payload;
     *req = (NevaFsMutationV1){
@@ -791,7 +791,7 @@ long silt_sys_renameat2(int olddirfd, const char* oldpath,
 
     uint16_t olen = (uint16_t)strlen(old_leaf);
     uint16_t nlen = (uint16_t)strlen(new_leaf);
-    uint8_t payload[sizeof(NevaFsRenameV1) + 2U * NEVA_FS_COMPONENT_MAX];
+    _Alignas(8) uint8_t payload[sizeof(NevaFsRenameV1) + 2U * NEVA_FS_COMPONENT_MAX];
     memset(payload, 0, sizeof(NevaFsRenameV1));
     NevaFsRenameV1* req = (NevaFsRenameV1*)payload;
     *req = (NevaFsRenameV1){
@@ -887,7 +887,7 @@ long silt_sys_linkat(int olddirfd, const char* oldpath,
 
     uint16_t olen = (uint16_t)strlen(old_leaf);
     uint16_t nlen = (uint16_t)strlen(new_leaf);
-    uint8_t payload[sizeof(NevaFsRenameV1) + 2U * NEVA_FS_COMPONENT_MAX];
+    _Alignas(8) uint8_t payload[sizeof(NevaFsRenameV1) + 2U * NEVA_FS_COMPONENT_MAX];
     memset(payload, 0, sizeof(NevaFsRenameV1));
     NevaFsRenameV1* req = (NevaFsRenameV1*)payload;
     *req = (NevaFsRenameV1){

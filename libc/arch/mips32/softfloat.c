@@ -305,3 +305,111 @@ float __truncdfsf2(double d) {
     }
     return bits_to_sf(sign | ((uint32_t)fexp << 23) | (ffrac & 0x7fffffU));
 }
+
+double __floatdidf(int64_t i) {
+    if (i == 0) return bits_to_df(0ULL);
+    int sign = i < 0 ? 1 : 0;
+    uint64_t mag = sign ? (uint64_t)(-(i + 1)) + 1ULL : (uint64_t)i;
+    int exp = 1023 + 52;
+    while (mag >= (1ULL << 56)) {
+        mag >>= 1;
+        exp++;
+    }
+    return bits_to_df(df_pack(sign, exp, mag));
+}
+
+double __floatundidf(uint64_t u) {
+    if (u == 0) return bits_to_df(0ULL);
+    int exp = 1023 + 52;
+    while (u >= (1ULL << 56)) {
+        u >>= 1;
+        exp++;
+    }
+    return bits_to_df(df_pack(0, exp, u));
+}
+
+int64_t __fixdfdi(double a) {
+    uint64_t ua = df_to_bits(a);
+    if (df_is_nan(ua)) return 0;
+    int sign, exp;
+    uint64_t frac;
+    df_unpack(ua, &sign, &exp, &frac);
+    int shift = exp - 1023;
+    if (shift < 0) return 0;
+    if (shift >= 63) return sign ? INT64_MIN : INT64_MAX;
+    uint64_t val = (shift >= 52) ? (frac << (shift - 52)) : (frac >> (52 - shift));
+    return sign ? -(int64_t)val : (int64_t)val;
+}
+
+uint64_t __fixunsdfdi(double a) {
+    uint64_t ua = df_to_bits(a);
+    if (df_is_nan(ua) || (ua >> 63) != 0) return 0;
+    int sign, exp;
+    uint64_t frac;
+    df_unpack(ua, &sign, &exp, &frac);
+    int shift = exp - 1023;
+    if (shift < 0) return 0;
+    if (shift >= 64) return UINT64_MAX;
+    return (shift >= 52) ? (frac << (shift - 52)) : (frac >> (52 - shift));
+}
+
+float __addsf3(float a, float b) { return __truncdfsf2(__adddf3(__extendsfdf2(a), __extendsfdf2(b))); }
+float __subsf3(float a, float b) { return __truncdfsf2(__subdf3(__extendsfdf2(a), __extendsfdf2(b))); }
+float __mulsf3(float a, float b) { return __truncdfsf2(__muldf3(__extendsfdf2(a), __extendsfdf2(b))); }
+float __divsf3(float a, float b) { return __truncdfsf2(__divdf3(__extendsfdf2(a), __extendsfdf2(b))); }
+float __floatsisf(int32_t i) { return __truncdfsf2(__floatsidf(i)); }
+float __floatunsisf(uint32_t u) { return __truncdfsf2(__floatunsidf(u)); }
+int32_t __fixsfsi(float a) { return __fixdfsi(__extendsfdf2(a)); }
+uint32_t __fixunssfsi(float a) { return __fixunsdfsi(__extendsfdf2(a)); }
+int __unordsf2(float a, float b) { return __unorddf2(__extendsfdf2(a), __extendsfdf2(b)); }
+int __eqsf2(float a, float b) { return __eqdf2(__extendsfdf2(a), __extendsfdf2(b)); }
+int __nesf2(float a, float b) { return __nedf2(__extendsfdf2(a), __extendsfdf2(b)); }
+int __ltsf2(float a, float b) { return __ltdf2(__extendsfdf2(a), __extendsfdf2(b)); }
+int __lesf2(float a, float b) { return __ledf2(__extendsfdf2(a), __extendsfdf2(b)); }
+int __gtsf2(float a, float b) { return __gtdf2(__extendsfdf2(a), __extendsfdf2(b)); }
+int __gesf2(float a, float b) { return __gedf2(__extendsfdf2(a), __extendsfdf2(b)); }
+
+static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t* rem_out) {
+    if (d == 0) {
+        if (rem_out) *rem_out = 0;
+        return 0;
+    }
+    uint64_t q = 0;
+    uint64_t r = 0;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= d) {
+            r -= d;
+            q |= (1ULL << i);
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+
+uint64_t __udivdi3(uint64_t n, uint64_t d) {
+    return udivmod64(n, d, NULL);
+}
+
+uint64_t __umoddi3(uint64_t n, uint64_t d) {
+    uint64_t r = 0;
+    (void)udivmod64(n, d, &r);
+    return r;
+}
+
+int64_t __divdi3(int64_t n, int64_t d) {
+    int neg = (n < 0) ^ (d < 0);
+    uint64_t un = n < 0 ? (uint64_t)(-(n + 1)) + 1ULL : (uint64_t)n;
+    uint64_t ud = d < 0 ? (uint64_t)(-(d + 1)) + 1ULL : (uint64_t)d;
+    uint64_t q = udivmod64(un, ud, NULL);
+    return neg ? -(int64_t)q : (int64_t)q;
+}
+
+int64_t __moddi3(int64_t n, int64_t d) {
+    int neg = n < 0;
+    uint64_t un = n < 0 ? (uint64_t)(-(n + 1)) + 1ULL : (uint64_t)n;
+    uint64_t ud = d < 0 ? (uint64_t)(-(d + 1)) + 1ULL : (uint64_t)d;
+    uint64_t r = 0;
+    (void)udivmod64(un, ud, &r);
+    return neg ? -(int64_t)r : (int64_t)r;
+}

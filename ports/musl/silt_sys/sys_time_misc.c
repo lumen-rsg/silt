@@ -199,7 +199,11 @@ long silt_sys_setitimer(int which, const struct itimerval* new_v,
                         struct itimerval* old_v) {
     (void)which;
     (void)new_v;
-    if (old_v) memset(old_v, 0, sizeof(*old_v));
+    if (old_v) {
+        size_t sz = sizeof(time_t) > sizeof(long)
+            ? (4U * sizeof(long)) : sizeof(*old_v);
+        memset(old_v, 0, sz);
+    }
     return 0;
 }
 
@@ -245,7 +249,11 @@ long silt_sys_uname(struct utsname* buf) {
     strcpy(buf->nodename, "silt");
     strcpy(buf->release, "0.1.0");
     strcpy(buf->version, "Neva-microkernel");
+#if defined(__mips__)
+    strcpy(buf->machine, "mips");
+#else
     strcpy(buf->machine, "aarch64");
+#endif
     return 0;
 }
 

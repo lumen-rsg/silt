@@ -220,9 +220,12 @@ void nsh_start_session(uint32_t root, uint32_t group,
         memcpy(bytes + length, arguments[i], part);
         length += part;
     }
-    if (count <= 0 || nsh_exec(root, arguments[0], bytes, length,
-            (uint16_t)count, 0, group, jobs) != 0) {
-        neva_println("nsh: session startup failed; recovery console available");
+    int session_rc = count <= 0 ? -1 : nsh_exec(root, arguments[0], bytes, length,
+            (uint16_t)count, 0, group, jobs);
+    if (session_rc != 0) {
+        neva_print("nsh: session startup failed (rc=");
+        neva_print_int(session_rc);
+        neva_println("); recovery console available");
     } else {
         neva_println("nsh: session ended; recovery console available");
     }

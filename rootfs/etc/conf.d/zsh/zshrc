@@ -1,0 +1,62 @@
+# Silt OS system-wide interactive Zsh configuration (headless)
+[[ -o interactive ]] || return
+
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+export TERM="${TERM:-xterm-256color}"
+
+# Emacs line editing and safe CSI timeout over UART.
+bindkey -e
+KEYTIMEOUT=10
+WORDCHARS='*?_-.[]~=&;!#$%^(){}<>'
+
+zmodload zsh/terminfo 2>/dev/null || true
+zmodload zsh/complist 2>/dev/null || true
+
+# History configuration.
+HISTFILE="${HOME:-/var/lib/shell}/.zsh_history"
+HISTSIZE=1000
+SAVEHIST=1000
+setopt APPEND_HISTORY
+setopt INC_APPEND_HISTORY
+setopt HIST_IGNORE_DUPS
+setopt HIST_IGNORE_ALL_DUPS
+setopt HIST_IGNORE_SPACE
+setopt HIST_REDUCE_BLANKS
+setopt HIST_FIND_NO_DUPS
+
+# Navigation & QoL shell options.
+setopt AUTO_CD
+setopt INTERACTIVE_COMMENTS
+setopt COMPLETE_IN_WORD
+setopt ALWAYS_TO_END
+setopt AUTO_MENU
+setopt EXTENDED_GLOB
+setopt NO_BEEP
+setopt PROMPT_SUBST
+
+# Standard ANSI / XTerm CSI & SS3 cursor fallback sequences.
+bindkey '^[[A' up-line-or-history
+bindkey '^[OA' up-line-or-history
+bindkey '^[[B' down-line-or-history
+bindkey '^[OB' down-line-or-history
+bindkey '^[[C' forward-char
+bindkey '^[OC' forward-char
+bindkey '^[[D' backward-char
+bindkey '^[OD' backward-char
+bindkey '^[[H' beginning-of-line
+bindkey '^[OH' beginning-of-line
+bindkey '^[[1~' beginning-of-line
+bindkey '^[[F' end-of-line
+bindkey '^[OF' end-of-line
+bindkey '^[[4~' end-of-line
+bindkey '^[[3~' delete-char
+bindkey '^?' backward-delete-char
+bindkey '^H' backward-delete-char
+bindkey '^R' history-incremental-search-backward
+
+PROMPT='%F{green}%n@silt%f %F{blue}%~%f%(?.. %F{red}[%?]%f) %F{cyan}%#%f '
+
+alias ll='ls -la'
+alias la='ls -A'
+alias ..='cd ..'

@@ -12,21 +12,44 @@ import subprocess
 
 
 SVC_RE = re.compile(r'\bsvc\b')
+SYSCALL_RE = re.compile(r'\bsyscall\b')
 
-EXCLUDED_REL = {
-    'src/misc/pty.c',
-    'src/process/aarch64/vfork.s',
-    'src/setjmp/aarch64/longjmp.s',
-    'src/setjmp/aarch64/setjmp.s',
-    'src/signal/aarch64/restore.s',
-    'src/thread/aarch64/clone.s',
-    'src/thread/aarch64/syscall_cp.s',
-    'src/thread/aarch64/__unmapself.s',
-    'src/thread/clone.c',
-    'src/thread/__unmapself.c',
-    'src/signal/restore.c',
-    'src/passwd/getpwent_a.c',
-    'src/thread/lock_ptc.c',
+EXCLUDED_REL_BY_ARCH = {
+    'aarch64': {
+        'src/misc/pty.c',
+        'src/process/aarch64/vfork.s',
+        'src/setjmp/aarch64/longjmp.s',
+        'src/setjmp/aarch64/setjmp.s',
+        'src/signal/aarch64/restore.s',
+        'src/thread/aarch64/clone.s',
+        'src/thread/aarch64/syscall_cp.s',
+        'src/thread/aarch64/__unmapself.s',
+        'src/thread/clone.c',
+        'src/thread/__unmapself.c',
+        'src/signal/restore.c',
+        'src/passwd/getpwent_a.c',
+        'src/thread/lock_ptc.c',
+    },
+    'mips': {
+        'src/misc/pty.c',
+        'src/setjmp/mips/longjmp.S',
+        'src/setjmp/mips/setjmp.S',
+        'src/signal/mips/sigsetjmp.s',
+        'src/thread/mips/clone.s',
+        'src/thread/mips/syscall_cp.s',
+        'src/thread/mips/__unmapself.s',
+        'src/unistd/mips/pipe.s',
+        'src/fenv/mips/fenv.S',
+        'src/math/mips/fabs.c',
+        'src/math/mips/fabsf.c',
+        'src/math/mips/sqrt.c',
+        'src/math/mips/sqrtf.c',
+        'src/thread/clone.c',
+        'src/thread/__unmapself.c',
+        'src/signal/restore.c',
+        'src/passwd/getpwent_a.c',
+        'src/thread/lock_ptc.c',
+    },
 }
 
 
@@ -38,10 +61,11 @@ def strip_asm_comments(text: str) -> str:
     return '\n'.join(out)
 
 
-def collect_sources(musl: Path) -> list[Path]:
+def collect_sources(musl: Path, arch: str) -> list[Path]:
     src_root = musl / 'src'
     generic_map: dict[tuple[str, str], Path] = {}
     arch_overrides: dict[tuple[str, str], Path] = {}
+    excluded = EXCLUDED_REL_BY_ARCH[arch]
 
     for path in sorted(src_root.rglob('*')):
         if not path.is_file():
@@ -56,13 +80,13 @@ def collect_sources(musl: Path) -> list[Path]:
             continue
         if len(parts) >= 4 and parts[2] == 'oldmalloc':
             continue
-        if rel in EXCLUDED_REL:
+        if rel in excluded:
             continue
 
         if path.suffix not in ('.c', '.s', '.S'):
             continue
 
-        if len(parts) == 4 and parts[2] == 'aarch64':
+        if len(parts) == 4 and parts[2] == arch:
             parent_rel = '/'.join(parts[:-2])
             stem = path.stem
             arch_overrides[(parent_rel, stem)] = path
@@ -80,12 +104,13 @@ def collect_sources(musl: Path) -> list[Path]:
     for key, path in sorted(arch_overrides.items()):
         selected.append(path)
 
-    # Hard safety gate: forbid any `svc` instruction in musl assembly.
+    # Hard safety gate: forbid raw kernel trap instructions in musl assembly.
+    trap_re = SVC_RE if arch == 'aarch64' else SYSCALL_RE
     for path in selected:
         if path.suffix in ('.s', '.S'):
             cleaned = strip_asm_comments(path.read_text(encoding='utf-8'))
-            if SVC_RE.search(cleaned):
-                raise RuntimeError(f'Forbidden svc instruction found in {path}')
+            if trap_re.search(cleaned):
+                raise RuntimeError(f'Forbidden trap instruction found in {path}')
 
     return selected
 
@@ -111,6 +136,9 @@ def main() -> int:
     parser.add_argument('--clang', required=True)
     parser.add_argument('--ar', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--arch', default='aarch64', choices=('aarch64', 'mips'))
+    parser.add_argument('--target', default='aarch64-linux-musl')
+    parser.add_argument('--extra-cflag', action='append', default=[])
     args = parser.parse_args()
 
     musl = args.musl_dir.resolve()
@@ -119,17 +147,16 @@ def main() -> int:
     obj_dir = args.obj_dir.resolve()
     output = args.output.resolve()
 
-    sources = collect_sources(musl)
+    sources = collect_sources(musl, args.arch)
 
     common_flags = [
         args.clang,
-        '--target=aarch64-linux-musl',
+        f'--target={args.target}',
         '-std=c99',
         '-D_XOPEN_SOURCE=700',
         '-ffreestanding',
         '-nostdinc',
-        '-fPIC',
-        '-O2',
+        '-O2' if args.arch == 'aarch64' else '-Os',
         '-fno-stack-protector',
         '-fno-builtin',
         '-Wa,--noexecstack',
@@ -149,9 +176,10 @@ def main() -> int:
         '-Wno-visibility',
         '-Wno-deprecated-non-prototype',
         '-Qunused-arguments',
+    ] + (['-fPIC'] if args.arch == 'aarch64' else []) + list(args.extra_cflag) + [
         '-I', str(override_dir),
         '-I', str(gen_inc_dir),
-        '-I', str(musl / 'arch/aarch64'),
+        '-I', str(musl / 'arch' / args.arch),
         '-I', str(musl / 'arch/generic'),
         '-I', str(musl / 'src/include'),
         '-I', str(musl / 'src/internal'),

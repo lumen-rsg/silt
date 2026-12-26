@@ -1,7 +1,9 @@
 #include "silt_sys_internal.h"
 
 #include <sched.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -292,6 +294,34 @@ typedef struct {
     uint64_t p_align;
 } SiltElf64Phdr;
 
+typedef struct {
+    uint8_t e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint32_t e_entry;
+    uint32_t e_phoff;
+    uint32_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} SiltElf32Ehdr;
+
+typedef struct {
+    uint32_t p_type;
+    uint32_t p_offset;
+    uint32_t p_vaddr;
+    uint32_t p_paddr;
+    uint32_t p_filesz;
+    uint32_t p_memsz;
+    uint32_t p_flags;
+    uint32_t p_align;
+} SiltElf32Phdr;
+
 static int elf_find_interp(uint32_t vmo, char* out, size_t cap) {
     if (!vmo || !out || cap < 2U) return -1;
     int64_t page0_raw = sys_mmap_raw(
@@ -300,36 +330,72 @@ static int elf_find_interp(uint32_t vmo, char* out, size_t cap) {
     if (page0_raw < (int64_t)USER_MMAP_BASE) return -1;
     const uint8_t* page0 = (const uint8_t*)(uintptr_t)page0_raw;
 
-    SiltElf64Ehdr hdr;
-    memcpy(&hdr, page0, sizeof(hdr));
-    if (hdr.e_ident[0] != 0x7FU || hdr.e_ident[1] != 'E'
-        || hdr.e_ident[2] != 'L' || hdr.e_ident[3] != 'F'
-        || hdr.e_ident[4] != 2U || hdr.e_ident[5] != 1U
-        || hdr.e_phentsize != sizeof(SiltElf64Phdr)
-        || hdr.e_phnum == 0 || hdr.e_phnum > 64U
-        || hdr.e_phoff > USER_PAGE_SIZE
-        || (uint64_t)hdr.e_phnum * sizeof(SiltElf64Phdr)
-               > USER_PAGE_SIZE - hdr.e_phoff) {
+    if (page0[0] != 0x7FU || page0[1] != 'E'
+        || page0[2] != 'L' || page0[3] != 'F'
+        || page0[5] != 1U) {
         (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
         return -1;
     }
 
     int found = 0;
-    for (uint16_t i = 0; i < hdr.e_phnum; i++) {
-        SiltElf64Phdr ph;
-        memcpy(&ph, page0 + hdr.e_phoff + (uint64_t)i * sizeof(ph), sizeof(ph));
-        if (ph.p_type == 3U /* PT_INTERP */) {
-            if (ph.p_filesz == 0 || ph.p_filesz > cap
-                || ph.p_offset > USER_PAGE_SIZE
-                || ph.p_filesz > USER_PAGE_SIZE - ph.p_offset) {
-                (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
-                return -1;
-            }
-            memcpy(out, page0 + ph.p_offset, (size_t)ph.p_filesz);
-            out[ph.p_filesz - 1U] = '\0';
-            found = 1;
-            break;
+    if (page0[4] == 2U) {
+        SiltElf64Ehdr hdr;
+        memcpy(&hdr, page0, sizeof(hdr));
+        if (hdr.e_phentsize != sizeof(SiltElf64Phdr)
+            || hdr.e_phnum == 0 || hdr.e_phnum > 64U
+            || hdr.e_phoff > USER_PAGE_SIZE
+            || (uint64_t)hdr.e_phnum * sizeof(SiltElf64Phdr)
+                   > USER_PAGE_SIZE - hdr.e_phoff) {
+            (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+            return -1;
         }
+        for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+            SiltElf64Phdr ph;
+            memcpy(&ph, page0 + hdr.e_phoff + (uint64_t)i * sizeof(ph), sizeof(ph));
+            if (ph.p_type == 3U /* PT_INTERP */) {
+                if (ph.p_filesz == 0 || ph.p_filesz > cap
+                    || ph.p_offset > USER_PAGE_SIZE
+                    || ph.p_filesz > USER_PAGE_SIZE - ph.p_offset) {
+                    (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+                    return -1;
+                }
+                memcpy(out, page0 + ph.p_offset, (size_t)ph.p_filesz);
+                out[ph.p_filesz - 1U] = '\0';
+                found = 1;
+                break;
+            }
+        }
+    } else if (page0[4] == 1U) {
+        SiltElf32Ehdr hdr32;
+        memcpy(&hdr32, page0, sizeof(hdr32));
+        if (hdr32.e_phentsize != sizeof(SiltElf32Phdr)
+            || hdr32.e_phnum == 0 || hdr32.e_phnum > 64U
+            || hdr32.e_phoff > USER_PAGE_SIZE
+            || (uint64_t)hdr32.e_phnum * sizeof(SiltElf32Phdr)
+                   > USER_PAGE_SIZE - hdr32.e_phoff) {
+            (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+            return -1;
+        }
+        for (uint16_t i = 0; i < hdr32.e_phnum; i++) {
+            SiltElf32Phdr ph32;
+            memcpy(&ph32, page0 + hdr32.e_phoff + (size_t)i * sizeof(ph32),
+                   sizeof(ph32));
+            if (ph32.p_type == 3U /* PT_INTERP */) {
+                if (ph32.p_filesz == 0 || ph32.p_filesz > cap
+                    || ph32.p_offset > USER_PAGE_SIZE
+                    || ph32.p_filesz > USER_PAGE_SIZE - ph32.p_offset) {
+                    (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+                    return -1;
+                }
+                memcpy(out, page0 + ph32.p_offset, (size_t)ph32.p_filesz);
+                out[ph32.p_filesz - 1U] = '\0';
+                found = 1;
+                break;
+            }
+        }
+    } else {
+        (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
+        return -1;
     }
     (void)sys_munmap((void*)(uintptr_t)page0_raw, USER_PAGE_SIZE);
     return found ? 1 : 0;
@@ -464,87 +530,127 @@ static int pack_envp(SiltExecInfoV3* info, char* const envp[]) {
     return 0;
 }
 
+typedef struct {
+    char argv_buf[3072];
+    char rewritten[3072];
+    char current_path[NEVA_FS_PATH_MAX + 1U];
+    char header[128];
+    char interp_path[128];
+    char* next_argv[129];
+    SiltExecInfoV3 info;
+} SiltExecScratch;
+
 long silt_sys_execve(const char* pathname, char* const argv[],
                      char* const envp[]) {
     if (!pathname) return -EFAULT;
-    char argv_buf[3072];
+    SiltExecScratch* sc = (SiltExecScratch*)malloc(sizeof(*sc));
+    if (!sc) return -ENOMEM;
+
+    long ret = -ENOEXEC;
     size_t argv_len = 0;
     uint16_t argv_cnt = 0;
     char* fallback_argv[2] = { (char*)(uintptr_t)pathname, NULL };
-    int arc = build_argv_buf(argv ? argv : fallback_argv, argv_buf,
-                             sizeof(argv_buf), &argv_len, &argv_cnt);
-    if (arc < 0) return arc;
+    int arc = build_argv_buf(argv ? argv : fallback_argv, sc->argv_buf,
+                             sizeof(sc->argv_buf), &argv_len, &argv_cnt);
+    if (arc < 0) {
+        ret = arc;
+        goto out;
+    }
 
-    char rewritten[3072];
-    char current_path[NEVA_FS_PATH_MAX + 1U];
-    if (strlen(pathname) >= sizeof(current_path)) return -ENAMETOOLONG;
-    strcpy(current_path, pathname);
+    if (strlen(pathname) >= sizeof(sc->current_path)) {
+        ret = -ENAMETOOLONG;
+        goto out;
+    }
+    strcpy(sc->current_path, pathname);
 
     SiltCleanup exec_guard;
     uint32_t exec_vmo = 0;
     for (unsigned depth = 0; ; depth++) {
-        char header[128];
         int resolve_err = -ENOENT;
         uint32_t mask = silt_cleanup_begin(&exec_guard);
         exec_vmo = silt_cleanup_adopt(
-            &exec_guard, resolve_exec_vmo(current_path, header, &resolve_err));
+            &exec_guard,
+            resolve_exec_vmo(sc->current_path, sc->header, &resolve_err));
         silt_cleanup_ready(mask);
         if (exec_vmo) break;
         silt_cleanup_end(&exec_guard);
-        if (resolve_err != -ENOEXEC || header[0] != '#' || header[1] != '!') {
-            return resolve_err;
+        if (resolve_err != -ENOEXEC
+            || sc->header[0] != '#' || sc->header[1] != '!') {
+            ret = resolve_err;
+            goto out;
         }
-        if (depth == 4) return -ELOOP;
+        if (depth == 4) {
+            ret = -ELOOP;
+            goto out;
+        }
         size_t end = 2;
-        while (end < sizeof(header) && header[end] && header[end] != '\n') end++;
-        if (end == sizeof(header) || header[end] != '\n') return -ENOEXEC;
-        while (end > 2 && (header[end - 1] == ' ' || header[end - 1] == '\t')) end--;
-        header[end] = '\0';
-        char* interp = header + 2;
+        while (end < sizeof(sc->header) && sc->header[end]
+               && sc->header[end] != '\n') {
+            end++;
+        }
+        if (end == sizeof(sc->header) || sc->header[end] != '\n') {
+            ret = -ENOEXEC;
+            goto out;
+        }
+        while (end > 2
+               && (sc->header[end - 1] == ' ' || sc->header[end - 1] == '\t')) {
+            end--;
+        }
+        sc->header[end] = '\0';
+        char* interp = sc->header + 2;
         while (*interp == ' ' || *interp == '\t') interp++;
         char* option = interp;
         while (*option && *option != ' ' && *option != '\t') option++;
         if (*option) *option++ = '\0';
         while (*option == ' ' || *option == '\t') option++;
-        if (*interp != '/') return -ENOEXEC;
-
-        char* next_argv[129];
-        unsigned next_cnt = 0;
-        next_argv[next_cnt++] = interp;
-        if (*option) next_argv[next_cnt++] = option;
-        next_argv[next_cnt++] = current_path;
-        size_t cursor = strlen(argv_buf) + 1U;
-        for (unsigned i = 1; i < argv_cnt; i++) {
-            if (next_cnt >= 128U) return -E2BIG;
-            next_argv[next_cnt++] = argv_buf + cursor;
-            cursor += strlen(argv_buf + cursor) + 1U;
+        if (*interp != '/') {
+            ret = -ENOEXEC;
+            goto out;
         }
-        next_argv[next_cnt] = NULL;
-        arc = build_argv_buf(next_argv, rewritten, sizeof(rewritten),
-                             &argv_len, &argv_cnt);
-        if (arc < 0) return arc;
-        strcpy(current_path, interp);
-        memcpy(argv_buf, rewritten, argv_len);
+
+        unsigned next_cnt = 0;
+        sc->next_argv[next_cnt++] = interp;
+        if (*option) sc->next_argv[next_cnt++] = option;
+        sc->next_argv[next_cnt++] = sc->current_path;
+        size_t cursor = strlen(sc->argv_buf) + 1U;
+        for (unsigned i = 1; i < argv_cnt; i++) {
+            if (next_cnt >= 128U) {
+                ret = -E2BIG;
+                goto out;
+            }
+            sc->next_argv[next_cnt++] = sc->argv_buf + cursor;
+            cursor += strlen(sc->argv_buf + cursor) + 1U;
+        }
+        sc->next_argv[next_cnt] = NULL;
+        arc = build_argv_buf(sc->next_argv, sc->rewritten,
+                             sizeof(sc->rewritten), &argv_len, &argv_cnt);
+        if (arc < 0) {
+            ret = arc;
+            goto out;
+        }
+        strcpy(sc->current_path, interp);
+        memcpy(sc->argv_buf, sc->rewritten, argv_len);
     }
 
-    char interp_path[128];
-    int has_interp = elf_find_interp(exec_vmo, interp_path, sizeof(interp_path));
+    int has_interp = elf_find_interp(
+        exec_vmo, sc->interp_path, sizeof(sc->interp_path));
     if (has_interp < 0) {
         silt_cleanup_end(&exec_guard);
-        return -ENOEXEC;
+        ret = -ENOEXEC;
+        goto out;
     }
 
-    SiltExecInfoV3 info;
-    memset(&info, 0, sizeof(info));
-    info.magic = SILT_EXEC_INFO_MAGIC;
-    info.version = SILT_EXEC_INFO_VERSION;
-    info.total_size = sizeof(info);
+    memset(&sc->info, 0, sizeof(sc->info));
+    sc->info.magic = SILT_EXEC_INFO_MAGIC;
+    sc->info.version = SILT_EXEC_INFO_VERSION;
+    sc->info.total_size = sizeof(sc->info);
 
-    int rc = pack_envp(&info, envp);
-    if (rc == 0) rc = silt_sys_fd_export(&info);
+    int rc = pack_envp(&sc->info, envp);
+    if (rc == 0) rc = silt_sys_fd_export(&sc->info);
     if (rc < 0) {
         silt_cleanup_end(&exec_guard);
-        return rc;
+        ret = rc;
+        goto out;
     }
 
     if (has_interp == 1) {
@@ -552,38 +658,45 @@ long silt_sys_execve(const char* pathname, char* const argv[],
         int interp_err = -ENOENT;
         uint32_t interp_mask = silt_cleanup_begin(&interp_guard);
         uint32_t ldso_vmo = silt_cleanup_adopt(
-            &interp_guard, resolve_exec_vmo(interp_path, NULL, &interp_err));
+            &interp_guard,
+            resolve_exec_vmo(sc->interp_path, NULL, &interp_err));
         silt_cleanup_ready(interp_mask);
         if (!ldso_vmo) {
             silt_cleanup_end(&interp_guard);
             silt_cleanup_end(&exec_guard);
-            return interp_err ? interp_err : -ENOEXEC;
+            ret = interp_err ? interp_err : -ENOEXEC;
+            goto out;
         }
         if (sys_handle_set_flags(exec_vmo, 0) != NEVA_STATUS_OK) {
             silt_cleanup_end(&interp_guard);
             silt_cleanup_end(&exec_guard);
-            return -ENOEXEC;
+            ret = -ENOEXEC;
+            goto out;
         }
-        info.dyn_flags |= SILT_EXEC_DYN_FLAG_PRESENT;
-        info.dyn_exec_vmo = exec_vmo;
+        sc->info.dyn_flags |= SILT_EXEC_DYN_FLAG_PRESENT;
+        sc->info.dyn_exec_vmo = exec_vmo;
         if (neva_prepare_exec_vmo(ldso_vmo) < 0) {
             silt_cleanup_end(&interp_guard);
             silt_cleanup_end(&exec_guard);
-            return -ENOEXEC;
+            ret = -ENOEXEC;
+            goto out;
         }
-        (void)sys_exec_image(ldso_vmo, argv_buf, argv_len, argv_cnt, &info,
-                             sizeof(info));
+        (void)sys_exec_image(ldso_vmo, sc->argv_buf, argv_len, argv_cnt,
+                             &sc->info, sizeof(sc->info));
         silt_cleanup_end(&interp_guard);
     } else {
         if (neva_prepare_exec_vmo(exec_vmo) < 0) {
             silt_cleanup_end(&exec_guard);
-            return -ENOEXEC;
+            ret = -ENOEXEC;
+            goto out;
         }
-        (void)sys_exec_image(exec_vmo, argv_buf, argv_len, argv_cnt, &info,
-                             sizeof(info));
+        (void)sys_exec_image(exec_vmo, sc->argv_buf, argv_len, argv_cnt,
+                             &sc->info, sizeof(sc->info));
     }
     silt_cleanup_end(&exec_guard);
-    return -ENOEXEC;
+out:
+    free(sc);
+    return ret;
 }
 
 static int encode_wait_status(const NevaWaitResult* res) {
@@ -633,9 +746,13 @@ static void fill_waitid_siginfo(siginfo_t* infop, pid_t cpid,
 }
 
 long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage) {
-    (void)rusage;
     if ((options & ~(WNOHANG | WUNTRACED | WCONTINUED)) != 0 || pid == 0 || pid < -1) {
         return -EINVAL;
+    }
+    if (rusage) {
+        size_t sz = sizeof(time_t) > sizeof(long)
+            ? (18U * sizeof(long)) : sizeof(struct rusage);
+        memset(rusage, 0, sz);
     }
     uint64_t deadline = (options & WNOHANG) ? 0 : NEVA_DEADLINE_INFINITE;
     uint32_t flags = WAIT_REPORT_EXITED;
@@ -895,8 +1012,14 @@ long silt_sys_waitid(int which, pid_t upid, siginfo_t* infop,
 
 int silt_linux_to_neva_sig(int sig) {
     switch (sig) {
+#if !defined(__mips__)
         case 16: return 0; // Linux SIGSTKFLT (must not alias Neva SIGUSR1=16)
         case 23: return 0; // Linux SIGURG (must not alias Neva SIGTTOU=23)
+#else
+        case SIGEMT: return 0; // MIPS SIGEMT=7 must not alias Neva SIGBUS=7
+        case SIGURG: return 0; // MIPS SIGURG=21 must not alias Neva SIGTSTP=21
+#endif
+        case SIGBUS: return NEVA_NATIVE_SIGBUS;
         case SIGUSR1: return NEVA_NATIVE_SIGUSR1;
         case SIGUSR2: return NEVA_NATIVE_SIGUSR2;
         case SIGCHLD: return NEVA_NATIVE_SIGCHLD;
@@ -905,14 +1028,25 @@ int silt_linux_to_neva_sig(int sig) {
         case SIGTSTP: return NEVA_NATIVE_SIGTSTP;
         case SIGTTIN: return NEVA_NATIVE_SIGTTIN;
         case SIGTTOU: return NEVA_NATIVE_SIGTTOU;
+        case SIGXCPU: return NEVA_NATIVE_SIGXCPU;
+        case SIGXFSZ: return NEVA_NATIVE_SIGXFSZ;
+        case SIGVTALRM: return NEVA_NATIVE_SIGVTALRM;
+        case SIGPROF: return NEVA_NATIVE_SIGPROF;
+        case SIGWINCH: return NEVA_NATIVE_SIGWINCH;
+        case SIGIO: return NEVA_NATIVE_SIGIO;
+        case SIGPWR: return NEVA_NATIVE_SIGPWR;
+        case SIGSYS: return NEVA_NATIVE_SIGSYS;
         default: return (sig > 0 && sig < 32) ? sig : 0;
     }
 }
 
 int silt_neva_to_linux_sig(int neva_sig) {
     switch (neva_sig) {
+#if !defined(__mips__)
         case 10: return 0; // Unused in Neva (must not alias Linux SIGUSR1=10)
         case 12: return 0; // Unused in Neva (must not alias Linux SIGUSR2=12)
+#endif
+        case NEVA_NATIVE_SIGBUS: return SIGBUS;
         case NEVA_NATIVE_SIGUSR1: return SIGUSR1;
         case NEVA_NATIVE_SIGUSR2: return SIGUSR2;
         case NEVA_NATIVE_SIGCHLD: return SIGCHLD;
@@ -921,6 +1055,14 @@ int silt_neva_to_linux_sig(int neva_sig) {
         case NEVA_NATIVE_SIGTSTP: return SIGTSTP;
         case NEVA_NATIVE_SIGTTIN: return SIGTTIN;
         case NEVA_NATIVE_SIGTTOU: return SIGTTOU;
+        case NEVA_NATIVE_SIGXCPU: return SIGXCPU;
+        case NEVA_NATIVE_SIGXFSZ: return SIGXFSZ;
+        case NEVA_NATIVE_SIGVTALRM: return SIGVTALRM;
+        case NEVA_NATIVE_SIGPROF: return SIGPROF;
+        case NEVA_NATIVE_SIGWINCH: return SIGWINCH;
+        case NEVA_NATIVE_SIGIO: return SIGIO;
+        case NEVA_NATIVE_SIGPWR: return SIGPWR;
+        case NEVA_NATIVE_SIGSYS: return SIGSYS;
         default: return (neva_sig > 0 && neva_sig < 32) ? neva_sig : 0;
     }
 }
@@ -1068,12 +1210,21 @@ long silt_sys_kill(pid_t pid, int sig) {
         : rc == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -ESRCH;
 }
 
+#if defined(__mips__)
+typedef struct {
+    unsigned flags;
+    void (*handler)(int);
+    unsigned long mask[4];
+    void* unused;
+} SiltKSigaction;
+#else
 typedef struct {
     void (*handler)(int);
     unsigned long flags;
     void (*restorer)(void);
     uint64_t mask;
 } SiltKSigaction;
+#endif
 
 long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
                            size_t sigsetsize) {
@@ -1083,7 +1234,9 @@ long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
     if (in && (sig == SIGKILL || sig == SIGSTOP)) return -EINVAL;
 
     int neva_sig = silt_linux_to_neva_sig(sig);
-    uint32_t new_mask = in ? silt_linux_to_neva_sigmask(in->mask) : 0;
+    uint64_t in_mask = 0;
+    if (in) memcpy(&in_mask, &in->mask, sizeof(in_mask));
+    uint32_t new_mask = in ? silt_linux_to_neva_sigmask(in_mask) : 0;
     uint32_t old_mask = 0;
 
     void (*prev_user)(int) = g_user_handlers[sig];
@@ -1113,6 +1266,7 @@ long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
         return -EINVAL;
     }
     if (out) {
+        memset(out, 0, sizeof(*out));
         if (prev == (sighandler_t)silt_signal_trampoline) {
             out->handler = prev_user;
             out->flags = prev_flags;
@@ -1120,8 +1274,8 @@ long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
             out->handler = (void (*)(int))(uintptr_t)prev;
             out->flags = 0;
         }
-        out->restorer = NULL;
-        out->mask = silt_neva_to_linux_sigmask(old_mask);
+        uint64_t lmask = silt_neva_to_linux_sigmask(old_mask);
+        memcpy(&out->mask, &lmask, sizeof(lmask));
     }
     return 0;
 }
@@ -1149,9 +1303,9 @@ long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
         memcpy(&incoming, set, sizeof(incoming));
         incoming &= ~unblockable;
         uint64_t cur = live_mask;
-        if (how == 0 /* SIG_BLOCK */) cur |= incoming;
-        else if (how == 1 /* SIG_UNBLOCK */) cur &= ~incoming;
-        else if (how == 2 /* SIG_SETMASK */) cur = incoming;
+        if (how == SIG_BLOCK) cur |= incoming;
+        else if (how == SIG_UNBLOCK) cur &= ~incoming;
+        else if (how == SIG_SETMASK) cur = incoming;
         else return -EINVAL;
         cur &= ~unblockable;
         memcpy(&g_user_sigmask, &cur, sizeof(cur));

@@ -29,8 +29,39 @@ typedef struct {
     uint64_t p_align;
 } NshElf64Phdr;
 
+typedef struct {
+    uint8_t e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint32_t e_entry;
+    uint32_t e_phoff;
+    uint32_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} NshElf32Ehdr;
+
+typedef struct {
+    uint32_t p_type;
+    uint32_t p_offset;
+    uint32_t p_vaddr;
+    uint32_t p_paddr;
+    uint32_t p_filesz;
+    uint32_t p_memsz;
+    uint32_t p_flags;
+    uint32_t p_align;
+} NshElf32Phdr;
+
+#define NSH_ELF_CLASS32 1U
+#define NSH_ELF_CLASS64 2U
 #define NSH_PT_INTERP 3U
 #define NSH_ET_DYN 3U
+#define NSH_EM_MIPS 8U
 #define NSH_EM_AARCH64 183U
 
 static int nsh_find_interp(uint32_t vmo, char* out, size_t cap) {
@@ -41,35 +72,71 @@ static int nsh_find_interp(uint32_t vmo, char* out, size_t cap) {
         VM_MAP_PRIVATE | VM_MAP_DONTFORK, vmo, 0);
     if (page0 < (int64_t)USER_MMAP_BASE) return -1;
 
-    const NshElf64Ehdr* hdr = (const NshElf64Ehdr*)(uintptr_t)page0;
-    if (hdr->e_ident[0] != 0x7FU || hdr->e_ident[1] != 'E'
-        || hdr->e_ident[2] != 'L' || hdr->e_ident[3] != 'F'
-        || hdr->e_ident[4] != 2U || hdr->e_ident[5] != 1U
-        || hdr->e_machine != NSH_EM_AARCH64) {
+    const uint8_t* bytes = (const uint8_t*)(uintptr_t)page0;
+    if (bytes[0] != 0x7FU || bytes[1] != 'E'
+        || bytes[2] != 'L' || bytes[3] != 'F'
+        || bytes[5] != 1U) {
         (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
         return -1;
     }
-    if (hdr->e_type != NSH_ET_DYN
-        || hdr->e_phentsize != sizeof(NshElf64Phdr)
-        || hdr->e_phnum == 0 || hdr->e_phoff > USER_PAGE_SIZE
-        || (uint64_t)hdr->e_phnum * sizeof(NshElf64Phdr)
-               > USER_PAGE_SIZE - hdr->e_phoff) {
-        (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
-        return 0;
-    }
 
-    const NshElf64Phdr* phdrs =
-        (const NshElf64Phdr*)((const uint8_t*)(uintptr_t)page0 + hdr->e_phoff);
     int found = 0;
     uint64_t off = 0;
     uint64_t len = 0;
-    for (uint16_t i = 0; i < hdr->e_phnum; i++) {
-        if (phdrs[i].p_type == NSH_PT_INTERP) {
-            off = phdrs[i].p_offset;
-            len = phdrs[i].p_filesz;
-            found = 1;
-            break;
+    if (bytes[4] == NSH_ELF_CLASS64) {
+        NshElf64Ehdr hdr;
+        memcpy(&hdr, bytes, sizeof(hdr));
+        if (hdr.e_machine != NSH_EM_AARCH64) {
+            (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
+            return -1;
         }
+        if (hdr.e_type != NSH_ET_DYN
+            || hdr.e_phentsize != sizeof(NshElf64Phdr)
+            || hdr.e_phnum == 0 || hdr.e_phoff > USER_PAGE_SIZE
+            || (uint64_t)hdr.e_phnum * sizeof(NshElf64Phdr)
+                   > USER_PAGE_SIZE - hdr.e_phoff) {
+            (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
+            return 0;
+        }
+        for (uint16_t i = 0; i < hdr.e_phnum; i++) {
+            NshElf64Phdr ph;
+            memcpy(&ph, bytes + hdr.e_phoff + (size_t)i * sizeof(ph), sizeof(ph));
+            if (ph.p_type == NSH_PT_INTERP) {
+                off = ph.p_offset;
+                len = ph.p_filesz;
+                found = 1;
+                break;
+            }
+        }
+    } else if (bytes[4] == NSH_ELF_CLASS32) {
+        NshElf32Ehdr hdr32;
+        memcpy(&hdr32, bytes, sizeof(hdr32));
+        if (hdr32.e_machine != NSH_EM_MIPS) {
+            (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
+            return -1;
+        }
+        if (hdr32.e_type != NSH_ET_DYN
+            || hdr32.e_phentsize != sizeof(NshElf32Phdr)
+            || hdr32.e_phnum == 0 || hdr32.e_phoff > USER_PAGE_SIZE
+            || (uint64_t)hdr32.e_phnum * sizeof(NshElf32Phdr)
+                   > USER_PAGE_SIZE - hdr32.e_phoff) {
+            (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
+            return 0;
+        }
+        for (uint16_t i = 0; i < hdr32.e_phnum; i++) {
+            NshElf32Phdr ph32;
+            memcpy(&ph32, bytes + hdr32.e_phoff + (size_t)i * sizeof(ph32),
+                   sizeof(ph32));
+            if (ph32.p_type == NSH_PT_INTERP) {
+                off = ph32.p_offset;
+                len = ph32.p_filesz;
+                found = 1;
+                break;
+            }
+        }
+    } else {
+        (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
+        return -1;
     }
     (void)sys_munmap((void*)(uintptr_t)page0, USER_PAGE_SIZE);
     if (!found) return 0;

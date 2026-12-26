@@ -8,4 +8,7 @@ if [ -r /etc/conf.d/display-manager ] && [ -x /bin/ly ]; then
         exec /bin/ly
     fi
 fi
+if [ -x /bin/zsh ]; then
+    exec /bin/zsh -i
+fi
 exec /bin/sh -i
