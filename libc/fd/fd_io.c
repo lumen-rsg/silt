@@ -180,32 +180,98 @@ int openat(int directory, const char* path, int flags, ...) {
     return silt_fd_open_normalized(normalized, flags, mode);
 }
 
+#define SILT_FILE_IO_SMALL_BYTES 4096U
+#define SILT_FILE_IO_LARGE_BYTES 65536U
+
+static uint32_t g_io_small_shm;
+static uint8_t* g_io_small_map;
+static int g_io_small_busy;
+static uint32_t g_io_large_shm;
+static uint8_t* g_io_large_map;
+static int g_io_large_busy;
+
 static int remote_io(SiltOpenDescription* description, void* buffer,
                      size_t size, int write_operation) {
-    size_t complete = 0;
-    while (complete < size) {
-        uint32_t chunk = (uint32_t)(size - complete);
-        if (chunk > SILT_IO_BYTES) chunk = SILT_IO_BYTES;
-        NevaRemoteFileInfoV1 info;
-        if (silt_fd_query_file(description->handle, &info) < 0) {
-            return complete ? (int)complete : -1;
+    if (size == 0) return 0;
+    size_t bounded = size > (size_t)INT_MAX ? (size_t)INT_MAX : size;
+
+    NevaRemoteFileInfoV1 info = { 0 };
+    if (!write_operation && description->meta_cached) {
+        info.byte_size = description->cached_size;
+        info.change_generation = description->cached_change_gen;
+    } else {
+        if (silt_fd_query_file(description->handle, &info) < 0) return -1;
+        if (!write_operation && (description->status_flags & O_ACCMODE) == O_RDONLY) {
+            description->cached_size = info.byte_size;
+            description->cached_change_gen = info.change_generation;
+            description->meta_cached = 1;
+        } else {
+            description->meta_cached = 0;
         }
-        if (!write_operation) {
-            if (description->offset >= info.byte_size) break;
-            uint64_t remaining = info.byte_size - description->offset;
-            if (chunk > remaining) chunk = (uint32_t)remaining;
-        } else if (description->status_flags & O_APPEND) {
-            description->offset = info.byte_size;
+    }
+    if (!write_operation) {
+        if (description->offset >= info.byte_size) return 0;
+        uint64_t remaining = info.byte_size - description->offset;
+        if (bounded > remaining) bounded = (size_t)remaining;
+    } else if (description->status_flags & O_APPEND) {
+        description->offset = info.byte_size;
+    }
+
+    int use_small = bounded <= SILT_FILE_IO_SMALL_BYTES;
+    size_t shm_bytes = use_small ? SILT_FILE_IO_SMALL_BYTES : SILT_FILE_IO_LARGE_BYTES;
+    uint32_t* slot_shm = use_small ? &g_io_small_shm : &g_io_large_shm;
+    uint8_t** slot_map = use_small ? &g_io_small_map : &g_io_large_map;
+    int* slot_busy = use_small ? &g_io_small_busy : &g_io_large_busy;
+
+    uint32_t shm = 0;
+    uint8_t* mapping = (void*)-1;
+    int using_cached = 0;
+    if (!*slot_busy) {
+        *slot_busy = 1;
+        using_cached = 1;
+        if (!*slot_shm || !*slot_map) {
+            uint32_t fresh = sys_shm_create(shm_bytes);
+            uint8_t* fresh_map = fresh ? (uint8_t*)sys_shm_map(fresh) : (void*)-1;
+            if (fresh && fresh_map != (void*)-1) {
+                (void)sys_handle_set_flags(fresh, HANDLE_FLAG_CLOEXEC);
+                *slot_shm = fresh;
+                *slot_map = fresh_map;
+            } else {
+                if (fresh && fresh_map != (void*)-1) (void)sys_shm_unmap(fresh);
+                else if (fresh) (void)sys_handle_close(fresh);
+                *slot_busy = 0;
+                using_cached = 0;
+            }
         }
-        uint32_t shm = sys_shm_create(SILT_IO_BYTES);
-        uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
-        uint32_t transfer = mapping != (void*)-1 ? sys_handle_dup(
-            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
-        if (!shm || mapping == (void*)-1 || !transfer) {
+        if (using_cached) {
+            shm = *slot_shm;
+            mapping = *slot_map;
+        }
+    }
+    if (!using_cached) {
+        shm_bytes = bounded <= SILT_FILE_IO_SMALL_BYTES ? SILT_FILE_IO_SMALL_BYTES
+            : (bounded >= SILT_FILE_IO_LARGE_BYTES ? SILT_FILE_IO_LARGE_BYTES
+               : ((bounded + 4095U) & ~(size_t)4095U));
+        shm = sys_shm_create(shm_bytes);
+        mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
+        if (!shm || mapping == (void*)-1) {
             if (shm && mapping != (void*)-1) (void)sys_shm_unmap(shm);
             else if (shm) (void)sys_handle_close(shm);
             errno = ENOMEM;
-            return complete ? (int)complete : -1;
+            return -1;
+        }
+    }
+
+    size_t complete = 0;
+    int stale_retried = 0;
+    while (complete < bounded) {
+        uint32_t chunk = (uint32_t)(bounded - complete);
+        if (chunk > shm_bytes) chunk = (uint32_t)shm_bytes;
+        uint32_t transfer = sys_handle_dup(
+            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        if (!transfer) {
+            errno = ENOMEM;
+            break;
         }
         if (write_operation) memcpy(mapping, (const uint8_t*)buffer + complete, chunk);
         NevaFileIoV1 request = {
@@ -223,18 +289,46 @@ static int remote_io(SiltOpenDescription* description, void* buffer,
             write_operation ? REMOTE_FILE_RPC_WRITE_AT : REMOTE_FILE_RPC_READ_AT,
             (uint64_t)(uintptr_t)&request, 0, transfer, sizeof(request),
             NEVA_DEADLINE_INFINITE);
-        if (result.status == NEVA_STATUS_OK && !write_operation) {
-            memcpy((uint8_t*)buffer + complete, mapping, chunk);
-        }
         (void)sys_handle_close(transfer);
-        (void)sys_shm_unmap(shm);
+        if ((result.status == NEVA_STATUS_STALE
+             || (!write_operation && result.status == NEVA_STATUS_INVALID_ARGUMENT))
+            && !stale_retried) {
+            stale_retried = 1;
+            description->meta_cached = 0;
+            if (silt_fd_query_file(description->handle, &info) == 0) {
+                if (!write_operation) {
+                    if (description->offset >= info.byte_size) break;
+                    uint64_t rem = info.byte_size - description->offset;
+                    if (bounded - complete > rem) bounded = complete + (size_t)rem;
+                    if ((description->status_flags & O_ACCMODE) == O_RDONLY) {
+                        description->cached_size = info.byte_size;
+                        description->cached_change_gen = info.change_generation;
+                        description->meta_cached = 1;
+                    }
+                } else if (description->status_flags & O_APPEND) {
+                    description->offset = info.byte_size;
+                }
+                continue;
+            }
+        }
         if (result.status != NEVA_STATUS_OK) {
             errno = silt_fd_status_errno(result.status);
+            if (using_cached) *slot_busy = 0;
+            else (void)sys_shm_unmap(shm);
             return complete ? (int)complete : -1;
+        }
+        stale_retried = 0;
+        if (!write_operation) {
+            memcpy((uint8_t*)buffer + complete, mapping, chunk);
+        } else {
+            info.change_generation++;
         }
         description->offset += chunk;
         complete += chunk;
     }
+
+    if (using_cached) *slot_busy = 0;
+    else (void)sys_shm_unmap(shm);
     return (int)complete;
 }
 
@@ -421,5 +515,6 @@ int ftruncate(int descriptor, off_t length) {
         return silt_shm_ftruncate(description, length);
     }
     if (description->kind != SILT_DESCRIPTION_FILE) { errno = EINVAL; return -1; }
+    description->meta_cached = 0;
     return silt_fd_resize_file(description->handle, (uint64_t)length);
 }

@@ -7,24 +7,41 @@ static char   g_status_buf[256];
 void vi_flush_output(void) {
     size_t sent = 0;
     while (sent < output_size) {
-        int count = write(1, output + sent, output_size - sent);
+        ssize_t count = write(1, output + sent, output_size - sent);
+        if (count < 0 && errno == EINTR) continue;
         if (count <= 0) break;
         sent += (size_t)count;
     }
     output_size = 0;
 }
 
-static void emit(const char* text) {
-    while (*text) {
-        if (output_size == sizeof(output)) vi_flush_output();
-        output[output_size++] = *text++;
+static void emit_bytes(const char* data, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t space = sizeof(output) - output_size;
+        if (space == 0) {
+            vi_flush_output();
+            space = sizeof(output);
+        }
+        size_t chunk = len - pos;
+        if (chunk > space) chunk = space;
+        memcpy(output + output_size, data + pos, chunk);
+        output_size += chunk;
+        pos += chunk;
     }
+}
+
+static void emit(const char* text) {
+    emit_bytes(text, strlen(text));
 }
 
 void vi_set_cursor(uint32_t row, uint32_t col) {
     char sequence[40];
-    snprintf(sequence, sizeof(sequence), "\033[%u;%uH", row + 1U, col + 1U);
-    emit(sequence);
+    int n = snprintf(sequence, sizeof(sequence), "\033[%u;%uH", row + 1U, col + 1U);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(sequence) ? (size_t)n : sizeof(sequence) - 1U;
+        emit_bytes(sequence, len);
+    }
 }
 
 void vi_show_cursor(int show) {
@@ -36,53 +53,48 @@ void vi_restore_screen(void) {
     vi_flush_output();
 }
 
-static void put_at(char c, uint32_t row, uint32_t col) {
-    vi_set_cursor(row, col);
+// Position cursor once for screen_row, build a sanitized line buffer, and
+// clear to end-of-line with \033[K in a single buffered sequence.
+static void draw_line_buffered(int screen_row, const char* text, int text_len) {
+    char line_buf[VI_MAX_SCREEN_COLS];
+    int max_cols = g_screen_cols;
+    if (max_cols < 1) max_cols = 1;
+    if (max_cols > VI_MAX_SCREEN_COLS) max_cols = VI_MAX_SCREEN_COLS;
+
+    int draw_len = text_len;
+    if (draw_len < 0) draw_len = 0;
+    if (draw_len > max_cols) draw_len = max_cols;
+
     // File contents are text, never terminal escape instructions.
-    char text[2] = {(c >= 32 && c <= 126) ? c : ' ', 0};
-    emit(text);
-}
-
-static void draw_char_at(char c, int row, int col) {
-    put_at(c, (uint32_t)row, (uint32_t)col);
-}
-
-static void draw_string_at(const char* s, int row, int col, int max_len) {
-    int c = col;
-    while (*s && c < max_len) {
-        draw_char_at(*s++, row, c++);
+    for (int i = 0; i < draw_len; i++) {
+        char c = text[i];
+        line_buf[i] = (c >= 32 && c <= 126) ? c : ' ';
     }
+
+    vi_set_cursor((uint32_t)screen_row, 0);
+    if (draw_len > 0) emit_bytes(line_buf, (size_t)draw_len);
+    emit("\033[K");
 }
 
 static void draw_title_bar(void) {
-    for (int c = 0; c < g_screen_cols; c++) {
-        draw_char_at(' ', 0, c);
-    }
+    char title[300];
+    int len;
     if (g_filename[0]) {
-        draw_string_at(" vi: ", 0, 0, g_screen_cols);
-        draw_string_at(g_filename, 0, 5, g_screen_cols);
+        len = snprintf(title, sizeof(title), " vi: %s", g_filename);
     } else {
-        draw_string_at(" vi: [New File]", 0, 0, g_screen_cols);
+        len = snprintf(title, sizeof(title), " vi: [New File]");
     }
+    if (len < 0) len = 0;
+    if ((size_t)len >= sizeof(title)) len = (int)(sizeof(title) - 1U);
+    draw_line_buffered(0, title, len);
 }
 
 static void draw_edit_line(int screen_row, int buf_row) {
-    int y = screen_row;
     if (buf_row >= 0 && buf_row < g_buf.count) {
         Line* l = &g_buf.lines[buf_row];
-        int len = l->len;
-        if (len > g_screen_cols) len = g_screen_cols;
-        for (int c = 0; c < len; c++) {
-            draw_char_at(l->data[c], y, c);
-        }
-        for (int c = len; c < g_screen_cols; c++) {
-            draw_char_at(' ', y, c);
-        }
+        draw_line_buffered(screen_row, l->data, l->len);
     } else {
-        draw_char_at('~', y, 0);
-        for (int c = 1; c < g_screen_cols; c++) {
-            draw_char_at(' ', y, c);
-        }
+        draw_line_buffered(screen_row, "~", 1);
     }
 }
 
@@ -141,13 +153,14 @@ void vi_draw_status_bar(void) {
     }
     g_status_buf[pos] = '\0';
 
-    int c;
-    for (c = 0; c < pos && c < g_screen_cols; c++) {
-        draw_char_at(g_status_buf[c], y, c);
-    }
-    for (; c < g_screen_cols; c++) {
-        draw_char_at(' ', y, c);
-    }
+    draw_line_buffered(y, g_status_buf, pos);
+}
+
+static uint32_t clamped_cursor_col(void) {
+    int col = g_cursor_col;
+    if (col < 0) col = 0;
+    if (col >= g_screen_cols) col = g_screen_cols - 1;
+    return (uint32_t)col;
 }
 
 void vi_editor_draw_all(void) {
@@ -162,14 +175,14 @@ void vi_editor_draw_all(void) {
     vi_draw_status_bar();
 
     int screen_y = 1 + (g_cursor_row - g_scroll_top);
-    vi_set_cursor((uint32_t)screen_y, (uint32_t)g_cursor_col);
+    vi_set_cursor((uint32_t)screen_y, clamped_cursor_col());
 }
 
 void vi_editor_draw_current_line(void) {
     int screen_y = 1 + (g_cursor_row - g_scroll_top);
     if (screen_y < 1 || screen_y >= g_screen_rows - 1) return;
     draw_edit_line(screen_y, g_cursor_row);
-    vi_set_cursor((uint32_t)screen_y, (uint32_t)g_cursor_col);
+    vi_set_cursor((uint32_t)screen_y, clamped_cursor_col());
 }
 
 void vi_ensure_cursor_visible(void) {

@@ -77,10 +77,54 @@ static inline int silt_dns_skip_name(const uint8_t* pkt, size_t pkt_len,
     return -1;
 }
 
-static inline int silt_dns_parse_response(const uint8_t* pkt, size_t pkt_len,
-                                          uint16_t expected_txid,
-                                          uint32_t* ips_out, size_t max_ips,
-                                          size_t* count_out) {
+static inline int silt_dns_question_matches(const uint8_t* pkt, size_t pkt_len,
+                                            size_t* pos_inout,
+                                            const uint8_t* expected_q,
+                                            size_t expected_q_len) {
+    if (!expected_q || expected_q_len < 5U) return 0;
+    size_t pos = *pos_inout;
+    size_t qpos = 0;
+    size_t name_end = expected_q_len - 4U;
+    // Compare echoed QNAME labels case-insensitively, supporting uncompressed
+    // labels (standard DNS responses echo the question uncompressed at offset 12).
+    while (qpos < name_end) {
+        if (pos >= pkt_len) return -1;
+        uint8_t elen = expected_q[qpos];
+        uint8_t plen = pkt[pos];
+        if (elen != plen) return -1;
+        if (elen == 0) {
+            pos++;
+            qpos++;
+            break;
+        }
+        if ((elen & 0xC0U) != 0) return -1;
+        if (pos + 1U + plen > pkt_len || qpos + 1U + elen > name_end) return -1;
+        for (uint8_t i = 0; i < elen; i++) {
+            uint8_t a = pkt[pos + 1U + i];
+            uint8_t b = expected_q[qpos + 1U + i];
+            if (a >= 'A' && a <= 'Z') a = (uint8_t)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (uint8_t)(b - 'A' + 'a');
+            if (a != b) return -1;
+        }
+        pos += 1U + plen;
+        qpos += 1U + elen;
+    }
+    if (qpos != name_end || pos + 4U > pkt_len) return -1;
+    for (size_t i = 0; i < 4U; i++) {
+        if (pkt[pos + i] != expected_q[name_end + i]) return -1;
+    }
+    *pos_inout = pos + 4U;
+    return 0;
+}
+
+static inline int silt_dns_parse_response_checked(const uint8_t* pkt,
+                                                  size_t pkt_len,
+                                                  uint16_t expected_txid,
+                                                  const uint8_t* expected_q,
+                                                  size_t expected_q_len,
+                                                  uint32_t* ips_out,
+                                                  size_t max_ips,
+                                                  size_t* count_out) {
     if (!pkt || !ips_out || !count_out || pkt_len < 12U) return -1;
     uint16_t txid = (uint16_t)(((uint16_t)pkt[0] << 8) | pkt[1]);
     if (txid != expected_txid) return -1;
@@ -92,10 +136,18 @@ static inline int silt_dns_parse_response(const uint8_t* pkt, size_t pkt_len,
     uint16_t ancount = (uint16_t)(((uint16_t)pkt[6] << 8) | pkt[7]);
 
     size_t pos = 12U;
-    for (uint16_t q = 0; q < qdcount; q++) {
-        if (silt_dns_skip_name(pkt, pkt_len, &pos) < 0) return -1;
-        if (pos + 4U > pkt_len) return -1;
-        pos += 4U;
+    if (expected_q && expected_q_len > 0) {
+        if (qdcount != 1U) return -1;
+        if (silt_dns_question_matches(pkt, pkt_len, &pos, expected_q,
+                                      expected_q_len) < 0) {
+            return -1;
+        }
+    } else {
+        for (uint16_t q = 0; q < qdcount; q++) {
+            if (silt_dns_skip_name(pkt, pkt_len, &pos) < 0) return -1;
+            if (pos + 4U > pkt_len) return -1;
+            pos += 4U;
+        }
     }
 
     size_t found = 0;
@@ -117,4 +169,12 @@ static inline int silt_dns_parse_response(const uint8_t* pkt, size_t pkt_len,
     }
     *count_out = found;
     return found > 0 ? 0 : -1;
+}
+
+static inline int silt_dns_parse_response(const uint8_t* pkt, size_t pkt_len,
+                                          uint16_t expected_txid,
+                                          uint32_t* ips_out, size_t max_ips,
+                                          size_t* count_out) {
+    return silt_dns_parse_response_checked(
+        pkt, pkt_len, expected_txid, NULL, 0, ips_out, max_ips, count_out);
 }

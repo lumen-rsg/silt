@@ -5,20 +5,172 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <syslog.h>
+#include <unistd.h>
+
+static SiltSysLock g_syslog_lock;
+static char g_syslog_ident[64];
+static int g_syslog_opt;
+static int g_syslog_facility = LOG_USER;
+static int g_syslog_mask = 0xff;
+static uint32_t g_syslog_kmsg_handle;
+static int g_syslog_kmsg_probed;
+
+void silt_sys_syslog_reset_locks_in_child(void) {
+    silt_sys_lock_reset(&g_syslog_lock);
+}
+
+static uint32_t syslog_kmsg_handle(void) {
+    silt_sys_lock(&g_syslog_lock);
+    if (!g_syslog_kmsg_probed) {
+        g_syslog_kmsg_probed = 1;
+        NevaStartupHandleV1 rec;
+        if (neva_startup_find("kmsg", &rec) == NEVA_STATUS_OK && rec.handle) {
+            g_syslog_kmsg_handle = rec.handle;
+        }
+    }
+    uint32_t h = g_syslog_kmsg_handle;
+    silt_sys_unlock(&g_syslog_lock);
+    return h;
+}
+
+static void silt_syslog_emit(int priority, const char* fmt, va_list ap) {
+    int saved_errno = errno;
+    if (!fmt) {
+        errno = saved_errno;
+        return;
+    }
+
+    char ident[64];
+    int opt = 0;
+    int fac = LOG_USER;
+    int mask = 0xff;
+    silt_sys_lock(&g_syslog_lock);
+    mask = g_syslog_mask;
+    opt = g_syslog_opt;
+    fac = g_syslog_facility;
+    memcpy(ident, g_syslog_ident, sizeof(ident));
+    silt_sys_unlock(&g_syslog_lock);
+
+    if ((mask & LOG_MASK(priority & 7)) == 0) {
+        errno = saved_errno;
+        return;
+    }
+    if ((priority & LOG_FACMASK) == 0) {
+        priority |= fac;
+    }
+
+    struct timespec ts = { 0 };
+    (void)silt_sys_clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t pid = (uint64_t)sys_getpid();
+    const char* tag = ident[0] ? ident : "silt";
+
+    char buf[1024];
+    int hdr = snprintf(buf, sizeof(buf), "<%d>[%llu] %s[%llu]: ",
+                       priority, (unsigned long long)ts.tv_sec,
+                       tag, (unsigned long long)pid);
+    if (hdr < 0) {
+        errno = saved_errno;
+        return;
+    }
+    size_t pos = (size_t)hdr >= sizeof(buf) - 1U ? (sizeof(buf) - 2U) : (size_t)hdr;
+    errno = saved_errno;
+    int body = vsnprintf(buf + pos, sizeof(buf) - pos - 1U, fmt, ap);
+    if (body > 0) {
+        size_t blen = (size_t)body;
+        if (blen >= sizeof(buf) - pos - 1U) pos = sizeof(buf) - 2U;
+        else pos += blen;
+    }
+    if (pos == 0U || buf[pos - 1U] != '\n') {
+        buf[pos++] = '\n';
+    }
+    buf[pos] = '\0';
+
+    int delivered = 0;
+    uint32_t kmsg_h = syslog_kmsg_handle();
+    if (kmsg_h) {
+        if ((int64_t)sys_rpc(kmsg_h, FILE_RPC_WRITE,
+                             (uint64_t)(uintptr_t)buf, pos) >= 0) {
+            delivered = 1;
+        }
+    }
+    if (!delivered) {
+        long log_fd = silt_sys_openat(
+            AT_FDCWD, "/var/log/syslog",
+            O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0640);
+        if (log_fd >= 0) {
+            if (silt_sys_write((int)log_fd, buf, pos) > 0) {
+                delivered = 1;
+            }
+            (void)silt_sys_close((int)log_fd);
+        }
+    }
+    if (!delivered || (opt & LOG_PERROR) != 0) {
+        (void)silt_sys_write(STDERR_FILENO, buf, pos);
+    }
+    errno = saved_errno;
+}
+
+__attribute__((visibility("default")))
+void openlog(const char* ident, int opt, int facility) {
+    silt_sys_lock(&g_syslog_lock);
+    if (ident) {
+        size_t n = strnlen(ident, sizeof(g_syslog_ident) - 1U);
+        memcpy(g_syslog_ident, ident, n);
+        g_syslog_ident[n] = '\0';
+    } else {
+        g_syslog_ident[0] = '\0';
+    }
+    g_syslog_opt = opt;
+    g_syslog_facility = facility ? facility : LOG_USER;
+    silt_sys_unlock(&g_syslog_lock);
+}
+
+__attribute__((visibility("default")))
+void closelog(void) {
+    silt_sys_lock(&g_syslog_lock);
+    g_syslog_ident[0] = '\0';
+    g_syslog_opt = 0;
+    g_syslog_facility = LOG_USER;
+    silt_sys_unlock(&g_syslog_lock);
+}
+
+__attribute__((visibility("default")))
+int setlogmask(int maskpri) {
+    silt_sys_lock(&g_syslog_lock);
+    int prev = g_syslog_mask;
+    if (maskpri != 0) g_syslog_mask = maskpri;
+    silt_sys_unlock(&g_syslog_lock);
+    return prev;
+}
+
+__attribute__((visibility("default")))
+void vsyslog(int priority, const char* fmt, va_list ap) {
+    silt_syslog_emit(priority, fmt, ap);
+}
+
+__attribute__((visibility("default")))
+void syslog(int priority, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    silt_syslog_emit(priority, fmt, ap);
+    va_end(ap);
+}
 
 __attribute__((visibility("default")))
 void vsyslog_r(int priority, void* data, const char* fmt, va_list ap) {
-    (void)priority;
     (void)data;
-    (void)fmt;
-    (void)ap;
+    silt_syslog_emit(priority, fmt, ap);
 }
 
 __attribute__((visibility("default")))
 void syslog_r(int priority, void* data, const char* fmt, ...) {
-    (void)priority;
-    (void)data;
-    (void)fmt;
+    va_list ap;
+    va_start(ap, fmt);
+    vsyslog_r(priority, data, fmt, ap);
+    va_end(ap);
 }
 
 #define AUTH_LOGIN 1U
@@ -118,6 +270,19 @@ int silt_credential_apply(uint32_t token) {
     if (sys_credential_apply(token) != 0) {
         (void)sys_handle_close(token);
         errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int silt_credential_close(uint32_t token) {
+    if (token == NEVA_INVALID_HANDLE) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (sys_handle_close(token) != NEVA_STATUS_OK) {
+        errno = EBADF;
         return -1;
     }
     return 0;

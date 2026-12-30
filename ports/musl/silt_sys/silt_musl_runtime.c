@@ -233,6 +233,7 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
     uintptr_t euid = neva_geteuid();
     uintptr_t gid = neva_getgid();
     uintptr_t egid = neva_getegid();
+    uintptr_t secure = (uid != euid || gid != egid) ? 1U : 0U;
 
     envp_and_auxv[idx++] = AT_PAGESZ;  envp_and_auxv[idx++] = USER_PAGE_SIZE;
     envp_and_auxv[idx++] = AT_RANDOM;  envp_and_auxv[idx++] = (uintptr_t)rand_bytes;
@@ -240,7 +241,7 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
     envp_and_auxv[idx++] = AT_EUID;    envp_and_auxv[idx++] = euid;
     envp_and_auxv[idx++] = AT_GID;     envp_and_auxv[idx++] = gid;
     envp_and_auxv[idx++] = AT_EGID;    envp_and_auxv[idx++] = egid;
-    envp_and_auxv[idx++] = AT_SECURE;  envp_and_auxv[idx++] = 0;
+    envp_and_auxv[idx++] = AT_SECURE;  envp_and_auxv[idx++] = secure;
     envp_and_auxv[idx++] = AT_NULL;    envp_and_auxv[idx++] = 0;
 
     char* prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char*)"";

@@ -140,22 +140,16 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
         NevaStatus status = NEVA_STATUS_WOULD_BLOCK;
         if (event_count == 1) {
             status = sys_event_wait_epoch(events[0], effective_deadline, epoch);
+        } else if (event_count <= NEVA_EVENT_WAIT_ANY_MAX) {
+            status = sys_event_wait_any_epoch(
+                events, (uint32_t)event_count, effective_deadline, epoch);
         } else {
-            for (size_t i = 1; i < event_count; i++) {
-                NevaStatus peek = sys_event_wait(
-                    events[i], 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK);
-                if (peek != NEVA_STATUS_WOULD_BLOCK) {
-                    status = peek;
-                    break;
-                }
+            uint64_t slice = now + SILT_POLL_SLICE_NS;
+            if (effective_deadline != NEVA_DEADLINE_INFINITE && effective_deadline < slice) {
+                slice = effective_deadline;
             }
-            if (status == NEVA_STATUS_WOULD_BLOCK) {
-                uint64_t slice = now + SILT_POLL_SLICE_NS;
-                if (effective_deadline != NEVA_DEADLINE_INFINITE && effective_deadline < slice) {
-                    slice = effective_deadline;
-                }
-                status = sys_event_wait_epoch(events[0], slice, epoch);
-            }
+            status = sys_event_wait_any_epoch(
+                events, NEVA_EVENT_WAIT_ANY_MAX, slice, epoch);
         }
         close_events(events, event_count);
 

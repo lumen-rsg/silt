@@ -152,11 +152,30 @@ int tcflush(int descriptor, int selector) {
     return terminal_control(descriptor, PTY_SLAVE_RPC_FLUSH, (uint32_t)selector + 1U);
 }
 
+static volatile sig_atomic_t g_getpass_sig;
+
+static void getpass_sig_handler(int sig) {
+    g_getpass_sig = sig;
+}
+
+static void getpass_zero(void* ptr, size_t len) {
+    volatile unsigned char* p = (volatile unsigned char*)ptr;
+    while (len--) *p++ = 0;
+}
+
 char* getpass(const char* prompt) {
     static char buf[128];
+    getpass_zero(buf, sizeof(buf));
     int tty_fd = open("/dev/tty", O_RDWR | O_NOCTTY);
     int in_fd = tty_fd >= 0 ? tty_fd : STDIN_FILENO;
     int out_fd = tty_fd >= 0 ? tty_fd : STDERR_FILENO;
+
+    struct sigaction sa_new, sa_old_int, sa_old_tstp;
+    memset(&sa_new, 0, sizeof(sa_new));
+    sa_new.sa_handler = getpass_sig_handler;
+    g_getpass_sig = 0;
+    int have_int = (sigaction(SIGINT, &sa_new, &sa_old_int) == 0);
+    int have_tstp = (sigaction(SIGTSTP, &sa_new, &sa_old_tstp) == 0);
 
     struct termios saved;
     int echo_disabled = 0;
@@ -176,6 +195,10 @@ char* getpass(const char* prompt) {
     size_t pos = 0;
     int err = 0;
     for (;;) {
+        if (g_getpass_sig != 0) {
+            err = 1;
+            break;
+        }
         char ch = 0;
         ssize_t n = read(in_fd, &ch, 1);
         if (n < 0) {
@@ -195,7 +218,20 @@ char* getpass(const char* prompt) {
     (void)write(out_fd, "\n", 1);
     if (tty_fd >= 0) (void)close(tty_fd);
 
-    if (err && pos == 0) return NULL;
+    if (have_int) (void)sigaction(SIGINT, &sa_old_int, NULL);
+    if (have_tstp) (void)sigaction(SIGTSTP, &sa_old_tstp, NULL);
+
+    if (g_getpass_sig != 0) {
+        int sig = (int)g_getpass_sig;
+        getpass_zero(buf, sizeof(buf));
+        (void)raise(sig);
+        errno = EINTR;
+        return NULL;
+    }
+    if (err && pos == 0) {
+        getpass_zero(buf, sizeof(buf));
+        return NULL;
+    }
     return buf;
 }
 

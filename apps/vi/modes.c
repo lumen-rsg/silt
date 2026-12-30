@@ -142,9 +142,12 @@ void vi_handle_insert(char c) {
 
     if (c == '\n' || c == '\r') {
         int pos = g_cursor_col;
+        if (pos > l->len) pos = l->len;
         int remaining = l->len - pos;
 
         vi_buffer_insert_line(g_cursor_row + 1);
+        // Re-fetch l after vi_buffer_insert_line() which may reallocate g_buf.lines.
+        l = &g_buf.lines[g_cursor_row];
         Line* new_line = &g_buf.lines[g_cursor_row + 1];
         vi_line_ensure_cap(new_line, remaining + 1);
 
@@ -184,10 +187,7 @@ void vi_handle_insert(char c) {
             prev->data[prev_len + cur_len] = '\0';
             prev->len = prev_len + cur_len;
 
-            for (int i = g_cursor_row; i < g_buf.count - 1; i++) {
-                g_buf.lines[i] = g_buf.lines[i + 1];
-            }
-            g_buf.count--;
+            vi_buffer_delete_line(g_cursor_row);
 
             g_cursor_row--;
             g_cursor_col = prev_len;

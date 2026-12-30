@@ -67,10 +67,31 @@ int nsh_exec(uint32_t root, const char* name,
              uint16_t argument_count,
              int background, uint32_t shell_group,
              ShellJob jobs[SHELL_JOB_MAX]) {
-    char path[NEVA_FS_PATH_MAX + 1U] = "/bin/";
+    char path[NEVA_FS_PATH_MAX + 1U];
+    if (!name) return -1;
     size_t length = strlen(name);
-    if (length == 0 || length > NEVA_FS_PATH_MAX - 5U) return -1;
-    memcpy(path + 5U, name, length + 1U);
+    if (length == 0 || length > NEVA_FS_PATH_MAX) return -1;
+    int has_slash = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (name[i] == '/') {
+            has_slash = 1;
+            break;
+        }
+    }
+    if (!has_slash) {
+        if ((length == 1U && name[0] == '.')
+            || (length == 2U && name[0] == '.' && name[1] == '.')
+            || length > NEVA_FS_PATH_MAX - 5U) {
+            return -1;
+        }
+        memcpy(path, "/bin/", 5U);
+        memcpy(path + 5U, name, length + 1U);
+    } else {
+        // Never prepend /bin/ when name contains '/'; require an explicit
+        // absolute path so relative traversal like ../tmp/prog is rejected.
+        if (name[0] != '/') return -1;
+        memcpy(path, name, length + 1U);
+    }
     NevaStartupHandleV1 self_record;
     int use_self = strcmp(name, "shell") == 0
         && neva_startup_find("self.exec", &self_record) == NEVA_STATUS_OK;
@@ -333,32 +354,80 @@ void nsh_launch_sshd(void) {
         sys_exit(1);
     }
 
-    uint32_t keygen_vmo = nsh_open_exec_vmo(root, "/bin/ssh-keygen");
-    if (!keygen_vmo) {
-        neva_println("sshd.service: FAIL open /bin/ssh-keygen");
-        sys_exit(127);
+    // Ensure /etc/ssh exists before generating the SSH host key there
+    // (never store private host keys in world-writable /tmp).
+    uint32_t ssh_dir = nsh_resolve(
+        root, "/etc/ssh", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ);
+    if (ssh_dir) {
+        (void)sys_handle_close(ssh_dir);
+    } else {
+        uint32_t etc_dir = nsh_resolve(
+            root, "/etc", NEVA_RESOLVE_FLAG_DIRECTORY,
+            HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ
+                | HANDLE_RIGHT_CREATE);
+        if (etc_dir) {
+            NevaDirectoryInfoV1 dinfo = { 0 };
+            if (sys_service_call(
+                    etc_dir, DIRECTORY_RPC_QUERY, (uint64_t)(uintptr_t)&dinfo,
+                    0, 0, sizeof(dinfo), NEVA_DEADLINE_INFINITE).status
+                    == NEVA_STATUS_OK) {
+                _Alignas(8) uint8_t payload[sizeof(NevaFsMutationV1) + 3U] = { 0 };
+                NevaFsMutationV1* req = (NevaFsMutationV1*)payload;
+                *req = (NevaFsMutationV1){
+                    .magic = NEVA_MUTATION_MAGIC,
+                    .version = NEVA_FILESYSTEM_ABI_VERSION,
+                    .size = sizeof(*req),
+                    .name_offset = sizeof(*req),
+                    .name_length = 3U,
+                    .kind = NEVA_FS_KIND_DIRECTORY,
+                    .requested_rights = HANDLE_RIGHT_METADATA_READ,
+                    .mode = 0755U,
+                    .expected_directory_generation = dinfo.directory_generation,
+                };
+                memcpy(payload + sizeof(*req), "ssh", 3U);
+                NevaServiceResult created = sys_service_call(
+                    etc_dir, DIRECTORY_RPC_CREATE, (uint64_t)(uintptr_t)payload,
+                    0, 0, sizeof(*req) + 3U, NEVA_DEADLINE_INFINITE);
+                if (created.handle) (void)sys_handle_close(created.handle);
+            }
+            (void)sys_handle_close(etc_dir);
+        }
     }
-    static const char keygen_args[] =
-        "/bin/ssh-keygen\0-q\0-t\0ed25519\0-N\0\0-f\0/tmp/ssh_host_ed25519_key";
-    NevaForkResult forked = sys_fork_capability();
-    if (forked.child_pid == 0) {
-        (void)nsh_exec_vmo_vector(
-            root, keygen_vmo, keygen_args, sizeof(keygen_args), 8);
-        sys_exit(127);
-    }
-    (void)sys_handle_close(keygen_vmo);
-    if (forked.child_pid <= 0 || !forked.child_process_handle) sys_exit(127);
-    NevaWaitResult keygen_wait = sys_wait_capability(
-        forked.child_process_handle, WAIT_REPORT_EXITED,
-        NEVA_DEADLINE_INFINITE);
-    (void)sys_handle_close(forked.child_process_handle);
-    if (keygen_wait.status != NEVA_STATUS_OK || keygen_wait.exit_status != 0) {
-        neva_println("sshd.service: FAIL ssh-keygen");
-        sys_exit(1);
+
+    uint32_t existing_key = nsh_resolve(
+        root, "/etc/ssh/ssh_host_ed25519_key", 0,
+        HANDLE_RIGHT_METADATA_READ);
+    if (existing_key) {
+        (void)sys_handle_close(existing_key);
+    } else {
+        uint32_t keygen_vmo = nsh_open_exec_vmo(root, "/bin/ssh-keygen");
+        if (!keygen_vmo) {
+            neva_println("sshd.service: FAIL open /bin/ssh-keygen");
+            sys_exit(127);
+        }
+        static const char keygen_args[] =
+            "/bin/ssh-keygen\0-q\0-t\0ed25519\0-N\0\0-f\0/etc/ssh/ssh_host_ed25519_key";
+        NevaForkResult forked = sys_fork_capability();
+        if (forked.child_pid == 0) {
+            (void)nsh_exec_vmo_vector(
+                root, keygen_vmo, keygen_args, sizeof(keygen_args), 8);
+            sys_exit(127);
+        }
+        (void)sys_handle_close(keygen_vmo);
+        if (forked.child_pid <= 0 || !forked.child_process_handle) sys_exit(127);
+        NevaWaitResult keygen_wait = sys_wait_capability(
+            forked.child_process_handle, WAIT_REPORT_EXITED,
+            NEVA_DEADLINE_INFINITE);
+        (void)sys_handle_close(forked.child_process_handle);
+        if (keygen_wait.status != NEVA_STATUS_OK || keygen_wait.exit_status != 0) {
+            neva_println("sshd.service: FAIL ssh-keygen");
+            sys_exit(1);
+        }
     }
 
     uint32_t pub = nsh_resolve(
-        root, "/tmp/ssh_host_ed25519_key.pub", 0,
+        root, "/etc/ssh/ssh_host_ed25519_key.pub", 0,
         HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
     uint32_t shm = pub ? sys_shm_create(4096) : 0;
     uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
@@ -404,8 +473,9 @@ void nsh_launch_sshd(void) {
         sys_exit(127);
     }
     neva_log_ok("SSHD_SERVICE: starting /bin/sshd on port 22");
-    static const char sshd_args[] = "/bin/sshd\0-D\0-f\0/etc/ssh/sshd_config";
-    (void)nsh_exec_vmo_vector(root, sshd_vmo, sshd_args, sizeof(sshd_args), 4);
+    static const char sshd_args[] =
+        "/bin/sshd\0-D\0-f\0/etc/ssh/sshd_config\0-h\0/etc/ssh/ssh_host_ed25519_key";
+    (void)nsh_exec_vmo_vector(root, sshd_vmo, sshd_args, sizeof(sshd_args), 6);
     sys_exit(127);
 }
 

@@ -134,11 +134,14 @@ typedef struct {
     uint8_t dir_writable;
     uint8_t dir_eof;
     uint8_t meta_cached;
+    uint8_t lock_id_valid;
     uint64_t dir_cookie;
     uint64_t offset;
     uint64_t aux_value;
     uint64_t cached_size;
     uint64_t cached_change_gen;
+    uint64_t lock_vol_id;
+    uint64_t lock_obj_id;
     uint16_t shm_seals;
     char* proc_buf;
     size_t proc_len;
@@ -183,6 +186,7 @@ long silt_sys_close(int fd);
 long silt_sys_dup(int oldfd);
 long silt_sys_dup3(int oldfd, int newfd, int flags);
 long silt_sys_fcntl(int fd, int cmd, long arg);
+long silt_sys_fd_flock(int fd, int op);
 long silt_sys_pipe2(int pipefd[2], int flags);
 long silt_sys_lseek(int fd, off_t offset, int whence);
 long silt_sys_read(int fd, void* buf, size_t count);
@@ -383,6 +387,7 @@ void silt_sys_lock_reset(SiltSysLock* lock);
 void silt_sys_event_reset_locks_in_child(void);
 void silt_sys_mem_reset_locks_in_child(void);
 void silt_sys_procfs_reset_locks_in_child(void);
+void silt_sys_syslog_reset_locks_in_child(void);
 extern SiltSysLock g_silt_fd_lock;
 
 // Time, RNG, & misc syscalls (sys_time_misc.c)
@@ -397,6 +402,7 @@ long silt_sys_setitimer(int which, const struct itimerval* new_v,
                         struct itimerval* old_v);
 long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags);
 long silt_sys_uname(struct utsname* buf);
+long silt_sys_sethostname(const char* name, size_t len);
 long silt_sys_prlimit64(pid_t pid, unsigned int resource, const void* new_rlim,
                         void* old_rlim);
 long silt_sys_reboot(int magic1, int magic2, int cmd, void* arg);

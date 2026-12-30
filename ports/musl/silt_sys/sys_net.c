@@ -3,6 +3,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/un.h>
 
 #define TCPIP_IPC_CHUNK 4000U
@@ -100,12 +101,28 @@ int silt_sys_socket_poll_ready(int sock_id, short events, short* revents_out,
     return 0;
 }
 
+static int tcpip_wait_event(uint32_t* ev_slot, uint64_t deadline_ns,
+                            uint64_t epoch) {
+    if (!*ev_slot) *ev_slot = silt_sys_socket_dup_wait_event();
+    if (*ev_slot) {
+        NevaStatus st = sys_event_wait_any_epoch(
+            ev_slot, 1U, deadline_ns, epoch);
+        if (st == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+            return -EINTR;
+        }
+        return 0;
+    }
+    sys_sleep(5);
+    return (sys_signal_epoch() != epoch) ? -EINTR : 0;
+}
+
 long silt_sys_socket_read_id(int sock_id, int status_flags, void* buf, size_t len) {
     uint32_t ep = tcpip_endpoint();
     if (!ep || sock_id < 0) return -EBADF;
     if (len == 0) return 0;
     size_t got = 0;
     uint32_t ev = NEVA_INVALID_HANDLE;
+    uint64_t epoch = sys_signal_epoch();
     while (got < len) {
         size_t chunk = len - got;
         if (chunk > TCPIP_IPC_CHUNK) chunk = TCPIP_IPC_CHUNK;
@@ -122,11 +139,9 @@ long silt_sys_socket_read_id(int sock_id, int status_flags, void* buf, size_t le
                 if (ev) (void)sys_handle_close(ev);
                 return -EAGAIN;
             }
-            if (!ev) ev = silt_sys_socket_dup_wait_event();
-            if (ev) {
-                (void)sys_event_wait(ev, silt_sys_now_ns() + 500000000ULL, 0);
-            } else {
-                sys_sleep(5);
+            if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                if (ev) (void)sys_handle_close(ev);
+                return -EINTR;
             }
             continue;
         }
@@ -143,6 +158,8 @@ long silt_sys_socket_write_id(int sock_id, int status_flags, const void* buf,
     uint32_t ep = tcpip_endpoint();
     if (!ep || sock_id < 0) return -EBADF;
     size_t sent = 0;
+    uint32_t ev = NEVA_INVALID_HANDLE;
+    uint64_t epoch = sys_signal_epoch();
     while (sent < len) {
         size_t chunk = len - sent;
         if (chunk > TCPIP_IPC_CHUNK) chunk = TCPIP_IPC_CHUNK;
@@ -151,15 +168,20 @@ long silt_sys_socket_write_id(int sock_id, int status_flags, const void* buf,
         if (rc < 0) {
             if (sent > 0) break;
             if (rc == NEVA_STATUS_WOULD_BLOCK && (status_flags & O_NONBLOCK) == 0) {
-                sys_sleep(5);
+                if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                    if (ev) (void)sys_handle_close(ev);
+                    return -EINTR;
+                }
                 continue;
             }
+            if (ev) (void)sys_handle_close(ev);
             return tcpip_errno(rc);
         }
         if (rc == 0) break;
         sent += (size_t)rc;
         if ((size_t)rc < chunk) break;
     }
+    if (ev) (void)sys_handle_close(ev);
     return (long)sent;
 }
 
@@ -319,15 +341,14 @@ long silt_sys_bind(int fd, const struct sockaddr* addr, socklen_t addrlen) {
         uint32_t ep = tcpip_endpoint();
         if (!ep) return -EACCES;
 
-        int mfd = (int)silt_sys_openat(AT_FDCWD, norm, O_CREAT | O_EXCL | O_WRONLY, 0666);
-        if (mfd < 0) return mfd == -EEXIST ? -EADDRINUSE : mfd;
-
         uint64_t cookie[2] = { 0, 0 };
-        (void)silt_sys_getrandom(cookie, sizeof(cookie), 0);
-        if (cookie[0] == 0 && cookie[1] == 0) {
-            cookie[0] = (uint64_t)sys_getpid() ^ 0x554E4958ULL;
-            cookie[1] = 0x517CC1B727220A95ULL;
+        if (silt_sys_getrandom(cookie, sizeof(cookie), 0) != (long)sizeof(cookie)
+            || (cookie[0] == 0 && cookie[1] == 0)) {
+            return -EIO;
         }
+
+        int mfd = (int)silt_sys_openat(AT_FDCWD, norm, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (mfd < 0) return mfd == -EEXIST ? -EADDRINUSE : mfd;
         uint32_t listen_r = 0, listen_w = 0;
         if (sys_byte_stream_create(&listen_r, &listen_w) != NEVA_STATUS_OK) {
             (void)silt_sys_close(mfd);
@@ -481,10 +502,14 @@ long silt_sys_accept4(int fd, struct sockaddr* addr, socklen_t* addrlen, int fla
 
     if (d->kind != SILT_SYS_SOCKET) return -ENOTSOCK;
     uint32_t ep = tcpip_endpoint();
+    if (!ep) return -EACCES;
+    uint32_t ev = NEVA_INVALID_HANDLE;
+    uint64_t epoch = sys_signal_epoch();
     for (;;) {
         int64_t rc = (int64_t)sys_ipc_call(
             ep, TCPIP_ACCEPT, (uint64_t)d->handle, 0, 0);
         if (rc >= 0) {
+            if (ev) (void)sys_handle_close(ev);
             int nd = silt_sys_desc_alloc(
                 SILT_SYS_SOCKET, (uint32_t)rc, 0,
                 O_RDWR | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0), NULL);
@@ -503,9 +528,13 @@ long silt_sys_accept4(int fd, struct sockaddr* addr, socklen_t* addrlen, int fla
             return nfd;
         }
         if (rc == NEVA_STATUS_WOULD_BLOCK && (d->status_flags & O_NONBLOCK) == 0) {
-            sys_sleep(5);
+            if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                if (ev) (void)sys_handle_close(ev);
+                return -EINTR;
+            }
             continue;
         }
+        if (ev) (void)sys_handle_close(ev);
         return tcpip_errno(rc);
     }
 }
@@ -590,6 +619,7 @@ long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen) {
 
     uint64_t deadline = silt_sys_now_ns() + 10000000000ULL;
     uint32_t ev = silt_sys_socket_dup_wait_event();
+    uint64_t epoch = sys_signal_epoch();
     for (;;) {
         state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)d->handle, 0, 0);
         if (tcpip_packed_is_error(state)) {
@@ -611,12 +641,11 @@ long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen) {
             if (ev) (void)sys_handle_close(ev);
             return -ETIMEDOUT;
         }
-        if (ev) {
-            uint64_t step = now + 50000000ULL;
-            if (step > deadline) step = deadline;
-            (void)sys_event_wait(ev, step, 0);
-        } else {
-            sys_sleep(5);
+        uint64_t step = now + 50000000ULL;
+        if (step > deadline) step = deadline;
+        if (tcpip_wait_event(&ev, step, epoch) < 0) {
+            if (ev) (void)sys_handle_close(ev);
+            return -EINTR;
         }
     }
 }
@@ -687,14 +716,30 @@ long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
                          socklen_t* optlen) {
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
-    if (level == SOL_SOCKET && optname == SO_PEERCRED
-        && (d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_UNIX_LISTEN)) {
-        if (!optval || !optlen) return -EFAULT;
-        if (*optlen < sizeof(struct ucred)) return -EINVAL;
+    if (level == SOL_SOCKET && optname == SO_PEERCRED) {
+        if (d->kind != SILT_SYS_SOCKET && d->kind != SILT_SYS_SOCKETPAIR
+            && d->kind != SILT_SYS_UNIX_UNBOUND && d->kind != SILT_SYS_UNIX_LISTEN) {
+            return -ENOTSOCK;
+        }
+        if (d->kind != SILT_SYS_SOCKETPAIR) return -ENOTSUP;
+        if (!optval || !optlen || *optlen < sizeof(struct ucred)) return -EINVAL;
+        uint32_t stream_h = d->handle ? d->handle : d->aux_handle;
+        if (!stream_h) return -ENOTCONN;
+        NevaByteStreamPeerCredV1 peer = { 0 };
+        int64_t rc = (int64_t)sys_rpc(
+            stream_h, BYTE_STREAM_RPC_PEER_CRED,
+            (uint64_t)(uintptr_t)&peer, sizeof(peer));
+        if (rc != NEVA_STATUS_OK
+            || peer.magic != NEVA_BYTE_STREAM_PEER_CRED_MAGIC
+            || peer.version != NEVA_BYTE_STREAM_PEER_CRED_VERSION
+            || peer.size != sizeof(peer)
+            || peer.pid == 0) {
+            return -ENOTSUP;
+        }
         struct ucred cred = {
-            .pid = (pid_t)sys_getpid(),
-            .uid = neva_getuid(),
-            .gid = neva_getgid(),
+            .pid = (pid_t)peer.pid,
+            .uid = (uid_t)peer.euid,
+            .gid = (gid_t)peer.egid,
         };
         memcpy(optval, &cred, sizeof(cred));
         *optlen = sizeof(cred);
@@ -776,28 +821,27 @@ long silt_sys_sendto(int fd, const void* buf, size_t len, int flags,
         if (addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
         const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
         if (sin->sin_family != AF_INET) return -EAFNOSUPPORT;
+        if (len > TCPIP_IPC_CHUNK) return -EMSGSIZE;
         uint32_t ip = ntohl(sin->sin_addr.s_addr);
         uint16_t port = ntohs(sin->sin_port);
-        uint32_t chunk = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
-        uint8_t bounce[TCPIP_IPC_CHUNK];
-        if (chunk > 0) memcpy(bounce, buf, chunk);
         uint64_t packed = ((uint64_t)ip << 32)
                         | ((uint64_t)((uint32_t)sock_id & 0xFFFFU) << 16)
                         | (uint64_t)port;
         int64_t rc = (int64_t)sys_ipc_call_buf(
-            ep, TCPIP_SENDTO, bounce, chunk, packed, 0);
+            ep, TCPIP_SENDTO, len > 0 ? buf : "", (uint32_t)len, packed, 0);
         if (rc < 0) return tcpip_errno(rc);
         return (long)rc;
     }
 
     int nonblock = (d->status_flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
     size_t sent = 0;
+    uint32_t ev = NEVA_INVALID_HANDLE;
+    uint64_t epoch = sys_signal_epoch();
     while (sent < len) {
         uint32_t chunk = (len - sent) > TCPIP_IPC_CHUNK
             ? TCPIP_IPC_CHUNK : (uint32_t)(len - sent);
-        uint8_t bounce[TCPIP_IPC_CHUNK];
-        memcpy(bounce, (const uint8_t*)buf + sent, chunk);
-        int64_t rc = (int64_t)tcpip_send(ep, sock_id, bounce, chunk);
+        int64_t rc = (int64_t)tcpip_send(
+            ep, sock_id, (const uint8_t*)buf + sent, chunk);
         if (rc > 0) {
             sent += (size_t)rc;
             if ((size_t)rc < chunk) break;
@@ -805,17 +849,25 @@ long silt_sys_sendto(int fd, const void* buf, size_t len, int flags,
         }
         if (rc == NEVA_STATUS_WOULD_BLOCK) {
             if (sent > 0) break;
-            if (nonblock) return -EAGAIN;
-            sys_sleep(5);
+            if (nonblock) {
+                if (ev) (void)sys_handle_close(ev);
+                return -EAGAIN;
+            }
+            if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                if (ev) (void)sys_handle_close(ev);
+                return -EINTR;
+            }
             continue;
         }
         if (sent > 0) break;
+        if (ev) (void)sys_handle_close(ev);
         if (rc == NEVA_STATUS_PEER_CLOSED && !(flags & MSG_NOSIGNAL)) {
             (void)silt_sys_kill((pid_t)sys_getpid(), SIGPIPE);
             return -EPIPE;
         }
         return tcpip_errno(rc);
     }
+    if (ev) (void)sys_handle_close(ev);
     return (long)sent;
 }
 
@@ -840,6 +892,7 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
         uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
         uint32_t req_len = (uint32_t)sizeof(NevaTcpipUdpHeaderV1) + max_pay;
         uint32_t ev = silt_sys_socket_dup_wait_event();
+        uint64_t epoch = sys_signal_epoch();
         for (;;) {
             int64_t rc = (int64_t)sys_ipc_call_buf(
                 ep, TCPIP_RECVFROM, tmp, req_len, arg1, 0);
@@ -854,10 +907,9 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
                 return (long)copy;
             }
             if (rc == NEVA_STATUS_WOULD_BLOCK && !nonblock) {
-                if (ev) {
-                    (void)sys_event_wait(ev, silt_sys_now_ns() + 500000000ULL, 0);
-                } else {
-                    sys_sleep(5);
+                if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                    if (ev) (void)sys_handle_close(ev);
+                    return -EINTR;
                 }
                 continue;
             }
@@ -870,6 +922,7 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
     size_t got = 0;
     int waitall = (flags & MSG_WAITALL) && !(flags & MSG_PEEK);
     uint32_t ev = NEVA_INVALID_HANDLE;
+    uint64_t epoch = sys_signal_epoch();
     while (got < len) {
         uint32_t chunk = (len - got) > TCPIP_IPC_CHUNK
             ? TCPIP_IPC_CHUNK : (uint32_t)(len - got);
@@ -888,9 +941,10 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
                 if (ev) (void)sys_handle_close(ev);
                 return -EAGAIN;
             }
-            if (!ev) ev = silt_sys_socket_dup_wait_event();
-            if (ev) (void)sys_event_wait(ev, silt_sys_now_ns() + 500000000ULL, 0);
-            else sys_sleep(5);
+            if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                if (ev) (void)sys_handle_close(ev);
+                return got > 0 ? (long)got : -EINTR;
+            }
             continue;
         }
         if (got > 0) break;
@@ -921,32 +975,30 @@ static int is_passable_fd(const SiltSysDesc* t) {
 static uint64_t pack_fd_tag(const SiltSysDesc* target, uint64_t* out_tag2,
                             uint32_t* out_h2) {
     uint64_t kind = (uint64_t)(target->kind & 0x7FU);
-    uint64_t st = (uint64_t)((uint32_t)target->status_flags & 0xFFFFU);
-    if (target->kind == SILT_SYS_DRM_PRIME) {
-        *out_tag2 = (SILT_SCM_TAG_CONT_KIND << 56)
-            | (((uint64_t)target->cached_size & 0xFFFFFFULL) << 32)
-            | (target->aux_value & 0xFFFFFFFFULL);
-        *out_h2 = target->handle;
-        return SILT_SCM_TAG_TWO_ITEMS | (kind << 56) | (st << 40)
-            | (uint64_t)target->aux_handle;
-    }
+    uint64_t st = (uint64_t)((uint32_t)(target->status_flags
+                                        & (O_ACCMODE | O_NONBLOCK | O_APPEND))
+                             & 0xFFFFU);
     if (target->kind == SILT_SYS_SOCKETPAIR || target->kind == SILT_SYS_EVENTFD) {
         *out_tag2 = (SILT_SCM_TAG_CONT_KIND << 56);
         *out_h2 = target->aux_handle;
-        return SILT_SCM_TAG_TWO_ITEMS | (kind << 56) | (st << 40)
-            | (target->aux_value & 0xFFFFFFFFFFULL);
+        uint64_t aux = (target->kind == SILT_SYS_EVENTFD)
+            ? (target->aux_value & (uint64_t)EFD_SEMAPHORE) : 0ULL;
+        return SILT_SCM_TAG_TWO_ITEMS | (kind << 56) | (st << 40) | aux;
     }
     *out_tag2 = 0;
     *out_h2 = 0;
-    uint64_t aux = target->aux_value & 0xFFFFFFFFFFULL;
-    return (kind << 56) | (st << 40) | aux;
+    return (kind << 56) | (st << 40);
 }
 
 static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
                                uint64_t tag2, int cloexec) {
     SiltSysKind kind = (SiltSysKind)((tag1 >> 56) & 0x7FU);
-    int status_flags = (int)((tag1 >> 40) & 0xFFFFU);
-    uint64_t aux = tag1 & 0xFFFFFFFFFFULL;
+    int raw_flags = (int)((tag1 >> 40) & 0xFFFFU);
+    int accmode = raw_flags & O_ACCMODE;
+    if (accmode != O_RDONLY && accmode != O_WRONLY && accmode != O_RDWR) {
+        accmode = O_RDONLY;
+    }
+    int status_flags = accmode | (raw_flags & (O_NONBLOCK | O_APPEND));
     int two_items = (tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0;
     if (two_items && ((tag2 >> 56) & 0x7FU) != SILT_SCM_TAG_CONT_KIND) {
         (void)sys_handle_close(handle);
@@ -962,61 +1014,105 @@ static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
         if (h2) (void)sys_handle_close(h2);
         return -1;
     }
-    if ((kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD
-         || kind == SILT_SYS_DRM_PRIME)
-        && (!two_items || !h2)) {
+    if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
+        if (!two_items || !h2) {
+            (void)sys_handle_close(handle);
+            if (h2) (void)sys_handle_close(h2);
+            return -1;
+        }
+    } else if (two_items || h2) {
         (void)sys_handle_close(handle);
         if (h2) (void)sys_handle_close(h2);
         return -1;
     }
+
+    uint64_t aux = 0;
     uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
         | HANDLE_RIGHT_TRANSFER;
-    if (kind == SILT_SYS_SHM) {
+
+    if (kind == SILT_SYS_SHM || kind == SILT_SYS_DRM_PRIME) {
+        // Always query the kernel VMO unconditionally; never trust sender-supplied
+        // size, access mode, or raw aux_handle values.
+        NevaVmObjectInfoV1 vinfo = { 0 };
+        if ((int64_t)sys_rpc(handle, VM_OBJECT_RPC_QUERY,
+                             (uint64_t)(uintptr_t)&vinfo,
+                             sizeof(vinfo)) != NEVA_STATUS_OK
+            || vinfo.magic != NEVA_VM_OBJECT_INFO_MAGIC) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+        aux = vinfo.size_bytes;
+        if ((vinfo.max_prot & VM_PROT_WRITE) == 0U) {
+            status_flags = (status_flags & ~O_ACCMODE) | O_RDONLY;
+        }
         rights = ((status_flags & O_ACCMODE) == O_RDONLY)
             ? (HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER
                | HANDLE_RIGHT_INSPECT)
             : (HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT);
-        if (aux == 0) {
-            NevaVmObjectInfoV1 vinfo = { 0 };
-            if ((int64_t)sys_rpc(handle, VM_OBJECT_RPC_QUERY,
-                                 (uint64_t)(uintptr_t)&vinfo,
-                                 sizeof(vinfo)) == NEVA_STATUS_OK) {
-                aux = vinfo.size_bytes;
-            }
+    } else if (kind == SILT_SYS_PIPE_READ) {
+        if ((int64_t)sys_rpc(handle, BYTE_STREAM_RPC_QUERY, 0, 0) < 0) {
+            (void)sys_handle_close(handle);
+            return -1;
         }
-    } else if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
+        status_flags = O_RDONLY | (status_flags & O_NONBLOCK);
         rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+    } else if (kind == SILT_SYS_PIPE_WRITE) {
+        if ((int64_t)sys_rpc(handle, BYTE_STREAM_RPC_QUERY, 0, 0) < 0) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+        status_flags = O_WRONLY | (status_flags & O_NONBLOCK);
+        rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+    } else if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
+        if ((int64_t)sys_rpc(handle, BYTE_STREAM_RPC_QUERY, 0, 0) < 0
+            || (int64_t)sys_rpc(h2, BYTE_STREAM_RPC_QUERY, 0, 0) < 0) {
+            (void)sys_handle_close(handle);
+            (void)sys_handle_close(h2);
+            return -1;
+        }
+        status_flags = O_RDWR | (status_flags & O_NONBLOCK);
+        rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+        if (kind == SILT_SYS_EVENTFD) {
+            aux = tag1 & (uint64_t)EFD_SEMAPHORE;
+        }
+    } else if (kind == SILT_SYS_FILE) {
+        NevaRemoteFileInfoV1 finfo = { 0 };
+        if (silt_sys_query_file(handle, &finfo) < 0) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+    } else if (kind == SILT_SYS_PTY_MASTER) {
+        NevaServiceResult sres = sys_service_call(
+            handle, PTY_MASTER_RPC_GET_SLAVE_ID, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        if (sres.status != NEVA_STATUS_OK || (int64_t)sres.value <= 0) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+        aux = sres.value;
+    } else if (kind == SILT_SYS_PTY_SLAVE) {
+        NevaTtyMetadataV1 meta = { 0 };
+        if (sys_service_call(
+                handle, PTY_SLAVE_RPC_GET_METADATA, (uint64_t)(uintptr_t)&meta,
+                0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+        aux = meta.terminal_id;
     }
+
     int d = silt_sys_desc_alloc(kind, handle, rights, status_flags, NULL);
     if (d < 0) {
         (void)sys_handle_close(handle);
         if (h2) (void)sys_handle_close(h2);
         return -1;
     }
-    if (kind == SILT_SYS_PTY_MASTER) {
-        NevaServiceResult sres = sys_service_call(
-            handle, PTY_MASTER_RPC_GET_SLAVE_ID, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-        if ((int64_t)sres.value > 0) aux = sres.value;
+    if (kind == SILT_SYS_PTY_MASTER || kind == SILT_SYS_PTY_SLAVE) {
         silt_sys_pty_record_identity(aux);
-        g_silt_sys_descs[d].aux_value = aux;
-    } else if (kind == SILT_SYS_PTY_SLAVE) {
-        NevaTtyMetadataV1 meta = { 0 };
-        if (sys_service_call(
-                handle, PTY_SLAVE_RPC_GET_METADATA, (uint64_t)(uintptr_t)&meta,
-                0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
-            aux = meta.terminal_id;
-            silt_sys_pty_record_identity(aux);
-        }
         g_silt_sys_descs[d].aux_value = aux;
     } else if (kind == SILT_SYS_SOCKETPAIR || kind == SILT_SYS_EVENTFD) {
         g_silt_sys_descs[d].aux_handle = h2;
         g_silt_sys_descs[d].aux_value = aux;
-    } else if (kind == SILT_SYS_DRM_PRIME) {
-        if (h2) (void)sys_handle_close(h2);
-        g_silt_sys_descs[d].aux_handle = (uint32_t)(tag1 & 0xFFFFFFFFULL);
-        g_silt_sys_descs[d].aux_value = tag2 & 0xFFFFFFFFULL;
-        g_silt_sys_descs[d].cached_size = (tag2 >> 32) & 0xFFFFFFULL;
     } else {
         g_silt_sys_descs[d].aux_value = aux;
     }
@@ -1026,10 +1122,29 @@ static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
     return fd;
 }
 
+static struct cmsghdr* silt_cmsg_nxthdr(const struct msghdr* msg,
+                                        struct cmsghdr* cmsg) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wsign-compare"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#endif
+    struct cmsghdr* next = CMSG_NXTHDR((struct msghdr*)(uintptr_t)msg, cmsg);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+    return next;
+}
+
 long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
     if (!msg) return -EFAULT;
     SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
     if (!d) return -EBADF;
+    if (msg->msg_iovlen > 0 && !msg->msg_iov) return -EFAULT;
     if (d->kind == SILT_SYS_SOCKET) {
         if (msg->msg_iovlen == 0) {
             return silt_sys_sendto(fd, "", 0, flags,
@@ -1048,11 +1163,10 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
             for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
                 size_t l = msg->msg_iov[i].iov_len;
                 if (l == 0) continue;
-                if (total >= TCPIP_IPC_CHUNK) break;
-                size_t copy = l;
-                if (copy > TCPIP_IPC_CHUNK - total) copy = TCPIP_IPC_CHUNK - total;
-                memcpy(bounce + total, msg->msg_iov[i].iov_base, copy);
-                total += copy;
+                if (!msg->msg_iov[i].iov_base) return -EFAULT;
+                if (l > TCPIP_IPC_CHUNK - total) return -EMSGSIZE;
+                memcpy(bounce + total, msg->msg_iov[i].iov_base, l);
+                total += l;
             }
             return silt_sys_sendto(fd, bounce, total, flags,
                                    (const struct sockaddr*)msg->msg_name,
@@ -1073,18 +1187,35 @@ long silt_sys_sendmsg(int fd, const struct msghdr* msg, int flags) {
 
     int pass_fds[SILT_SCM_RIGHTS_MAX];
     size_t pass_count = 0;
-    if (msg->msg_control && msg->msg_controllen >= sizeof(struct cmsghdr)) {
-        const struct cmsghdr* cmsg = CMSG_FIRSTHDR(msg);
-        if (cmsg && cmsg->cmsg_level == SOL_SOCKET
-            && cmsg->cmsg_type == SCM_RIGHTS) {
-            if (cmsg->cmsg_len < CMSG_LEN(0)) return -EINVAL;
-            size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
-            if ((data_len % sizeof(int)) != 0
-                || data_len / sizeof(int) > SILT_SCM_RIGHTS_MAX) {
+    if (msg->msg_controllen > 0) {
+        if (!msg->msg_control) return -EFAULT;
+        const uint8_t* ctrl_start = (const uint8_t*)msg->msg_control;
+        const uint8_t* ctrl_end = ctrl_start + msg->msg_controllen;
+        for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(msg);
+             cmsg != NULL;
+             cmsg = silt_cmsg_nxthdr(msg, cmsg)) {
+            const uint8_t* cmsg_ptr = (const uint8_t*)cmsg;
+            if (cmsg_ptr < ctrl_start || cmsg_ptr > ctrl_end
+                || (size_t)(ctrl_end - cmsg_ptr) < sizeof(struct cmsghdr)) {
                 return -EINVAL;
             }
-            pass_count = data_len / sizeof(int);
-            memcpy(pass_fds, CMSG_DATA(cmsg), data_len);
+            if (cmsg->cmsg_len < CMSG_LEN(0)
+                || cmsg->cmsg_len > (size_t)(ctrl_end - cmsg_ptr)) {
+                return -EINVAL;
+            }
+            if (cmsg->cmsg_level == SOL_SOCKET
+                && cmsg->cmsg_type == SCM_RIGHTS) {
+                size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+                if ((data_len % sizeof(int)) != 0) return -EINVAL;
+                size_t nfds = data_len / sizeof(int);
+                if (nfds > SILT_SCM_RIGHTS_MAX - pass_count) return -EINVAL;
+                if (data_len > 0) {
+                    memcpy(pass_fds + pass_count, CMSG_DATA(cmsg), data_len);
+                    pass_count += nfds;
+                }
+            } else {
+                return -ENOTSUP;
+            }
         }
     }
 

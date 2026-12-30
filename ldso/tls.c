@@ -1,21 +1,122 @@
 #include "ldso_internal.h"
 
+#ifdef LDSO_HOST_TEST
+#include <stdlib.h>
+#else
 #include "libneva.h"
+#endif
 
-static size_t tls_align_up(size_t value, size_t align) {
-    if (align <= 1U) return value;
+#define LDSO_TLS_MAX_ALIGN (LDSO_PAGE_SIZE * 64U)
+#define LDSO_DTV_INITIAL_THREADS 64U
+#define LDSO_DTV_INITIAL_SLOTS 64U
+
+static int tls_validate_object(const LdsoObject* obj) {
+    if (!obj || !obj->has_tls) return 0;
+    if (obj->tls_filesz > obj->tls_memsz) return -1;
+    if (obj->tls_align != 0U
+        && ((obj->tls_align & (obj->tls_align - 1U)) != 0U
+            || obj->tls_align > LDSO_TLS_MAX_ALIGN)) {
+        return -1;
+    }
+    return 0;
+}
+
+static int tls_align_up_checked(size_t value, size_t align, size_t* out) {
+    if (align <= 1U) {
+        *out = value;
+        return 0;
+    }
+    if ((align & (align - 1U)) != 0U) return -1;
     size_t mask = align - 1U;
-    return (value + mask) & ~mask;
+    size_t sum = 0;
+    if (__builtin_add_overflow(value, mask, &sum)) return -1;
+    *out = sum & ~mask;
+    return 0;
 }
 
-static size_t tls_page_up(size_t value) {
-    return (value + LDSO_PAGE_SIZE - 1U) & ~(size_t)(LDSO_PAGE_SIZE - 1U);
+static int tls_page_up_checked(size_t value, size_t* out) {
+    size_t sum = 0;
+    if (__builtin_add_overflow(value, (size_t)(LDSO_PAGE_SIZE - 1U), &sum)) {
+        return -1;
+    }
+    *out = sum & ~(size_t)(LDSO_PAGE_SIZE - 1U);
+    return 0;
 }
 
-static void copy_tls_image(uintptr_t tp, const LdsoObject* obj) {
-    if (!tp || !obj || !obj->has_tls) return;
-    uint8_t* dst = (uint8_t*)(tp + obj->tls_offset);
-    if (obj->tls_filesz > 0 && obj->tls_init_image) {
+static void* tls_alloc_pages(size_t size, size_t* map_size_out) {
+    size_t req = size ? size : LDSO_PAGE_SIZE;
+    size_t map_size = 0;
+    if (tls_page_up_checked(req, &map_size) < 0 || map_size == 0U) {
+        return NULL;
+    }
+#ifdef LDSO_HOST_TEST
+    void* mem = calloc(1U, map_size);
+    if (!mem) return NULL;
+    if (map_size_out) *map_size_out = map_size;
+    return mem;
+#else
+    int64_t mapped = sys_mmap_raw(
+        NULL, map_size, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        NEVA_INVALID_HANDLE, 0);
+    if (mapped < (int64_t)USER_MMAP_BASE) return NULL;
+    if (map_size_out) *map_size_out = map_size;
+    return (void*)(uintptr_t)mapped;
+#endif
+}
+
+static void tls_free_pages(void* base, size_t map_size) {
+    if (!base || map_size == 0U) return;
+#ifdef LDSO_HOST_TEST
+    (void)map_size;
+    free(base);
+#else
+    (void)sys_munmap(base, map_size);
+#endif
+}
+
+static void* tls_alloc_aligned_block(size_t memsz, size_t align,
+                                     void** map_base_out,
+                                     size_t* map_size_out) {
+    size_t eff_align = align < 16U ? 16U : align;
+    if ((eff_align & (eff_align - 1U)) != 0U || eff_align > LDSO_TLS_MAX_ALIGN) {
+        return NULL;
+    }
+    size_t alloc_sz = memsz ? memsz : 1U;
+    size_t raw_need = alloc_sz;
+#ifdef LDSO_HOST_TEST
+    int need_pad = (eff_align > 16U);
+#else
+    int need_pad = (eff_align > LDSO_PAGE_SIZE);
+#endif
+    if (need_pad) {
+        if (__builtin_add_overflow(raw_need, eff_align, &raw_need)) {
+            return NULL;
+        }
+    }
+    size_t map_size = 0;
+    void* base = tls_alloc_pages(raw_need, &map_size);
+    if (!base) return NULL;
+
+    uintptr_t aligned = (uintptr_t)base;
+    if (need_pad) {
+        uintptr_t mask = (uintptr_t)eff_align - 1U;
+        uintptr_t sum = 0;
+        if (__builtin_add_overflow(aligned, mask, &sum)) {
+            tls_free_pages(base, map_size);
+            return NULL;
+        }
+        aligned = sum & ~mask;
+    }
+    *map_base_out = base;
+    *map_size_out = map_size;
+    return (void*)aligned;
+}
+
+static void copy_tls_image_to(void* dst_ptr, const LdsoObject* obj) {
+    if (!dst_ptr || !obj || !obj->has_tls) return;
+    uint8_t* dst = (uint8_t*)dst_ptr;
+    if (obj->tls_filesz > 0U && obj->tls_init_image) {
         ld_memcpy(dst, (const void*)obj->tls_init_image, obj->tls_filesz);
     }
     if (obj->tls_memsz > obj->tls_filesz) {
@@ -23,37 +124,138 @@ static void copy_tls_image(uintptr_t tp, const LdsoObject* obj) {
     }
 }
 
+static void copy_tls_image(uintptr_t tp, const LdsoObject* obj) {
+    if (!tp || !obj || !obj->has_tls) return;
+    copy_tls_image_to((void*)(tp + obj->tls_offset), obj);
+}
+
+static int modid_in_use(const LdsoState* state, uint64_t modid) {
+    for (size_t i = 0; i < state->object_count; i++) {
+        const LdsoObject* o = &state->objects[i];
+        if (o->used && o->has_tls && o->tls_modid == modid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static LdsoThreadDtv* find_or_create_thread_dtv(LdsoState* state, uintptr_t tp) {
+    for (size_t i = 0; i < state->tls_dtv_count; i++) {
+        if (state->tls_dtvs[i].tp == tp) {
+            return &state->tls_dtvs[i];
+        }
+    }
+    if (state->tls_dtv_count >= state->tls_dtv_cap) {
+        size_t new_cap = state->tls_dtv_cap
+            ? state->tls_dtv_cap * 2U : LDSO_DTV_INITIAL_THREADS;
+        size_t need_bytes = 0;
+        if (new_cap < state->tls_dtv_cap
+            || __builtin_mul_overflow(new_cap, sizeof(LdsoThreadDtv),
+                                      &need_bytes)) {
+            return NULL;
+        }
+        size_t new_map_size = 0;
+        LdsoThreadDtv* new_arr =
+            (LdsoThreadDtv*)tls_alloc_pages(need_bytes, &new_map_size);
+        if (!new_arr) return NULL;
+        if (state->tls_dtvs && state->tls_dtv_count > 0U) {
+            ld_memcpy(new_arr, state->tls_dtvs,
+                      state->tls_dtv_count * sizeof(LdsoThreadDtv));
+        }
+        if (state->tls_dtvs) {
+            tls_free_pages(state->tls_dtvs, state->tls_dtv_map_size);
+        }
+        state->tls_dtvs = new_arr;
+        state->tls_dtv_cap = new_map_size / sizeof(LdsoThreadDtv);
+        state->tls_dtv_map_size = new_map_size;
+    }
+    LdsoThreadDtv* dtv = &state->tls_dtvs[state->tls_dtv_count++];
+    ld_memset(dtv, 0, sizeof(*dtv));
+    dtv->tp = tp;
+    return dtv;
+}
+
+static int ensure_dtv_capacity(LdsoThreadDtv* dtv, uint64_t modid) {
+    if ((size_t)modid < dtv->cap) return 0;
+    size_t new_cap = dtv->cap ? dtv->cap : LDSO_DTV_INITIAL_SLOTS;
+    while (new_cap <= (size_t)modid) {
+        if (__builtin_mul_overflow(new_cap, 2U, &new_cap)) return -1;
+    }
+    size_t need_bytes = 0;
+    if (__builtin_mul_overflow(new_cap, sizeof(LdsoDtvEntry), &need_bytes)) {
+        return -1;
+    }
+    size_t new_map_size = 0;
+    LdsoDtvEntry* new_entries =
+        (LdsoDtvEntry*)tls_alloc_pages(need_bytes, &new_map_size);
+    if (!new_entries) return -1;
+    if (dtv->entries && dtv->cap > 0U) {
+        ld_memcpy(new_entries, dtv->entries, dtv->cap * sizeof(LdsoDtvEntry));
+    }
+    if (dtv->entries) {
+        tls_free_pages(dtv->entries, dtv->map_size);
+    }
+    dtv->entries = new_entries;
+    dtv->cap = new_map_size / sizeof(LdsoDtvEntry);
+    dtv->map_size = new_map_size;
+    return 0;
+}
+
 int ldso_tls_init(LdsoState* state) {
     if (!state) return -1;
     size_t cursor = LDSO_TLS_GAP_ABOVE_TP;
     state->tls_next_modid = 0;
+    state->tls_static_modid_max = 0;
+    if (state->tls_generation == 0U) state->tls_generation = 1U;
 
     for (size_t i = 0; i < state->object_count; i++) {
         LdsoObject* obj = &state->objects[i];
         if (!obj->used || !obj->has_tls) continue;
+        if (tls_validate_object(obj) < 0) {
+            ld_set_error(state, "invalid TLS metadata in ", obj->soname);
+            return -1;
+        }
         size_t align = obj->tls_align < 16U ? 16U : obj->tls_align;
-        cursor = tls_align_up(cursor, align);
-        obj->tls_offset = cursor;
+        size_t aligned = 0;
+        size_t next_cursor = 0;
+        if (tls_align_up_checked(cursor, align, &aligned) < 0
+            || __builtin_add_overflow(aligned, obj->tls_memsz, &next_cursor)) {
+            ld_set_error(state, "TLS layout overflow in ", obj->soname);
+            return -1;
+        }
+        obj->tls_offset = aligned;
+        obj->tls_is_dynamic = 0;
+        obj->tls_no_static_offset = 0;
         obj->tls_modid = ++state->tls_next_modid;
-        cursor += obj->tls_memsz;
+        obj->tls_generation = ++state->tls_generation;
+        cursor = next_cursor;
     }
 
-    size_t block_size = tls_page_up(
-        LDSO_TLS_HEADROOM + cursor + LDSO_TLS_SURPLUS);
-    int64_t mapped = sys_mmap_raw(
-        NULL, block_size, VM_PROT_READ | VM_PROT_WRITE,
-        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
-        NEVA_INVALID_HANDLE, 0);
-    if (mapped < (int64_t)USER_MMAP_BASE) {
+    size_t total_need = 0;
+    size_t block_size = 0;
+    if (__builtin_add_overflow((size_t)LDSO_TLS_HEADROOM, cursor, &total_need)
+        || __builtin_add_overflow(total_need, (size_t)LDSO_TLS_SURPLUS,
+                                  &total_need)
+        || tls_page_up_checked(total_need, &block_size) < 0
+        || block_size < LDSO_TLS_HEADROOM) {
+        ld_set_error(state, "TLS block size overflow", "");
+        return -1;
+    }
+
+    size_t mapped_size = 0;
+    void* mapped = tls_alloc_pages(block_size, &mapped_size);
+    if (!mapped) {
         ld_set_error(state, "failed to allocate TLS block", "");
         return -1;
     }
 
     state->tls_block_base = (uintptr_t)mapped;
-    state->tls_block_size = block_size;
+    state->tls_block_size = mapped_size;
     state->tls_tp = state->tls_block_base + LDSO_TLS_HEADROOM;
+    state->tls_bootstrap_used_above_tp = cursor;
     state->tls_used_above_tp = cursor;
-    state->tls_cap_above_tp = block_size - LDSO_TLS_HEADROOM;
+    state->tls_cap_above_tp = mapped_size - LDSO_TLS_HEADROOM;
+    state->tls_static_modid_max = state->tls_next_modid;
 
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
@@ -62,48 +264,212 @@ int ldso_tls_init(LdsoState* state) {
         }
     }
 
+#ifndef LDSO_HOST_TEST
     ldso_arch_set_tp(state->tls_tp);
+#endif
     return 0;
 }
 
 int ldso_tls_assign_object(LdsoState* state, LdsoObject* obj) {
     if (!state) return -1;
-    if (!obj || !obj->has_tls || obj->tls_modid != 0) return 0;
+    if (!obj || !obj->has_tls || obj->tls_modid != 0U) return 0;
+    if (tls_validate_object(obj) < 0) {
+        ld_set_error(state, "invalid TLS metadata in ", obj->soname);
+        return -1;
+    }
     if (!state->tls_tp) {
         ld_set_error(state, "TLS not initialized for ", obj->soname);
         return -1;
     }
 
-    size_t align = obj->tls_align < 16U ? 16U : obj->tls_align;
-    size_t offset = tls_align_up(state->tls_used_above_tp, align);
-    if (offset > state->tls_cap_above_tp
-        || obj->tls_memsz > state->tls_cap_above_tp - offset) {
-        ld_set_error(state, "static TLS surplus exhausted: ", obj->soname);
-        return -1;
+    // Recycle a freed dynamic modid if available; otherwise allocate a fresh one.
+    uint64_t modid = 0;
+    for (uint64_t cand = state->tls_static_modid_max + 1U;
+         cand <= state->tls_next_modid; cand++) {
+        if (!modid_in_use(state, cand)) {
+            modid = cand;
+            break;
+        }
+    }
+    if (modid == 0U) {
+        modid = ++state->tls_next_modid;
     }
 
-    obj->tls_offset = offset;
-    obj->tls_modid = ++state->tls_next_modid;
-    state->tls_used_above_tp = offset + obj->tls_memsz;
-    copy_tls_image(state->tls_tp, obj);
+    obj->tls_is_dynamic = 1;
+    obj->tls_modid = modid;
+    obj->tls_generation = ++state->tls_generation;
+
+    // Opportunistically place small dlopen() TLS objects in the main thread's
+    // static surplus as well so TLSDESC/initial-exec relocations work when they
+    // fit, while larger/overflowing modules seamlessly use dynamic DTV blocks.
+    size_t align = obj->tls_align < 16U ? 16U : obj->tls_align;
+    size_t offset = 0;
+    size_t next_used = 0;
+    if (tls_align_up_checked(state->tls_used_above_tp, align, &offset) == 0
+        && offset <= state->tls_cap_above_tp
+        && obj->tls_memsz <= state->tls_cap_above_tp - offset
+        && !__builtin_add_overflow(offset, obj->tls_memsz, &next_used)) {
+        obj->tls_offset = offset;
+        obj->tls_no_static_offset = 0;
+        state->tls_used_above_tp = next_used;
+        copy_tls_image(state->tls_tp, obj);
+    } else {
+        obj->tls_offset = 0;
+        obj->tls_no_static_offset = 1;
+    }
     return 0;
 }
 
+void ldso_tls_invalidate_object(LdsoState* state, LdsoObject* obj) {
+    if (!state || !obj || !obj->has_tls || obj->tls_modid == 0U) return;
+
+    ldso_lock_acquire(&state->lock);
+    uint64_t modid = obj->tls_modid;
+    uint64_t gen = obj->tls_generation;
+    state->tls_generation++;
+
+    if (obj->tls_is_dynamic && state->tls_dtvs) {
+        for (size_t i = 0; i < state->tls_dtv_count; i++) {
+            LdsoThreadDtv* dtv = &state->tls_dtvs[i];
+            if ((size_t)modid < dtv->cap) {
+                LdsoDtvEntry* e = &dtv->entries[modid];
+                if (e->map_base != NULL
+                    && (e->generation == gen || gen == 0U)) {
+                    tls_free_pages(e->map_base, e->map_size);
+                    ld_memset(e, 0, sizeof(*e));
+                }
+            }
+        }
+    }
+
+    int had_static = (obj->tls_is_dynamic && !obj->tls_no_static_offset);
+    obj->tls_modid = 0;
+    obj->tls_generation = 0;
+    obj->tls_offset = 0;
+    obj->tls_no_static_offset = 0;
+
+    if (had_static) {
+        size_t max_end = state->tls_bootstrap_used_above_tp;
+        for (size_t i = 0; i < state->object_count; i++) {
+            const LdsoObject* cur = &state->objects[i];
+            if (cur == obj || !cur->used || !cur->has_tls
+                || cur->tls_no_static_offset) {
+                continue;
+            }
+            size_t end = 0;
+            if (!__builtin_add_overflow(cur->tls_offset, cur->tls_memsz, &end)
+                && end > max_end) {
+                max_end = end;
+            }
+        }
+        if (max_end < state->tls_used_above_tp
+            && state->tls_used_above_tp <= state->tls_cap_above_tp
+            && state->tls_tp) {
+            ld_memset((void*)(state->tls_tp + max_end), 0,
+                      state->tls_used_above_tp - max_end);
+        }
+        state->tls_used_above_tp = max_end;
+    }
+
+    ldso_lock_release(&state->lock);
+}
+
+void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp,
+                               const size_t* v) {
+    if (!state || !v || !state->tls_tp) return NULL;
+    if (!tp) tp = state->tls_tp;
+
+    uint64_t modid = (uint64_t)v[0];
+    size_t offset = v[1];
+    if (modid == 0U) return NULL;
+
+    void* result = NULL;
+    ldso_lock_acquire(&state->lock);
+
+    const LdsoObject* target = NULL;
+    for (size_t i = 0; i < state->object_count; i++) {
+        const LdsoObject* obj = &state->objects[i];
+        if (obj->used && obj->has_tls && obj->tls_modid == modid) {
+            target = obj;
+            break;
+        }
+    }
+
+    if (target) {
+        if (!target->tls_is_dynamic) {
+            result = (void*)(tp + target->tls_offset + offset);
+        } else {
+            LdsoThreadDtv* dtv = find_or_create_thread_dtv(state, tp);
+            if (dtv && ensure_dtv_capacity(dtv, modid) == 0) {
+                LdsoDtvEntry* e = &dtv->entries[modid];
+                if (e->ptr != NULL && e->generation == target->tls_generation) {
+                    result = (void*)((uintptr_t)e->ptr + offset);
+                } else {
+                    if (e->map_base != NULL) {
+                        tls_free_pages(e->map_base, e->map_size);
+                        ld_memset(e, 0, sizeof(*e));
+                    }
+                    void* map_base = NULL;
+                    size_t map_size = 0;
+                    void* block = tls_alloc_aligned_block(
+                        target->tls_memsz, target->tls_align,
+                        &map_base, &map_size);
+                    if (block) {
+                        copy_tls_image_to(block, target);
+                        e->ptr = block;
+                        e->map_base = map_base;
+                        e->map_size = map_size;
+                        e->generation = target->tls_generation;
+                        result = (void*)((uintptr_t)block + offset);
+                    }
+                }
+            }
+        }
+    }
+
+    ldso_lock_release(&state->lock);
+    return result;
+}
+
+void ldso_tls_destroy_all(LdsoState* state) {
+    if (!state) return;
+    ldso_lock_acquire(&state->lock);
+    if (state->tls_dtvs) {
+        for (size_t i = 0; i < state->tls_dtv_count; i++) {
+            LdsoThreadDtv* dtv = &state->tls_dtvs[i];
+            if (dtv->entries) {
+                for (size_t m = 0; m < dtv->cap; m++) {
+                    if (dtv->entries[m].map_base) {
+                        tls_free_pages(dtv->entries[m].map_base,
+                                       dtv->entries[m].map_size);
+                    }
+                }
+                tls_free_pages(dtv->entries, dtv->map_size);
+            }
+        }
+        tls_free_pages(state->tls_dtvs, state->tls_dtv_map_size);
+        state->tls_dtvs = NULL;
+        state->tls_dtv_count = 0;
+        state->tls_dtv_cap = 0;
+        state->tls_dtv_map_size = 0;
+    }
+    if (state->tls_block_base && state->tls_block_size > 0U) {
+        tls_free_pages((void*)state->tls_block_base, state->tls_block_size);
+        state->tls_block_base = 0;
+        state->tls_block_size = 0;
+        state->tls_tp = 0;
+    }
+    ldso_lock_release(&state->lock);
+}
+
+#ifndef LDSO_HOST_TEST
 __attribute__((visibility("default")))
 void* __tls_get_addr(const size_t* v) {
     LdsoState* state = ldso_get_dlfcn_state();
     if (!state || !v || !state->tls_tp) return NULL;
     uintptr_t tp = ldso_arch_get_tp();
     if (!tp) tp = state->tls_tp;
-    uint64_t modid = (uint64_t)v[0];
-    size_t offset = v[1];
-    for (size_t i = 0; i < state->object_count; i++) {
-        const LdsoObject* obj = &state->objects[i];
-        if (obj->used && obj->has_tls && obj->tls_modid == modid) {
-            return (void*)(tp + obj->tls_offset + offset);
-        }
-    }
-    return NULL;
+    return ldso_tls_get_addr_for_tp(state, tp, v);
 }
 
 __attribute__((visibility("default")))
@@ -119,11 +485,12 @@ __attribute__((visibility("default")))
 int _dl_tls_layout(size_t* above_tp_out, size_t* align_out, size_t* count_out) {
     LdsoState* state = ldso_get_dlfcn_state();
     if (!state || !state->tls_tp) return -1;
+    ldso_lock_acquire(&state->lock);
     size_t max_align = 16U;
     size_t count = 0U;
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
-        if (obj->used && obj->has_tls) {
+        if (obj->used && obj->has_tls && !obj->tls_no_static_offset) {
             if (obj->tls_align > max_align) max_align = obj->tls_align;
             count++;
         }
@@ -131,6 +498,7 @@ int _dl_tls_layout(size_t* above_tp_out, size_t* align_out, size_t* count_out) {
     if (above_tp_out) *above_tp_out = state->tls_used_above_tp;
     if (align_out) *align_out = max_align;
     if (count_out) *count_out = count;
+    ldso_lock_release(&state->lock);
     return 0;
 }
 
@@ -140,19 +508,24 @@ int _dl_tls_get_module(size_t index, void** image_out, size_t* filesz_out,
                        size_t* offset_out) {
     LdsoState* state = ldso_get_dlfcn_state();
     if (!state || !state->tls_tp) return -1;
+    int rc = -1;
+    ldso_lock_acquire(&state->lock);
     size_t seen = 0U;
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
-        if (!obj->used || !obj->has_tls) continue;
+        if (!obj->used || !obj->has_tls || obj->tls_no_static_offset) continue;
         if (seen == index) {
             if (image_out) *image_out = (void*)(uintptr_t)obj->tls_init_image;
             if (filesz_out) *filesz_out = obj->tls_filesz;
             if (memsz_out) *memsz_out = obj->tls_memsz;
             if (align_out) *align_out = obj->tls_align < 16U ? 16U : obj->tls_align;
             if (offset_out) *offset_out = obj->tls_offset;
-            return 0;
+            rc = 0;
+            break;
         }
         seen++;
     }
-    return -1;
+    ldso_lock_release(&state->lock);
+    return rc;
 }
+#endif

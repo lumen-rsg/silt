@@ -1,5 +1,6 @@
 #include "ldso_internal.h"
 
+LDSO_NO_STACK_PROTECTOR
 void ldso_self_relocate(uintptr_t base, const LdsoElf64Dyn* dyn) {
     if (!dyn) return;
     uintptr_t rela_addr = 0;
@@ -8,50 +9,128 @@ void ldso_self_relocate(uintptr_t base, const LdsoElf64Dyn* dyn) {
     for (const LdsoElf64Dyn* d = dyn; d->d_tag != DT_NULL; d++) {
         if (d->d_tag == DT_RELA) rela_addr = base + (uintptr_t)d->d_un.d_ptr;
         else if (d->d_tag == DT_RELASZ) relasz = (size_t)d->d_un.d_val;
-        else if (d->d_tag == DT_RELAENT && d->d_un.d_val != 0) {
+        else if (d->d_tag == DT_RELAENT && d->d_un.d_val >= sizeof(LdsoElf64Rela)) {
             relaent = (size_t)d->d_un.d_val;
         }
     }
     if (!rela_addr || !relasz) return;
-    for (size_t off = 0; off + sizeof(LdsoElf64Rela) <= relasz; off += relaent) {
+    for (size_t off = 0; off <= relasz && relasz - off >= sizeof(LdsoElf64Rela);) {
         const LdsoElf64Rela* r = (const LdsoElf64Rela*)(rela_addr + off);
         if (ELF64_R_TYPE(r->r_info) == R_AARCH64_RELATIVE) {
             uint64_t* target = (uint64_t*)(base + (uintptr_t)r->r_offset);
-            *target = (uint64_t)(base + (int64_t)r->r_addend);
+            *target = (uint64_t)base + (uint64_t)r->r_addend;
         }
+        if (relasz - off < relaent) break;
+        off += relaent;
     }
+}
+
+static void write_u64(uintptr_t addr, uint64_t value) {
+    ld_memcpy((void*)addr, &value, sizeof(value));
 }
 
 static int apply_rela_table(LdsoState* state, LdsoObject* obj,
                             const LdsoElf64Rela* table, size_t size_bytes,
-                            size_t ent_size, LdsoResolveFn resolve) {
+                            size_t ent_size, LdsoResolveFn resolve,
+                            int irelative_pass, int* saw_irelative_out) {
     if (!table || !size_bytes) return 0;
     if (ent_size < sizeof(LdsoElf64Rela)) ent_size = sizeof(LdsoElf64Rela);
     uintptr_t load_bias = obj->load_bias;
-    for (size_t off = 0; off + sizeof(LdsoElf64Rela) <= size_bytes;
-         off += ent_size) {
+
+    for (size_t off = 0;
+         off <= size_bytes && size_bytes - off >= sizeof(LdsoElf64Rela);) {
         const LdsoElf64Rela* r =
             (const LdsoElf64Rela*)((const uint8_t*)table + off);
-        if (r->r_info == R_AARCH64_RELATIVE) {
-            *(uint64_t*)(load_bias + (uintptr_t)r->r_offset) =
-                (uint64_t)((int64_t)load_bias + r->r_addend);
-            continue;
-        }
         uint32_t type = ELF64_R_TYPE(r->r_info);
         uint32_t sym_idx = ELF64_R_SYM(r->r_info);
-        uint64_t* target = (uint64_t*)(load_bias + (uintptr_t)r->r_offset);
 
-        if (type == R_AARCH64_NONE) continue;
-        if (type == R_AARCH64_RELATIVE) {
-            *target = (uint64_t)((int64_t)load_bias + r->r_addend);
+        if (type == R_AARCH64_NONE) {
+            if (size_bytes - off < ent_size) break;
+            off += ent_size;
             continue;
         }
 
-        if (!obj->symtab || !obj->strtab) {
+        if (!irelative_pass && type == R_AARCH64_IRELATIVE) {
+            if (saw_irelative_out) *saw_irelative_out = 1;
+            if (size_bytes - off < ent_size) break;
+            off += ent_size;
+            continue;
+        }
+        if (irelative_pass && type != R_AARCH64_IRELATIVE) {
+            if (size_bytes - off < ent_size) break;
+            off += ent_size;
+            continue;
+        }
+
+        uintptr_t target_addr = 0;
+        if (r->r_offset > (uint64_t)UINTPTR_MAX
+            || __builtin_add_overflow(load_bias, (uintptr_t)r->r_offset,
+                                      &target_addr)) {
+            ld_set_error(state, "relocation address overflow in ", obj->soname);
+            return -1;
+        }
+
+        if (type == R_AARCH64_RELATIVE) {
+            if (!ldso_obj_range_valid(obj, target_addr, sizeof(uint64_t),
+                                      LDSO_SEG_PROT_W)) {
+                ld_set_error(state, "relocation target out of bounds in ",
+                             obj->soname);
+                return -1;
+            }
+            write_u64(target_addr, (uint64_t)load_bias + (uint64_t)r->r_addend);
+            if (size_bytes - off < ent_size) break;
+            off += ent_size;
+            continue;
+        }
+
+        if (type == R_AARCH64_IRELATIVE) {
+            if (!ldso_obj_range_valid(obj, target_addr, sizeof(uint64_t),
+                                      LDSO_SEG_PROT_W)) {
+                ld_set_error(state, "IFUNC target out of bounds in ",
+                             obj->soname);
+                return -1;
+            }
+            uintptr_t resolver_addr =
+                (uintptr_t)((uint64_t)load_bias + (uint64_t)r->r_addend);
+            if (!ldso_obj_range_valid(obj, resolver_addr, 4U, LDSO_SEG_PROT_X)) {
+                ld_set_error(state, "IFUNC resolver out of bounds in ",
+                             obj->soname);
+                return -1;
+            }
+            typedef uintptr_t (*IfuncResolver)(uint64_t hwcap);
+            IfuncResolver fn = (IfuncResolver)resolver_addr;
+            write_u64(target_addr, (uint64_t)fn(0ULL));
+            if (size_bytes - off < ent_size) break;
+            off += ent_size;
+            continue;
+        }
+
+        size_t write_len = (type == R_AARCH64_TLSDESC)
+            ? (2U * sizeof(uint64_t)) : sizeof(uint64_t);
+        if (type != R_AARCH64_COPY
+            && !ldso_obj_range_valid(obj, target_addr, write_len,
+                                     LDSO_SEG_PROT_W)) {
+            ld_set_error(state, "relocation target out of bounds in ",
+                         obj->soname);
+            return -1;
+        }
+
+        if (!obj->symtab || !obj->strtab || obj->strsz == 0U
+            || obj->sym_count == 0U) {
             ld_set_error(state, "missing symtab/strtab in ", obj->soname);
             return -1;
         }
+        if ((size_t)sym_idx >= obj->sym_count) {
+            ld_set_error(state, "relocation symbol index out of range in ",
+                         obj->soname);
+            return -1;
+        }
         const LdsoElf64Sym* ref_sym = &obj->symtab[sym_idx];
+        if ((size_t)ref_sym->st_name >= obj->strsz) {
+            ld_set_error(state, "relocation symbol name out of range in ",
+                         obj->soname);
+            return -1;
+        }
         const char* sym_name = obj->strtab + ref_sym->st_name;
         uint64_t sym_addr = 0;
         const LdsoElf64Sym* def_sym = NULL;
@@ -63,7 +142,10 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
                             || type == R_AARCH64_TLSDESC);
 
         if (sym_idx != 0U) {
-            if (resolve(state, obj, sym_name, skip_main,
+            LdsoSymVersion sym_ver;
+            const LdsoSymVersion* ver_ptr =
+                ldso_get_sym_version(obj, sym_idx, &sym_ver) ? &sym_ver : NULL;
+            if (resolve(state, obj, sym_name, ver_ptr, skip_main,
                         &sym_addr, &def_sym, &def_obj) < 0) {
                 if (!is_tls_reloc && ELF64_ST_BIND(ref_sym->st_info) == STB_WEAK) {
                     sym_addr = 0;
@@ -84,40 +166,74 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
 
         switch (type) {
             case R_AARCH64_ABS64:
-                *target = (uint64_t)((int64_t)sym_addr + r->r_addend);
+                write_u64(target_addr, sym_addr + (uint64_t)r->r_addend);
                 break;
             case R_AARCH64_GLOB_DAT:
             case R_AARCH64_JUMP_SLOT:
-                *target = sym_addr;
+                write_u64(target_addr, sym_addr);
                 break;
             case R_AARCH64_COPY:
                 if (sym_addr != 0 && ref_sym->st_size > 0) {
+                    if (ref_sym->st_size > (uint64_t)SIZE_MAX) {
+                        ld_set_error(state, "COPY size overflow in ",
+                                     obj->soname);
+                        return -1;
+                    }
                     size_t copy_sz = (size_t)ref_sym->st_size;
                     if (def_sym && def_sym->st_size < copy_sz) {
                         copy_sz = (size_t)def_sym->st_size;
                     }
-                    ld_memcpy(target, (const void*)(uintptr_t)sym_addr, copy_sz);
+                    if (!ldso_obj_range_valid(obj, target_addr, copy_sz,
+                                              LDSO_SEG_PROT_W)) {
+                        ld_set_error(state, "COPY target out of bounds in ",
+                                     obj->soname);
+                        return -1;
+                    }
+                    if (def_obj && !ldso_obj_range_valid(
+                            def_obj, (uintptr_t)sym_addr, copy_sz,
+                            LDSO_SEG_PROT_R)) {
+                        ld_set_error(state, "COPY source out of bounds in ",
+                                     obj->soname);
+                        return -1;
+                    }
+                    ld_memcpy((void*)target_addr,
+                              (const void*)(uintptr_t)sym_addr, copy_sz);
                 }
                 break;
             case R_AARCH64_TLS_DTPMOD:
-                *target = def_obj->tls_modid;
+                write_u64(target_addr, def_obj->tls_modid);
                 break;
             case R_AARCH64_TLS_DTPREL:
-                *target = (uint64_t)((int64_t)tls_sym_val + r->r_addend);
+                write_u64(target_addr, tls_sym_val + (uint64_t)r->r_addend);
                 break;
             case R_AARCH64_TLS_TPREL:
-                *target = (uint64_t)((int64_t)def_obj->tls_offset
-                                     + (int64_t)tls_sym_val + r->r_addend);
+                if (def_obj->tls_no_static_offset) {
+                    ld_set_error(state, "static TLS surplus exhausted: ",
+                                 def_obj->soname);
+                    return -1;
+                }
+                write_u64(target_addr,
+                          (uint64_t)def_obj->tls_offset + tls_sym_val
+                              + (uint64_t)r->r_addend);
                 break;
             case R_AARCH64_TLSDESC:
-                target[0] = (uint64_t)(uintptr_t)&__ldso_tlsdesc_static;
-                target[1] = (uint64_t)((int64_t)def_obj->tls_offset
-                                        + (int64_t)tls_sym_val + r->r_addend);
+                if (def_obj->tls_no_static_offset) {
+                    ld_set_error(state, "static TLS surplus exhausted: ",
+                                 def_obj->soname);
+                    return -1;
+                }
+                write_u64(target_addr,
+                          (uint64_t)(uintptr_t)&__ldso_tlsdesc_static);
+                write_u64(target_addr + sizeof(uint64_t),
+                          (uint64_t)def_obj->tls_offset + tls_sym_val
+                              + (uint64_t)r->r_addend);
                 break;
             default:
                 ld_set_error(state, "unsupported relocation in ", obj->soname);
                 return -1;
         }
+        if (size_bytes - off < ent_size) break;
+        off += ent_size;
     }
     return 0;
 }
@@ -125,13 +241,25 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
 int ldso_relocate_object(LdsoState* state, LdsoObject* obj,
                          LdsoResolveFn resolve) {
     if (!obj || obj->relocated) return 0;
+    int saw_irelative = 0;
     if (apply_rela_table(state, obj, obj->rela, obj->relasz,
-                         obj->relaent, resolve) < 0) {
+                         obj->relaent, resolve, 0, &saw_irelative) < 0) {
         return -1;
     }
     if (apply_rela_table(state, obj, obj->jmprel, obj->pltrelsz,
-                         sizeof(LdsoElf64Rela), resolve) < 0) {
+                         sizeof(LdsoElf64Rela), resolve, 0,
+                         &saw_irelative) < 0) {
         return -1;
+    }
+    if (saw_irelative) {
+        if (apply_rela_table(state, obj, obj->rela, obj->relasz,
+                             obj->relaent, resolve, 1, NULL) < 0) {
+            return -1;
+        }
+        if (apply_rela_table(state, obj, obj->jmprel, obj->pltrelsz,
+                             sizeof(LdsoElf64Rela), resolve, 1, NULL) < 0) {
+            return -1;
+        }
     }
     obj->relocated = 1;
     return 0;

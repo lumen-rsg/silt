@@ -223,12 +223,12 @@ static int _vformat(putchar_fn putc_fn, void* ctx, const char* fmt, va_list ap) 
                 putc_fn('0', ctx); putc_fn('x', ctx); count += 2;
             }
 
-            char buf[21];
+            char buf[24];
             int pos = 0;
             if (val == 0) {
                 buf[pos++] = '0';
             } else {
-                while (val) {
+                while (val && pos < (int)sizeof(buf)) {
                     int d = (int)(val % (unsigned long)base);
                     if (d < 10) buf[pos] = '0' + d;
                     else buf[pos] = (upper ? 'A' : 'a') + d - 10;

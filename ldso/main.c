@@ -5,10 +5,45 @@
 
 static LdsoState g_ldso;
 
-static void extract_ld_library_path(const SiltExecInfoV3* info,
+__attribute__((visibility("hidden")))
+uintptr_t __stack_chk_guard = 0x595E9FBD94FDA766ULL;
+
+__attribute__((noreturn, visibility("hidden")))
+void __stack_chk_fail(void) {
+    ld_die(g_ldso.console ? g_ldso.console : 1U, "stack smashing detected");
+}
+
+static LDSO_NO_STACK_PROTECTOR __attribute__((noinline))
+void ldso_init_stack_guard(uintptr_t ldso_base, uintptr_t exec_info_addr) {
+    uintptr_t guard = 0;
+    int got_entropy = 0;
+    NevaStartupHandleV1 sys_rec;
+    if (neva_startup_find("system", &sys_rec) == NEVA_STATUS_OK) {
+        int64_t filled = (int64_t)sys_rpc(
+            sys_rec.handle, SYSTEM_RPC_ENTROPY,
+            (uint64_t)(uintptr_t)&guard, (uint64_t)sizeof(guard));
+        if (filled == (int64_t)sizeof(guard)) {
+            got_entropy = 1;
+        }
+    }
+    if (!got_entropy) {
+        uint64_t z = (uint64_t)ldso_base ^ ((uint64_t)exec_info_addr << 13)
+            ^ (uint64_t)(uintptr_t)&guard
+            ^ ((uint64_t)sys_getpid() * 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        guard = (uintptr_t)(z ^ (z >> 31));
+    }
+    if (guard == 0U) {
+        guard = 0x595E9FBD94FDA766ULL;
+    }
+    __atomic_store_n(&__stack_chk_guard, guard, __ATOMIC_RELEASE);
+}
+
+static void extract_ld_library_path(const SiltExecInfoV3* info, int secure,
                                     char* out, size_t cap) {
     out[0] = '\0';
-    if (!info) return;
+    if (!info || secure) return;
     for (uint16_t i = 0; i < info->environment_count; i++) {
         const SiltExecStringV2* s = &info->environment[i];
         if ((size_t)s->offset >= info->string_bytes
@@ -23,6 +58,53 @@ static void extract_ld_library_path(const SiltExecInfoV3* info,
     }
 }
 
+static int populate_self_segments(LdsoObject* self, uintptr_t ldso_base,
+                                  const LdsoElf64Phdr* phdrs, uint16_t phnum) {
+    uintptr_t min_start = UINTPTR_MAX;
+    uintptr_t max_end = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        const LdsoElf64Phdr* ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        if (self->segment_count >= LDSO_MAX_SEGMENTS) return -1;
+
+        uint64_t va_end = 0;
+        uint64_t va_page_end = 0;
+        if (__builtin_add_overflow(ph->p_vaddr, ph->p_memsz, &va_end)
+            || __builtin_add_overflow(va_end, (uint64_t)(LDSO_PAGE_SIZE - 1U),
+                                      &va_page_end)) {
+            return -1;
+        }
+        va_page_end &= ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+        uint64_t va_page_start = ph->p_vaddr & ~(uint64_t)(LDSO_PAGE_SIZE - 1U);
+
+        uintptr_t seg_start = 0;
+        uintptr_t seg_end = 0;
+        if (__builtin_add_overflow(ldso_base, (uintptr_t)va_page_start,
+                                   &seg_start)
+            || __builtin_add_overflow(ldso_base, (uintptr_t)va_page_end,
+                                      &seg_end)
+            || seg_end <= seg_start) {
+            return -1;
+        }
+        uint32_t prot = 0;
+        if (ph->p_flags & PF_R) prot |= LDSO_SEG_PROT_R;
+        if (ph->p_flags & PF_W) prot |= LDSO_SEG_PROT_W;
+        if (ph->p_flags & PF_X) prot |= LDSO_SEG_PROT_X;
+
+        self->segments[self->segment_count++] = (LdsoSegment){
+            .start = seg_start,
+            .len = seg_end - seg_start,
+            .prot = prot,
+        };
+        if (seg_start < min_start) min_start = seg_start;
+        if (seg_end > max_end) max_end = seg_end;
+    }
+    if (self->segment_count == 0U || min_start >= max_end) return -1;
+    self->map_base = min_start;
+    self->map_end = max_end;
+    return 0;
+}
+
 static uintptr_t ldso_alloc_main_stack(void) {
     size_t total = LDSO_MAIN_STACK_GUARD + LDSO_MAIN_STACK_SIZE;
     int64_t base = sys_mmap_raw(
@@ -34,12 +116,9 @@ static uintptr_t ldso_alloc_main_stack(void) {
     return ((uintptr_t)base + total) & ~(uintptr_t)15U;
 }
 
-LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
-                          uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn) {
-    (void)argc;
-    (void)argv;
-    ldso_self_relocate(ldso_base, ldso_dyn);
-
+static __attribute__((noinline))
+LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
+                               uintptr_t ldso_base) {
     ld_memset(&g_ldso, 0, sizeof(g_ldso));
     NevaStartupHandleV1 rec;
     if (neva_startup_find("console", &rec) == NEVA_STATUS_OK) {
@@ -57,18 +136,36 @@ LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
         || !info->dyn_exec_vmo) {
         ld_die(g_ldso.console, "missing dynamic executable handoff");
     }
+
+    // SR-SEC-08: Detect elevated/secure execution from real vs effective IDs
+    // (and any exec handoff secure flag) before inspecting environment paths.
+    if (neva_getuid() != neva_geteuid() || neva_getgid() != neva_getegid()) {
+        g_ldso.secure = 1;
+    }
+#ifdef SILT_EXEC_DYN_FLAG_SECURE
+    if ((info->dyn_flags & SILT_EXEC_DYN_FLAG_SECURE) != 0U) {
+        g_ldso.secure = 1;
+    }
+#endif
     extract_ld_library_path(
-        info, g_ldso.ld_library_path, sizeof(g_ldso.ld_library_path));
+        info, g_ldso.secure,
+        g_ldso.ld_library_path, sizeof(g_ldso.ld_library_path));
+
+    const char* main_path = "<main>";
+    if (argc > 0 && argv && argv[0] && argv[0][0] == '/') {
+        main_path = argv[0];
+    }
 
     // Slot 0: main executable (always first in global symbol lookup order).
     g_ldso.object_count = 2U;
-    if (ldso_map_vmo(&g_ldso, info->dyn_exec_vmo, "<main>",
+    if (ldso_map_vmo(&g_ldso, info->dyn_exec_vmo, main_path, 1,
                      &g_ldso.objects[0]) < 0) {
         ld_die(g_ldso.console, "failed to map main executable");
     }
     (void)sys_handle_close(info->dyn_exec_vmo);
     g_ldso.objects[0].is_main = 1;
     g_ldso.objects[0].global = 1;
+    g_ldso.objects[0].nodelete = 1;
     g_ldso.objects[0].ref_count = 1;
 
     // Slot 1: ld-silt.so.1 itself (exports dlopen/dlsym/dlclose/dlerror).
@@ -76,23 +173,40 @@ LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
     self->used = 1;
     self->is_ldso = 1;
     self->global = 1;
+    self->nodelete = 1;
     self->relocated = 1;
     self->initialized = 1;
     self->ref_count = 1;
+    g_ldso.dlpi_adds = 2U;
+    self->has_soname = 1;
     self->load_bias = ldso_base;
     ld_strlcpy(self->path, "/lib/ld-silt.so.1", sizeof(self->path));
     ld_strlcpy(self->soname, "ld-silt.so.1", sizeof(self->soname));
     const LdsoElf64Ehdr* self_ehdr = (const LdsoElf64Ehdr*)ldso_base;
     const LdsoElf64Phdr* self_phdrs =
         (const LdsoElf64Phdr*)(ldso_base + (uintptr_t)self_ehdr->e_phoff);
-    (void)ldso_parse_phdrs(self, ldso_base, self_phdrs, self_ehdr->e_phnum);
-    (void)ldso_protect_relro(self);
+    if (populate_self_segments(self, ldso_base, self_phdrs,
+                               self_ehdr->e_phnum) < 0
+        || ldso_parse_phdrs(self, ldso_base, self_phdrs,
+                            self_ehdr->e_phnum) < 0) {
+        ld_die(g_ldso.console, "failed to parse ldso headers");
+    }
+    if (ldso_protect_relro(self) < 0) {
+        ld_die(g_ldso.console, "failed to protect ldso RELRO");
+    }
+    self->relro_protected = 1;
 
     // Load all DT_NEEDED dependencies of main executable in BFS order.
     for (size_t i = 0; i < g_ldso.objects[0].needed_count; i++) {
         if (ldso_load_library(&g_ldso, g_ldso.objects[0].needed[i],
-                              g_ldso.objects[0].runpath, 1, NULL) < 0) {
+                              &g_ldso.objects[0], 1, NULL) < 0) {
             ld_die(g_ldso.console, g_ldso.dlerror_buf);
+        }
+    }
+    // Bootstrap objects stay resident for the lifetime of the process.
+    for (size_t i = 0; i < g_ldso.object_count; i++) {
+        if (g_ldso.objects[i].used) {
+            g_ldso.objects[i].nodelete = 1;
         }
     }
 
@@ -113,4 +227,12 @@ LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
         .entry = g_ldso.objects[0].entry,
         .stack_top = stack_top,
     };
+}
+
+LDSO_NO_STACK_PROTECTOR
+LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
+                          uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn) {
+    ldso_self_relocate(ldso_base, ldso_dyn);
+    ldso_init_stack_guard(ldso_base, exec_info_addr);
+    return _dl_start_main(argc, argv, exec_info_addr, ldso_base);
 }

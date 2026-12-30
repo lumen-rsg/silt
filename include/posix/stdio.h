@@ -3,7 +3,7 @@
 // Keep the toolchain FILE declaration compatible with wchar.h. Silt owns the
 // standard and dynamic streams and their descriptor-backed implementation;
 // newlib code and its reentrant stream globals are not linked.
-#if !defined(__NEWLIB__)
+#if !defined(__NEWLIB__) && !defined(__GLIBC__)
 #define stdin  __silt_unused_musl_stdin
 #define stdout __silt_unused_musl_stdout
 #define stderr __silt_unused_musl_stderr
@@ -19,7 +19,7 @@
 #undef stdin
 #undef stdout
 #undef stderr
-#if !defined(__NEWLIB__)
+#if !defined(__NEWLIB__) && !defined(__GLIBC__)
 struct _IO_FILE { int _silt_opaque; };
 #endif
 extern FILE* stdin;

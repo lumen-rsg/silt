@@ -141,44 +141,150 @@ static uint32_t poll_to_epoll(short rev) {
     return ev;
 }
 
+static uint64_t epoll_now_ns(void) {
+    NevaStartupHandleV1 sys;
+    if (neva_startup_find("system", &sys) != NEVA_STATUS_OK) return 0;
+    return sys_rpc(sys.handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+}
+
+static void epoll_close_events(uint32_t* handles, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (handles[i]) (void)sys_handle_close(handles[i]);
+    }
+}
+
+static int epoll_scan(SiltEpollInstance* inst, struct epoll_event* events,
+                      int maxevents, int* wait_entries, size_t* wait_count_out) {
+    int out = 0;
+    size_t wcount = 0;
+    for (int i = 0; i < SILT_DESCRIPTOR_MAX; i++) {
+        SiltEpollEntry* ent = &inst->entries[i];
+        if (!ent->in_use || ent->events == 0) continue;
+        short want = epoll_to_poll(ent->events);
+        short revents = 0;
+        int waitable = 0;
+        (void)silt_descriptor_poll_ready(ent->fd, want, &revents, &waitable);
+        uint32_t rev = poll_to_epoll(revents);
+        if (ent->events & EPOLLET) {
+            // Clear edge-triggered bits that transitioned back to unready.
+            ent->last_ready &= rev;
+            uint32_t edge = rev & ~ent->last_ready;
+            if (edge != 0 && out < maxevents) {
+                ent->last_ready = rev;
+                events[out++] = (struct epoll_event){
+                    .events = rev,
+                    .data = ent->data,
+                };
+                if ((ent->events & EPOLLONESHOT) != 0) ent->events = 0;
+            } else if ((waitable || rev != 0) && wcount < NEVA_EVENT_WAIT_ANY_MAX) {
+                wait_entries[wcount++] = i;
+            }
+        } else {
+            if (rev != 0 && out < maxevents) {
+                ent->last_ready = rev;
+                events[out++] = (struct epoll_event){
+                    .events = rev,
+                    .data = ent->data,
+                };
+                if ((ent->events & EPOLLONESHOT) != 0) ent->events = 0;
+            } else if (rev == 0 && waitable && wcount < NEVA_EVENT_WAIT_ANY_MAX) {
+                wait_entries[wcount++] = i;
+            }
+        }
+    }
+    *wait_count_out = wcount;
+    return out;
+}
+
 int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout) {
     SiltEpollInstance* inst = get_epoll(epfd);
     if (!inst) return -1;
     if (!events || maxevents <= 0) { errno = EINVAL; return -1; }
 
-    struct pollfd pfds[SILT_DESCRIPTOR_MAX];
-    int entry_idx[SILT_DESCRIPTOR_MAX];
-    nfds_t nfds = 0;
-    for (int i = 0; i < SILT_DESCRIPTOR_MAX; i++) {
-        if (!inst->entries[i].in_use || inst->entries[i].events == 0) continue;
-        pfds[nfds] = (struct pollfd){
-            .fd = inst->entries[i].fd,
-            .events = epoll_to_poll(inst->entries[i].events),
-            .revents = 0,
-        };
-        entry_idx[nfds] = i;
-        nfds++;
+    uint64_t deadline = NEVA_DEADLINE_INFINITE;
+    if (timeout == 0) {
+        deadline = 0;
+    } else if (timeout > 0) {
+        uint64_t now = epoll_now_ns();
+        uint64_t delta = (uint64_t)timeout * 1000000ULL;
+        deadline = (now > UINT64_MAX - delta) ? UINT64_MAX : (now + delta);
     }
 
-    int rc = poll(pfds, nfds, timeout);
-    if (rc <= 0) return rc;
+    uint64_t epoch = sys_signal_epoch();
+    int wait_entries[NEVA_EVENT_WAIT_ANY_MAX];
+    uint32_t ev_handles[NEVA_EVENT_WAIT_ANY_MAX];
 
-    int out = 0;
-    for (nfds_t i = 0; i < nfds && out < maxevents; i++) {
-        uint32_t rev = poll_to_epoll(pfds[i].revents);
-        if (rev == 0) continue;
-        SiltEpollEntry* ent = &inst->entries[entry_idx[i]];
-        if ((ent->events & EPOLLET) != 0 && (rev & ~ent->last_ready) == 0) {
+    for (;;) {
+        size_t wait_count = 0;
+        int ready = epoll_scan(inst, events, maxevents, wait_entries, &wait_count);
+        if (ready > 0 || timeout == 0) return ready;
+
+        uint64_t now = epoll_now_ns();
+        if (deadline != NEVA_DEADLINE_INFINITE && now >= deadline) return 0;
+        if (sys_signal_epoch() != epoch) {
+            errno = EINTR;
+            return -1;
+        }
+
+        size_t ev_count = 0;
+        uint64_t effective_deadline = deadline;
+        for (size_t i = 0; i < wait_count; i++) {
+            SiltEpollEntry* ent = &inst->entries[wait_entries[i]];
+            short want = epoll_to_poll(ent->events);
+            uint32_t ev = silt_descriptor_dup_wait_event(ent->fd, want);
+            if (ev) ev_handles[ev_count++] = ev;
+            if ((want & POLLIN) != 0) {
+                uint64_t tdl = silt_timerfd_next_deadline_ns(ent->fd);
+                if (tdl != 0 && tdl != UINT64_MAX
+                    && (effective_deadline == NEVA_DEADLINE_INFINITE
+                        || tdl < effective_deadline)) {
+                    effective_deadline = tdl;
+                }
+            }
+        }
+
+        // Re-check readiness after snapshotting wait events so transitions
+        // immediately before dup cannot be missed.
+        size_t dummy_wait = 0;
+        ready = epoll_scan(inst, events, maxevents, wait_entries, &dummy_wait);
+        if (ready > 0) {
+            epoll_close_events(ev_handles, ev_count);
+            return ready;
+        }
+        if (sys_signal_epoch() != epoch) {
+            epoll_close_events(ev_handles, ev_count);
+            errno = EINTR;
+            return -1;
+        }
+
+        if (ev_count == 0) {
+            uint64_t rem_ms = 5;
+            if (effective_deadline != NEVA_DEADLINE_INFINITE) {
+                uint64_t rem_ns = effective_deadline > now
+                    ? (effective_deadline - now) : 0;
+                rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
+                if (rem_ms > 5) rem_ms = 5;
+                if (rem_ms == 0) rem_ms = 1;
+            }
+            (void)sys_sleep(rem_ms);
             continue;
         }
-        ent->last_ready = rev;
-        events[out++] = (struct epoll_event){
-            .events = rev,
-            .data = ent->data,
-        };
-        if ((ent->events & EPOLLONESHOT) != 0) ent->events = 0;
+
+        NevaStatus status = (ev_count == 1)
+            ? sys_event_wait_epoch(ev_handles[0], effective_deadline, epoch)
+            : sys_event_wait_any_epoch(
+                  ev_handles, (uint32_t)ev_count, effective_deadline, epoch);
+        epoll_close_events(ev_handles, ev_count);
+
+        if (status == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+            errno = EINTR;
+            return -1;
+        }
+        if (status == NEVA_STATUS_TIMED_OUT && deadline != NEVA_DEADLINE_INFINITE
+            && epoll_now_ns() >= deadline) {
+            return epoll_scan(inst, events, maxevents, wait_entries, &dummy_wait);
+        }
     }
-    return out;
 }
 
 int epoll_pwait(int epfd, struct epoll_event* events, int maxevents,

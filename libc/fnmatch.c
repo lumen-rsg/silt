@@ -39,64 +39,82 @@ static int match_bracket(const char** pat, unsigned char ch, int flags) {
     return negate ? !matched : matched;
 }
 
+static int is_leading_period(const char* s, const char* s_start, int flags) {
+    return (flags & FNM_PERIOD) && *s == '.'
+        && (s == s_start || ((flags & FNM_PATHNAME) && s[-1] == '/'));
+}
+
+// Iterative O(N*M) wildcard matcher preventing exponential backtracking ReDoS.
 static int fnmatch_internal(const char* p, const char* s, const char* s_start, int flags) {
-    while (*p) {
-        char pc = *p++;
-        if (pc == '*') {
+    const char* star_p = NULL;
+    const char* star_s = NULL;
+
+    for (;;) {
+        if (*p == '*') {
             while (*p == '*') p++;
-            if ((flags & FNM_PERIOD) && *s == '.' && (s == s_start || ((flags & FNM_PATHNAME) && s[-1] == '/'))) {
-                return FNM_NOMATCH;
-            }
-            if (!*p) {
-                if (flags & FNM_PATHNAME) {
-                    for (const char* q = s; *q; q++) {
-                        if (*q == '/') return FNM_NOMATCH;
-                    }
-                }
-                return 0;
-            }
-            for (;;) {
-                if (fnmatch_internal(p, s, s_start, flags) == 0) return 0;
-                if (!*s || ((flags & FNM_PATHNAME) && *s == '/')) break;
+            if (is_leading_period(s, s_start, flags)) return FNM_NOMATCH;
+            star_p = p;
+            star_s = s;
+            continue;
+        }
+        if (*p == '\0') {
+            if (*s == '\0' || ((flags & FNM_LEADING_DIR) && *s == '/')) return 0;
+            // Fall through to backtrack if a previous '*' is active.
+        } else if (*p == '?') {
+            if (*s != '\0' && !((flags & FNM_PATHNAME) && *s == '/')
+                && !is_leading_period(s, s_start, flags)) {
+                p++;
                 s++;
+                continue;
             }
-            return FNM_NOMATCH;
+        } else if (*p == '[') {
+            if (*s != '\0' && !((flags & FNM_PATHNAME) && *s == '/')
+                && !is_leading_period(s, s_start, flags)) {
+                const char* next_p = p + 1;
+                int res = match_bracket(&next_p, (unsigned char)*s, flags);
+                if (res > 0) {
+                    p = next_p;
+                    s++;
+                    continue;
+                }
+                if (res < 0 && *s == '[') {
+                    p++;
+                    s++;
+                    continue;
+                }
+            }
+        } else {
+            const char* next_p = p;
+            char pc = *next_p++;
+            if (pc == '\\' && !(flags & FNM_NOESCAPE)) {
+                if (!*next_p) return FNM_NOMATCH;
+                pc = *next_p++;
+            }
+            if (*s != '\0'
+                && fold_char((unsigned char)pc, flags) == fold_char((unsigned char)*s, flags)) {
+                if ((flags & FNM_PATHNAME) && *s == '/') {
+                    // Do not allow an earlier '*' to backtrack across '/'.
+                    star_p = NULL;
+                    star_s = NULL;
+                }
+                p = next_p;
+                s++;
+                continue;
+            }
         }
-        if (pc == '?') {
-            if (!*s || ((flags & FNM_PATHNAME) && *s == '/')) return FNM_NOMATCH;
-            if ((flags & FNM_PERIOD) && *s == '.' && (s == s_start || ((flags & FNM_PATHNAME) && s[-1] == '/'))) {
+
+        // Mismatch: backtrack to the most recent '*' within the current segment.
+        if (star_p) {
+            if (*star_s == '\0' || ((flags & FNM_PATHNAME) && *star_s == '/')) {
                 return FNM_NOMATCH;
             }
-            s++;
+            star_s++;
+            s = star_s;
+            p = star_p;
             continue;
         }
-        if (pc == '[') {
-            if (!*s || ((flags & FNM_PATHNAME) && *s == '/')) return FNM_NOMATCH;
-            if ((flags & FNM_PERIOD) && *s == '.' && (s == s_start || ((flags & FNM_PATHNAME) && s[-1] == '/'))) {
-                return FNM_NOMATCH;
-            }
-            const char* saved = p;
-            int res = match_bracket(&p, (unsigned char)*s, flags);
-            if (res < 0) {
-                if (*s != '[') return FNM_NOMATCH;
-                p = saved;
-            } else if (!res) {
-                return FNM_NOMATCH;
-            }
-            s++;
-            continue;
-        }
-        if (pc == '\\' && !(flags & FNM_NOESCAPE)) {
-            if (!*p) return FNM_NOMATCH;
-            pc = *p++;
-        }
-        if (!*s || fold_char((unsigned char)pc, flags) != fold_char((unsigned char)*s, flags)) {
-            return FNM_NOMATCH;
-        }
-        s++;
+        return FNM_NOMATCH;
     }
-    if ((flags & FNM_LEADING_DIR) && *s == '/') return 0;
-    return *s ? FNM_NOMATCH : 0;
 }
 
 int fnmatch(const char* pattern, const char* string, int flags) {

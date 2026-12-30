@@ -6,6 +6,7 @@ app_object = custom_target(
   command: [
     cross_cc,
   ] + neva_service_c_args + [
+    '-I' + source_root / 'libc',
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
     '-c', '@INPUT@', '-o', '@OUTPUT@',
   ],

@@ -1434,9 +1434,7 @@ long silt_sys_utimensat(int dirfd, const char* path,
 }
 
 long silt_sys_flock(int fd, int op) {
-    (void)op;
-    if (!silt_sys_fd_get(fd, NULL)) return -EBADF;
-    return 0;
+    return silt_sys_fd_flock(fd, op);
 }
 
 long silt_sys_mknodat(int dirfd, const char* path, mode_t mode, dev_t dev) {

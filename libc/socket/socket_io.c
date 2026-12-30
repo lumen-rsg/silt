@@ -229,7 +229,7 @@ ssize_t silt_socket_write_id(int sock_id, int status_flags, const void* buf,
         if (rc == NEVA_STATUS_WOULD_BLOCK) {
             if (nonblock) { errno = EAGAIN; return -1; }
             if (silt_tcpip_wait_state(
-                    ep, sock_id, TCPIP_READY_READ, NEVA_DEADLINE_INFINITE, epoch) < 0) {
+                    ep, sock_id, TCPIP_READY_WRITE, NEVA_DEADLINE_INFINITE, epoch) < 0) {
                 return -1;
             }
             continue;

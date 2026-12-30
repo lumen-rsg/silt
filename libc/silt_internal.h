@@ -24,6 +24,7 @@ uint32_t silt_descriptor_tty(int descriptor);
 uint16_t silt_creation_mask(void);
 int silt_tty_is_controlling(uint32_t tty);
 void silt_descriptors_process_exit(void);
+void silt_stdio_flush_all(void);
 int silt_descriptors_exec_export(SiltExecInfoV3* info);
 int silt_descriptors_exec_restore(const SiltExecInfoV3* info);
 void silt_environment_exec_restore(const SiltExecInfoV3* info);

@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -60,7 +61,10 @@ static int dns_resolve_ipv4(const char* node, uint32_t* ips, size_t max_ips,
 
     uint8_t query[512];
     size_t qlen = 0;
-    uint16_t txid = (uint16_t)(getpid() ^ 0x5A3CU);
+    uint16_t txid = 0;
+    if (getentropy(&txid, sizeof(txid)) < 0) {
+        return EAI_FAIL;
+    }
     if (silt_dns_build_query(node, txid, query, sizeof(query), &qlen) < 0) {
         return EAI_NONAME;
     }
@@ -75,20 +79,29 @@ static int dns_resolve_ipv4(const char* node, uint32_t* ips, size_t max_ips,
     dst.sin_addr.s_addr = htonl(dns_ip);
 
     int rc = EAI_AGAIN;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 2 && rc != 0; attempt++) {
         if (sendto(fd, query, qlen, 0, (const struct sockaddr*)&dst, sizeof(dst))
             != (ssize_t)qlen) {
             break;
         }
-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        if (poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN)) {
+        for (int tries = 0; tries < 4; tries++) {
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            if (poll(&pfd, 1, 1000) != 1 || !(pfd.revents & POLLIN)) break;
             uint8_t resp[512];
             struct sockaddr_in from;
+            memset(&from, 0, sizeof(from));
             socklen_t flen = sizeof(from);
             ssize_t rlen = recvfrom(fd, resp, sizeof(resp), 0,
                                     (struct sockaddr*)&from, &flen);
-            if (rlen > 0 && silt_dns_parse_response(
-                    resp, (size_t)rlen, txid, ips, max_ips, count_out) == 0) {
+            if (rlen <= 0 || flen < (socklen_t)sizeof(from)
+                || from.sin_family != AF_INET
+                || from.sin_addr.s_addr != dst.sin_addr.s_addr
+                || from.sin_port != dst.sin_port) {
+                continue;
+            }
+            if (silt_dns_parse_response_checked(
+                    resp, (size_t)rlen, txid, query + 12U, qlen - 12U,
+                    ips, max_ips, count_out) == 0) {
                 rc = 0;
                 break;
             }
@@ -238,8 +251,14 @@ struct servent* getservbyname(const char* name, const char* proto) {
     else if (strcmp(name, "https") == 0) port = 443;
     else return NULL;
 
-    strcpy(s_name, name);
-    strcpy(s_proto, proto ? proto : "tcp");
+    const char* use_proto = proto ? proto : "tcp";
+    size_t name_len = strlen(name);
+    size_t proto_len = strlen(use_proto);
+    if (name_len >= sizeof(s_name) || proto_len >= sizeof(s_proto)) {
+        return NULL;
+    }
+    memcpy(s_name, name, name_len + 1U);
+    memcpy(s_proto, use_proto, proto_len + 1U);
     s.s_name = s_name;
     s.s_aliases = s_aliases;
     s.s_port = htons(port);

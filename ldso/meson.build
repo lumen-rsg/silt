@@ -1,9 +1,10 @@
 ldso_c_args = [
   '-march=armv8-a',
+  '-mno-outline-atomics',
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',
-  '-fno-stack-protector',
+  '-fstack-protector-strong',
   '-O2',
   '-Wall',
   '-Wextra',
@@ -95,6 +96,9 @@ ldso_core_test = executable(
     'util.c',
     'hash.c',
     'dynamic.c',
+    'tls.c',
+    'resolve.c',
+    'dlfcn.c',
   ),
   native: true,
   c_args: [

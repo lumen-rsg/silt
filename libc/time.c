@@ -40,22 +40,50 @@ static uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) {
     return quot;
 }
 
-static uint64_t silt_monotonic_ns(void) {
+static uint32_t g_time_sys_handle;
+static uint64_t g_time_counter_freq;
+static int g_time_freq_probed;
+
+static uint32_t time_system_handle(void) {
+    if (g_time_sys_handle) return g_time_sys_handle;
     NevaStartupHandleV1 record;
-    if (neva_startup_find("system", &record) != NEVA_STATUS_OK) return 0;
-    uint64_t freq = sys_rpc(record.handle, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0);
-    uint64_t ticks = sys_rpc(record.handle, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
-    if (freq != 0 && ticks != (uint64_t)-1 && freq != (uint64_t)-1) {
-        uint64_t sec = ticks / freq;
-        uint64_t rem = ticks % freq;
-        uint64_t nsec = mul_div_u64(rem, 1000000000ULL, freq);
-        if (sec > UINT64_MAX / 1000000000ULL) return UINT64_MAX;
-        uint64_t base = sec * 1000000000ULL;
-        return base > UINT64_MAX - nsec ? UINT64_MAX : base + nsec;
+    if (neva_startup_find("system", &record) == NEVA_STATUS_OK && record.handle) {
+        g_time_sys_handle = record.handle;
     }
-    uint64_t uptime_ms = sys_rpc(record.handle, SYSTEM_RPC_UPTIME, 0, 0);
+    return g_time_sys_handle;
+}
+
+static uint64_t silt_monotonic_ns(void) {
+    uint32_t sys_h = time_system_handle();
+    if (!sys_h) return 0;
+    if (!g_time_freq_probed) {
+        uint64_t freq = sys_rpc(sys_h, SYSTEM_RPC_COUNTER_FREQUENCY, 0, 0);
+        if (freq != 0 && freq != (uint64_t)-1) g_time_counter_freq = freq;
+        g_time_freq_probed = 1;
+    }
+    if (g_time_counter_freq != 0) {
+        uint64_t ticks = sys_rpc(sys_h, SYSTEM_RPC_COUNTER_TICKS, 0, 0);
+        if (ticks != (uint64_t)-1) {
+            uint64_t sec = ticks / g_time_counter_freq;
+            uint64_t rem = ticks % g_time_counter_freq;
+            uint64_t nsec = mul_div_u64(rem, 1000000000ULL, g_time_counter_freq);
+            if (sec > UINT64_MAX / 1000000000ULL) return UINT64_MAX;
+            uint64_t base = sec * 1000000000ULL;
+            return base > UINT64_MAX - nsec ? UINT64_MAX : base + nsec;
+        }
+    }
+    uint64_t uptime_ms = sys_rpc(sys_h, SYSTEM_RPC_UPTIME, 0, 0);
     if (uptime_ms == (uint64_t)-1) return 0;
     return uptime_ms > UINT64_MAX / 1000000ULL ? UINT64_MAX : uptime_ms * 1000000ULL;
+}
+
+static uint64_t silt_realtime_ns(void) {
+    uint32_t sys_h = time_system_handle();
+    if (sys_h) {
+        uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
+        if ((int64_t)rt > 0) return rt;
+    }
+    return silt_monotonic_ns();
 }
 
 int clock_gettime(clockid_t clock_id, struct timespec* ts) {
@@ -64,7 +92,8 @@ int clock_gettime(clockid_t clock_id, struct timespec* ts) {
         errno = EINVAL;
         return -1;
     }
-    uint64_t ns = silt_monotonic_ns();
+    uint64_t ns = (clock_id == CLOCK_REALTIME)
+        ? silt_realtime_ns() : silt_monotonic_ns();
     ts->tv_sec = (time_t)(ns / 1000000000ULL);
     ts->tv_nsec = (long)(ns % 1000000000ULL);
     return 0;

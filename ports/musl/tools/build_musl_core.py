@@ -17,6 +17,7 @@ SYSCALL_RE = re.compile(r'\bsyscall\b')
 EXCLUDED_REL_BY_ARCH = {
     'aarch64': {
         'src/misc/pty.c',
+        'src/misc/syslog.c',
         'src/process/aarch64/vfork.s',
         'src/setjmp/aarch64/longjmp.s',
         'src/setjmp/aarch64/setjmp.s',
@@ -32,6 +33,7 @@ EXCLUDED_REL_BY_ARCH = {
     },
     'mips': {
         'src/misc/pty.c',
+        'src/misc/syslog.c',
         'src/setjmp/mips/longjmp.S',
         'src/setjmp/mips/setjmp.S',
         'src/signal/mips/sigsetjmp.s',

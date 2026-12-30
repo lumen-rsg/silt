@@ -25,8 +25,9 @@ static size_t page_align(size_t n) {
     return (n + USER_PAGE_SIZE - 1U) & ~(size_t)(USER_PAGE_SIZE - 1U);
 }
 
-#define ANON_POOL_MAX_CHUNKS 48U
-#define ANON_POOL_MAX_PAGES  128U
+#define ANON_POOL_MAX_CHUNKS  48U
+#define ANON_POOL_MAX_PAGES   128U
+#define ANON_REGION_MAX       256U
 
 typedef struct {
     int in_use;
@@ -36,9 +37,19 @@ typedef struct {
     uint64_t dirty_bits[2];
     uint64_t prot_dirty_bits[2];
     uint64_t external_bits[2];
+    uint64_t file_backed_bits[2];
+    uint8_t page_prot[ANON_POOL_MAX_PAGES];
 } SiltAnonChunk;
 
+typedef struct {
+    int in_use;
+    uintptr_t base;
+    size_t len;
+    uint8_t prot;
+} SiltAnonRegion;
+
 static SiltAnonChunk g_anon_pool[ANON_POOL_MAX_CHUNKS];
+static SiltAnonRegion g_anon_regions[ANON_REGION_MAX];
 static SiltSysLock g_anon_pool_lock;
 static size_t g_silt_mapped_pages;
 
@@ -97,6 +108,105 @@ static void pool_bit_set(uint64_t bits[2], size_t idx, int val) {
     else bits[idx >> 6] &= ~mask;
 }
 
+static void anon_region_remove_locked(uintptr_t uaddr, size_t aligned) {
+    if (aligned == 0 || aligned > UINTPTR_MAX - uaddr) return;
+    uintptr_t uend = uaddr + aligned;
+    for (uint32_t i = 0; i < ANON_REGION_MAX; i++) {
+        SiltAnonRegion* r = &g_anon_regions[i];
+        if (!r->in_use) continue;
+        uintptr_t rend = r->base + r->len;
+        if (uend <= r->base || uaddr >= rend) continue;
+        if (uaddr <= r->base && uend >= rend) {
+            *r = (SiltAnonRegion){ 0 };
+        } else if (uaddr <= r->base) {
+            r->base = uend;
+            r->len = rend - uend;
+        } else if (uend >= rend) {
+            r->len = uaddr - r->base;
+        } else {
+            uint8_t saved_prot = r->prot;
+            r->len = uaddr - r->base;
+            for (uint32_t j = 0; j < ANON_REGION_MAX; j++) {
+                if (!g_anon_regions[j].in_use) {
+                    g_anon_regions[j] = (SiltAnonRegion){
+                        .in_use = 1,
+                        .base = uend,
+                        .len = rend - uend,
+                        .prot = saved_prot,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void anon_region_record_locked(uintptr_t base, size_t len, int prot) {
+    anon_region_remove_locked(base, len);
+    uint8_t p = (uint8_t)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
+    for (uint32_t i = 0; i < ANON_REGION_MAX; i++) {
+        if (!g_anon_regions[i].in_use) {
+            g_anon_regions[i] = (SiltAnonRegion){
+                .in_use = 1,
+                .base = base,
+                .len = len,
+                .prot = p,
+            };
+            return;
+        }
+    }
+}
+
+static void anon_region_set_prot_locked(uintptr_t uaddr, size_t aligned, int prot) {
+    if (aligned == 0 || aligned > UINTPTR_MAX - uaddr) return;
+    uintptr_t uend = uaddr + aligned;
+    uint8_t p = (uint8_t)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
+    for (uint32_t i = 0; i < ANON_REGION_MAX; i++) {
+        SiltAnonRegion* r = &g_anon_regions[i];
+        if (!r->in_use) continue;
+        uintptr_t rend = r->base + r->len;
+        if (uend <= r->base || uaddr >= rend) continue;
+        uintptr_t ov_start = uaddr > r->base ? uaddr : r->base;
+        uintptr_t ov_end = uend < rend ? uend : rend;
+        if (ov_start == r->base && ov_end == rend) {
+            r->prot = p;
+            continue;
+        }
+        uintptr_t orig_base = r->base;
+        uintptr_t orig_end = rend;
+        uint8_t old_prot = r->prot;
+        r->base = ov_start;
+        r->len = ov_end - ov_start;
+        r->prot = p;
+        if (orig_base < ov_start) {
+            for (uint32_t j = 0; j < ANON_REGION_MAX; j++) {
+                if (!g_anon_regions[j].in_use) {
+                    g_anon_regions[j] = (SiltAnonRegion){
+                        .in_use = 1,
+                        .base = orig_base,
+                        .len = ov_start - orig_base,
+                        .prot = old_prot,
+                    };
+                    break;
+                }
+            }
+        }
+        if (ov_end < orig_end) {
+            for (uint32_t j = 0; j < ANON_REGION_MAX; j++) {
+                if (!g_anon_regions[j].in_use) {
+                    g_anon_regions[j] = (SiltAnonRegion){
+                        .in_use = 1,
+                        .base = ov_end,
+                        .len = orig_end - ov_end,
+                        .prot = old_prot,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+}
+
 static int find_free_run(const SiltAnonChunk* c, size_t need_pages, size_t* first_out) {
     size_t run = 0;
     for (size_t i = 0; i < c->npages; i++) {
@@ -127,6 +237,8 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
             uint64_t need_zero[2] = { 0, 0 };
             for (size_t p = first; p < first + need_pages; p++) {
                 pool_bit_set(c->used_bits, p, 1);
+                pool_bit_set(c->file_backed_bits, p, 0);
+                c->page_prot[p] = (uint8_t)(PROT_READ | PROT_WRITE);
                 if (pool_bit_get(c->dirty_bits, p)) {
                     pool_bit_set(need_zero, p, 1);
                     pool_bit_set(c->dirty_bits, p, 0);
@@ -198,6 +310,11 @@ static uintptr_t anon_pool_alloc(size_t need_pages) {
     c->prot_dirty_bits[1] = 0;
     c->external_bits[0] = 0;
     c->external_bits[1] = 0;
+    c->file_backed_bits[0] = 0;
+    c->file_backed_bits[1] = 0;
+    for (size_t p = 0; p < chunk_pages; p++) {
+        c->page_prot[p] = (uint8_t)(PROT_READ | PROT_WRITE);
+    }
     for (size_t p = 0; p < need_pages; p++) {
         pool_bit_set(c->used_bits, p, 1);
     }
@@ -345,10 +462,18 @@ long silt_sys_memfd_create(const char* name, unsigned int flags) {
         USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, VM_OBJECT_FLAG_RESIZABLE);
     if (vmo_res <= 0) return -ENOMEM;
     uint32_t vmo = (uint32_t)vmo_res;
+    uint16_t init_seals = 0;
+    if ((flags & MFD_ALLOW_SEALING) == 0U) {
+        // Match Linux memfd_create: disallow future sealing unless MFD_ALLOW_SEALING.
+        int64_t seal_rc = (int64_t)sys_rpc(
+            vmo, VM_OBJECT_RPC_SEAL, VM_OBJECT_SEAL_SEAL, 0);
+        if (seal_rc >= 0) init_seals = 0x01U;
+    }
     int d = silt_sys_desc_alloc(
         SILT_SYS_SHM, vmo, SHM_VMO_DUP_RIGHTS, O_RDWR, NULL);
     if (d < 0) { (void)sys_handle_close(vmo); return d; }
     g_silt_sys_descs[d].aux_value = 0;
+    g_silt_sys_descs[d].shm_seals = init_seals;
     int fd = silt_sys_fd_alloc_from(d, 0, (flags & MFD_CLOEXEC) ? FD_CLOEXEC : 0);
     if (fd < 0) { silt_sys_desc_release(d); return fd; }
     silt_sys_fd_sync_cloexec(d);
@@ -498,6 +623,7 @@ static void anon_pool_detach_overlap(uintptr_t uaddr, size_t aligned) {
             pool_bit_set(c->used_bits, p, 1);
             pool_bit_set(c->dirty_bits, p, 0);
             pool_bit_set(c->prot_dirty_bits, p, 0);
+            pool_bit_set(c->file_backed_bits, p, 0);
         }
         int all_external = 1;
         for (size_t p = 0; p < c->npages; p++) {
@@ -540,6 +666,9 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     if ((flags & MAP_ANONYMOUS) != 0) {
         if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
             anon_pool_detach_overlap((uintptr_t)addr, aligned);
+            silt_sys_lock(&g_anon_pool_lock);
+            anon_region_remove_locked((uintptr_t)addr, aligned);
+            silt_sys_unlock(&g_anon_pool_lock);
             (void)sys_munmap(addr, aligned);
             fixed_flag = VM_MAP_FIXED_NOREPLACE;
         }
@@ -575,6 +704,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
             return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
         }
         silt_sys_lock(&g_anon_pool_lock);
+        anon_region_record_locked((uintptr_t)mapped, aligned, prot);
         g_silt_mapped_pages += aligned / USER_PAGE_SIZE;
         silt_sys_unlock(&g_anon_pool_lock);
         return (long)mapped;
@@ -592,6 +722,9 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     }
     if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
         anon_pool_detach_overlap((uintptr_t)addr, aligned);
+        silt_sys_lock(&g_anon_pool_lock);
+        anon_region_remove_locked((uintptr_t)addr, aligned);
+        silt_sys_unlock(&g_anon_pool_lock);
         (void)sys_munmap(addr, aligned);
         fixed_flag = VM_MAP_FIXED_NOREPLACE;
     }
@@ -628,6 +761,28 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                     }
                     if (r == 0) break;
                     got += (size_t)r;
+                }
+                silt_sys_lock(&g_anon_pool_lock);
+                for (uint32_t ci = 0; ci < ANON_POOL_MAX_CHUNKS; ci++) {
+                    SiltAnonChunk* fc = &g_anon_pool[ci];
+                    if (!fc->in_use) continue;
+                    uintptr_t fc_end = fc->base + fc->npages * USER_PAGE_SIZE;
+                    if (pooled >= fc->base && pooled + aligned <= fc_end) {
+                        size_t ffirst = (pooled - fc->base) / USER_PAGE_SIZE;
+                        size_t fcount = aligned / USER_PAGE_SIZE;
+                        for (size_t p = ffirst; p < ffirst + fcount; p++) {
+                            pool_bit_set(fc->file_backed_bits, p, 1);
+                        }
+                        break;
+                    }
+                }
+                silt_sys_unlock(&g_anon_pool_lock);
+                if (vprot != (VM_PROT_READ | VM_PROT_WRITE)) {
+                    long prc = silt_sys_mprotect((void*)pooled, aligned, prot);
+                    if (prc < 0) {
+                        (void)silt_sys_munmap((void*)pooled, aligned);
+                        return prc;
+                    }
                 }
                 return (long)pooled;
             }
@@ -666,7 +821,10 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
             return r;
         }
         if (vprot != (VM_PROT_READ | VM_PROT_WRITE)) {
-            (void)sys_mprotect((void*)(uintptr_t)mapped, aligned, vprot);
+            if (sys_mprotect((void*)(uintptr_t)mapped, aligned, vprot) != NEVA_STATUS_OK) {
+                (void)sys_munmap((void*)(uintptr_t)mapped, aligned);
+                return -EACCES;
+            }
         }
         return (long)mapped;
     }
@@ -772,13 +930,17 @@ long silt_sys_munmap(void* addr, size_t len) {
                 }
                 for (size_t p = first; p < first + count; p++) {
                     pool_bit_set(c->prot_dirty_bits, p, 0);
+                    pool_bit_set(c->file_backed_bits, p, 0);
                     pool_bit_set(c->dirty_bits, p, 1);
                     pool_bit_set(c->used_bits, p, 0);
+                    c->page_prot[p] = (uint8_t)(PROT_READ | PROT_WRITE);
                 }
             } else {
                 for (size_t p = first; p < first + count; p++) {
+                    pool_bit_set(c->file_backed_bits, p, 0);
                     pool_bit_set(c->used_bits, p, 0);
                     pool_bit_set(c->dirty_bits, p, 1);
+                    c->page_prot[p] = (uint8_t)(PROT_READ | PROT_WRITE);
                 }
             }
             if (g_silt_mapped_pages >= count) g_silt_mapped_pages -= count;
@@ -805,6 +967,9 @@ long silt_sys_munmap(void* addr, size_t len) {
 unmap_raw:
     if ((uaddr & (USER_PAGE_SIZE - 1U)) == 0) {
         anon_pool_detach_overlap(uaddr, aligned);
+        silt_sys_lock(&g_anon_pool_lock);
+        anon_region_remove_locked(uaddr, aligned);
+        silt_sys_unlock(&g_anon_pool_lock);
     }
     if (sys_munmap(addr, aligned) == NEVA_STATUS_OK) {
         size_t pages = aligned / USER_PAGE_SIZE;
@@ -858,8 +1023,10 @@ long silt_sys_mprotect(void* addr, size_t len, int prot) {
             c = find_anon_chunk_by_base_locked(chunk_base);
             if (c) {
                 int dirty_val = (vprot == (VM_PROT_READ | VM_PROT_WRITE)) ? 0 : 1;
+                uint8_t pbits = (uint8_t)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
                 for (size_t p = first; p < first + count; p++) {
                     pool_bit_set(c->prot_dirty_bits, p, dirty_val);
+                    c->page_prot[p] = pbits;
                 }
             }
             silt_sys_unlock(&g_anon_pool_lock);
@@ -867,19 +1034,67 @@ long silt_sys_mprotect(void* addr, size_t len, int prot) {
         }
         silt_sys_unlock(&g_anon_pool_lock);
     }
-    return sys_mprotect(addr, aligned, vprot) == NEVA_STATUS_OK ? 0 : -EACCES;
+    if (sys_mprotect(addr, aligned, vprot) != NEVA_STATUS_OK) return -EACCES;
+    if ((uaddr & (USER_PAGE_SIZE - 1U)) == 0 && aligned <= UINTPTR_MAX - uaddr) {
+        silt_sys_lock(&g_anon_pool_lock);
+        anon_region_set_prot_locked(uaddr, aligned, prot);
+        silt_sys_unlock(&g_anon_pool_lock);
+    }
+    return 0;
 }
 
 static long mremap_move_anon(void* old_addr, size_t old_aligned,
-                             size_t new_aligned, int flags, void* new_addr) {
+                             size_t new_aligned, int flags, void* new_addr,
+                             const uint8_t* old_page_prots,
+                             size_t old_prot_pages, int fallback_prot) {
     int map_flags = MAP_PRIVATE | MAP_ANONYMOUS
         | ((flags & MREMAP_FIXED) ? MAP_FIXED : 0);
     long dst = silt_sys_mmap(
         (flags & MREMAP_FIXED) ? new_addr : NULL,
         new_aligned, PROT_READ | PROT_WRITE, map_flags, -1, 0);
     if (dst < 0) return dst;
-    size_t copy_bytes = old_aligned < new_aligned ? old_aligned : new_aligned;
-    memcpy((void*)(uintptr_t)dst, old_addr, copy_bytes);
+
+    size_t copy_pages = (old_aligned < new_aligned ? old_aligned : new_aligned)
+        / USER_PAGE_SIZE;
+    size_t new_pages = new_aligned / USER_PAGE_SIZE;
+    int tail_prot = fallback_prot;
+    if (old_page_prots && old_prot_pages > 0) {
+        tail_prot = (int)old_page_prots[old_prot_pages - 1U];
+    }
+
+    for (size_t p = 0; p < copy_pages; p++) {
+        int pp = (old_page_prots && p < old_prot_pages)
+            ? (int)old_page_prots[p] : fallback_prot;
+        if ((pp & PROT_READ) != 0) {
+            memcpy((uint8_t*)(uintptr_t)dst + p * USER_PAGE_SIZE,
+                   (const uint8_t*)old_addr + p * USER_PAGE_SIZE,
+                   USER_PAGE_SIZE);
+        }
+    }
+
+    size_t p = 0;
+    while (p < new_pages) {
+        int run_prot = (old_page_prots && p < old_prot_pages)
+            ? (int)old_page_prots[p] : tail_prot;
+        size_t run_end = p + 1U;
+        while (run_end < new_pages) {
+            int next_prot = (old_page_prots && run_end < old_prot_pages)
+                ? (int)old_page_prots[run_end] : tail_prot;
+            if (next_prot != run_prot) break;
+            run_end++;
+        }
+        if (run_prot != (PROT_READ | PROT_WRITE)) {
+            long prc = silt_sys_mprotect(
+                (uint8_t*)(uintptr_t)dst + p * USER_PAGE_SIZE,
+                (run_end - p) * USER_PAGE_SIZE, run_prot);
+            if (prc < 0) {
+                (void)silt_sys_munmap((void*)(uintptr_t)dst, new_aligned);
+                return prc;
+            }
+        }
+        p = run_end;
+    }
+
     (void)silt_sys_munmap(old_addr, old_aligned);
     return dst;
 }
@@ -913,10 +1128,31 @@ long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
         }
     }
 
+    uint8_t saved_prots[ANON_POOL_MAX_PAGES];
+    size_t saved_prot_pages = 0;
+    int fallback_prot = PROT_READ | PROT_WRITE;
+
     silt_sys_lock(&g_anon_pool_lock);
     SiltAnonChunk* c = find_anon_chunk_locked(old_u, old_aligned);
     int in_pool = c != NULL && chunk_range_clean_in_pool_locked(
         c, (old_u - c->base) / USER_PAGE_SIZE, old_aligned / USER_PAGE_SIZE);
+    if (in_pool) {
+        size_t first = (old_u - c->base) / USER_PAGE_SIZE;
+        size_t count = old_aligned / USER_PAGE_SIZE;
+        if (count > ANON_POOL_MAX_PAGES) count = ANON_POOL_MAX_PAGES;
+        for (size_t p = 0; p < count; p++) {
+            saved_prots[p] = c->page_prot[first + p];
+        }
+        saved_prot_pages = count;
+    } else {
+        for (uint32_t i = 0; i < ANON_REGION_MAX; i++) {
+            const SiltAnonRegion* r = &g_anon_regions[i];
+            if (r->in_use && old_u >= r->base && old_u < r->base + r->len) {
+                fallback_prot = (int)r->prot;
+                break;
+            }
+        }
+    }
     silt_sys_unlock(&g_anon_pool_lock);
     if (in_pool) {
         if ((flags & MREMAP_FIXED) == 0 && new_aligned <= old_aligned) {
@@ -927,7 +1163,9 @@ long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
             return (long)old_u;
         }
         if ((flags & MREMAP_MAYMOVE) == 0) return -ENOMEM;
-        return mremap_move_anon(old_addr, old_aligned, new_aligned, flags, new_addr);
+        return mremap_move_anon(old_addr, old_aligned, new_aligned, flags,
+                                new_addr, saved_prots, saved_prot_pages,
+                                fallback_prot);
     }
 
     uint32_t kflags = ((flags & MREMAP_MAYMOVE) ? NEVA_MREMAP_MAYMOVE : 0U)
@@ -938,6 +1176,8 @@ long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
         size_t old_pages = old_aligned / USER_PAGE_SIZE;
         size_t new_pages = new_aligned / USER_PAGE_SIZE;
         silt_sys_lock(&g_anon_pool_lock);
+        anon_region_remove_locked(old_u, old_aligned);
+        anon_region_record_locked((uintptr_t)kres, new_aligned, fallback_prot);
         if (new_pages >= old_pages) {
             g_silt_mapped_pages += (new_pages - old_pages);
         } else {
@@ -949,7 +1189,8 @@ long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
         return (long)kres;
     }
     if (kres == NEVA_STATUS_NOT_SUPPORTED && (flags & MREMAP_MAYMOVE) != 0) {
-        return mremap_move_anon(old_addr, old_aligned, new_aligned, flags, new_addr);
+        return mremap_move_anon(old_addr, old_aligned, new_aligned, flags,
+                                new_addr, NULL, 0, fallback_prot);
     }
     return -silt_sys_status_errno((NevaStatus)kres);
 }
@@ -962,11 +1203,170 @@ long silt_sys_msync(void* addr, size_t len, int flags) {
         ? -EINVAL : 0;
 }
 
+static void zero_anon_range(uintptr_t start, size_t bytes, int prot) {
+    if (bytes == 0) return;
+    if ((prot & PROT_WRITE) != 0) {
+        memset((void*)start, 0, bytes);
+        return;
+    }
+    VmProt orig = VM_PROT_NONE;
+    if (prot & PROT_READ) orig |= VM_PROT_READ;
+    if (prot & PROT_EXEC) orig |= VM_PROT_EXEC;
+    if (sys_mprotect((void*)start, bytes, VM_PROT_READ | VM_PROT_WRITE) == NEVA_STATUS_OK) {
+        memset((void*)start, 0, bytes);
+        (void)sys_mprotect((void*)start, bytes, orig);
+    }
+}
+
 long silt_sys_madvise(void* addr, size_t len, int advice) {
-    (void)addr;
-    (void)len;
-    (void)advice;
-    return 0;
+    uintptr_t uaddr = (uintptr_t)addr;
+    if ((uaddr & (USER_PAGE_SIZE - 1U)) != 0) return -EINVAL;
+    if (len == 0) return 0;
+    if (len > SIZE_MAX - (USER_PAGE_SIZE - 1U)) return -EINVAL;
+    size_t aligned = page_align(len);
+    if (aligned > UINTPTR_MAX - uaddr) return -EINVAL;
+
+    switch (advice) {
+        case MADV_NORMAL:
+        case MADV_RANDOM:
+        case MADV_SEQUENTIAL:
+        case MADV_WILLNEED:
+#ifdef MADV_FREE
+        case MADV_FREE:
+#endif
+#ifdef MADV_HUGEPAGE
+        case MADV_HUGEPAGE:
+#endif
+#ifdef MADV_NOHUGEPAGE
+        case MADV_NOHUGEPAGE:
+#endif
+#ifdef MADV_MERGEABLE
+        case MADV_MERGEABLE:
+#endif
+#ifdef MADV_UNMERGEABLE
+        case MADV_UNMERGEABLE:
+#endif
+#ifdef MADV_DONTDUMP
+        case MADV_DONTDUMP:
+#endif
+#ifdef MADV_DODUMP
+        case MADV_DODUMP:
+#endif
+#ifdef MADV_COLD
+        case MADV_COLD:
+#endif
+#ifdef MADV_PAGEOUT
+        case MADV_PAGEOUT:
+#endif
+            return 0;
+        case MADV_DONTNEED: {
+            uintptr_t uend = uaddr + aligned;
+            typedef struct { uintptr_t start; size_t len; int prot; } ZeroSpan;
+            ZeroSpan spans[64];
+            uintptr_t cursor = uaddr;
+
+            while (cursor < uend) {
+                size_t span_count = 0;
+                uintptr_t max_covered = cursor;
+                int truncated = 0;
+
+                silt_sys_lock(&g_anon_pool_lock);
+                for (uint32_t ci = 0; ci < ANON_POOL_MAX_CHUNKS; ci++) {
+                    SiltAnonChunk* c = &g_anon_pool[ci];
+                    if (!c->in_use) continue;
+                    uintptr_t c_end = c->base + c->npages * USER_PAGE_SIZE;
+                    if (uend <= c->base || cursor >= c_end) continue;
+                    uintptr_t ov_start = cursor > c->base ? cursor : c->base;
+                    uintptr_t ov_end = uend < c_end ? uend : c_end;
+                    size_t p_start = (ov_start - c->base) / USER_PAGE_SIZE;
+                    size_t p_end = (ov_end - c->base) / USER_PAGE_SIZE;
+                    size_t p = p_start;
+                    while (p < p_end) {
+                        if (pool_bit_get(c->external_bits, p)
+                            || !pool_bit_get(c->used_bits, p)
+                            || pool_bit_get(c->file_backed_bits, p)) {
+                            p++;
+                            continue;
+                        }
+                        if (span_count >= 64U) {
+                            truncated = 1;
+                            break;
+                        }
+                        uint8_t pp = c->page_prot[p];
+                        size_t run_end = p + 1U;
+                        while (run_end < p_end
+                               && !pool_bit_get(c->external_bits, run_end)
+                               && pool_bit_get(c->used_bits, run_end)
+                               && !pool_bit_get(c->file_backed_bits, run_end)
+                               && c->page_prot[run_end] == pp) {
+                            run_end++;
+                        }
+                        uintptr_t s_start = c->base + p * USER_PAGE_SIZE;
+                        uintptr_t s_end = c->base + run_end * USER_PAGE_SIZE;
+                        spans[span_count++] = (ZeroSpan){
+                            .start = s_start,
+                            .len = s_end - s_start,
+                            .prot = (int)pp,
+                        };
+                        if (s_end > max_covered) max_covered = s_end;
+                        p = run_end;
+                    }
+                    if (truncated) break;
+                }
+                if (!truncated) {
+                    for (uint32_t ri = 0; ri < ANON_REGION_MAX; ri++) {
+                        const SiltAnonRegion* r = &g_anon_regions[ri];
+                        if (!r->in_use) continue;
+                        uintptr_t r_end = r->base + r->len;
+                        if (uend <= r->base || cursor >= r_end) continue;
+                        if (span_count >= 64U) {
+                            truncated = 1;
+                            break;
+                        }
+                        uintptr_t ov_start = cursor > r->base ? cursor : r->base;
+                        uintptr_t ov_end = uend < r_end ? uend : r_end;
+                        spans[span_count++] = (ZeroSpan){
+                            .start = ov_start,
+                            .len = ov_end - ov_start,
+                            .prot = (int)r->prot,
+                        };
+                        if (ov_end > max_covered) max_covered = ov_end;
+                    }
+                }
+                silt_sys_unlock(&g_anon_pool_lock);
+
+                for (size_t i = 0; i < span_count; i++) {
+                    zero_anon_range(spans[i].start, spans[i].len, spans[i].prot);
+                }
+                if (!truncated || max_covered <= cursor) break;
+                cursor = max_covered;
+            }
+            return 0;
+        }
+#ifdef MADV_WIPEONFORK
+        case MADV_WIPEONFORK:
+#endif
+#ifdef MADV_KEEPONFORK
+        case MADV_KEEPONFORK:
+#endif
+#ifdef MADV_DONTFORK
+        case MADV_DONTFORK:
+#endif
+#ifdef MADV_DOFORK
+        case MADV_DOFORK:
+#endif
+#ifdef MADV_REMOVE
+        case MADV_REMOVE:
+#endif
+#ifdef MADV_HWPOISON
+        case MADV_HWPOISON:
+#endif
+#ifdef MADV_SOFT_OFFLINE
+        case MADV_SOFT_OFFLINE:
+#endif
+        default:
+            return -EINVAL;
+    }
 }
 
 long silt_sys_brk(uintptr_t addr) {

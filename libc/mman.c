@@ -2,6 +2,7 @@
 #include "libneva.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -48,6 +49,12 @@ void* mmap(void* address, size_t length, int protection, int flags,
     SiltOpenDescription* desc = silt_fd_get(descriptor);
     if (!desc) return MAP_FAILED;
     if (desc->kind != SILT_DESCRIPTION_SHM || !desc->handle) {
+        errno = EACCES;
+        return MAP_FAILED;
+    }
+    if ((flags & MAP_SHARED) != 0 && (protection & PROT_WRITE) != 0
+        && ((desc->status_flags & O_ACCMODE) == O_RDONLY
+            || (desc->rights & HANDLE_RIGHT_WRITE) == 0)) {
         errno = EACCES;
         return MAP_FAILED;
     }

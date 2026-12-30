@@ -906,7 +906,8 @@ static long ioctl_prime_handle_to_fd(SiltDrmClient* c, void* user_arg,
         return rc;
     }
     uint32_t dup_vmo = sys_handle_dup(
-        bo->vmo, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+        bo->vmo, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT);
     uint32_t res_id = bo->res_id;
     uint32_t bo_size = bo->size;
     uint32_t bo_stride = bo->stride;
@@ -916,7 +917,8 @@ static long ioctl_prime_handle_to_fd(SiltDrmClient* c, void* user_arg,
 
     int d = silt_sys_desc_alloc(SILT_SYS_DRM_PRIME, dup_vmo,
                                 HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-                                    | HANDLE_RIGHT_TRANSFER,
+                                    | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER
+                                    | HANDLE_RIGHT_INSPECT,
                                 O_RDWR, NULL);
     if (d < 0) {
         (void)sys_handle_close(dup_vmo);

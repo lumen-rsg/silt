@@ -53,17 +53,41 @@ static int list(const char* path, int all) {
     return error ? fail(path) : 0;
 }
 
+static int preserve_mode(int fd, const char* target, mode_t mode) {
+    if (fchmod(fd, mode) == 0) return 0;
+    if ((mode & ~0777U) != 0 && (errno == EPERM || errno == ENOTSUP || errno == EINVAL)) {
+        if (fchmod(fd, mode & 0777U) == 0) return 0;
+    }
+    if (errno == ENOSYS) {
+        if (chmod(target, mode) == 0) return 0;
+        if ((mode & ~0777U) != 0 && (errno == EPERM || errno == ENOTSUP || errno == EINVAL)) {
+            if (chmod(target, mode & 0777U) == 0) return 0;
+        }
+    }
+    return -1;
+}
+
 static int copy(const char* source, const char* target) {
     struct stat a, b;
-    if (stat(source, &a) < 0) return fail(source);
-    if (!S_ISREG(a.st_mode)) { errno = EISDIR; return fail(source); }
-    if (stat(target, &b) == 0) {
-        if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) { errno = EINVAL; return fail(target); }
-        if (!S_ISREG(b.st_mode)) { errno = EISDIR; return fail(target); }
-    } else if (errno != ENOENT) return fail(target);
     int in = open(source, O_RDONLY);
     if (in < 0) return fail(source);
-    int out = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fstat(in, &a) < 0) { int err = errno; close(in); errno = err; return fail(source); }
+    if (!S_ISREG(a.st_mode)) { close(in); errno = EISDIR; return fail(source); }
+    if (stat(target, &b) == 0) {
+        if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+            close(in);
+            errno = EINVAL;
+            return fail(target);
+        }
+        if (!S_ISREG(b.st_mode)) { close(in); errno = EISDIR; return fail(target); }
+    } else if (errno != ENOENT) {
+        int err = errno;
+        close(in);
+        errno = err;
+        return fail(target);
+    }
+    mode_t mode = a.st_mode & 07777U;
+    int out = open(target, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777U);
     if (out < 0) { close(in); return fail(target); }
     char buffer[1024];
     int result = 0, count;
@@ -77,6 +101,7 @@ static int copy(const char* source, const char* target) {
         if (result) break;
     }
     if (count < 0) result = fail(source);
+    if (!result && preserve_mode(out, target, mode) < 0) result = fail(target);
     if (!result && fsync(out) < 0) result = fail(target);
     close(in);
     if (close(out) < 0) result = fail(target);

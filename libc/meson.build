@@ -69,6 +69,9 @@ silt_libc_c_args = silt_arch_c_args + [
   '-I' + neva_source_root / 'apps',
   '-I' + neva_source_root / 'ports',
 ]
+if silt_arch != 'mips32'
+  silt_libc_c_args += ['-fstack-protector-strong']
+endif
 silt_libc = static_library(
   'silt-libc',
   silt_libc_sources,

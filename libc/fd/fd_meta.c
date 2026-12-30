@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -187,18 +188,51 @@ int faccessat(int directory, const char* path, int mode, int flags) {
         errno = EINVAL;
         return -1;
     }
+    if (mode & ~(F_OK | R_OK | W_OK | X_OK)) {
+        errno = EINVAL;
+        return -1;
+    }
     char normalized[NEVA_FS_PATH_MAX + 1U];
     if (silt_fd_resolve_at_path(directory, path, normalized) < 0) return -1;
     struct stat st;
     int rc = (flags & AT_SYMLINK_NOFOLLOW) ? lstat(normalized, &st) : stat(normalized, &st);
     if (rc < 0) return -1;
-    if (mode & W_OK) {
-        if (!(st.st_mode & 0222)) {
+    if (mode == F_OK) return 0;
+
+    uid_t uid = (flags & AT_EACCESS) ? geteuid() : getuid();
+    gid_t gid = (flags & AT_EACCESS) ? getegid() : getgid();
+    if (uid == 0) {
+        // Root has R/W access; X_OK requires an execute bit on regular files.
+        if ((mode & X_OK) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) {
             errno = EACCES;
             return -1;
         }
+        return 0;
     }
-    if ((mode & X_OK) && !(st.st_mode & 0111)) {
+
+    mode_t granted = 0;
+    if (uid == st.st_uid) {
+        granted = (st.st_mode >> 6) & 7U;
+    } else {
+        int in_group = (gid == st.st_gid);
+        if (!in_group) {
+            gid_t groups[16];
+            int ng = getgroups(16, groups);
+            for (int i = 0; i < ng; i++) {
+                if (groups[i] == st.st_gid) {
+                    in_group = 1;
+                    break;
+                }
+            }
+        }
+        granted = in_group ? ((st.st_mode >> 3) & 7U) : (st.st_mode & 7U);
+    }
+
+    mode_t needed = 0;
+    if (mode & R_OK) needed |= 4U;
+    if (mode & W_OK) needed |= 2U;
+    if (mode & X_OK) needed |= 1U;
+    if ((granted & needed) != needed) {
         errno = EACCES;
         return -1;
     }
@@ -357,6 +391,64 @@ int fchmod(int descriptor, mode_t mode) {
         errno = EINVAL;
         return -1;
     }
+    if (mode & (S_ISUID | S_ISGID | S_ISVTX)) {
+        errno = EPERM;
+        return -1;
+    }
+    // Attempt direct handle-based metadata update first to avoid path TOCTOU.
+    if (description->handle) {
+        if (description->kind == SILT_DESCRIPTION_DIRECTORY) {
+            NevaDirectoryInfoV1 info = { 0 };
+            NevaServiceResult q = sys_service_call(
+                description->handle, DIRECTORY_RPC_QUERY,
+                (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+                NEVA_DEADLINE_INFINITE);
+            if (q.status == NEVA_STATUS_OK) {
+                NevaFileMetadataV1 meta = {
+                    .magic = NEVA_FILE_METADATA_MAGIC,
+                    .version = NEVA_FILESYSTEM_ABI_VERSION,
+                    .size = sizeof(meta),
+                    .fields = NEVA_METADATA_FIELD_MODE,
+                    .mode = mode & 0777U,
+                    .expected_change_generation = info.directory_generation,
+                };
+                NevaServiceResult set = sys_service_call(
+                    description->handle, DIRECTORY_RPC_SET_METADATA,
+                    (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
+                    NEVA_DEADLINE_INFINITE);
+                if (set.status == NEVA_STATUS_OK) return 0;
+                if (set.status != NEVA_STATUS_ACCESS_DENIED) {
+                    errno = silt_fd_status_errno(set.status);
+                    return -1;
+                }
+            }
+        } else {
+            NevaRemoteFileInfoV1 info = { 0 };
+            if (silt_fd_query_file(description->handle, &info) == 0) {
+                NevaFileMetadataV1 meta = {
+                    .magic = NEVA_FILE_METADATA_MAGIC,
+                    .version = NEVA_FILESYSTEM_ABI_VERSION,
+                    .size = sizeof(meta),
+                    .fields = NEVA_METADATA_FIELD_MODE,
+                    .mode = mode & 0777U,
+                    .expected_change_generation = info.change_generation,
+                };
+                NevaServiceResult set = sys_service_call(
+                    description->handle, REMOTE_FILE_RPC_SET_METADATA,
+                    (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
+                    NEVA_DEADLINE_INFINITE);
+                if (set.status == NEVA_STATUS_OK) return 0;
+                if (set.status != NEVA_STATUS_ACCESS_DENIED) {
+                    errno = silt_fd_status_errno(set.status);
+                    return -1;
+                }
+            }
+        }
+    }
+    if (description->path[0] == '\0') {
+        errno = EACCES;
+        return -1;
+    }
     return fchmodat(AT_FDCWD, description->path, mode, 0);
 }
 
@@ -395,6 +487,41 @@ int fchown(int descriptor, uid_t owner, gid_t group) {
 }
 
 int flock(int fd, int operation) {
-    (void)operation;
-    return silt_fd_get(fd) ? 0 : -1;
+    SiltOpenDescription* desc = silt_fd_get(fd);
+    if (!desc) return -1;
+    int op = operation & ~LOCK_NB;
+    if (op != LOCK_SH && op != LOCK_EX && op != LOCK_UN) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (op == LOCK_UN) {
+        desc->flock_mode = 0;
+        return 0;
+    }
+    // Enforce advisory mutual exclusion across open descriptions in this
+    // process matching the same (dev, ino) or path.
+    struct stat target_st;
+    int have_st = (fstat(fd, &target_st) == 0 && target_st.st_ino != 0);
+    for (int i = 0; i < SILT_DESCRIPTION_MAX; i++) {
+        SiltOpenDescription* other = &g_silt_descriptions[i];
+        if (other == desc || other->kind == SILT_DESCRIPTION_FREE
+            || other->flock_mode == 0) {
+            continue;
+        }
+        int same = 0;
+        if (desc->path[0] && other->path[0]
+            && strcmp(desc->path, other->path) == 0) {
+            same = 1;
+        } else if (have_st && other->kind == desc->kind
+                   && other->handle == desc->handle) {
+            same = 1;
+        }
+        if (!same) continue;
+        if (op == LOCK_EX || other->flock_mode == LOCK_EX) {
+            errno = EWOULDBLOCK;
+            return -1;
+        }
+    }
+    desc->flock_mode = (uint8_t)op;
+    return 0;
 }

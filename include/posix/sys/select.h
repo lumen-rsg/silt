@@ -1,6 +1,6 @@
 #pragma once
 
-#if !defined(__NEWLIB__)
+#if !defined(__NEWLIB__) && !defined(__GLIBC__)
 #include <signal.h>
 #endif
 

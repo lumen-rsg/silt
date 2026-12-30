@@ -88,8 +88,10 @@ int shm_open(const char* name, int oflag, mode_t mode) {
         uint64_t cookie[2] = { 0, 0 };
         if (getrandom(cookie, sizeof(cookie), 0) != (ssize_t)sizeof(cookie)
             || (cookie[0] == 0 && cookie[1] == 0)) {
-            cookie[0] = (uint64_t)sys_getpid() ^ 0x53484D31ULL;
-            cookie[1] = 0x9E3779B97F4A7C15ULL;
+            close(cfd);
+            unlink(path);
+            errno = EIO;
+            return -1;
         }
         int64_t created = sys_vmo_create_anonymous(
             USER_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
@@ -141,11 +143,11 @@ int shm_open(const char* name, int oflag, mode_t mode) {
     }
 
     int acc = (oflag & O_ACCMODE) == O_RDONLY ? O_RDONLY : O_RDWR;
+    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+        | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER;
+    if (acc != O_RDONLY) rights |= HANDLE_RIGHT_WRITE;
     int desc = silt_fd_description_alloc(
-        SILT_DESCRIPTION_SHM, vmo,
-        HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-            | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER,
-        acc, NULL);
+        SILT_DESCRIPTION_SHM, vmo, rights, acc, NULL);
     if (desc < 0) {
         (void)sys_handle_close(vmo);
         return -1;
@@ -168,6 +170,9 @@ int shm_unlink(const char* name) {
     uint64_t cookie[2] = { 0, 0 };
     ssize_t got = read(cfd, cookie, sizeof(cookie));
     close(cfd);
+    // Unlink the filesystem rendezvous file first so callers without unlink
+    // permission cannot unregister another user's shared memory segment.
+    if (unlink(path) < 0) return -1;
     if (got == (ssize_t)sizeof(cookie)) {
         uint32_t ep = silt_tcpip_endpoint();
         if (ep != NEVA_INVALID_HANDLE) {
@@ -175,7 +180,7 @@ int shm_unlink(const char* name) {
                 ep, TCPIP_RENDEZVOUS_UNREGISTER, cookie[0], cookie[1], 0);
         }
     }
-    return unlink(path);
+    return 0;
 }
 
 int silt_shm_ftruncate(SiltOpenDescription* desc, off_t length) {
@@ -215,16 +220,24 @@ ssize_t silt_shm_io(SiltOpenDescription* desc, void* buffer, size_t size,
         }
     }
 
+    if (writing && ((desc->status_flags & O_ACCMODE) == O_RDONLY
+                    || (desc->rights & HANDLE_RIGHT_WRITE) == 0)) {
+        errno = EBADF;
+        return -1;
+    }
     size_t done = 0;
+    const size_t max_window = 65536U;
     while (done < bounded) {
         uint64_t pos = desc->offset + done;
         uint64_t page_off = pos & ~(uint64_t)(USER_PAGE_SIZE - 1U);
         size_t in_page = (size_t)(pos - page_off);
-        size_t chunk = USER_PAGE_SIZE - in_page;
-        if (chunk > bounded - done) chunk = bounded - done;
+        size_t want = bounded - done;
+        if (want > max_window - in_page) want = max_window - in_page;
+        size_t map_len = ((in_page + want) + USER_PAGE_SIZE - 1U)
+            & ~(size_t)(USER_PAGE_SIZE - 1U);
 
         int64_t mapped = sys_mmap_raw(
-            NULL, USER_PAGE_SIZE,
+            NULL, map_len,
             writing ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ,
             VM_MAP_SHARED | VM_MAP_DONTFORK, desc->handle, page_off);
         if (mapped < (int64_t)USER_MMAP_BASE) {
@@ -232,10 +245,10 @@ ssize_t silt_shm_io(SiltOpenDescription* desc, void* buffer, size_t size,
             return done > 0 ? (ssize_t)done : -1;
         }
         uint8_t* ptr = (uint8_t*)(uintptr_t)mapped + in_page;
-        if (writing) memcpy(ptr, (const uint8_t*)buffer + done, chunk);
-        else memcpy((uint8_t*)buffer + done, ptr, chunk);
-        (void)sys_munmap((void*)(uintptr_t)mapped, USER_PAGE_SIZE);
-        done += chunk;
+        if (writing) memcpy(ptr, (const uint8_t*)buffer + done, want);
+        else memcpy((uint8_t*)buffer + done, ptr, want);
+        (void)sys_munmap((void*)(uintptr_t)mapped, map_len);
+        done += want;
     }
     desc->offset += done;
     return (ssize_t)done;

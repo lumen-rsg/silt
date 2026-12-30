@@ -660,6 +660,10 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
                                       (unsigned int)a3);
         case SYS_uname:
             return silt_sys_uname((struct utsname*)(uintptr_t)a1);
+#ifdef SYS_sethostname
+        case SYS_sethostname:
+            return silt_sys_sethostname((const char*)(uintptr_t)a1, (size_t)a2);
+#endif
         case SYS_prlimit64:
             return silt_sys_prlimit64((pid_t)a1, (unsigned int)a2,
                                       (const void*)(uintptr_t)a3,

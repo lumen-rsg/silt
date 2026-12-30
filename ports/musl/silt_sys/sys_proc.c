@@ -1378,11 +1378,55 @@ long silt_sys_getgroups(int size, gid_t list[]) {
 }
 
 long silt_sys_setgroups(size_t size, const gid_t list[]) {
-    if (neva_geteuid() == 0U
-        && (size == 0U || (size == 1U && list && list[0] == (gid_t)neva_getegid()))) {
+    if (neva_geteuid() != 0U) return -EPERM;
+    if (size > 0U && !list) return -EFAULT;
+    if (size > 16U) return -EINVAL;
+
+    uint16_t compact[16];
+    for (size_t i = 0; i < size; i++) {
+        if (list[i] > UINT16_MAX) return -EINVAL;
+        compact[i] = (uint16_t)list[i];
+    }
+
+    // Attempt the real kernel syscall first (when supported).
+    if (neva_setgroups(compact, (int)size) == 0) {
         return 0;
     }
-    return -EPERM;
+
+    // Kernel cannot mutate supplementary groups yet. Verify against the actual
+    // kernel group list so we never silently claim to have cleared or changed
+    // supplementary groups that remain active.
+    uint16_t current[16];
+    int cur_count = neva_getgroups(current, 16);
+    if (cur_count < 0) return -ENOSYS;
+
+    if (size == 0U) {
+        return cur_count == 0 ? 0 : -ENOSYS;
+    }
+    if (size == 1U && list[0] == (gid_t)neva_getegid()) {
+        if (cur_count == 0 || (cur_count == 1 && current[0] == compact[0])) {
+            return 0;
+        }
+        return -ENOSYS;
+    }
+    if ((size_t)cur_count == size) {
+        int all_match = 1;
+        for (size_t i = 0; i < size; i++) {
+            int found = 0;
+            for (int j = 0; j < cur_count; j++) {
+                if (current[j] == compact[i]) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                all_match = 0;
+                break;
+            }
+        }
+        if (all_match) return 0;
+    }
+    return -ENOSYS;
 }
 
 long silt_sys_setresuid(uid_t ruid, uid_t euid, uid_t suid) {

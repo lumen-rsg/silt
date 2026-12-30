@@ -321,10 +321,29 @@ void randread(struct randread_source* s, void* buf, size_t size) {
     if (!size) return;
     if (s && s->fp) {
         if (fread(buf, 1U, size, s->fp) == size) return;
+        error(EXIT_FAILURE, ferror(s->fp) ? errno : 0, "failed to read random source");
+        abort();
     }
-    (void)getentropy(buf, size > 256U ? 256U : size);
-    if (size > 256U) {
-        getrandom((unsigned char*)buf + 256U, size - 256U, 0);
+    unsigned char* out = (unsigned char*)buf;
+    size_t done = 0;
+    while (done < size) {
+        size_t chunk = size - done;
+        if (chunk <= 256U) {
+            if (getentropy(out + done, chunk) == 0) {
+                done += chunk;
+                continue;
+            }
+            if (errno == EINTR) continue;
+        } else {
+            ssize_t n = getrandom(out + done, chunk, 0);
+            if (n > 0) {
+                done += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+        }
+        error(EXIT_FAILURE, errno, "cannot obtain random bytes");
+        abort();
     }
 }
 

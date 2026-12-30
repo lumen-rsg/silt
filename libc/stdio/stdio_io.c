@@ -162,6 +162,14 @@ ssize_t getline(char** lineptr, size_t* capacity, FILE* stream) {
     return getdelim(lineptr, capacity, '\n', stream);
 }
 
+static int resolve_buf_mode(SiltStream* state) {
+    if (state->buf_mode < 0) {
+        state->buf_mode = (state->descriptor >= 0 && isatty(state->descriptor))
+            ? _IOLBF : _IOFBF;
+    }
+    return state->buf_mode;
+}
+
 size_t fwrite(const void* data, size_t size, size_t count, FILE* stream) {
     if (size == 0 || count == 0) return 0;
     SiltStream* state = silt_stream_state(stream);
@@ -203,22 +211,76 @@ size_t fwrite(const void* data, size_t size, size_t count, FILE* stream) {
         if (state->mem_sizep) *state->mem_sizep = state->mem_len;
         return count;
     }
+
+    const unsigned char* src = (const unsigned char*)data;
+    int mode = resolve_buf_mode(state);
+    if (mode == _IONBF) {
+        return silt_write_raw_fd(state, src, bytes) / size;
+    }
+
     size_t written = 0;
+    if (mode == _IOLBF) {
+        // Flush everything through the last newline in the input.
+        const unsigned char* last_nl = NULL;
+        for (size_t i = bytes; i > 0U; i--) {
+            if (src[i - 1U] == '\n') {
+                last_nl = src + i - 1U;
+                break;
+            }
+        }
+        if (last_nl) {
+            size_t flush_len = (size_t)(last_nl - src) + 1U;
+            if (state->wlen > 0 && state->wlen + flush_len <= sizeof(state->wbuf)) {
+                memcpy(state->wbuf + state->wlen, src, flush_len);
+                state->wlen += flush_len;
+                if (silt_flush_write_buffer(state) == EOF) return 0;
+            } else {
+                if (state->wlen > 0 && silt_flush_write_buffer(state) == EOF) return 0;
+                size_t sent = silt_write_raw_fd(state, src, flush_len);
+                if (sent < flush_len) return sent / size;
+            }
+            written = flush_len;
+        }
+    }
+
     while (written < bytes) {
-        ssize_t result = write(state->descriptor, (const char*)data + written, bytes - written);
-        if (result < 0 && errno == EINTR) continue;
-        if (result <= 0) {
-            if (result == 0) errno = EIO;
-            state->error = 1;
+        size_t rem = bytes - written;
+        if (state->wlen == 0 && rem >= sizeof(state->wbuf)) {
+            size_t sent = silt_write_raw_fd(state, src + written, rem);
+            written += sent;
+            if (sent < rem) return written / size;
             break;
         }
-        written += (size_t)result;
+        size_t space = sizeof(state->wbuf) - state->wlen;
+        size_t take = rem < space ? rem : space;
+        memcpy(state->wbuf + state->wlen, src + written, take);
+        state->wlen += take;
+        written += take;
+        if (state->wlen == sizeof(state->wbuf)) {
+            if (silt_flush_write_buffer(state) == EOF) {
+                return (written - take) / size;
+            }
+        }
     }
-    return written / size;
+    return count;
 }
 
 int fputc(int character, FILE* stream) {
+    SiltStream* state = silt_stream_state(stream);
     unsigned char byte = (unsigned char)character;
+    if (!state->is_memstream) {
+        int mode = resolve_buf_mode(state);
+        if (mode != _IONBF) {
+            if (state->wlen == sizeof(state->wbuf)) {
+                if (silt_flush_write_buffer(state) == EOF) return EOF;
+            }
+            state->wbuf[state->wlen++] = byte;
+            if ((mode == _IOLBF && byte == '\n') || state->wlen == sizeof(state->wbuf)) {
+                if (silt_flush_write_buffer(state) == EOF) return EOF;
+            }
+            return byte;
+        }
+    }
     return fwrite(&byte, 1, 1, stream) == 1 ? byte : EOF;
 }
 
@@ -236,17 +298,21 @@ int puts(const char* text) {
 
 int vfprintf(FILE* stream, const char* format, va_list arguments) {
     SiltStream* state = silt_stream_state(stream);
+    char local[256];
     va_list copy;
     va_copy(copy, arguments);
-    int length = vsnprintf(NULL, 0, format, copy);
+    int length = vsnprintf(local, sizeof(local), format, copy);
     va_end(copy);
     if (length < 0) { state->error = 1; return -1; }
-    char local[256];
-    char* output = (size_t)length < sizeof(local) ? local : malloc((size_t)length + 1U);
+    if ((size_t)length < sizeof(local)) {
+        size_t written = fwrite(local, 1, (size_t)length, stream);
+        return written == (size_t)length ? length : -1;
+    }
+    char* output = malloc((size_t)length + 1U);
     if (!output) { errno = ENOMEM; state->error = 1; return -1; }
     vsnprintf(output, (size_t)length + 1U, format, arguments);
     size_t written = fwrite(output, 1, (size_t)length, stream);
-    if (output != local) free(output);
+    free(output);
     return written == (size_t)length ? length : -1;
 }
 

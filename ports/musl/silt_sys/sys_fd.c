@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -23,6 +24,343 @@ static int g_file_io_shm_in_use;
 static uint32_t g_file_io_small_shm_handle;
 static void* g_file_io_small_shm_map;
 static int g_file_io_small_shm_in_use;
+
+// Process-local advisory file lock table (POSIX F_SETLK/F_SETLKW/F_GETLK,
+// OFD F_OFD_*, and BSD flock()). Provides real in-process mutual exclusion
+// across threads and open file descriptions until Wave 2 vfsd lock RPC lands.
+#define SILT_FILE_LOCK_MAX 256U
+
+typedef enum {
+    SILT_LOCK_NS_POSIX = 1, // F_SETLK* and F_OFD_SETLK* share this namespace
+    SILT_LOCK_NS_FLOCK = 2, // BSD flock() namespace
+} SiltLockNs;
+
+typedef enum {
+    SILT_LOCK_OWNER_POSIX = 1, // owned by PID (coalesced within process)
+    SILT_LOCK_OWNER_OFD   = 2, // owned by open file description (desc_idx + 1)
+    SILT_LOCK_OWNER_FLOCK = 3, // owned by open file description (desc_idx + 1)
+} SiltLockOwnerKind;
+
+typedef struct {
+    int in_use;
+    SiltLockNs ns;
+    SiltLockOwnerKind owner_kind;
+    uint64_t owner_id;
+    uint64_t vol_id;
+    uint64_t obj_id;
+    uint64_t start;
+    uint64_t end; // inclusive; UINT64_MAX = EOF
+    short type;   // F_RDLCK or F_WRLCK
+    pid_t pid;
+} SiltFileLock;
+
+static SiltFileLock g_file_locks[SILT_FILE_LOCK_MAX];
+static SiltSysLock g_file_lock_mtx;
+static volatile uint32_t g_file_lock_gen;
+
+static void file_lock_wake_waiters(void) {
+    __atomic_fetch_add(&g_file_lock_gen, 1U, __ATOMIC_RELEASE);
+    (void)sys_futex((uintptr_t)&g_file_lock_gen,
+                    NEVA_FUTEX_WAKE | NEVA_FUTEX_PRIVATE,
+                    (uint32_t)INT_MAX, 0, 0, 0);
+}
+
+static uint64_t file_lock_path_hash(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void file_lock_resolve_id(int desc_idx, SiltSysDesc* d,
+                                 uint64_t* vol_out, uint64_t* obj_out) {
+    if (d->lock_id_valid) {
+        *vol_out = d->lock_vol_id;
+        *obj_out = d->lock_obj_id;
+        return;
+    }
+    uint64_t vol = 0;
+    uint64_t obj = 0;
+    if (d->kind == SILT_SYS_FILE && d->handle) {
+        NevaRemoteFileInfoV1 info = { 0 };
+        if (silt_sys_query_file(d->handle, &info) == 0 && info.object_id != 0) {
+            vol = info.volume_id ? info.volume_id : 1ULL;
+            obj = info.object_id;
+        }
+    } else if (d->kind == SILT_SYS_SHM && d->handle) {
+        NevaVmObjectInfoV1 vinfo = { 0 };
+        if ((int64_t)sys_rpc(d->handle, VM_OBJECT_RPC_QUERY,
+                             (uint64_t)(uintptr_t)&vinfo,
+                             sizeof(vinfo)) == NEVA_STATUS_OK
+            && vinfo.object_id != 0) {
+            vol = 0x53484D00ULL;
+            obj = vinfo.object_id;
+        }
+    }
+    if (obj == 0) {
+        if (d->path[0]) {
+            vol = 0x50415448ULL;
+            obj = file_lock_path_hash(d->path);
+        } else {
+            vol = 0x44455343ULL;
+            obj = (uint64_t)(desc_idx + 1);
+        }
+    }
+    d->lock_vol_id = vol;
+    d->lock_obj_id = obj;
+    d->lock_id_valid = 1;
+    *vol_out = vol;
+    *obj_out = obj;
+}
+
+static int file_locks_conflict(const SiltFileLock* e, SiltLockNs ns,
+                               SiltLockOwnerKind owner_kind, uint64_t owner_id,
+                               uint64_t vol_id, uint64_t obj_id,
+                               uint64_t start, uint64_t end, short type) {
+    if (!e->in_use || e->ns != ns) return 0;
+    if (e->vol_id != vol_id || e->obj_id != obj_id) return 0;
+    if (e->owner_kind == owner_kind && e->owner_id == owner_id) return 0;
+    if (e->start > end || start > e->end) return 0;
+    return (e->type == F_WRLCK || type == F_WRLCK) ? 1 : 0;
+}
+
+static int file_lock_apply_range_locked(SiltLockNs ns,
+                                        SiltLockOwnerKind owner_kind,
+                                        uint64_t owner_id,
+                                        uint64_t vol_id, uint64_t obj_id,
+                                        uint64_t start, uint64_t end,
+                                        short type, pid_t pid) {
+    // Check slot headroom before mutating existing locks owned by this owner
+    // (splitting one existing entry + inserting the new entry needs at most 2 slots).
+    uint32_t free_slots = 0;
+    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+        if (!g_file_locks[i].in_use) free_slots++;
+    }
+    if (type != F_UNLCK && free_slots < 2U) {
+        return -ENOLCK;
+    }
+    if (type == F_UNLCK && free_slots < 1U) {
+        for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+            const SiltFileLock* e = &g_file_locks[i];
+            if (e->in_use && e->ns == ns && e->owner_kind == owner_kind
+                && e->owner_id == owner_id && e->vol_id == vol_id
+                && e->obj_id == obj_id && e->start < start && e->end > end) {
+                return -ENOLCK;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+        SiltFileLock* e = &g_file_locks[i];
+        if (!e->in_use || e->ns != ns || e->owner_kind != owner_kind
+            || e->owner_id != owner_id || e->vol_id != vol_id
+            || e->obj_id != obj_id) {
+            continue;
+        }
+        if (e->end < start || e->start > end) continue;
+        if (start <= e->start && end >= e->end) {
+            *e = (SiltFileLock){ 0 };
+        } else if (start <= e->start) {
+            e->start = end + 1ULL;
+        } else if (end >= e->end) {
+            e->end = start - 1ULL;
+        } else {
+            uint64_t orig_end = e->end;
+            short orig_type = e->type;
+            pid_t orig_pid = e->pid;
+            e->end = start - 1ULL;
+            for (uint32_t j = 0; j < SILT_FILE_LOCK_MAX; j++) {
+                if (!g_file_locks[j].in_use) {
+                    g_file_locks[j] = (SiltFileLock){
+                        .in_use = 1,
+                        .ns = ns,
+                        .owner_kind = owner_kind,
+                        .owner_id = owner_id,
+                        .vol_id = vol_id,
+                        .obj_id = obj_id,
+                        .start = end + 1ULL,
+                        .end = orig_end,
+                        .type = orig_type,
+                        .pid = orig_pid,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    if (type == F_UNLCK) return 0;
+
+    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+        if (!g_file_locks[i].in_use) {
+            g_file_locks[i] = (SiltFileLock){
+                .in_use = 1,
+                .ns = ns,
+                .owner_kind = owner_kind,
+                .owner_id = owner_id,
+                .vol_id = vol_id,
+                .obj_id = obj_id,
+                .start = start,
+                .end = end,
+                .type = type,
+                .pid = pid,
+            };
+            return 0;
+        }
+    }
+    return -ENOLCK;
+}
+
+static void file_locks_release_on_close(int desc_idx, uint8_t has_id,
+                                        uint64_t vol_id, uint64_t obj_id,
+                                        int last_ref) {
+    uint64_t pid = (uint64_t)sys_getpid();
+    uint64_t ofd_id = (uint64_t)(desc_idx + 1);
+    int released = 0;
+    silt_sys_lock(&g_file_lock_mtx);
+    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+        SiltFileLock* e = &g_file_locks[i];
+        if (!e->in_use) continue;
+        if (has_id && e->owner_kind == SILT_LOCK_OWNER_POSIX
+            && e->owner_id == pid && e->vol_id == vol_id
+            && e->obj_id == obj_id) {
+            *e = (SiltFileLock){ 0 };
+            released = 1;
+            continue;
+        }
+        if (last_ref
+            && (e->owner_kind == SILT_LOCK_OWNER_OFD
+                || e->owner_kind == SILT_LOCK_OWNER_FLOCK)
+            && e->owner_id == ofd_id) {
+            *e = (SiltFileLock){ 0 };
+            released = 1;
+        }
+    }
+    silt_sys_unlock(&g_file_lock_mtx);
+    if (released) file_lock_wake_waiters();
+}
+
+static int file_lock_compute_range(SiltSysDesc* d, const struct flock* fl,
+                                   uint64_t* start_out, uint64_t* end_out) {
+    int64_t base = 0;
+    if (fl->l_whence == SEEK_SET) {
+        base = 0;
+    } else if (fl->l_whence == SEEK_CUR) {
+        base = (int64_t)d->offset;
+    } else if (fl->l_whence == SEEK_END) {
+        if (d->kind == SILT_SYS_FILE && d->handle) {
+            NevaRemoteFileInfoV1 info = { 0 };
+            int qrc = silt_sys_query_file(d->handle, &info);
+            if (qrc < 0) return qrc;
+            base = (int64_t)info.byte_size;
+        } else if (d->kind == SILT_SYS_SHM) {
+            base = (int64_t)d->aux_value;
+        } else {
+            base = 0;
+        }
+    } else {
+        return -EINVAL;
+    }
+
+    if ((fl->l_start > 0 && base > INT64_MAX - fl->l_start)
+        || (fl->l_start < 0 && base < INT64_MIN - fl->l_start)) {
+        return -EOVERFLOW;
+    }
+    int64_t start = base + fl->l_start;
+    uint64_t ustart = 0;
+    uint64_t uend = UINT64_MAX;
+    if (fl->l_len == 0) {
+        if (start < 0) return -EINVAL;
+        ustart = (uint64_t)start;
+        uend = UINT64_MAX;
+    } else if (fl->l_len > 0) {
+        if (start < 0) return -EINVAL;
+        ustart = (uint64_t)start;
+        uint64_t len_m1 = (uint64_t)(fl->l_len - 1);
+        uend = (ustart > UINT64_MAX - len_m1) ? UINT64_MAX : (ustart + len_m1);
+    } else {
+        if (start < INT64_MIN - fl->l_len) return -EOVERFLOW;
+        int64_t real_start = start + fl->l_len;
+        if (real_start < 0 || start <= 0) return -EINVAL;
+        ustart = (uint64_t)real_start;
+        uend = (uint64_t)(start - 1);
+    }
+    *start_out = ustart;
+    *end_out = uend;
+    return 0;
+}
+
+static SiltSysDesc* fd_get_locked(int fd, int* err_out);
+
+long silt_sys_fd_flock(int fd, int op) {
+    int nonblock = (op & LOCK_NB) != 0;
+    int base_op = op & ~LOCK_NB;
+    short lock_type;
+    if (base_op == LOCK_SH) lock_type = F_RDLCK;
+    else if (base_op == LOCK_EX) lock_type = F_WRLCK;
+    else if (base_op == LOCK_UN) lock_type = F_UNLCK;
+    else return -EINVAL;
+
+    silt_sys_lock(&g_silt_fd_lock);
+    SiltSysDesc* d = fd_get_locked(fd, NULL);
+    if (!d) {
+        silt_sys_unlock(&g_silt_fd_lock);
+        return -EBADF;
+    }
+    int desc_idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
+    uint64_t vol_id = 0, obj_id = 0;
+    SiltSysDesc snap = *d;
+    silt_sys_unlock(&g_silt_fd_lock);
+
+    file_lock_resolve_id(desc_idx, &snap, &vol_id, &obj_id);
+    silt_sys_lock(&g_silt_fd_lock);
+    SiltSysDesc* cur = fd_get_locked(fd, NULL);
+    if (cur && (int)g_silt_sys_fds[fd].desc_idx - 1 == desc_idx) {
+        cur->lock_vol_id = vol_id;
+        cur->lock_obj_id = obj_id;
+        cur->lock_id_valid = 1;
+    }
+    silt_sys_unlock(&g_silt_fd_lock);
+
+    uint64_t owner_id = (uint64_t)(desc_idx + 1);
+    pid_t pid = (pid_t)sys_getpid();
+    uint64_t epoch = sys_signal_epoch();
+    for (;;) {
+        uint32_t gen = __atomic_load_n(&g_file_lock_gen, __ATOMIC_ACQUIRE);
+        silt_sys_lock(&g_file_lock_mtx);
+        int blocked = 0;
+        if (lock_type != F_UNLCK) {
+            for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+                if (file_locks_conflict(&g_file_locks[i], SILT_LOCK_NS_FLOCK,
+                                        SILT_LOCK_OWNER_FLOCK, owner_id,
+                                        vol_id, obj_id, 0, UINT64_MAX,
+                                        lock_type)) {
+                    blocked = 1;
+                    break;
+                }
+            }
+        }
+        if (!blocked) {
+            int rc = file_lock_apply_range_locked(
+                SILT_LOCK_NS_FLOCK, SILT_LOCK_OWNER_FLOCK, owner_id,
+                vol_id, obj_id, 0, UINT64_MAX, lock_type, pid);
+            silt_sys_unlock(&g_file_lock_mtx);
+            if (rc == 0 && lock_type != F_WRLCK) file_lock_wake_waiters();
+            return rc;
+        }
+        silt_sys_unlock(&g_file_lock_mtx);
+        if (nonblock) return -EWOULDBLOCK;
+        if (sys_signal_epoch() != epoch) return -EINTR;
+        int64_t frc = sys_futex((uintptr_t)&g_file_lock_gen,
+                                NEVA_FUTEX_WAIT | NEVA_FUTEX_PRIVATE,
+                                gen, NEVA_DEADLINE_INFINITE, 0, 0);
+        if (frc == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+            return -EINTR;
+        }
+    }
+}
 
 int silt_sys_status_errno(NevaStatus status) {
     switch (status) {
@@ -268,6 +606,15 @@ void silt_sys_fd_after_fork_parent(void) {
 void silt_sys_fd_after_fork_child(void) {
     silt_sys_drm_after_fork_child();
     silt_sys_snd_after_fork_child();
+    silt_sys_syslog_reset_locks_in_child();
+    silt_sys_lock_reset(&g_file_lock_mtx);
+    // POSIX fcntl record locks are not inherited across fork(); clear them.
+    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+        if (g_file_locks[i].in_use
+            && g_file_locks[i].owner_kind == SILT_LOCK_OWNER_POSIX) {
+            g_file_locks[i] = (SiltFileLock){ 0 };
+        }
+    }
     silt_sys_lock_reset(&g_file_io_shm_lock);
     if (g_file_io_shm_handle) {
         (void)sys_handle_close(g_file_io_shm_handle);
@@ -328,14 +675,20 @@ void silt_sys_fd_exit(void) {
 
 long silt_sys_close(int fd) {
     silt_sys_lock(&g_silt_fd_lock);
-    if (!fd_get_locked(fd, NULL)) {
+    SiltSysDesc* d = fd_get_locked(fd, NULL);
+    if (!d) {
         silt_sys_unlock(&g_silt_fd_lock);
         return -EBADF;
     }
     int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
+    uint8_t has_lock_id = d->lock_id_valid;
+    uint64_t lock_vol = d->lock_vol_id;
+    uint64_t lock_obj = d->lock_obj_id;
     g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
     SiltSysDesc closed = desc_release_locked(idx);
     silt_sys_unlock(&g_silt_fd_lock);
+    file_locks_release_on_close(
+        idx, has_lock_id, lock_vol, lock_obj, closed.kind != SILT_SYS_FREE);
     silt_sys_epoll_notify_fd_closed(fd, idx);
     desc_close_detached(&closed);
     return 0;
@@ -368,8 +721,13 @@ long silt_sys_dup3(int oldfd, int newfd, int flags) {
     }
     SiltSysDesc closed = { 0 };
     int old_new_idx = -1;
+    uint8_t old_has_lock_id = 0;
+    uint64_t old_lock_vol = 0, old_lock_obj = 0;
     if (g_silt_sys_fds[newfd].desc_idx) {
         old_new_idx = (int)g_silt_sys_fds[newfd].desc_idx - 1;
+        old_has_lock_id = g_silt_sys_descs[old_new_idx].lock_id_valid;
+        old_lock_vol = g_silt_sys_descs[old_new_idx].lock_vol_id;
+        old_lock_obj = g_silt_sys_descs[old_new_idx].lock_obj_id;
         g_silt_sys_fds[newfd] = (SiltSysFd){ 0 };
         closed = desc_release_locked(old_new_idx);
     }
@@ -382,6 +740,9 @@ long silt_sys_dup3(int oldfd, int newfd, int flags) {
     fd_sync_cloexec_locked(desc);
     silt_sys_unlock(&g_silt_fd_lock);
     if (old_new_idx >= 0) {
+        file_locks_release_on_close(
+            old_new_idx, old_has_lock_id, old_lock_vol, old_lock_obj,
+            closed.kind != SILT_SYS_FREE);
         silt_sys_epoll_notify_fd_closed(newfd, old_new_idx);
     }
     desc_close_detached(&closed);
@@ -463,9 +824,51 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
         case F_GETLK:
         case 36: /* F_OFD_GETLK */ {
             struct flock* fl = (struct flock*)(uintptr_t)arg;
+            SiltSysDesc snap = *d;
             silt_sys_unlock(&g_silt_fd_lock);
             if (!fl) return -EFAULT;
-            fl->l_type = F_UNLCK;
+            if (fl->l_type != F_RDLCK && fl->l_type != F_WRLCK) {
+                return -EINVAL;
+            }
+            if (cmd == 36 && fl->l_pid != 0) return -EINVAL;
+            uint64_t start = 0, end = 0;
+            int rrc = file_lock_compute_range(&snap, fl, &start, &end);
+            if (rrc < 0) return rrc;
+            uint64_t vol_id = 0, obj_id = 0;
+            file_lock_resolve_id(desc, &snap, &vol_id, &obj_id);
+            silt_sys_lock(&g_silt_fd_lock);
+            SiltSysDesc* cur = fd_get_locked(fd, NULL);
+            if (cur && (int)g_silt_sys_fds[fd].desc_idx - 1 == desc) {
+                cur->lock_vol_id = vol_id;
+                cur->lock_obj_id = obj_id;
+                cur->lock_id_valid = 1;
+            }
+            silt_sys_unlock(&g_silt_fd_lock);
+
+            SiltLockOwnerKind okind = (cmd == 36)
+                ? SILT_LOCK_OWNER_OFD : SILT_LOCK_OWNER_POSIX;
+            uint64_t oid = (cmd == 36)
+                ? (uint64_t)(desc + 1) : (uint64_t)sys_getpid();
+            silt_sys_lock(&g_file_lock_mtx);
+            int found = 0;
+            for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+                const SiltFileLock* e = &g_file_locks[i];
+                if (file_locks_conflict(e, SILT_LOCK_NS_POSIX, okind, oid,
+                                        vol_id, obj_id, start, end,
+                                        fl->l_type)) {
+                    fl->l_type = e->type;
+                    fl->l_whence = SEEK_SET;
+                    fl->l_start = (off_t)e->start;
+                    fl->l_len = (e->end == UINT64_MAX)
+                        ? 0 : (off_t)(e->end - e->start + 1ULL);
+                    fl->l_pid = (e->owner_kind == SILT_LOCK_OWNER_OFD)
+                        ? (pid_t)-1 : e->pid;
+                    found = 1;
+                    break;
+                }
+            }
+            silt_sys_unlock(&g_file_lock_mtx);
+            if (!found) fl->l_type = F_UNLCK;
             return 0;
         }
         case F_SETLK:
@@ -473,40 +876,142 @@ long silt_sys_fcntl(int fd, int cmd, long arg) {
         case 37: /* F_OFD_SETLK */
         case 38: /* F_OFD_SETLKW */ {
             const struct flock* fl = (const struct flock*)(uintptr_t)arg;
+            SiltSysDesc snap = *d;
             silt_sys_unlock(&g_silt_fd_lock);
             if (!fl) return -EFAULT;
             if (fl->l_type != F_RDLCK && fl->l_type != F_WRLCK
                 && fl->l_type != F_UNLCK) {
                 return -EINVAL;
             }
-            return 0;
+            int is_ofd = (cmd == 37 || cmd == 38);
+            int blocking = (cmd == F_SETLKW || cmd == 38);
+            if (is_ofd && fl->l_pid != 0) return -EINVAL;
+            int acc = snap.status_flags & O_ACCMODE;
+            if (fl->l_type == F_RDLCK && acc == O_WRONLY) return -EBADF;
+            if (fl->l_type == F_WRLCK && acc == O_RDONLY) return -EBADF;
+
+            uint64_t start = 0, end = 0;
+            int rrc = file_lock_compute_range(&snap, fl, &start, &end);
+            if (rrc < 0) return rrc;
+            uint64_t vol_id = 0, obj_id = 0;
+            file_lock_resolve_id(desc, &snap, &vol_id, &obj_id);
+            silt_sys_lock(&g_silt_fd_lock);
+            SiltSysDesc* cur = fd_get_locked(fd, NULL);
+            if (cur && (int)g_silt_sys_fds[fd].desc_idx - 1 == desc) {
+                cur->lock_vol_id = vol_id;
+                cur->lock_obj_id = obj_id;
+                cur->lock_id_valid = 1;
+            }
+            silt_sys_unlock(&g_silt_fd_lock);
+
+            SiltLockOwnerKind okind = is_ofd
+                ? SILT_LOCK_OWNER_OFD : SILT_LOCK_OWNER_POSIX;
+            pid_t pid = (pid_t)sys_getpid();
+            uint64_t oid = is_ofd ? (uint64_t)(desc + 1) : (uint64_t)pid;
+            uint64_t epoch = sys_signal_epoch();
+            for (;;) {
+                uint32_t gen = __atomic_load_n(&g_file_lock_gen, __ATOMIC_ACQUIRE);
+                silt_sys_lock(&g_file_lock_mtx);
+                int blocked = 0;
+                if (fl->l_type != F_UNLCK) {
+                    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+                        if (file_locks_conflict(&g_file_locks[i],
+                                                SILT_LOCK_NS_POSIX, okind, oid,
+                                                vol_id, obj_id, start, end,
+                                                fl->l_type)) {
+                            blocked = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!blocked) {
+                    int rc = file_lock_apply_range_locked(
+                        SILT_LOCK_NS_POSIX, okind, oid,
+                        vol_id, obj_id, start, end, fl->l_type, pid);
+                    silt_sys_unlock(&g_file_lock_mtx);
+                    if (rc == 0 && fl->l_type != F_WRLCK) {
+                        file_lock_wake_waiters();
+                    }
+                    return rc;
+                }
+                silt_sys_unlock(&g_file_lock_mtx);
+                if (!blocking) return -EAGAIN;
+                if (sys_signal_epoch() != epoch) return -EINTR;
+                int64_t frc = sys_futex((uintptr_t)&g_file_lock_gen,
+                                        NEVA_FUTEX_WAIT | NEVA_FUTEX_PRIVATE,
+                                        gen, NEVA_DEADLINE_INFINITE, 0, 0);
+                if (frc == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+                    return -EINTR;
+                }
+            }
         }
         case 1033: /* F_ADD_SEALS */ {
-            if (d->kind != SILT_SYS_SHM) {
+            if (d->kind != SILT_SYS_SHM || !d->handle) {
                 silt_sys_unlock(&g_silt_fd_lock);
                 return -EINVAL;
             }
-            if ((d->shm_seals & 0x0001U) != 0
-                || (d->rights & HANDLE_RIGHT_WRITE) == 0) {
+            if ((d->status_flags & O_ACCMODE) == O_RDONLY) {
                 silt_sys_unlock(&g_silt_fd_lock);
                 return -EPERM;
             }
-            if ((arg & ~0x001FL) != 0) {
+            unsigned long req_seals = (unsigned long)arg;
+            if ((req_seals & ~0x0FUL) != 0UL) {
                 silt_sys_unlock(&g_silt_fd_lock);
                 return -EINVAL;
             }
-            d->shm_seals |= (uint16_t)arg;
+            uint32_t neva_seals = 0;
+            if (req_seals & 0x01UL) neva_seals |= VM_OBJECT_SEAL_SEAL;
+            if (req_seals & 0x02UL) neva_seals |= VM_OBJECT_SEAL_SHRINK;
+            if (req_seals & 0x04UL) neva_seals |= VM_OBJECT_SEAL_GROW;
+            if (req_seals & 0x08UL) neva_seals |= VM_OBJECT_SEAL_WRITE;
+            uint32_t vmo_h = d->handle;
+            silt_sys_unlock(&g_silt_fd_lock);
+
+            int64_t rc = (int64_t)sys_rpc(vmo_h, VM_OBJECT_RPC_SEAL,
+                                          (uint64_t)neva_seals, 0);
+            if (rc < 0) {
+                if (rc == NEVA_STATUS_ACCESS_DENIED) return -EPERM;
+                if (rc == NEVA_STATUS_BUSY) return -EBUSY;
+                if (rc == NEVA_STATUS_NOT_SUPPORTED) return -ENOTSUP;
+                if (rc == NEVA_STATUS_INVALID_ARGUMENT) return -EINVAL;
+                return -EIO;
+            }
+            uint16_t linux_seals = 0;
+            if ((uint64_t)rc & VM_OBJECT_SEAL_SEAL)   linux_seals |= 0x01U;
+            if ((uint64_t)rc & VM_OBJECT_SEAL_SHRINK) linux_seals |= 0x02U;
+            if ((uint64_t)rc & VM_OBJECT_SEAL_GROW)   linux_seals |= 0x04U;
+            if ((uint64_t)rc & VM_OBJECT_SEAL_WRITE)  linux_seals |= 0x08U;
+            silt_sys_lock(&g_silt_fd_lock);
+            SiltSysDesc* cur = fd_get_locked(fd, NULL);
+            if (cur && cur->kind == SILT_SYS_SHM && cur->handle == vmo_h) {
+                cur->shm_seals = linux_seals;
+            }
             silt_sys_unlock(&g_silt_fd_lock);
             return 0;
         }
         case 1034: /* F_GET_SEALS */ {
-            if (d->kind != SILT_SYS_SHM) {
+            if (d->kind != SILT_SYS_SHM || !d->handle) {
                 silt_sys_unlock(&g_silt_fd_lock);
                 return -EINVAL;
             }
-            long seals = (long)d->shm_seals;
+            uint32_t vmo_h = d->handle;
             silt_sys_unlock(&g_silt_fd_lock);
-            return seals;
+
+            NevaVmObjectInfoV1 info = { 0 };
+            int64_t rc = (int64_t)sys_rpc(vmo_h, VM_OBJECT_RPC_QUERY,
+                                          (uint64_t)(uintptr_t)&info,
+                                          sizeof(info));
+            if (rc != NEVA_STATUS_OK
+                || info.magic != NEVA_VM_OBJECT_INFO_MAGIC
+                || info.size != sizeof(info)) {
+                return -EIO;
+            }
+            long linux_seals = 0;
+            if (info.flags & VM_OBJECT_FLAG_SEAL_SEAL)   linux_seals |= 0x01L;
+            if (info.flags & VM_OBJECT_FLAG_SEAL_SHRINK) linux_seals |= 0x02L;
+            if (info.flags & VM_OBJECT_FLAG_SEAL_GROW)   linux_seals |= 0x04L;
+            if (info.flags & VM_OBJECT_FLAG_SEAL_WRITE)  linux_seals |= 0x08L;
+            return linux_seals;
         }
         case 1035: /* F_GET_RW_HINT */
         case 1036: /* F_SET_RW_HINT */

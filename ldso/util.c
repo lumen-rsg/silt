@@ -118,18 +118,341 @@ const char* ld_basename(const char* path) {
     return last;
 }
 
-void ld_set_error(LdsoState* state, const char* prefix, const char* detail) {
-    if (!state) return;
+int ldso_canonicalize_path(const char* path, char* out, size_t cap) {
+    if (!path || !out || cap < 2U) return -1;
+    if (path[0] == '\0') {
+        out[0] = '\0';
+        return 0;
+    }
+    int absolute = (path[0] == '/');
+    size_t out_len = 0;
+    if (absolute) {
+        out[out_len++] = '/';
+    }
+
+    size_t seg_starts[64];
+    size_t seg_count = 0;
+    const char* p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1U && start[0] == '.') {
+            continue;
+        }
+        if (len == 2U && start[0] == '.' && start[1] == '.') {
+            if (seg_count > 0U) {
+                out_len = seg_starts[--seg_count];
+            } else if (!absolute) {
+                if (out_len > 0U) {
+                    if (out_len + 1U >= cap) return -1;
+                    out[out_len++] = '/';
+                }
+                if (out_len + 2U >= cap) return -1;
+                out[out_len++] = '.';
+                out[out_len++] = '.';
+            }
+            continue;
+        }
+        if (seg_count >= 64U) return -1;
+        size_t save_len = out_len;
+        if (out_len > (absolute ? 1U : 0U)) {
+            if (out_len + 1U >= cap) return -1;
+            out[out_len++] = '/';
+        }
+        if (out_len + len >= cap) return -1;
+        ld_memcpy(out + out_len, start, len);
+        out_len += len;
+        seg_starts[seg_count++] = save_len;
+    }
+
+    if (out_len == 0U && !absolute) {
+        out[out_len++] = '.';
+    }
+    out[out_len] = '\0';
+    return 0;
+}
+
+int ldso_obj_range_valid(const LdsoObject* obj, uintptr_t addr, size_t len,
+                         uint32_t req_prot) {
+    if (!obj || obj->segment_count == 0U
+        || obj->segment_count > LDSO_MAX_SEGMENTS) {
+        return 0;
+    }
+    uintptr_t end = 0;
+    if (__builtin_add_overflow(addr, len, &end)) return 0;
+    if (len == 0U) {
+        for (size_t i = 0; i < obj->segment_count; i++) {
+            const LdsoSegment* seg = &obj->segments[i];
+            if ((seg->prot & req_prot) != req_prot) continue;
+            if (addr >= seg->start && addr - seg->start <= seg->len) return 1;
+        }
+        return 0;
+    }
+    uintptr_t cur = addr;
+    while (cur < end) {
+        int advanced = 0;
+        for (size_t i = 0; i < obj->segment_count; i++) {
+            const LdsoSegment* seg = &obj->segments[i];
+            if ((seg->prot & req_prot) != req_prot) continue;
+            uintptr_t seg_end = 0;
+            if (__builtin_add_overflow(seg->start, seg->len, &seg_end)) continue;
+            if (cur >= seg->start && cur < seg_end) {
+                cur = seg_end;
+                advanced = 1;
+                break;
+            }
+        }
+        if (!advanced) return 0;
+    }
+    return 1;
+}
+
+void ldso_parse_auxv(LdsoState* state, const uintptr_t* auxv) {
+    if (!state || !auxv) return;
+    int has_uid = 0, has_euid = 0, has_gid = 0, has_egid = 0;
+    uintptr_t uid = 0, euid = 0, gid = 0, egid = 0;
+    for (size_t i = 0; i < 128U; i++) {
+        uintptr_t tag = auxv[i * 2U];
+        uintptr_t val = auxv[i * 2U + 1U];
+        if (tag == AT_NULL) break;
+        switch (tag) {
+            case AT_SECURE:
+                if (val != 0U) state->secure = 1;
+                break;
+            case AT_UID:
+                uid = val;
+                has_uid = 1;
+                break;
+            case AT_EUID:
+                euid = val;
+                has_euid = 1;
+                break;
+            case AT_GID:
+                gid = val;
+                has_gid = 1;
+                break;
+            case AT_EGID:
+                egid = val;
+                has_egid = 1;
+                break;
+            case AT_RANDOM:
+                if (val != 0U) state->aux_random = val;
+                break;
+            default:
+                break;
+        }
+    }
+    if ((has_uid && has_euid && uid != euid)
+        || (has_gid && has_egid && gid != egid)) {
+        state->secure = 1;
+    }
+}
+
+static int path_has_dotdot(const char* path) {
+    const char* p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != '/') p++;
+        if ((size_t)(p - start) == 2U && start[0] == '.' && start[1] == '.') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int match_dst_token(const char* p, size_t rem, const char* token,
+                           size_t* consumed_out) {
+    size_t tlen = ld_strlen(token);
+    if (rem >= 1U + tlen && p[0] == '$'
+        && ld_strncmp(p + 1U, token, tlen) == 0) {
+        if (rem == 1U + tlen || p[1U + tlen] == '/' || p[1U + tlen] == ':') {
+            *consumed_out = 1U + tlen;
+            return 1;
+        }
+    }
+    if (rem >= 3U + tlen && p[0] == '$' && p[1] == '{'
+        && ld_strncmp(p + 2U, token, tlen) == 0 && p[2U + tlen] == '}') {
+        *consumed_out = 3U + tlen;
+        return 1;
+    }
+    return 0;
+}
+
+int ldso_expand_rpath_entry(const char* entry, size_t entry_len,
+                            const char* origin_path, int secure,
+                            char* out, size_t cap) {
+    if (!entry || entry_len == 0U || !out || cap < 2U) return -1;
+
+    char origin_dir[LDSO_PATH_MAX];
+    int has_origin = 0;
+    if (origin_path && origin_path[0] != '\0') {
+        const char* last_slash = NULL;
+        for (const char* s = origin_path; *s; s++) {
+            if (*s == '/') last_slash = s;
+        }
+        if (last_slash) {
+            size_t dir_len = (last_slash == origin_path)
+                ? 1U : (size_t)(last_slash - origin_path);
+            if (dir_len < sizeof(origin_dir)) {
+                ld_memcpy(origin_dir, origin_path, dir_len);
+                origin_dir[dir_len] = '\0';
+                has_origin = 1;
+            }
+        }
+    }
+
     size_t pos = 0;
-    size_t cap = sizeof(state->dlerror_buf);
+    size_t i = 0;
+    while (i < entry_len) {
+        if (entry[i] == '$') {
+            size_t consumed = 0;
+            const char* repl = NULL;
+            if (match_dst_token(entry + i, entry_len - i, "ORIGIN", &consumed)) {
+                if (!has_origin) return -1;
+                if (secure && origin_dir[0] != '/') return -1;
+                repl = origin_dir;
+            } else if (match_dst_token(entry + i, entry_len - i, "LIB",
+                                       &consumed)) {
+                repl = "lib";
+            } else if (match_dst_token(entry + i, entry_len - i, "PLATFORM",
+                                       &consumed)) {
+                repl = "aarch64";
+            }
+            if (repl) {
+                size_t rlen = ld_strlen(repl);
+                if (rlen >= cap - pos) return -1;
+                ld_memcpy(out + pos, repl, rlen);
+                pos += rlen;
+                i += consumed;
+                continue;
+            }
+        }
+        if (pos + 1U >= cap) return -1;
+        out[pos++] = entry[i++];
+    }
+    out[pos] = '\0';
+    if (pos == 0U) return -1;
+    if (secure && (out[0] != '/' || path_has_dotdot(out))) return -1;
+    return 0;
+}
+
+static uintptr_t ldso_thread_token(void) {
+#ifdef LDSO_HOST_TEST
+    return 1U;
+#else
+    uintptr_t tp = ldso_arch_get_tp();
+    if (tp != 0U) return tp;
+    uint32_t tid = sys_gettid();
+    return ((uintptr_t)tid << 1) | 1U;
+#endif
+}
+
+void ldso_lock_acquire(LdsoLock* lock) {
+    if (!lock) return;
+    uintptr_t me = ldso_thread_token();
+    if (__atomic_load_n(&lock->owner, __ATOMIC_RELAXED) == me) {
+        lock->depth++;
+        return;
+    }
+    uint32_t spins = 0;
+    for (;;) {
+        uint32_t expected = 0U;
+        if (__atomic_compare_exchange_n(
+                &lock->lock, &expected, 1U, 0,
+                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&lock->owner, me, __ATOMIC_RELAXED);
+            lock->depth = 1U;
+            return;
+        }
+        if (++spins >= 64U) {
+            spins = 0;
+#ifndef LDSO_HOST_TEST
+            sys_yield();
+#endif
+        }
+    }
+}
+
+void ldso_lock_release(LdsoLock* lock) {
+    if (!lock) return;
+    if (lock->depth > 1U) {
+        lock->depth--;
+        return;
+    }
+    lock->depth = 0;
+    __atomic_store_n(&lock->owner, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&lock->lock, 0U, __ATOMIC_RELEASE);
+}
+
+static void format_error_buf(char* dst, size_t cap,
+                             const char* prefix, const char* detail) {
+    size_t pos = 0;
     for (size_t i = 0; prefix && prefix[i] && pos + 1U < cap; i++) {
-        state->dlerror_buf[pos++] = prefix[i];
+        dst[pos++] = prefix[i];
     }
     for (size_t i = 0; detail && detail[i] && pos + 1U < cap; i++) {
-        state->dlerror_buf[pos++] = detail[i];
+        dst[pos++] = detail[i];
     }
-    state->dlerror_buf[pos] = '\0';
+    dst[pos] = '\0';
+}
+
+void ld_set_error(LdsoState* state, const char* prefix, const char* detail) {
+    if (!state) return;
+    uintptr_t tok = ldso_thread_token();
+    ldso_lock_acquire(&state->error_lock);
+    format_error_buf(state->dlerror_buf, sizeof(state->dlerror_buf),
+                     prefix, detail);
     state->dlerror_pending = 1;
+
+    LdsoThreadError* slot = NULL;
+    LdsoThreadError* free_slot = NULL;
+    LdsoThreadError* idle_slot = NULL;
+    for (size_t i = 0; i < LDSO_DLERROR_SLOTS; i++) {
+        LdsoThreadError* cur = &state->thread_errors[i];
+        if (cur->thread_token == tok) {
+            slot = cur;
+            break;
+        }
+        if (!free_slot && cur->thread_token == 0U) free_slot = cur;
+        if (!idle_slot && !cur->pending) idle_slot = cur;
+    }
+    if (!slot) slot = free_slot;
+    if (!slot) slot = idle_slot;
+    if (!slot) {
+        slot = &state->thread_errors[
+            state->error_evict_cursor++ % LDSO_DLERROR_SLOTS];
+    }
+    slot->thread_token = tok;
+    format_error_buf(slot->buf, sizeof(slot->buf), prefix, detail);
+    slot->pending = 1;
+    ldso_lock_release(&state->error_lock);
+}
+
+char* ld_get_error(LdsoState* state) {
+    if (!state) return NULL;
+    uintptr_t tok = ldso_thread_token();
+    char* result = NULL;
+    ldso_lock_acquire(&state->error_lock);
+    for (size_t i = 0; i < LDSO_DLERROR_SLOTS; i++) {
+        LdsoThreadError* cur = &state->thread_errors[i];
+        if (cur->thread_token == tok) {
+            if (cur->pending) {
+                cur->pending = 0;
+                result = cur->buf;
+            }
+            break;
+        }
+    }
+    if (result) {
+        state->dlerror_pending = 0;
+    }
+    ldso_lock_release(&state->error_lock);
+    return result;
 }
 
 void ld_console_write(uint32_t console, const char* msg) {

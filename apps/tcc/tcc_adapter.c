@@ -271,9 +271,49 @@ static void qsort_swap(void *base, size_t size, size_t a, size_t b) {
     }
 }
 
-static size_t qsort_partition(void *base, size_t size, size_t lo, size_t hi,
-                               int (*cmp)(const void *, const void *)) {
+static void qsort_sift_down(void *base, size_t size, size_t start, size_t end,
+                            int (*cmp)(const void *, const void *)) {
     unsigned char *p = (unsigned char *)base;
+    size_t root = start;
+    while (root * 2U + 1U <= end) {
+        size_t child = root * 2U + 1U;
+        size_t swap_idx = root;
+        if (cmp(p + swap_idx * size, p + child * size) < 0) {
+            swap_idx = child;
+        }
+        if (child + 1U <= end
+            && cmp(p + swap_idx * size, p + (child + 1U) * size) < 0) {
+            swap_idx = child + 1U;
+        }
+        if (swap_idx == root) return;
+        qsort_swap(base, size, root, swap_idx);
+        root = swap_idx;
+    }
+}
+
+static void qsort_heapsort(void *base, size_t nmemb, size_t size,
+                           int (*cmp)(const void *, const void *)) {
+    if (nmemb <= 1U) return;
+    size_t start = nmemb / 2U;
+    while (start > 0U) {
+        start--;
+        qsort_sift_down(base, size, start, nmemb - 1U, cmp);
+    }
+    for (size_t end = nmemb - 1U; end > 0U; end--) {
+        qsort_swap(base, size, 0U, end);
+        qsort_sift_down(base, size, 0U, end - 1U, cmp);
+    }
+}
+
+static size_t qsort_partition(void *base, size_t size, size_t lo, size_t hi,
+                              int (*cmp)(const void *, const void *)) {
+    unsigned char *p = (unsigned char *)base;
+    // Median-of-three pivot selection moved to hi.
+    size_t mid = lo + (hi - lo) / 2U;
+    if (cmp(p + mid * size, p + lo * size) < 0) qsort_swap(base, size, lo, mid);
+    if (cmp(p + hi * size, p + lo * size) < 0) qsort_swap(base, size, lo, hi);
+    if (cmp(p + mid * size, p + hi * size) < 0) qsort_swap(base, size, mid, hi);
+
     size_t pivot = hi;
     size_t i = lo;
     for (size_t j = lo; j < hi; j++) {
@@ -288,25 +328,46 @@ static size_t qsort_partition(void *base, size_t size, size_t lo, size_t hi,
 
 void qsort(void *base, size_t nmemb, size_t size,
            int (*cmp)(const void *, const void *)) {
-    if (nmemb <= 1) return;
-    // Iterative quicksort using a small stack
-    size_t stack[64];
+    if (!base || !cmp || nmemb <= 1U || size == 0U) return;
+    // Bounded iterative quicksort: always push the larger partition first so
+    // stack depth is O(log N) <= 64, and fall back to heapsort if full.
+    size_t stack[128];
     int sp = 0;
-    size_t lo = 0, hi = nmemb - 1;
+    size_t lo = 0, hi = nmemb - 1U;
     stack[sp++] = lo;
     stack[sp++] = hi;
     while (sp > 0) {
         hi = stack[--sp];
         lo = stack[--sp];
-        if (lo >= hi) continue;
-        size_t p = qsort_partition(base, size, lo, hi, cmp);
-        if (p > 0 && p - 1 > lo) {
-            stack[sp++] = lo;
-            stack[sp++] = p - 1;
-        }
-        if (p + 1 < hi) {
-            stack[sp++] = p + 1;
-            stack[sp++] = hi;
+        while (lo < hi) {
+            size_t p = qsort_partition(base, size, lo, hi, cmp);
+            size_t left_len = (p > lo) ? (p - lo) : 0U;
+            size_t right_len = (hi > p) ? (hi - p) : 0U;
+            if (left_len >= right_len) {
+                if (left_len > 1U) {
+                    if (sp + 2 <= (int)(sizeof(stack) / sizeof(stack[0]))) {
+                        stack[sp++] = lo;
+                        stack[sp++] = p - 1U;
+                    } else {
+                        qsort_heapsort((unsigned char *)base + lo * size,
+                                       left_len, size, cmp);
+                    }
+                }
+                if (right_len <= 1U) break;
+                lo = p + 1U;
+            } else {
+                if (right_len > 1U) {
+                    if (sp + 2 <= (int)(sizeof(stack) / sizeof(stack[0]))) {
+                        stack[sp++] = p + 1U;
+                        stack[sp++] = hi;
+                    } else {
+                        qsort_heapsort((unsigned char *)base + (p + 1U) * size,
+                                       right_len, size, cmp);
+                    }
+                }
+                if (left_len <= 1U) break;
+                hi = p - 1U;
+            }
         }
     }
 }
@@ -536,12 +597,37 @@ int errno = 0;
 
 // vfprintf — formatted output to FILE*
 int vfprintf(FILE *f, const char *fmt, va_list ap) {
-    // Use libsilt's vsnprintf into a temporary buffer, then fwrite
-    // TCC doesn't call this often, so a static buffer is fine
+    // Use libsilt's vsnprintf into a temporary buffer, growing dynamically
+    // when output exceeds the static buffer and never reading past bounds.
     static char vfprintf_buf[2048];
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
     int n = vsnprintf(vfprintf_buf, sizeof(vfprintf_buf), fmt, ap);
-    if (n > 0) fwrite(vfprintf_buf, 1, (size_t)n, f);
-    return n;
+    if (n <= 0) {
+        va_end(ap_copy);
+        return n;
+    }
+    if ((size_t)n < sizeof(vfprintf_buf)) {
+        va_end(ap_copy);
+        fwrite(vfprintf_buf, 1, (size_t)n, f);
+        return n;
+    }
+    size_t needed = (size_t)n + 1U;
+    char *dyn = needed > (size_t)n ? (char *)malloc(needed) : NULL;
+    if (dyn) {
+        int m = vsnprintf(dyn, needed, fmt, ap_copy);
+        va_end(ap_copy);
+        if (m > 0) {
+            size_t to_write = (size_t)m < needed ? (size_t)m : needed - 1U;
+            fwrite(dyn, 1, to_write, f);
+        }
+        free(dyn);
+        return m;
+    }
+    va_end(ap_copy);
+    size_t to_write = sizeof(vfprintf_buf) - 1U;
+    fwrite(vfprintf_buf, 1, to_write, f);
+    return (int)to_write;
 }
 
 // strtof — parse float (simplified, same as strtod but returns float)

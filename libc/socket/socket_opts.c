@@ -1,4 +1,5 @@
 #include "socket_internal.h"
+#include "../fd/fd_internal.h"
 
 int getsockname(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
     int sock_id = -1;
@@ -62,10 +63,32 @@ int getsockopt(int sockfd, int level, int optname,
                 errno = EINVAL;
                 return -1;
             }
+            SiltOpenDescription* desc = silt_fd_get(sockfd);
+            if (!desc || desc->kind != SILT_DESCRIPTION_SOCKETPAIR) {
+                errno = EBADF;
+                return -1;
+            }
+            uint32_t stream_h = desc->handle ? desc->handle : desc->aux_handle;
+            if (!stream_h) {
+                errno = ENOTCONN;
+                return -1;
+            }
+            NevaByteStreamPeerCredV1 peer = { 0 };
+            int64_t rc = (int64_t)sys_rpc(
+                stream_h, BYTE_STREAM_RPC_PEER_CRED,
+                (uint64_t)(uintptr_t)&peer, sizeof(peer));
+            if (rc != NEVA_STATUS_OK
+                || peer.magic != NEVA_BYTE_STREAM_PEER_CRED_MAGIC
+                || peer.version != NEVA_BYTE_STREAM_PEER_CRED_VERSION
+                || peer.size != sizeof(peer)
+                || peer.pid == 0) {
+                errno = ENOTSUP;
+                return -1;
+            }
             struct ucred cred = {
-                .pid = getpid(),
-                .uid = getuid(),
-                .gid = getgid(),
+                .pid = (pid_t)peer.pid,
+                .uid = (uid_t)peer.euid,
+                .gid = (gid_t)peer.egid,
             };
             memcpy(optval, &cred, sizeof(cred));
             *optlen = sizeof(cred);

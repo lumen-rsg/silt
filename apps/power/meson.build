@@ -7,6 +7,7 @@ if silt_headless
     command: [
       cross_cc,
     ] + silt_app_c_args + [
+      '-DSILT_POWER_HEADLESS=1',
       '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
       '-c', '@INPUT0@', '-o', '@OUTPUT@',
     ],

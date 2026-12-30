@@ -109,16 +109,33 @@ void env_xdg_session(const enum display_server display_server) {
     }
 }
 
-void env_xdg(const char* tty_id, const char* desktop_name) {
-    struct stat st;
-    if (stat("/var/lib/wayland", &st) == 0 && S_ISDIR(st.st_mode)) {
-        setenv("XDG_RUNTIME_DIR", "/var/lib/wayland", 0);
-        setenv("WAYLAND_DISPLAY", "wayland-0", 0);
-    } else {
-        char fallback[64];
-        snprintf(fallback, sizeof(fallback), "/tmp/run-%u", (unsigned)getuid());
-        setenv("XDG_RUNTIME_DIR", fallback, 0);
+static int ensure_user_runtime_dir(uid_t uid, gid_t gid) {
+    (void)mkdir("/run", 0755);
+    (void)mkdir("/run/user", 0755);
+    char runtime_dir[64];
+    snprintf(runtime_dir, sizeof(runtime_dir), "/run/user/%u", (unsigned)uid);
+    if (mkdir(runtime_dir, 0700) != 0 && errno != EEXIST) {
+        return -1;
     }
+    struct stat st;
+    if (lstat(runtime_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    if (geteuid() == 0) {
+        if (chown(runtime_dir, uid, gid) != 0) return -1;
+        if (chmod(runtime_dir, 0700) != 0) return -1;
+    }
+    if (lstat(runtime_dir, &st) != 0 || !S_ISDIR(st.st_mode)
+        || st.st_uid != uid || (st.st_mode & 0777) != 0700) {
+        return -1;
+    }
+    return 0;
+}
+
+void env_xdg(const char* tty_id, const char* desktop_name) {
+    char runtime_dir[64];
+    snprintf(runtime_dir, sizeof(runtime_dir), "/run/user/%u", (unsigned)getuid());
+    setenv("XDG_RUNTIME_DIR", runtime_dir, 1);
     setenv("XDG_SESSION_CLASS", "user", 0);
     setenv("XDG_SESSION_ID", "1", 0);
     if (desktop_name) setenv("XDG_SESSION_DESKTOP", desktop_name, 0);
@@ -225,7 +242,16 @@ void auth(struct desktop* desktop, struct text* login, struct text* password,
         uint32_t token = 0;
         int ok = silt_auth_verify_password(pw_name, pass_buf, &token);
         secure_wipe(pass_buf, sizeof(pass_buf));
-        if (ok != 0 || silt_credential_apply(token) != 0) {
+        if (ok != 0) {
+            fprintf(stderr, "ly: authentication verify failed\n");
+            _exit(EXIT_FAILURE);
+        }
+        if (ensure_user_runtime_dir(pw_copy.pw_uid, pw_copy.pw_gid) != 0) {
+            fprintf(stderr, "ly: failed to prepare /run/user/%u\n",
+                    (unsigned)pw_copy.pw_uid);
+            _exit(EXIT_FAILURE);
+        }
+        if (silt_credential_apply(token) != 0) {
             fprintf(stderr, "ly: authentication apply failed\n");
             _exit(EXIT_FAILURE);
         }

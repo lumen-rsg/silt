@@ -157,43 +157,9 @@ static inline int pthread_rwlock_unlock(pthread_rwlock_t* rw) {
     return 0;
 }
 
-#define _SILT_PTHREAD_KEY_MAX 16U
+#define _SILT_PTHREAD_KEY_MAX 32U
 
-static inline void** _silt_pthread_key_slots(void) {
-    static void* slots[_SILT_PTHREAD_KEY_MAX];
-    return slots;
-}
-
-static inline unsigned int* _silt_pthread_key_next(void) {
-    static unsigned int next = 1U;
-    return &next;
-}
-
-static inline int pthread_key_create(pthread_key_t* key,
-                                     void (*destructor)(void*)) {
-    (void)destructor;
-    if (!key) return EINVAL;
-    unsigned int* next = _silt_pthread_key_next();
-    if (*next >= _SILT_PTHREAD_KEY_MAX) return EAGAIN;
-    *key = (pthread_key_t)(*next)++;
-    _silt_pthread_key_slots()[*key] = (void*)0;
-    return 0;
-}
-
-static inline int pthread_key_delete(pthread_key_t key) {
-    if ((unsigned int)key < _SILT_PTHREAD_KEY_MAX) {
-        _silt_pthread_key_slots()[key] = (void*)0;
-    }
-    return 0;
-}
-
-static inline void* pthread_getspecific(pthread_key_t key) {
-    if ((unsigned int)key >= _SILT_PTHREAD_KEY_MAX) return (void*)0;
-    return _silt_pthread_key_slots()[key];
-}
-
-static inline int pthread_setspecific(pthread_key_t key, const void* value) {
-    if ((unsigned int)key >= _SILT_PTHREAD_KEY_MAX) return EINVAL;
-    _silt_pthread_key_slots()[key] = (void*)(uintptr_t)value;
-    return 0;
-}
+int pthread_key_create(pthread_key_t* key, void (*destructor)(void*));
+int pthread_key_delete(pthread_key_t key);
+void* pthread_getspecific(pthread_key_t key);
+int pthread_setspecific(pthread_key_t key, const void* value);

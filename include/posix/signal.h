@@ -3,6 +3,8 @@
 #include <stdint.h>
 #if defined(__NEWLIB__)
 #include <sys/_sigset.h>
+#elif defined(__GLIBC__)
+#include <sys/types.h>
 #else
 #ifndef __SILT_SIGSET_DEFINED
 #define __SILT_SIGSET_DEFINED
@@ -10,7 +12,7 @@ typedef unsigned long __sigset_t;
 #endif
 #endif
 
-#if !defined(_SIGSET_T_DECLARED)
+#if !defined(_SIGSET_T_DECLARED) && !defined(__sigset_t_defined) && !defined(__GLIBC__)
 #define _SIGSET_T_DECLARED
 typedef __sigset_t sigset_t;
 #endif
@@ -40,15 +42,14 @@ typedef __sigset_t sigset_t;
 #define SIGTSTP 21
 #define SIGTTIN 22
 #define SIGTTOU 23
-#define NSIG 24
-
-// POSIX/BSD signal constants referenced by portable code; delivery is a no-op
-// unless supported by the Neva kernel ABI.
 #define SIGURG    24
 #define SIGXFSZ   25
 #define SIGVTALRM 26
 #define SIGPROF   27
 #define SIGWINCH  28
+#define SIGIO     29
+#define SIGPWR    30
+#define NSIG      32
 
 typedef int sig_atomic_t;
 typedef void (*sighandler_t)(int signal_number);
@@ -61,8 +62,11 @@ typedef void (*sighandler_t)(int signal_number);
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 
-#define SA_SIGINFO 0x0004
-#define SA_NODEFER 0x40000000
+#define SA_NOCLDSTOP 0x0001
+#define SA_SIGINFO   0x0004
+#define SA_RESTART   0x10000000
+#define SA_NODEFER   0x40000000
+#define SA_RESETHAND 0x80000000
 
 typedef struct {
     int si_signo;

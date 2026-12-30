@@ -2,7 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef SILT_POWER_HEADLESS
+#include "libneva.h"
+#include "system.h"
+#else
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #ifndef POWER_DEFAULT_CMD
@@ -60,6 +65,68 @@ static int parse_delay_minutes(const char* arg, unsigned int* minutes_out) {
     }
     return -1;
 }
+
+#ifdef SILT_POWER_HEADLESS
+#define SILT_INITD_POWEROFF 3U
+#define SILT_INITD_REBOOT   4U
+#define SILT_INITD_HALT     5U
+#define SILT_POWER_FORCE    1U
+
+static long invoke_power_action(unsigned int cmd, int force) {
+    uint32_t method = SILT_INITD_POWEROFF;
+    uint32_t sys_method = SYSTEM_RPC_POWEROFF;
+    if (cmd == RB_AUTOBOOT) {
+        method = SILT_INITD_REBOOT;
+        sys_method = SYSTEM_RPC_REBOOT;
+    } else if (cmd == RB_HALT_SYSTEM) {
+        method = SILT_INITD_HALT;
+        sys_method = SYSTEM_RPC_POWEROFF;
+    }
+
+    NevaStartupHandleV1 rec;
+    uint32_t power_h = NEVA_INVALID_HANDLE;
+    int close_power = 0;
+    if (neva_startup_find("power", &rec) == NEVA_STATUS_OK && rec.handle) {
+        power_h = rec.handle;
+    } else {
+        static const char power_name[] = "power";
+        uint32_t named_h = sys_ns_lookup("named");
+        if (named_h != NEVA_INVALID_HANDLE) {
+            NevaServiceResult lookup = sys_service_call(
+                named_h, NAMED_RPC_LOOKUP,
+                (uint64_t)(uintptr_t)power_name, 0,
+                NEVA_INVALID_HANDLE, (uint32_t)sizeof(power_name),
+                NEVA_DEADLINE_INFINITE);
+            (void)sys_handle_close(named_h);
+            if (lookup.status == NEVA_STATUS_OK && lookup.handle) {
+                power_h = lookup.handle;
+                close_power = 1;
+            }
+        }
+    }
+    if (power_h != NEVA_INVALID_HANDLE) {
+        NevaServiceResult res = sys_service_call(
+            power_h, method, force ? SILT_POWER_FORCE : 0ULL, 0, 0, 0,
+            NEVA_DEADLINE_INFINITE);
+        if (close_power) (void)sys_handle_close(power_h);
+        if (res.status == NEVA_STATUS_OK) return 0;
+        if (res.status == NEVA_STATUS_ACCESS_DENIED) { errno = EPERM; return -1; }
+        if (res.status == NEVA_STATUS_BUSY) { errno = EBUSY; return -1; }
+        errno = EIO;
+        return -1;
+    }
+    // Minimal rescue/headless fallback: invoke root-authorized System RPC directly.
+    if (geteuid() == 0
+        && neva_startup_find("system", &rec) == NEVA_STATUS_OK && rec.handle) {
+        int64_t rc = (int64_t)sys_rpc(rec.handle, sys_method, 0, 0);
+        if (rc == NEVA_STATUS_OK) return 0;
+        errno = rc == NEVA_STATUS_ACCESS_DENIED ? EPERM : EIO;
+        return -1;
+    }
+    errno = EPERM;
+    return -1;
+}
+#endif
 
 int main(int argc, char* argv[]) {
     const char* prog = prog_basename(argc > 0 ? argv[0] : NULL);
@@ -150,9 +217,13 @@ int main(int argc, char* argv[]) {
     }
     fflush(stdout);
 
+#ifdef SILT_POWER_HEADLESS
+    long rc = invoke_power_action(cmd, force);
+#else
     long rc = syscall(SYS_reboot, (long)LINUX_REBOOT_MAGIC1,
                       (long)LINUX_REBOOT_MAGIC2, (long)cmd,
                       force ? (void*)"force" : NULL);
+#endif
     if (rc < 0) {
         fprintf(stderr, "%s: %s\n", prog, strerror(errno));
         return 1;

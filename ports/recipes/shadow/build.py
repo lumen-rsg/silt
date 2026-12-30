@@ -28,6 +28,80 @@ static void secure_wipe(volatile void* ptr, size_t len) {
     for (size_t i = 0; i < len; i++) p[i] = 0;
 }
 
+static int is_valid_shell(const char* path) {
+    if (!path || path[0] != '/') return 0;
+    FILE* fp = fopen("/etc/shells", "r");
+    if (fp) {
+        char line[256];
+        int found = 0;
+        while (fgets(line, (int)sizeof(line), fp)) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            if (len == 0 || line[0] == '#') continue;
+            if (strcmp(line, path) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        fclose(fp);
+        return found;
+    }
+    if (errno != ENOENT) return 0;
+    static const char* const k_default_shells[] = {
+        "/bin/sh", "/bin/dash", "/bin/zsh", "/bin/bash", "/bin/nsh",
+        "/usr/bin/sh", "/usr/bin/dash", "/usr/bin/zsh", "/usr/bin/bash",
+    };
+    for (size_t i = 0; i < sizeof(k_default_shells) / sizeof(k_default_shells[0]); i++) {
+        if (strcmp(path, k_default_shells[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static void copy_safe_env_var(const char* name, char* dst, size_t cap) {
+    dst[0] = '\0';
+    const char* val = getenv(name);
+    if (!val || val[0] == '\0') return;
+    size_t len = strlen(val);
+    if (len >= cap) return;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c < 0x20U || c == 0x7FU) return;
+    }
+    memcpy(dst, val, len + 1U);
+}
+
+static void sanitize_environment(const char* user, const char* home,
+                                 const char* shell) {
+    char saved_term[128];
+    char saved_lang[128];
+    char saved_lc_all[128];
+    char saved_lc_ctype[128];
+    char saved_colorterm[64];
+
+    copy_safe_env_var("TERM", saved_term, sizeof(saved_term));
+    copy_safe_env_var("LANG", saved_lang, sizeof(saved_lang));
+    copy_safe_env_var("LC_ALL", saved_lc_all, sizeof(saved_lc_all));
+    copy_safe_env_var("LC_CTYPE", saved_lc_ctype, sizeof(saved_lc_ctype));
+    copy_safe_env_var("COLORTERM", saved_colorterm, sizeof(saved_colorterm));
+
+    // Strip all inherited environment variables (LD_*, ENV, BASH_ENV, IFS,
+    // CDPATH, TMPDIR, GCONV_PATH, untrusted PATH, etc.) across privilege change.
+    (void)clearenv();
+
+    setenv("HOME", home, 1);
+    setenv("USER", user, 1);
+    setenv("LOGNAME", user, 1);
+    setenv("SHELL", shell, 1);
+    setenv("PATH", "/usr/bin:/bin", 1);
+    setenv("TERM", saved_term[0] ? saved_term : "xterm-256color", 1);
+    if (saved_lang[0]) setenv("LANG", saved_lang, 1);
+    if (saved_lc_all[0]) setenv("LC_ALL", saved_lc_all, 1);
+    if (saved_lc_ctype[0]) setenv("LC_CTYPE", saved_lc_ctype, 1);
+    if (saved_colorterm[0]) setenv("COLORTERM", saved_colorterm, 1);
+}
+
 static int read_password(const char* prompt, char* out, size_t cap) {
     struct termios oldt, newt;
     int is_tty = isatty(STDIN_FILENO);
@@ -114,17 +188,38 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    char pw_name[64], pw_dir[256], pw_shell[256];
+    uid_t caller_euid = geteuid();
+    char pw_name[64], pw_dir[256], target_shell[256], pw_shell[256];
     snprintf(pw_name, sizeof(pw_name), "%s", pw->pw_name ? pw->pw_name : target_user);
     snprintf(pw_dir, sizeof(pw_dir), "%s",
              (pw->pw_dir && pw->pw_dir[0]) ? pw->pw_dir : "/");
-    snprintf(pw_shell, sizeof(pw_shell), "%s",
-             shell_override ? shell_override
-                            : ((pw->pw_shell && pw->pw_shell[0])
-                                   ? pw->pw_shell : "/bin/sh"));
+    snprintf(target_shell, sizeof(target_shell), "%s",
+             (pw->pw_shell && pw->pw_shell[0]) ? pw->pw_shell : "/bin/sh");
+
+    if (shell_override) {
+        if (shell_override[0] != '/') {
+            fprintf(stderr, "su: invalid shell '%s'\n", shell_override);
+            return 1;
+        }
+        if (caller_euid != 0) {
+            if (!is_valid_shell(target_shell)) {
+                fprintf(stderr, "su: cannot override restricted shell %s\n",
+                        target_shell);
+                return 1;
+            }
+            if (!is_valid_shell(shell_override)) {
+                fprintf(stderr, "su: shell '%s' is not in /etc/shells\n",
+                        shell_override);
+                return 1;
+            }
+        }
+        snprintf(pw_shell, sizeof(pw_shell), "%s", shell_override);
+    } else {
+        snprintf(pw_shell, sizeof(pw_shell), "%s", target_shell);
+    }
 
     uint32_t token = 0;
-    if (geteuid() == 0) {
+    if (caller_euid == 0) {
         if (silt_auth_switch_user(pw_name, &token) != 0) {
             fprintf(stderr, "su: failed to switch to %s\n", pw_name);
             return 1;
@@ -148,13 +243,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    setenv("HOME", pw_dir, 1);
-    setenv("USER", pw_name, 1);
-    setenv("LOGNAME", pw_name, 1);
-    setenv("SHELL", pw_shell, 1);
+    sanitize_environment(pw_name, pw_dir, pw_shell);
     if (login_shell) {
-        setenv("PATH", "/bin", 1);
-        if (!getenv("TERM")) setenv("TERM", "xterm-256color", 1);
         if (chdir(pw_dir) != 0) (void)chdir("/");
     }
 
@@ -194,6 +284,44 @@ extern int silt_credential_apply(uint32_t token);
 static void secure_wipe(volatile void* ptr, size_t len) {
     volatile uint8_t* p = (volatile uint8_t*)ptr;
     for (size_t i = 0; i < len; i++) p[i] = 0;
+}
+
+static void copy_safe_env_var(const char* name, char* dst, size_t cap) {
+    dst[0] = '\0';
+    const char* val = getenv(name);
+    if (!val || val[0] == '\0') return;
+    size_t len = strlen(val);
+    if (len >= cap) return;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c < 0x20U || c == 0x7FU) return;
+    }
+    memcpy(dst, val, len + 1U);
+}
+
+static void sanitize_login_environment(const char* user, const char* home,
+                                       const char* shell) {
+    char saved_term[128];
+    char saved_lang[128];
+    char saved_lc_all[128];
+    char saved_lc_ctype[128];
+
+    copy_safe_env_var("TERM", saved_term, sizeof(saved_term));
+    copy_safe_env_var("LANG", saved_lang, sizeof(saved_lang));
+    copy_safe_env_var("LC_ALL", saved_lc_all, sizeof(saved_lc_all));
+    copy_safe_env_var("LC_CTYPE", saved_lc_ctype, sizeof(saved_lc_ctype));
+
+    (void)clearenv();
+
+    setenv("HOME", home, 1);
+    setenv("USER", user, 1);
+    setenv("LOGNAME", user, 1);
+    setenv("SHELL", shell, 1);
+    setenv("PATH", "/usr/bin:/bin", 1);
+    setenv("TERM", saved_term[0] ? saved_term : "xterm-256color", 1);
+    if (saved_lang[0]) setenv("LANG", saved_lang, 1);
+    if (saved_lc_all[0]) setenv("LC_ALL", saved_lc_all, 1);
+    if (saved_lc_ctype[0]) setenv("LC_CTYPE", saved_lc_ctype, 1);
 }
 
 static int read_line(const char* prompt, int mask, char* out, size_t cap) {
@@ -243,14 +371,12 @@ int main(int argc, char* argv[]) {
         secure_wipe(pass, sizeof(pass));
         if (rc == 0 && silt_credential_apply(token) == 0) {
             struct passwd* pw = getpwnam(user);
-            const char* dir = (pw && pw->pw_dir && pw->pw_dir[0]) ? pw->pw_dir : "/";
-            const char* sh = (pw && pw->pw_shell && pw->pw_shell[0]) ? pw->pw_shell : "/bin/sh";
-            setenv("HOME", dir, 1);
-            setenv("USER", user, 1);
-            setenv("LOGNAME", user, 1);
-            setenv("SHELL", sh, 1);
-            setenv("PATH", "/bin", 1);
-            if (!getenv("TERM")) setenv("TERM", "xterm-256color", 1);
+            char dir[256], sh[256];
+            snprintf(dir, sizeof(dir), "%s",
+                     (pw && pw->pw_dir && pw->pw_dir[0]) ? pw->pw_dir : "/");
+            snprintf(sh, sizeof(sh), "%s",
+                     (pw && pw->pw_shell && pw->pw_shell[0]) ? pw->pw_shell : "/bin/sh");
+            sanitize_login_environment(user, dir, sh);
             if (chdir(dir) != 0) (void)chdir("/");
             const char* slash = strrchr(sh, '/');
             const char* base = slash ? slash + 1 : sh;

@@ -309,6 +309,7 @@ char* strsignal(int signal_number) {
         case SIGTSTP: return "Stopped";
         case SIGTTIN: return "Stopped (tty input)";
         case SIGTTOU: return "Stopped (tty output)";
+        case SIGWINCH: return "Window changed";
         default: return "Signal";
     }
 }
@@ -463,4 +464,52 @@ int setegid(gid_t gid) {
     if (gid == getegid() || gid == getgid()) return 0;
     errno = EPERM;
     return -1;
+}
+
+#define SILT_PTHREAD_KEY_MAX 32U
+
+typedef unsigned int silt_pthread_key_t;
+
+static void* g_pthread_key_values[SILT_PTHREAD_KEY_MAX];
+static uint8_t g_pthread_key_used[SILT_PTHREAD_KEY_MAX];
+
+int pthread_key_create(silt_pthread_key_t* key, void (*destructor)(void*)) {
+    (void)destructor;
+    if (!key) return EINVAL;
+    for (unsigned int i = 1U; i < SILT_PTHREAD_KEY_MAX; i++) {
+        if (!g_pthread_key_used[i]) {
+            g_pthread_key_used[i] = 1U;
+            g_pthread_key_values[i] = NULL;
+            *key = (silt_pthread_key_t)i;
+            return 0;
+        }
+    }
+    return EAGAIN;
+}
+
+int pthread_key_delete(silt_pthread_key_t key) {
+    if ((unsigned int)key == 0U || (unsigned int)key >= SILT_PTHREAD_KEY_MAX
+        || !g_pthread_key_used[key]) {
+        return EINVAL;
+    }
+    g_pthread_key_used[key] = 0U;
+    g_pthread_key_values[key] = NULL;
+    return 0;
+}
+
+void* pthread_getspecific(silt_pthread_key_t key) {
+    if ((unsigned int)key == 0U || (unsigned int)key >= SILT_PTHREAD_KEY_MAX
+        || !g_pthread_key_used[key]) {
+        return NULL;
+    }
+    return g_pthread_key_values[key];
+}
+
+int pthread_setspecific(silt_pthread_key_t key, const void* value) {
+    if ((unsigned int)key == 0U || (unsigned int)key >= SILT_PTHREAD_KEY_MAX
+        || !g_pthread_key_used[key]) {
+        return EINVAL;
+    }
+    g_pthread_key_values[key] = (void*)(uintptr_t)value;
+    return 0;
 }

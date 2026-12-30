@@ -44,8 +44,12 @@ typedef struct {
     uint32_t references;
     int status_flags;
     uint8_t dir_writable;
+    uint8_t flock_mode;
+    uint8_t meta_cached;
     uint64_t offset;
     uint64_t aux_value;
+    uint64_t cached_size;
+    uint64_t cached_change_gen;
     char path[NEVA_FS_PATH_MAX + 1U];
 } SiltOpenDescription;
 
@@ -59,8 +63,10 @@ struct SiltDirectory {
     uint32_t handle;
     uint32_t shm;
     uint8_t* mapping;
+    uint64_t cookie;
     uint16_t count;
     uint16_t index;
+    uint8_t eof;
     struct dirent current;
 };
 

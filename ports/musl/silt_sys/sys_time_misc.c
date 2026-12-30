@@ -1,5 +1,6 @@
 #include "silt_sys_internal.h"
 
+#include <limits.h>
 #include <string.h>
 #include <sys/random.h>
 #include <sys/resource.h>
@@ -212,43 +213,122 @@ long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags) {
     if (!buf && buflen > 0) return -EFAULT;
     if (buflen == 0) return 0;
 
-    uint8_t* out = (uint8_t*)buf;
     uint32_t sys_h = system_handle();
-    if (sys_h) {
-        size_t off = 0;
-        while (off < buflen) {
-            uint64_t word = sys_rpc(sys_h, SYSTEM_RPC_RANDOM, 0, 0);
-            if (word == (uint64_t)-1) break;
-            size_t chunk = buflen - off;
-            if (chunk > sizeof(word)) chunk = sizeof(word);
-            memcpy(out + off, &word, chunk);
-            off += chunk;
+    if (!sys_h) return -ENOSYS;
+
+    static int g_entropy_ready;
+    if (!__atomic_load_n(&g_entropy_ready, __ATOMIC_ACQUIRE)) {
+        int64_t status = (int64_t)sys_rpc(sys_h, SYSTEM_RPC_ENTROPY_STATUS, 0, 0);
+        if (status < 0) {
+            return status == NEVA_STATUS_NOT_SUPPORTED ? -ENOSYS : -EIO;
         }
-        if (off == buflen) return (long)buflen;
+        if (((uint64_t)status & NEVA_ENTROPY_STATUS_READY) == 0) {
+            return (flags & GRND_NONBLOCK) ? -EAGAIN : -EIO;
+        }
+        __atomic_store_n(&g_entropy_ready, 1, __ATOMIC_RELEASE);
     }
 
-    // Fallback xorshift64* seeded from uptime + pid
-    uint64_t state = silt_sys_now_ns() ^ ((uint64_t)sys_getpid() << 32) ^ 0x9E3779B97F4A7C15ULL;
-    if (state == 0) state = 0x123456789ABCDEF0ULL;
-    for (size_t off = 0; off < buflen; off += sizeof(uint64_t)) {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        uint64_t val = state * 0x2545F4914F6CDD1DULL;
-        size_t chunk = buflen - off;
-        if (chunk > sizeof(val)) chunk = sizeof(val);
-        memcpy(out + off, &val, chunk);
+    size_t bounded = buflen > (size_t)LONG_MAX ? (size_t)LONG_MAX : buflen;
+    uint8_t* out = (uint8_t*)buf;
+    size_t off = 0;
+    while (off < bounded) {
+        size_t chunk = bounded - off;
+        if (chunk > NEVA_SYSTEM_ENTROPY_MAX) chunk = NEVA_SYSTEM_ENTROPY_MAX;
+        int64_t filled = (int64_t)sys_rpc(
+            sys_h, SYSTEM_RPC_ENTROPY,
+            (uint64_t)(uintptr_t)(out + off), (uint64_t)chunk);
+        if (filled <= 0 || (size_t)filled > chunk) {
+            if (off > 0) {
+                volatile uint8_t* vp = (volatile uint8_t*)out;
+                for (size_t i = 0; i < off; i++) vp[i] = 0;
+            }
+            if (filled == NEVA_STATUS_FAULT) return -EFAULT;
+            if (filled == NEVA_STATUS_NOT_SUPPORTED) return -ENOSYS;
+            return -EIO;
+        }
+        off += (size_t)filled;
     }
-    return (long)buflen;
+    return (long)off;
+}
+
+static SiltSysLock g_hostname_lock;
+static int g_hostname_loaded;
+static char g_hostname[65] = "silt";
+
+static void load_hostname_from_etc(void) {
+    char tmp[65];
+    long fd = silt_sys_openat(AT_FDCWD, "/etc/hostname", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    long got = silt_sys_read((int)fd, tmp, sizeof(tmp) - 1U);
+    (void)silt_sys_close((int)fd);
+    if (got <= 0) return;
+    size_t len = (size_t)got;
+    while (len > 0U && (tmp[len - 1U] == '\n' || tmp[len - 1U] == '\r'
+                        || tmp[len - 1U] == ' ' || tmp[len - 1U] == '\t')) {
+        len--;
+    }
+    if (len == 0U || len >= sizeof(g_hostname)) return;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)tmp[i];
+        if (c < 0x21U || c > 0x7EU) return;
+    }
+    silt_sys_lock(&g_hostname_lock);
+    if (!g_hostname_loaded) {
+        memcpy(g_hostname, tmp, len);
+        g_hostname[len] = '\0';
+        g_hostname_loaded = 1;
+    }
+    silt_sys_unlock(&g_hostname_lock);
+}
+
+long silt_sys_sethostname(const char* name, size_t len) {
+    if (neva_geteuid() != 0) return -EPERM;
+    if (!name && len > 0) return -EFAULT;
+    if (len > 64U) return -EINVAL;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '\0' || c == '\n' || c == '\r') return -EINVAL;
+    }
+    silt_sys_lock(&g_hostname_lock);
+    if (len > 0) memcpy(g_hostname, name, len);
+    g_hostname[len] = '\0';
+    g_hostname_loaded = 1;
+    silt_sys_unlock(&g_hostname_lock);
+    return 0;
 }
 
 long silt_sys_uname(struct utsname* buf) {
     if (!buf) return -EFAULT;
     memset(buf, 0, sizeof(*buf));
+    if (!__atomic_load_n(&g_hostname_loaded, __ATOMIC_ACQUIRE)) {
+        load_hostname_from_etc();
+    }
     strcpy(buf->sysname, "Silt");
-    strcpy(buf->nodename, "silt");
+    silt_sys_lock(&g_hostname_lock);
+    size_t hlen = strlen(g_hostname);
+    if (hlen >= sizeof(buf->nodename)) hlen = sizeof(buf->nodename) - 1U;
+    memcpy(buf->nodename, g_hostname, hlen);
+    buf->nodename[hlen] = '\0';
+    silt_sys_unlock(&g_hostname_lock);
+
     strcpy(buf->release, "0.1.0");
-    strcpy(buf->version, "Neva-microkernel");
+    uint32_t sys_h = system_handle();
+    NevaCpuStatsV1 stats = { 0 };
+    if (sys_h != 0
+        && (int64_t)sys_rpc(sys_h, SYSTEM_RPC_CPU_STATS,
+                            (uint64_t)(uintptr_t)&stats, sizeof(stats)) == 0
+        && stats.magic == NEVA_CPU_STATS_MAGIC
+        && stats.cpu_count > 0U && stats.cpu_count <= 64U) {
+        static const char prefix[] = "Neva-microkernel SMP ";
+        memcpy(buf->version, prefix, sizeof(prefix) - 1U);
+        size_t pos = sizeof(prefix) - 1U;
+        uint32_t cpus = stats.cpu_count;
+        if (cpus >= 10U) buf->version[pos++] = (char)('0' + (cpus / 10U));
+        buf->version[pos++] = (char)('0' + (cpus % 10U));
+        buf->version[pos] = '\0';
+    } else {
+        strcpy(buf->version, "Neva-microkernel");
+    }
 #if defined(__mips__)
     strcpy(buf->machine, "mips");
 #else

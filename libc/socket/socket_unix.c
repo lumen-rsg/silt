@@ -117,8 +117,10 @@ int silt_unix_bind(int sockfd, const void* addr, uint32_t addrlen) {
     uint64_t cookie[2] = { 0, 0 };
     if (getrandom(cookie, sizeof(cookie), 0) != (ssize_t)sizeof(cookie)
         || (cookie[0] == 0 && cookie[1] == 0)) {
-        cookie[0] = (uint64_t)sys_getpid() ^ 0x554E4958ULL;
-        cookie[1] = 0x517CC1B727220A95ULL;
+        close(mfd);
+        unlink(normalized);
+        errno = EIO;
+        return -1;
     }
     uint32_t listen_r = 0, listen_w = 0;
     if (sys_byte_stream_create(&listen_r, &listen_w) != NEVA_STATUS_OK) {
@@ -362,8 +364,13 @@ static uint64_t pack_fd_tag(const SiltOpenDescription* target, uint64_t* out_tag
 static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
                                uint64_t tag2, int cloexec) {
     SiltDescriptionKind kind = (SiltDescriptionKind)((tag1 >> 56) & 0x7FU);
-    int status_flags = (int)((tag1 >> 40) & 0xFFFFU);
-    uint64_t aux = tag1 & 0xFFFFFFFFFFULL;
+    int raw_flags = (int)((tag1 >> 40) & 0xFFFFU);
+    int acc = raw_flags & O_ACCMODE;
+    if (acc != O_RDONLY && acc != O_WRONLY && acc != O_RDWR) {
+        acc = O_RDONLY;
+    }
+    int status_flags = acc | (raw_flags & (O_NONBLOCK | O_APPEND));
+    uint64_t aux = 0;
     int two_items = (tag1 & SILT_SCM_TAG_TWO_ITEMS) != 0;
     if (two_items && ((tag2 >> 56) & 0x7FU) != SILT_SCM_TAG_CONT_KIND) {
         (void)sys_handle_close(handle);
@@ -385,10 +392,50 @@ static int install_received_fd(uint32_t handle, uint64_t tag1, uint32_t h2,
         if (h2) (void)sys_handle_close(h2);
         return -1;
     }
-    uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-        | HANDLE_RIGHT_TRANSFER;
-    if (kind == SILT_DESCRIPTION_SOCKETPAIR || kind == SILT_DESCRIPTION_EVENTFD) {
-        rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+    if (kind != SILT_DESCRIPTION_SOCKETPAIR && kind != SILT_DESCRIPTION_EVENTFD) {
+        if (h2) {
+            (void)sys_handle_close(h2);
+            h2 = 0;
+        }
+    }
+
+    uint32_t rights = HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER;
+    if (kind == SILT_DESCRIPTION_SHM) {
+        // Never trust sender-supplied VMO size; query kernel VMO directly.
+        NevaVmObjectInfoV1 info = { 0 };
+        if ((NevaStatus)(int64_t)sys_rpc(
+                handle, VM_OBJECT_RPC_QUERY,
+                (uint64_t)(uintptr_t)&info, sizeof(info)) != NEVA_STATUS_OK) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+        aux = info.size_bytes;
+        uint64_t sender_aux = tag1 & 0xFFFFFFFFFFULL;
+        if (sender_aux > 0 && sender_aux <= info.size_bytes) {
+            aux = sender_aux;
+        }
+        rights |= HANDLE_RIGHT_READ | HANDLE_RIGHT_INSPECT;
+        if (acc == O_RDWR || acc == O_WRONLY) {
+            rights |= HANDLE_RIGHT_WRITE;
+        }
+    } else if (kind == SILT_DESCRIPTION_SOCKETPAIR || kind == SILT_DESCRIPTION_EVENTFD) {
+        rights |= HANDLE_RIGHT_READ;
+        status_flags = O_RDWR | (status_flags & O_NONBLOCK);
+    } else if (kind == SILT_DESCRIPTION_PIPE_READ) {
+        rights |= HANDLE_RIGHT_READ;
+        status_flags = O_RDONLY | (status_flags & O_NONBLOCK);
+    } else if (kind == SILT_DESCRIPTION_PIPE_WRITE) {
+        rights |= HANDLE_RIGHT_WRITE;
+        status_flags = O_WRONLY | (status_flags & O_NONBLOCK);
+    } else {
+        // SILT_DESCRIPTION_FILE: validate capability via metadata query.
+        NevaRemoteFileInfoV1 finfo = { 0 };
+        if (silt_fd_query_file(handle, &finfo) < 0) {
+            (void)sys_handle_close(handle);
+            return -1;
+        }
+        if (acc != O_WRONLY) rights |= HANDLE_RIGHT_READ;
+        if (acc != O_RDONLY) rights |= HANDLE_RIGHT_WRITE;
     }
     int desc = silt_fd_description_alloc(kind, handle, rights, status_flags, NULL);
     if (desc < 0) {
@@ -420,24 +467,36 @@ ssize_t silt_unix_sendmsg(int sockfd, const void* msg_ptr, int flags) {
     int pass_fds[SILT_SCM_RIGHTS_MAX];
     size_t pass_count = 0;
     if (msg->msg_control && msg->msg_controllen >= sizeof(struct cmsghdr)) {
-        const struct cmsghdr* cmsg = CMSG_FIRSTHDR(msg);
-        if (cmsg && cmsg->cmsg_level == SOL_SOCKET
-            && cmsg->cmsg_type == SCM_RIGHTS) {
-            if (cmsg->cmsg_len < CMSG_LEN(0)) { errno = EINVAL; return -1; }
-            size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
-            if ((data_len % sizeof(int)) != 0
-                || data_len / sizeof(int) > SILT_SCM_RIGHTS_MAX) {
+        const uint8_t* ctrl_start = (const uint8_t*)msg->msg_control;
+        const uint8_t* ctrl_end = ctrl_start + msg->msg_controllen;
+        for (const struct cmsghdr* cmsg = CMSG_FIRSTHDR(msg);
+             cmsg != NULL;
+             cmsg = CMSG_NXTHDR((struct msghdr*)msg, (struct cmsghdr*)cmsg)) {
+            const uint8_t* cmsg_base = (const uint8_t*)cmsg;
+            if (cmsg_base < ctrl_start
+                || (size_t)(ctrl_end - cmsg_base) < sizeof(struct cmsghdr)
+                || cmsg->cmsg_len < CMSG_LEN(0)
+                || cmsg->cmsg_len > (size_t)(ctrl_end - cmsg_base)) {
                 errno = EINVAL;
                 return -1;
             }
-            pass_count = data_len / sizeof(int);
-            memcpy(pass_fds, CMSG_DATA(cmsg), data_len);
-            for (size_t i = 0; i < pass_count; i++) {
-                SiltOpenDescription* t = silt_fd_get(pass_fds[i]);
-                if (!is_passable_desc(t)) {
-                    errno = EBADF;
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+                size_t count = data_len / sizeof(int);
+                if ((data_len % sizeof(int)) != 0
+                    || count > SILT_SCM_RIGHTS_MAX - pass_count) {
+                    errno = EINVAL;
                     return -1;
                 }
+                memcpy(pass_fds + pass_count, CMSG_DATA(cmsg), data_len);
+                for (size_t i = 0; i < count; i++) {
+                    SiltOpenDescription* t = silt_fd_get(pass_fds[pass_count + i]);
+                    if (!is_passable_desc(t)) {
+                        errno = EBADF;
+                        return -1;
+                    }
+                }
+                pass_count += count;
             }
         }
     }

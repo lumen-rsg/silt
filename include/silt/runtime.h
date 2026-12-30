@@ -2,6 +2,7 @@
 
 #include "libneva.h"
 
+#include <pwd.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -42,9 +43,12 @@ static inline uint32_t silt_startup_handle(const char* name, uint32_t type) {
 
 static inline int silt_username(uint16_t uid, char* output,
                                 uint32_t capacity) {
-    // R0 has two immutable bootstrap identities. NSS/passwd lookup belongs to
-    // the later Silt libc layer; keeping this table here avoids ambient VFS.
-    const char* name = uid == 0 ? "root" : uid == 1000 ? "session" : NULL;
+    struct passwd* pw = getpwuid((uid_t)uid);
+    const char* name = (pw && pw->pw_name && pw->pw_name[0]) ? pw->pw_name : NULL;
+    if (!name) {
+        if (uid == 0) name = "root";
+        else if (uid == 1000) name = "session";
+    }
     if (!name || capacity <= strlen(name)) return -1;
     memcpy(output, name, strlen(name) + 1U);
     return 0;
