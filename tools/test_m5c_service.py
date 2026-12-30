@@ -241,6 +241,7 @@ def run_m5c_service(neva_source: Path, kernel: Path, smp: int, output_dir: Path)
 
         # Verify shell.service cannot see sshd.service's /etc/ssh or PrivateTmp key.
         run_cmd_nonzero(session, 'cat /etc/ssh/sshd_config', 'ISO_CFG')
+        run_cmd_nonzero(session, 'cat /etc/ssh/ssh_host_ed25519_key', 'ISO_KEY')
         run_cmd_nonzero(session, 'cat /tmp/ssh_host_ed25519_key', 'ISO_TMP')
         print('[m5c-service] shell.service isolation from /etc/ssh & sshd /tmp: PASS')
 
@@ -319,7 +320,9 @@ def run_m5c_service(neva_source: Path, kernel: Path, smp: int, output_dir: Path)
                 'sshd-session failed to apply PTY tty modes')
             print('[m5c-service] 5/7 interactive PTY (-tt): PASS')
 
-            # 6. Real authd password-auth fail-closed check.
+            # 6. Hardened sshd_config defaults (SC-SEC-02):
+            #    - PasswordAuthentication no: password auth rejected fail-closed.
+            #    - PermitRootLogin no / AllowUsers session: root login rejected.
             pw_cmd = [
                 '/usr/bin/ssh',
                 '-p', str(fwd_port),
@@ -327,22 +330,35 @@ def run_m5c_service(neva_source: Path, kernel: Path, smp: int, output_dir: Path)
                 '-o', 'StrictHostKeyChecking=yes',
                 '-o', 'PreferredAuthentications=password',
                 '-o', 'PubkeyAuthentication=no',
-                '-o', 'NumberOfPasswordPrompts=1',
+                '-o', 'BatchMode=yes',
                 '-o', 'ConnectTimeout=15',
                 'session@127.0.0.1',
                 'echo should_not_run',
             ]
-            rc6, out6 = run_host_ssh_pty(
-                pw_cmd,
-                [(b'password:', b'wrongpass\n')],
-                timeout=30,
-            )
-            out6_s = out6.decode('utf-8', errors='replace')
-            assert rc6 != 0 and 'should_not_run' not in out6_s, (rc6, out6_s)
-            session.drain(0.3)
-            assert b'AUTH_ACCOUNT_CONSUMER: remote login path PASS' in session.output, (
-                'authd remote login path was not exercised')
-            print('[m5c-service] 6/7 authd password fail-closed: PASS')
+            r6a = subprocess.run(pw_cmd, capture_output=True, text=True, timeout=30)
+            combined6a = r6a.stdout + r6a.stderr
+            assert r6a.returncode != 0 and 'should_not_run' not in combined6a, (
+                r6a.returncode, combined6a)
+            assert 'Permission denied' in combined6a and 'publickey' in combined6a, (
+                f'expected PasswordAuthentication no rejection, got:\n{combined6a}')
+
+            root_cmd = [
+                '/usr/bin/ssh',
+                '-p', str(fwd_port),
+                '-i', str(ck),
+                '-o', 'IdentitiesOnly=yes',
+                '-o', f'UserKnownHostsFile={host_kh}',
+                '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'BatchMode=yes',
+                '-o', 'ConnectTimeout=15',
+                'root@127.0.0.1',
+                'echo should_not_run',
+            ]
+            r6b = subprocess.run(root_cmd, capture_output=True, text=True, timeout=30)
+            combined6b = r6b.stdout + r6b.stderr
+            assert r6b.returncode != 0 and 'should_not_run' not in combined6b, (
+                r6b.returncode, combined6b)
+            print('[m5c-service] 6/7 hardened sshd (PasswordAuthentication no + PermitRootLogin no): PASS')
 
             # 7. Guest -> sshd.service loopback (127.0.0.1:22).
             loop_out = run_cmd(

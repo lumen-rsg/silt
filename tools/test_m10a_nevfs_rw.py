@@ -63,17 +63,28 @@ def build_48mib_disk(silt_source: Path, neva_source: Path,
             p = silt_build / 'tests' / 'apps' / f'{app}.elf'
         else:
             p = silt_build / 'apps' / app / f'{app}.elf'
+            if not p.is_file():
+                p = silt_build / 'apps' / app / app
         if not p.is_file():
-            # Search build tree for any app not in standard subdirs
-            matches = [m for m in silt_build.rglob(f'{app}.elf') if m.is_file()]
+            # Search build tree for any app not in standard subdirs (skip stale staging under ports-build)
+            matches = [
+                m for m in silt_build.rglob(f'{app}.elf')
+                if m.is_file() and 'ports-build' not in m.parts
+            ]
             if not matches:
-                matches = [m for m in silt_build.rglob(app) if m.is_file()]
+                matches = [
+                    m for m in silt_build.rglob(app)
+                    if m.is_file() and 'ports-build' not in m.parts
+                ]
             assert matches, f'missing {app}.elf in {silt_build}'
             p = matches[0]
         cmd.extend(['--app', app, str(p)])
 
     for lib in manifest['libraries']:
-        matches = list(silt_build.rglob(lib))
+        matches = [
+            m for m in silt_build.rglob(lib)
+            if m.is_file() and 'ports-build' not in m.parts
+        ]
         assert matches, f'missing {lib} in {silt_build}'
         cmd.extend(['--lib', lib, str(matches[0])])
 

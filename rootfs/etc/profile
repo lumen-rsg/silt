@@ -1,5 +1,12 @@
 PATH=/bin
 _silt_uid="$(id -u 2>/dev/null || echo 1000)"
+case "$_silt_uid" in
+    *[!0-9]*|'')
+        _silt_uid="${_silt_uid#uid=}"
+        _silt_uid="${_silt_uid%%[!0-9]*}"
+        ;;
+esac
+[ -n "$_silt_uid" ] || _silt_uid=1000
 if [ "$_silt_uid" = "0" ]; then
     HOME="${HOME:-/root}"
     USER="${USER:-root}"
@@ -17,7 +24,7 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     if [ -w /run/user ]; then
         XDG_RUNTIME_DIR="/run/user/$_silt_uid"
     else
-        XDG_RUNTIME_DIR="/tmp/run-$_silt_uid"
+        XDG_RUNTIME_DIR="$HOME/.run-$_silt_uid"
     fi
     mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null && chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 fi
