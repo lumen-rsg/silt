@@ -124,10 +124,23 @@ static InitStatus prepare_control(InitCapabilityBackend* context) {
         (1U << (INITD_CONTROL_POWEROFF - 1U))
             | (1U << (INITD_CONTROL_REBOOT - 1U))
             | (1U << (INITD_CONTROL_HALT - 1U)), 0);
+    context->admin_remote = mint_remote(
+        context->control_port, interface_id,
+        (1U << (INITD_CONTROL_POWEROFF - 1U))
+            | (1U << (INITD_CONTROL_REBOOT - 1U))
+            | (1U << (INITD_CONTROL_HALT - 1U))
+            | (1U << (INITD_CONTROL_UNIT_STATUS - 1U))
+            | (1U << (INITD_CONTROL_UNIT_START - 1U))
+            | (1U << (INITD_CONTROL_UNIT_STOP - 1U))
+            | (1U << (INITD_CONTROL_UNIT_RESTART - 1U)), 0);
     if (!context->control_port || !context->control_remote
-        || !context->power_remote) {
+        || !context->power_remote || !context->admin_remote) {
         return INIT_STATUS_BACKEND;
     }
+
+    int64_t ctrl_ev = sys_event_create(0, UINT64_MAX);
+    if (ctrl_ev <= 0 || ctrl_ev > UINT32_MAX) return INIT_STATUS_BACKEND;
+    context->control_event = (uint32_t)ctrl_ev;
 
     NevaServicePortBindV1 bind = {
         .magic = NEVA_SERVICE_BIND_MAGIC,
@@ -135,6 +148,7 @@ static InitStatus prepare_control(InitCapabilityBackend* context) {
         .size = sizeof(bind),
         .expected_generation = 1,
         .domain_handle = context->init_domain,
+        .receive_event_handle = context->control_event,
     };
     int64_t binding = (int64_t)sys_rpc(
         context->control_port, SERVICE_PORT_RPC_BIND,
@@ -274,7 +288,9 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
         context->catalog_port[view] = create_port(
             context->factory, interface_id,
             NEVA_SERVICE_PORT_FLAG_ACTIVATABLE, 8, 8);
-        uint32_t methods = neva_named_method_mask(NAMED_RPC_LOOKUP);
+        uint32_t methods = neva_named_method_mask(NAMED_RPC_LOOKUP)
+            | neva_named_method_mask(3U)
+            | neva_named_method_mask(4U);
         if (view == NEVA_NAMED_VIEW_ADMIN - 1U) {
             methods |= neva_named_method_mask(NAMED_RPC_COUNT);
         }
@@ -351,12 +367,40 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                 : mint_remote(
                       context->activation_port[unit], interface_id,
                       neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE)
-                          | (is_authd ? (neva_named_method_mask(2U)
-                                         | neva_named_method_mask(3U)) : 0),
+                          | (is_authd
+                                 ? neva_named_method_mask(AUTH_CHANGE_PASSWORD)
+                                 : 0U),
                       NEVA_REMOTE_FLAG_ALLOW_ASYNC);
             if (!context->activation_port[unit]
                 || !context->activation_remote[unit]) {
                 return INIT_STATUS_BACKEND;
+            }
+            if (is_authd) {
+                // SC-SEC-01: Keep AUTOLOGIN (method 2) and SWITCH_USER
+                // (method 3) strictly off the public auth remote.
+                context->auth_autologin_remote = mint_remote(
+                    context->activation_port[unit], interface_id,
+                    neva_named_method_mask(2U), NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+                context->auth_switch_remote = mint_remote(
+                    context->activation_port[unit], interface_id,
+                    neva_named_method_mask(3U), NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+                if (!context->auth_autologin_remote
+                    || !context->auth_switch_remote) {
+                    return INIT_STATUS_BACKEND;
+                }
+            }
+            if (initd_unit_executable_is(manifest, unit, "tcpipd")) {
+                // SN-NET-01: Mint a dedicated port-22 bind capability
+                // (object_id=22) granted strictly to sshd.service, keeping
+                // public tcpip restricted to caller_uid == 0 for ports < 1024.
+                context->tcpip_sshd_remote = initd_mint_remote_v2(
+                    context->activation_port[unit],
+                    NEVA_OBJECT_TYPE_REMOTE_OBJECT, interface_id, 22ULL,
+                    neva_named_method_mask(SERVICE_ACTIVATION_RPC_RESOLVE),
+                    NEVA_REMOTE_FLAG_ALLOW_ASYNC);
+                if (!context->tcpip_sshd_remote) {
+                    return INIT_STATUS_BACKEND;
+                }
             }
         }
     }
@@ -404,11 +448,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     context->catalog_remote[NEVA_NAMED_VIEW_ADMIN - 1U] = 0;
     InitStatus status = prepare_control(context);
     if (status == INIT_STATUS_OK) {
-        (void)sys_handle_close(context->control_port);
-        context->control_port = 0;
-        // The control binding retains the init domain reference. Keeping the
-        // bootstrap handle as well consumes a scarce per-process slot without
-        // contributing authority needed after initialization.
+        // Keep context->control_port open for event-driven queued_calls
+        // queries (PERF-02). Drop init_domain since control_binding retains it.
         (void)sys_handle_close(context->init_domain);
         context->init_domain = 0;
     }

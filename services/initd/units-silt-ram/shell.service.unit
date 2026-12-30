@@ -18,14 +18,13 @@ StartLimitBurst=5
 StableReadyMs=30000
 
 [Capabilities]
-Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc+transfer,autologin=session.autologin|rpc+inspect+transfer|move,tty.control=tty.service|write+rpc+inspect+transfer,tcpip=tcpip.service|write+rpc+transfer,power=initd.power|write+rpc+transfer,gpu=devmgr.gpu0|write+rpc+inspect+transfer|optional,audio=devmgr.audio0|write+rpc+inspect+transfer|optional
+Require=console=bootstrap.console|read+write+rpc+transfer,system=bootstrap.system|read+rpc+transfer,auth=auth.service|write+rpc+transfer,autologin=session.autologin|rpc+inspect+transfer|move,tty.control=tty.service|write+rpc+inspect+transfer,tcpip=tcpip.service|write+rpc+transfer,gpu=devmgr.gpu0|write+rpc+inspect+transfer|optional,audio=devmgr.audio0|write+rpc+inspect+transfer|optional
 Credential=factory=session.factory|rpc+admin|move
 
 [Filesystem]
 Root=empty
 PrivateTmp=yes
 ReadOnly=/bin,/lib,/usr/libexec,/boot,/test.txt
-ReadOnlyNoExec=/var/lib/wayland,/usr/share,/var/lib/pkg
-ReadWrite=/etc
-Directory=/var,/var/lib,/usr
-ReadWriteExec=/var/lib/shell,/home,/root
+ReadOnlyNoExec=/var/lib/wayland,/usr/share,/var/lib/pkg,/etc/passwd,/etc/group,/etc/os-release,/etc/motd,/etc/profile,/etc/hosts,/etc/services,/etc/resolv.conf,/etc/ssl,/etc/pkg,/etc/conf.d,/etc/machine-id
+Directory=/etc,/var,/var/lib,/usr
+ReadWriteExec=/var/lib/shell,/home

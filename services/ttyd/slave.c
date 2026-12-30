@@ -41,11 +41,11 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
         return;
     }
     // A retained terminal descriptor survives setsid, but is no longer this
-    // caller's controlling terminal. Its ordinary I/O must not generate job
-    // control signals for the old session. Membership comes from the kernel.
+    // caller's controlling terminal. On UART, deny cross-session bypass to
+    // prevent keystroke sniffing across sessions (SC-SEC-09).
     int foreground = !tty->foreground_group
         || foreground_contains(tty, call->caller_pid)
-        || caller_outside_controlling_session(tty, call);
+        || (!tty->uart && caller_outside_controlling_session(tty, call));
     // A restarted UART has no owner until sessiond restores its retained
     // authority. Do not temporarily grant input/output to every session job.
     if (tty->uart && !tty->foreground_group
@@ -182,7 +182,9 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
             status = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
                 : background_access(call, foreground, SIGTTOU);
         }
-        if (status == NEVA_STATUS_OK && call->arg1 && tty->output.count) status = NEVA_STATUS_WOULD_BLOCK;
+        if (status == NEVA_STATUS_OK && call->arg1 && ttyd_output_count(tty)) {
+            status = NEVA_STATUS_WOULD_BLOCK;
+        }
         if (status == NEVA_STATUS_OK) {
             if (call->arg1 == 2) tty->input.head = tty->input.count = tty->edit_length = tty->eof_pending = 0;
             tty_owner(tty)->extended = extended;

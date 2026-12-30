@@ -109,8 +109,13 @@ void ttyd_serve_master(const NevaServiceInvocation* call) {
                 || rows > UINT16_MAX || columns > UINT16_MAX
             ? NEVA_STATUS_INVALID_ARGUMENT : NEVA_STATUS_OK;
         if (status == NEVA_STATUS_OK) {
+            int changed = (tty->rows != rows || tty->columns != columns);
             tty->rows = rows;
             tty->columns = columns;
+            // GAP-05: Notify foreground process group on terminal resize.
+            if (changed) {
+                ttyd_signal_foreground(tty, SIGWINCH);
+            }
             tty_state_changed(tty);
         }
         (void)sys_service_reply(g_binding, call->invocation,

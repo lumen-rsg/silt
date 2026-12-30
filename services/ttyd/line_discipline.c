@@ -40,12 +40,15 @@ static void output_push_bytes(TtyState* tty, const uint8_t* bytes,
         owner->posix_output_count += count;
         return;
     }
-    for (uint32_t i = 0; i < count; i++) {
-        uint16_t tail = (uint16_t)((tty->output.head + tty->output.count)
-                                   % NEVA_TTY_OUTPUT_CAPACITY);
-        tty->output.bytes[tail] = bytes[i];
-        tty->output.count++;
+    uint32_t tail = ((uint32_t)tty->output.head + (uint32_t)tty->output.count)
+        % NEVA_TTY_OUTPUT_CAPACITY;
+    uint32_t first = NEVA_TTY_OUTPUT_CAPACITY - tail;
+    if (first > count) first = count;
+    memcpy(tty->output.bytes + tail, bytes, first);
+    if (count > first) {
+        memcpy(tty->output.bytes, bytes + first, count - first);
     }
+    tty->output.count = (uint16_t)(tty->output.count + count);
 }
 
 uint32_t ttyd_output_pop_bulk(TtyState* tty, uint8_t* dst, uint32_t max_count) {
@@ -94,9 +97,10 @@ NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
     }
     if (tty->hung_up) return NEVA_STATUS_PEER_CLOSED;
     if (tty->uart) {
-        // PRINT's bound includes its terminating NUL. A full 512-byte tty
-        // payload therefore needs two console calls; never acknowledge a
-        // rejected chunk. Embedded NULs use the byte interface explicitly.
+        // PRINT's bound includes its terminating NUL. Honor OPOST|ONLCR on
+        // UART output when configured (GAP-05); embedded NULs use PUTC.
+        int onlcr = (tty->flags & (NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR))
+            == (NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR);
         char text[CONSOLE_RPC_TEXT_MAX];
         uint32_t sent = 0;
         while (sent < count) {
@@ -106,14 +110,20 @@ NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
                 continue;
             }
             uint32_t length = 0;
-            while (sent + length < count && length < sizeof(text) - 1U && bytes[sent + length]) {
-                text[length] = (char)bytes[sent + length];
-                length++;
+            while (sent < count && bytes[sent] != 0) {
+                if (onlcr && bytes[sent] == '\n') {
+                    if (length + 2U >= sizeof(text)) break;
+                    text[length++] = '\r';
+                    text[length++] = '\n';
+                    sent++;
+                } else {
+                    if (length + 1U >= sizeof(text)) break;
+                    text[length++] = (char)bytes[sent++];
+                }
             }
             text[length] = '\0';
             if ((int64_t)sys_rpc(g_console, CONSOLE_RPC_PRINT, (uintptr_t)text, 0) < 0)
                 return NEVA_STATUS_IO;
-            sent += length;
         }
         return NEVA_STATUS_OK;
     }
@@ -204,9 +214,6 @@ NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte) {
         && ((tty->attributes.intr && byte == tty->attributes.intr)
             || (tty->attributes.susp && byte == tty->attributes.susp)
             || (tty_owner(tty)->quit && byte == tty_owner(tty)->quit))) {
-        static const uint8_t interrupt_echo[] = { '^', 'C', '\n' };
-        static const uint8_t suspend_echo[] = { '^', 'Z', '\n' };
-        static const uint8_t quit_echo[] = { '^', '\\', '\n' };
         ttyd_signal_foreground(
             tty, byte == tty->attributes.intr ? SIGINT : byte == tty->attributes.susp ? SIGTSTP : SIGQUIT);
         if (!(tty->flags & NEVA_TTY_FLAG_NOFLSH)) {
@@ -214,10 +221,17 @@ NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte) {
             tty->input.head = tty->input.count = 0;
             ttyd_output_clear(tty);
         }
-        tty_echo(tty,
-                 byte == tty->attributes.intr
-                    ? interrupt_echo : byte == tty->attributes.susp ? suspend_echo : quit_echo,
-                 3);
+        // GAP-05: Echo actual configured c_cc character dynamically.
+        uint8_t echo_buf[3];
+        uint32_t echo_len = 0;
+        if (byte < 0x20U || byte == 0x7FU) {
+            echo_buf[echo_len++] = '^';
+            echo_buf[echo_len++] = (uint8_t)(byte ^ 0x40U);
+        } else {
+            echo_buf[echo_len++] = byte;
+        }
+        echo_buf[echo_len++] = '\n';
+        tty_echo(tty, echo_buf, echo_len);
         tty_state_changed(tty);
         return NEVA_STATUS_OK;
     }
@@ -304,6 +318,7 @@ void ttyd_detach_session(TtyState* tty, int signal_leader) {
         (void)sys_handle_close(owner->session_leader);
         owner->session_leader = 0;
     }
+    int had_session = (tty->session_id != 0 || tty->foreground_group != 0);
     tty->session_id = 0;
     owner->job_control_id = 0;
     if (tty->foreground_group) {
@@ -312,6 +327,13 @@ void ttyd_detach_session(TtyState* tty, int signal_leader) {
         if (signal_leader) ttyd_signal_foreground(tty, SIGCONT);
         (void)sys_handle_close(tty->foreground_group);
         tty->foreground_group = 0;
+    }
+    // SC-SEC-09: UART vhangup — rotate client epoch on session detach so
+    // retained client handles from the ended session cannot sniff future input.
+    if (tty->uart && had_session) {
+        g_uart_epoch++;
+        if (g_uart_epoch == 0ULL) g_uart_epoch = 1ULL;
+        ttyd_audit_log(0, "uart_vhangup", 0, 0, g_uart_epoch, "ok");
     }
     tty_state_changed(tty);
 }

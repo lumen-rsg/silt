@@ -1,6 +1,6 @@
 [Unit]
 Name=rescue.target
 Type=target
-Requires=sysinit.target,shell.service
-After=sysinit.target,shell.service
+Requires=ttyd.service,shell.service
+After=ttyd.service,shell.service
 CriticalAction=rescue

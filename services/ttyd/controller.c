@@ -1,16 +1,84 @@
 #include "ttyd_internal.h"
 
-TtyState* ttyd_for_invocation(const NevaServiceInvocation* call,
-                                    int master) {
-    if (!call) return NULL;
-    if (!master && call->object_type == NEVA_OBJECT_TYPE_PTY_SLAVE
-        && call->object_id == TTY_UART_OBJECT_ID) return &g_uart;
-    for (uint32_t i = 0; i < NEVA_TTY_MAX_PAIRS; i++) {
-        if (!g_pairs[i].active) continue;
-        uint64_t expected = g_pairs[i].terminal_id - (master ? 1U : 0U);
-        if (call->object_id == expected) return &g_pairs[i];
+static size_t audit_append_str(char* buf, size_t cap, size_t pos,
+                               const char* s) {
+    if (!s) return pos;
+    for (size_t i = 0; s[i] && pos + 1U < cap; i++) {
+        buf[pos++] = s[i];
     }
-    return NULL;
+    buf[pos] = '\0';
+    return pos;
+}
+
+static size_t audit_append_u64(char* buf, size_t cap, size_t pos,
+                               uint64_t val) {
+    char tmp[24];
+    size_t n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0 && pos + 1U < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+void ttyd_audit_log(int warn, const char* event, uint32_t pid, uint32_t uid,
+                    uint64_t terminal_id, const char* status) {
+    uint64_t ts_ms = g_system ? uptime_ms() : 0ULL;
+    char line[224];
+    size_t pos = 0;
+    line[0] = '\0';
+    pos = audit_append_str(line, sizeof(line), pos, "AUDIT: ts_ms=");
+    pos = audit_append_u64(line, sizeof(line), pos, ts_ms);
+    pos = audit_append_str(line, sizeof(line), pos, " svc=ttyd event=");
+    pos = audit_append_str(line, sizeof(line), pos, event);
+    pos = audit_append_str(line, sizeof(line), pos, " pid=");
+    pos = audit_append_u64(line, sizeof(line), pos, pid);
+    pos = audit_append_str(line, sizeof(line), pos, " uid=");
+    pos = audit_append_u64(line, sizeof(line), pos, uid);
+    pos = audit_append_str(line, sizeof(line), pos, " term=");
+    pos = audit_append_u64(line, sizeof(line), pos, terminal_id);
+    pos = audit_append_str(line, sizeof(line), pos, " status=");
+    pos = audit_append_str(line, sizeof(line), pos, status);
+    if (warn) neva_log_warn(line);
+    else neva_log_info(line);
+}
+
+// O(1) terminal_id lookup using slot encoded in bits [15:1] (PERF-03).
+static TtyState* lookup_pair_slave_id(uint64_t slave_id) {
+    if ((slave_id & 1ULL) == 0ULL || slave_id == TTY_UART_OBJECT_ID
+        || slave_id >= TTY_UART_CLIENT_EPOCH_BASE) {
+        return NULL;
+    }
+    uint32_t slot = (uint32_t)((slave_id >> 1) & 0x7FFFU);
+    if (slot >= NEVA_TTY_MAX_PAIRS) return NULL;
+    if (!g_pairs[slot].active || g_pairs[slot].terminal_id != slave_id) {
+        return NULL;
+    }
+    return &g_pairs[slot];
+}
+
+TtyState* ttyd_for_invocation(const NevaServiceInvocation* call,
+                              int master) {
+    if (!call) return NULL;
+    if (!master && call->object_type == NEVA_OBJECT_TYPE_PTY_SLAVE) {
+        if (call->object_id == TTY_UART_OBJECT_ID
+            || call->object_id == (TTY_UART_CLIENT_EPOCH_BASE | g_uart_epoch)) {
+            return &g_uart;
+        }
+        if (call->object_id >= TTY_UART_CLIENT_EPOCH_BASE) {
+            return NULL;
+        }
+    }
+    uint64_t slave_id = master ? (call->object_id + 1ULL) : call->object_id;
+    return lookup_pair_slave_id(slave_id);
 }
 
 static uint32_t mint_remote(uint32_t type, uint64_t interface_id,
@@ -89,7 +157,7 @@ void ttyd_reply_metadata(const NevaServiceInvocation* call, TtyState* tty, int m
             .terminal_id = tty->terminal_id - (master ? 1U : 0U),
             .uid = owner->owner_uid,
             .gid = 0,
-            .mode = tty->uart ? 0666 : master || !owner->granted ? 0600 : 0620,
+            .mode = tty->uart ? 0600 : 0600,
         };
     }
     (void)sys_service_reply(g_binding, call->invocation, (uint64_t)(int64_t)status, 0);
@@ -134,9 +202,11 @@ static void open_posix_slave(const NevaServiceInvocation* call, TtyState* tty, u
     if (status == NEVA_STATUS_OK && (!tty || tty->hung_up)) status = NEVA_STATUS_NOT_FOUND;
     if (status == NEVA_STATUS_OK && tty != &g_uart
         && (!owner->granted || !owner->unlocked
-            || (identity.euid != 0 && identity.euid != owner->owner_uid
-                && (identity.egid != 0 || !(open_flags & NEVA_TTY_OPEN_WRITE)
-                    || (open_flags & NEVA_TTY_OPEN_READ))))) status = NEVA_STATUS_ACCESS_DENIED;
+            || (identity.euid != 0 && identity.euid != owner->owner_uid))) {
+        ttyd_audit_log(1, "open_slave", call->caller_pid, identity.euid,
+                       tty->terminal_id, "deny");
+        status = NEVA_STATUS_ACCESS_DENIED;
+    }
     uint32_t leader = 0, foreground = 0;
     if (status == NEVA_STATUS_OK && !(open_flags & NEVA_TTY_OPEN_NOCTTY)
         && !tty->session_id && !controlling_terminal(&own)) {
@@ -199,14 +269,23 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
             NevaProcessGroupInfoV1 own;
             if (ttyd_caller_group(call, &own) == NEVA_STATUS_OK) tty = controlling_terminal(&own);
         } else {
-            for (uint32_t i = 0; i < NEVA_TTY_MAX_PAIRS; i++) {
-                if (g_pairs[i].active && g_pair_owners[i].posix
-                    && g_pairs[i].terminal_id == (call->method == TTY_CONTROLLER_RPC_STAT_SLAVE
-                        ? call->arg1 : call->arg0)) tty = &g_pairs[i];
-            }
+            uint64_t target_id = call->method == TTY_CONTROLLER_RPC_STAT_SLAVE
+                ? call->arg1 : call->arg0;
+            TtyState* candidate = lookup_pair_slave_id(target_id);
+            if (candidate && tty_owner(candidate)->posix) tty = candidate;
         }
         if (call->method == TTY_CONTROLLER_RPC_STAT_SLAVE) {
-            ttyd_reply_metadata(call, tty, 0);
+            // SC-SEC-09: Require owner UID or root on STAT_SLAVE.
+            if (tty && call->caller_euid != 0U
+                && tty_owner(tty)->owner_uid != call->caller_euid) {
+                ttyd_audit_log(1, "stat_slave", call->caller_pid,
+                               call->caller_euid, tty->terminal_id, "deny");
+                (void)sys_service_reply(
+                    g_binding, call->invocation,
+                    (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+            } else {
+                ttyd_reply_metadata(call, tty, 0);
+            }
         } else if (call->payload_length || call->second_handle || (call->arg1 & ~NEVA_TTY_OPEN_FLAGS_MASK)) {
             (void)sys_service_reply(g_binding, call->invocation,
                 (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
@@ -224,7 +303,10 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
             (void)sys_service_reply(g_binding, call->invocation,
                                     (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
         } else {
-            ttyd_reply_handle(call, ttyd_mint_slave(TTY_UART_OBJECT_ID, call->arg0 == NEVA_TTY_OPEN_CLIENT, 0));
+            uint64_t uart_id = (call->arg0 == NEVA_TTY_OPEN_CLIENT)
+                ? (TTY_UART_CLIENT_EPOCH_BASE | g_uart_epoch)
+                : TTY_UART_OBJECT_ID;
+            ttyd_reply_handle(call, ttyd_mint_slave(uart_id, call->arg0 == NEVA_TTY_OPEN_CLIENT, 0));
         }
         return;
     }
@@ -239,6 +321,25 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
             (void)sys_service_reply(g_binding, call->invocation, (uint64_t)(int64_t)status, 0);
             return;
         }
+        uint32_t owner_uid = call->arg0 == NEVA_TTY_CREATE_POSIX
+            ? identity.uid : call->caller_euid;
+        // SC-SEC-09: Enforce per-UID PTY quota for non-root callers.
+        if (call->caller_euid != 0U) {
+            uint32_t uid_pairs = 0;
+            for (uint32_t j = 0; j < NEVA_TTY_MAX_PAIRS; j++) {
+                if (g_pairs[j].active && g_pair_owners[j].owner_uid == owner_uid) {
+                    uid_pairs++;
+                }
+            }
+            if (uid_pairs >= TTYD_MAX_PAIRS_PER_UID) {
+                ttyd_audit_log(1, "create_pty", call->caller_pid,
+                               call->caller_euid, 0, "deny_quota");
+                (void)sys_service_reply(
+                    g_binding, call->invocation,
+                    (uint64_t)(int64_t)NEVA_STATUS_QUOTA_EXCEEDED, 0);
+                return;
+            }
+        }
         for (uint32_t i = 0; i < NEVA_TTY_MAX_PAIRS; i++) {
             if (g_pairs[i].active) continue;
             int64_t ev = sys_event_create(0, UINT64_MAX);
@@ -248,11 +349,11 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
                     (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
                 return;
             }
-            uint64_t terminal_id = g_next_terminal_id;
-            g_next_terminal_id += 2;
+            uint64_t terminal_id = ttyd_make_terminal_id(i, g_next_terminal_seq++);
+            g_next_terminal_id = terminal_id + 2U;
             ttyd_init(&g_pairs[i], terminal_id, 0);
             g_pair_owners[i] = (TtyOwnership){ .posix = call->arg0 == NEVA_TTY_CREATE_POSIX,
-                .owner_uid = identity.uid, .state_event = (uint32_t)ev,
+                .owner_uid = owner_uid, .state_event = (uint32_t)ev,
                 .minimum = 1, .quit = 0x1c,
                 .input_flags = NEVA_TTY_INPUT_CR_TO_NL };
             if (g_pair_owners[i].posix) {
@@ -260,12 +361,20 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
                     | NEVA_TTY_FLAG_OPOST | NEVA_TTY_FLAG_ONLCR;
             }
             uint32_t master = ttyd_mint_master(terminal_id - 1U);
-            if (!master) {
+            if (!master || ttyd_reply_handle(call, master) != NEVA_STATUS_OK) {
+                // SC-SEC-09: Roll back slot and event handle on mint/reply failure.
                 (void)sys_handle_close((uint32_t)ev);
                 memset(&g_pairs[i], 0, sizeof(g_pairs[i]));
                 memset(&g_pair_owners[i], 0, sizeof(g_pair_owners[i]));
+                if (!master) {
+                    (void)sys_service_reply(
+                        g_binding, call->invocation,
+                        (uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
+                }
+                return;
             }
-            ttyd_reply_handle(call, master);
+            ttyd_audit_log(0, "create_pty", call->caller_pid,
+                           call->caller_euid, terminal_id, "ok");
             return;
         }
         (void)sys_service_reply(

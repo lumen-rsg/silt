@@ -17,6 +17,8 @@ void main(int argc, char* argv[]) {
     uint32_t root = sessiond_startup_handle(
         "fs.root", NEVA_OBJECT_TYPE_NAMESPACE_VIEW);
     uint32_t auth = sessiond_startup_handle("auth", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t auth_autologin = sessiond_startup_handle(
+        "auth.autologin", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t proof = sessiond_startup_handle(
         "autologin", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t manager_domain = sessiond_startup_handle(
@@ -26,9 +28,9 @@ void main(int argc, char* argv[]) {
     uint32_t tty_control = sessiond_startup_handle(
         "tty.control", NEVA_OBJECT_TYPE_TTY_CONTROLLER);
     uint32_t tcpip = sessiond_startup_handle("tcpip", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
-    uint32_t power = sessiond_startup_handle("power", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t gpu = sessiond_startup_handle("gpu", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
     uint32_t audio = sessiond_startup_handle("audio", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
+    uint32_t autologin_remote = auth_autologin ? auth_autologin : auth;
     NevaStartupHandleV1 forbidden;
     NevaDomainLimitsV1 limits = sessiond_limits(0);
     if (!factory || !executable || !console || !system || !root || !auth || !ready
@@ -38,10 +40,13 @@ void main(int argc, char* argv[]) {
                != NEVA_STATUS_NOT_FOUND
         || sys_factory_create_domain(factory, &limits)
                != NEVA_STATUS_ACCESS_DENIED
-        || sessiond_apply_autologin(auth, proof) < 0 || neva_geteuid() != 1000) {
+        || sessiond_apply_autologin(autologin_remote, proof) < 0
+        || neva_geteuid() != 1000) {
         neva_log_err("SESSION_MANAGER: FAIL bootstrap/auth boundary");
         sys_exit(1);
     }
+    if (auth_autologin) (void)sys_handle_close(auth_autologin);
+    sessiond_audit_log(system, 0, "session_start", 0, neva_geteuid(), "ok");
 
     NevaServiceResult tty_result = sys_service_call(
         tty_control, TTY_CONTROLLER_RPC_OPEN_UART, 0, 0, 0, 0,
@@ -74,7 +79,8 @@ void main(int argc, char* argv[]) {
         NEVA_TTY_OPEN_CLIENT, 0, 0, 0, NEVA_DEADLINE_INFINITE);
     if (client_tty.status != NEVA_STATUS_OK || !client_tty.handle) sys_exit(1);
     SessionExitWatcher watcher;
-    if (sessiond_watcher_init(&watcher) < 0) sys_exit(1);
+    if (sessiond_watcher_init(&watcher, system) < 0) sys_exit(1);
+    sessiond_install_sigterm_handler(watcher.wake_event);
     uint32_t domain = (uint32_t)domain_result;
     uint32_t port = sessiond_create_catalog(factory);
     uint32_t binding = port
@@ -101,7 +107,7 @@ void main(int argc, char* argv[]) {
         ? auth : 0U;
     int64_t process_result = sessiond_spawn_shell(
         factory, executable, domain, console, system, root, catalog,
-        client_tty.handle, ready, tcpip, child_auth, power, gpu, audio,
+        client_tty.handle, ready, tcpip, child_auth, gpu, audio,
         ly_mode ? "ly-launch" : NULL);
     (void)sys_handle_close(client_tty.handle);
     if (process_result <= 0 || process_result > UINT32_MAX) {
@@ -351,28 +357,63 @@ void main(int argc, char* argv[]) {
         sys_exit(1);
     }
     _Alignas(16) static uint8_t watcher_stack[8192];
-    if (sessiond_watcher_start(&watcher, exit_event, watcher_stack,
-                               sizeof(watcher_stack)) < 0) {
+    if (sessiond_watcher_start(&watcher, process, exit_event, tty_state_event,
+                               watcher_stack, sizeof(watcher_stack)) < 0) {
         neva_log_err("SESSION_TTY: FAIL exit watcher");
         sys_exit(1);
     }
     int restart_manager = 0;
     while (!restart_manager
-           && !__atomic_load_n(&watcher.exited, __ATOMIC_ACQUIRE)) {
-        if (sessiond_restore_tty_after_restart(
-                tty, &tty_state_event) < 0) {
-            sessiond_watcher_stop(&watcher);
-            neva_log_err("SESSION_TTY: FAIL restart recovery");
-            sys_exit(1);
+           && !__atomic_load_n(&watcher.exited, __ATOMIC_ACQUIRE)
+           && !__atomic_load_n(&g_sessiond_sigterm, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&watcher.tty_needs_restore, __ATOMIC_ACQUIRE)
+            || !tty_state_event) {
+            int restored = sessiond_restore_tty_after_restart(
+                tty, &tty_state_event);
+            if (restored < 0) {
+                sessiond_watcher_stop(&watcher);
+                neva_log_err("SESSION_TTY: FAIL restart recovery");
+                sys_exit(1);
+            }
+            if (restored > 0) {
+                sessiond_watcher_set_tty_event(&watcher, tty_state_event);
+            }
         }
-        uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
+        uint64_t deadline = tty_state_event
+            ? NEVA_DEADLINE_INFINITE
+            : (sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0) + 100U) * 1000000ULL;
         restart_manager = sessiond_serve_catalog(
             binding, catalog, system, group, job_control, tty, &info,
-            &group_info, (now + 500U) * 1000000ULL);
+            &group_info, deadline);
     }
     sessiond_watcher_stop(&watcher);
     if (restart_manager) sys_exit(77);
-    (void)sys_handle_close(tty_state_event);
+    if (tty_state_event) (void)sys_handle_close(tty_state_event);
+
+    // GAP-05: Propagate SIGHUP/SIGTERM on graceful shutdown request.
+    if (__atomic_load_n(&g_sessiond_sigterm, __ATOMIC_ACQUIRE)) {
+        sessiond_audit_log(system, 0, "session_sigterm", info.process_id,
+                           neva_geteuid(), "teardown");
+        if (g_foreground_group) {
+            NevaProcessGroupInfoV1 fg;
+            if ((NevaStatus)(int64_t)sys_rpc(
+                    g_foreground_group, PROCESS_GROUP_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&fg, sizeof(fg)) == NEVA_STATUS_OK) {
+                (void)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_SIGNAL,
+                              SIGHUP, fg.generation);
+                (void)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_SIGNAL,
+                              SIGTERM, fg.generation);
+            }
+        }
+        (void)sys_rpc(group, PROCESS_GROUP_RPC_SIGNAL,
+                      SIGHUP, group_info.generation);
+        (void)sys_rpc(group, PROCESS_GROUP_RPC_SIGNAL,
+                      SIGTERM, group_info.generation);
+        (void)sys_rpc(domain, SERVICE_DOMAIN_RPC_TERMINATE, 0, 0);
+        uint64_t now = sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0);
+        (void)sys_event_wait(empty_event, (now + 2000U) * 1000000ULL, 0);
+        sys_exit(0);
+    }
 
     NevaWaitResult exited = sys_wait_capability(
         process, WAIT_REPORT_EXITED, NEVA_DEADLINE_INFINITE);

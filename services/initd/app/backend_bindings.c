@@ -102,6 +102,12 @@ int initd_provider_handle(InitCapabilityBackend* context,
         }
         *handle = context->session_autologin;
     } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "auth.autologin")) {
+        *handle = context->auth_autologin_remote;
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "auth.switch")) {
+        *handle = context->auth_switch_remote;
+    } else if (init_manifest_string_equals(
                    manifest, capability->provider, "auth.service")) {
         *handle = NEVA_INVALID_HANDLE;
         for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
@@ -119,6 +125,9 @@ int initd_provider_handle(InitCapabilityBackend* context,
                 break;
             }
         }
+    } else if (init_manifest_string_equals(
+                   manifest, capability->provider, "tcpip.sshd")) {
+        *handle = context->tcpip_sshd_remote;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "tcpip.service")) {
         *handle = NEVA_INVALID_HANDLE;

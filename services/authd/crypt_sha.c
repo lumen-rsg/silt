@@ -7,7 +7,7 @@
 #define CRYPT_SALT_MAX 16U
 #define CRYPT_ROUNDS_DEFAULT 5000U
 #define CRYPT_ROUNDS_MIN 1000U
-#define CRYPT_ROUNDS_MAX 9999999U
+#define CRYPT_ROUNDS_MAX 250000U
 
 static const char g_b64[] =
     "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

@@ -15,16 +15,24 @@ typedef struct {
     uint32_t process[INITD_MAX_UNITS];
     uint32_t process_pid[INITD_MAX_UNITS];
     uint32_t domain[INITD_MAX_UNITS];
+    uint32_t exit_event[INITD_MAX_UNITS];
+    uint8_t fs_flushed[INITD_MAX_UNITS];
     uint32_t control_port;
+    uint32_t control_event;
     uint32_t control_remote;
     uint32_t control_binding;
     uint32_t power_remote;
+    uint32_t admin_remote;
     uint8_t power_action;
     uint8_t power_force;
+    uint8_t shutting_down;
     uint32_t catalog_port[3];
     uint32_t catalog_remote[3];
     uint32_t activation_port[INITD_MAX_UNITS];
     uint32_t activation_remote[INITD_MAX_UNITS];
+    uint32_t auth_autologin_remote;
+    uint32_t auth_switch_remote;
+    uint32_t tcpip_sshd_remote;
     uint32_t user_factory[INITD_MAX_UNITS];
     uint32_t session_autologin;
     uint32_t job_control[INITD_MAX_UNITS];
@@ -46,6 +54,9 @@ typedef struct {
 InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                          const InitManifest* manifest);
 InitBackend initd_capability_backend(InitCapabilityBackend* context);
+void initd_capability_wait_runtime(InitCapabilityBackend* context,
+                                   InitSupervisor* supervisor,
+                                   uint64_t fallback_ms);
 void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
                                             InitSupervisor* supervisor,
                                             uint64_t now_ms,

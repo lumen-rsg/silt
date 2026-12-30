@@ -11,6 +11,7 @@ Type=notify
 Restart=on-failure
 StartTimeoutMs=5000
 StopTimeoutMs=3000
+WatchdogMs=30000
 RestartDelayMs=100
 RestartBackoffMaxMs=5000
 StartLimitIntervalMs=10000

@@ -60,6 +60,7 @@ typedef struct {
     uint8_t desired_active;
     uint8_t transaction_member;
     uint8_t stop_for_failure;
+    uint8_t restart_requested;
 } InitUnitRuntime;
 
 typedef struct {
@@ -92,5 +93,12 @@ InitStatus init_supervisor_notify_exit(InitSupervisor* supervisor,
                                        uint16_t unit, uint32_t generation,
                                        InitUnitResult result,
                                        uint64_t now_ms);
+InitStatus init_supervisor_start_unit(InitSupervisor* supervisor,
+                                      uint16_t unit, uint64_t now_ms);
+InitStatus init_supervisor_stop_unit(InitSupervisor* supervisor,
+                                     uint16_t unit, int force,
+                                     uint64_t now_ms);
+InitStatus init_supervisor_restart_unit(InitSupervisor* supervisor,
+                                        uint16_t unit, uint64_t now_ms);
 int init_supervisor_find_cookie(const InitSupervisor* supervisor,
                                 uint64_t process_cookie);

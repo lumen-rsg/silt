@@ -11,6 +11,12 @@ TtyState g_pairs[NEVA_TTY_MAX_PAIRS];
 TtyOwnership g_uart_owner;
 TtyOwnership g_pair_owners[NEVA_TTY_MAX_PAIRS];
 uint64_t g_next_terminal_id;
+uint64_t g_next_terminal_seq;
+uint64_t g_uart_epoch;
+uint32_t g_startup_generation;
+static uint32_t g_control_handle;
+static uint32_t g_unit_id;
+static uint64_t g_last_watchdog_ms;
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -48,19 +54,39 @@ static int notify_ready(void) {
     const NevaStartupInfoV1* startup =
         (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
     if (!control) return 0;
-    return sys_service_call(
-        control, INITD_CONTROL_READY, startup->unit_id,
-        startup->instance_generation, 0, 0,
-        NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK;
+    if (sys_service_call(
+            control, INITD_CONTROL_READY, startup->unit_id,
+            startup->instance_generation, 0, 0,
+            NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
+        return 0;
+    }
+    g_control_handle = control;
+    g_unit_id = startup->unit_id;
+    g_last_watchdog_ms = uptime_ms();
+    return 1;
+}
+
+static void maybe_send_watchdog(uint64_t now_ms) {
+    if (!g_control_handle
+        || now_ms - g_last_watchdog_ms < TTYD_WATCHDOG_INTERVAL_MS) {
+        return;
+    }
+    g_last_watchdog_ms = now_ms;
+    uint64_t deadline = (now_ms + 2000ULL) * 1000000ULL;
+    (void)sys_service_call(
+        g_control_handle, INITD_CONTROL_WATCHDOG, g_unit_id,
+        g_startup_generation, 0, 0, deadline);
 }
 
 static void drain_uart(void) {
-    for (;;) {
-        uint8_t byte = (uint8_t)sys_rpc(g_console, CONSOLE_RPC_GETC, 0, 0);
-        if (byte == 0) break;
+    // SC-SEC-09: Check signed return value so error (-1) never casts to 0xFF
+    // and loops infinitely; bound per-drain batch to prevent starvation.
+    for (uint32_t n = 0; n < NEVA_TTY_INPUT_CAPACITY; n++) {
+        int64_t raw = (int64_t)sys_rpc(g_console, CONSOLE_RPC_GETC, 0, 0);
+        if (raw <= 0 || raw > 255) break;
         // Bytes received in the recovery gap have no authenticated owner.
         if (!g_uart.foreground_group) continue;
-        (void)ttyd_input_byte(&g_uart, byte);
+        (void)ttyd_input_byte(&g_uart, (uint8_t)raw);
     }
 }
 
@@ -70,24 +96,43 @@ static void expire_master_leases(void) {
         TtyState* tty = &g_pairs[i];
         if (!tty->active) continue;
         TtyOwnership* owner = &g_pair_owners[i];
+        int64_t masters = (int64_t)sys_rpc(
+            g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
+            tty->terminal_id - 1U, NEVA_OBJECT_TYPE_PTY_MASTER);
+        int64_t slaves = (int64_t)sys_rpc(
+            g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
+            tty->terminal_id, NEVA_OBJECT_TYPE_PTY_SLAVE);
         if (owner->posix) {
-            int64_t masters = (int64_t)sys_rpc(g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
-                tty->terminal_id - 1U, NEVA_OBJECT_TYPE_PTY_MASTER);
-            int64_t slaves = (int64_t)sys_rpc(g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
-                tty->terminal_id, NEVA_OBJECT_TYPE_PTY_SLAVE);
             if (masters == 0) ttyd_hangup(tty);
-            if (masters == 0 && slaves == 0) {
-                if (owner->state_event) (void)sys_handle_close(owner->state_event);
-                memset(tty, 0, sizeof(*tty)); memset(owner, 0, sizeof(*owner));
+        } else {
+            if (!tty->hung_up
+                && (masters == 0
+                    || now - tty->last_heartbeat_ms > NEVA_TTY_MASTER_LEASE_MS)) {
+                ttyd_hangup(tty);
             }
-        } else if (!tty->hung_up && now - tty->last_heartbeat_ms > NEVA_TTY_MASTER_LEASE_MS) {
-            ttyd_hangup(tty);
+        }
+        // SC-SEC-09: Reclaim BOTH POSIX and non-POSIX slots and close
+        // state_event once all master and slave remotes are closed.
+        if (masters == 0 && slaves == 0) {
+            if (owner->state_event) (void)sys_handle_close(owner->state_event);
+            memset(tty, 0, sizeof(*tty));
+            memset(owner, 0, sizeof(*owner));
+            continue;
         }
         if (owner->session_leader) {
             NevaProcessInfoV1 leader;
             if ((NevaStatus)(int64_t)sys_rpc(owner->session_leader, PROCESS_RPC_QUERY,
                     (uintptr_t)&leader, sizeof(leader)) != NEVA_STATUS_OK
                 || leader.state == NEVA_PROCESS_EXITED) ttyd_detach_session(tty, 0);
+        }
+    }
+    if (g_uart_owner.session_leader) {
+        NevaProcessInfoV1 leader;
+        if ((NevaStatus)(int64_t)sys_rpc(g_uart_owner.session_leader,
+                PROCESS_RPC_QUERY, (uintptr_t)&leader, sizeof(leader))
+                != NEVA_STATUS_OK
+            || leader.state == NEVA_PROCESS_EXITED) {
+            ttyd_detach_session(&g_uart, 0);
         }
     }
 }
@@ -106,7 +151,10 @@ void main(void) {
     }
     g_state_event = (uint32_t)state_event;
     const NevaStartupInfoV1* startup = (const NevaStartupInfoV1*)(uintptr_t)USER_STARTUP_INFO_BASE;
-    g_next_terminal_id = ((uint64_t)startup->instance_generation << 32) | 3U;
+    g_startup_generation = startup->instance_generation;
+    g_next_terminal_seq = 1ULL;
+    g_uart_epoch = 1ULL;
+    g_next_terminal_id = ttyd_make_terminal_id(0U, g_next_terminal_seq);
     ttyd_init(&g_uart, TTY_UART_OBJECT_ID, 1);
     if ((int64_t)sys_rpc(
             g_console, CONSOLE_RPC_REGISTER_READ_EVENT,
@@ -143,11 +191,12 @@ void main(void) {
                 expire_master_leases();
                 last_lease_ms = now_ms;
             }
+            maybe_send_watchdog(now_ms);
             continue;
         }
-        if ((++burst & 63U) == 0) {
+        if ((++burst & 15U) == 0) {
             now_ms = uptime_ms();
-            if (now_ms - last_uart_ms >= 20U) {
+            if (now_ms - last_uart_ms >= 10U) {
                 drain_uart();
                 last_uart_ms = now_ms;
             }
@@ -155,6 +204,7 @@ void main(void) {
                 expire_master_leases();
                 last_lease_ms = now_ms;
             }
+            maybe_send_watchdog(now_ms);
         }
         if (call.object_type == NEVA_OBJECT_TYPE_TTY_CONTROLLER
             && call.interface_id == NEVA_TTY_CONTROLLER_INTERFACE_ID

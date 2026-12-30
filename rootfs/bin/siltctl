@@ -69,8 +69,10 @@ case "$1" in
             exit 1
         fi
         mkdir -p "$CONF_DIR"
-        printf '%s\n' "$target" > "$CONF_FILE"
-        chmod 644 "$CONF_FILE"
+        tmp_file="$CONF_FILE.tmp.$$"
+        printf '%s\n' "$target" > "$tmp_file"
+        chmod 644 "$tmp_file"
+        mv "$tmp_file" "$CONF_FILE"
         echo "Default boot target set to $target"
         ;;
     list-targets)

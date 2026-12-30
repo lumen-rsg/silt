@@ -6,8 +6,12 @@
 
 #define TTY_UART_OBJECT_ID 1ULL
 #define TTY_CLIENT_CONTROLLER_ID 2ULL
+#define TTY_UART_CLIENT_EPOCH_BASE (1ULL << 48)
+#define TTYD_MAX_PAIRS_PER_UID 4U
 #define TTY_EDIT_CAPACITY 255U
 #define INITD_CONTROL_READY 1U
+#define INITD_CONTROL_WATCHDOG 2U
+#define TTYD_WATCHDOG_INTERVAL_MS 5000ULL
 #define TTYD_POSIX_OUTPUT_CAPACITY 16384U
 #define TTYD_POSIX_WRITE_MAX 4096U
 
@@ -83,6 +87,16 @@ extern TtyState g_pairs[NEVA_TTY_MAX_PAIRS];
 extern TtyOwnership g_uart_owner;
 extern TtyOwnership g_pair_owners[NEVA_TTY_MAX_PAIRS];
 extern uint64_t g_next_terminal_id;
+extern uint64_t g_next_terminal_seq;
+extern uint64_t g_uart_epoch;
+extern uint32_t g_startup_generation;
+
+static inline uint64_t ttyd_make_terminal_id(uint32_t slot, uint64_t seq) {
+    return (((uint64_t)(g_startup_generation & 0xFFFFFFU)) << 40)
+        | (((seq & 0xFFFFFFULL) ? (seq & 0xFFFFFFULL) : 1ULL) << 16)
+        | ((((uint64_t)slot) & 0x7FFFULL) << 1)
+        | 1ULL;
+}
 
 static inline TtyOwnership* tty_owner(TtyState* tty) {
     return tty == &g_uart ? &g_uart_owner : &g_pair_owners[tty - g_pairs];
@@ -120,8 +134,11 @@ static inline uint64_t uptime_ms(void) {
 static inline void tty_state_changed(TtyState* tty) {
     uint32_t ev = (tty && !tty->uart && tty_owner(tty)->state_event)
         ? tty_owner(tty)->state_event : g_state_event;
-    (void)sys_event_signal(ev, 4);
+    (void)sys_event_signal(ev, 8);
 }
+
+void ttyd_audit_log(int warn, const char* event, uint32_t pid, uint32_t uid,
+                    uint64_t terminal_id, const char* status);
 
 // line_discipline.c
 int ttyd_input_pop(TtyState* tty, uint8_t* byte);

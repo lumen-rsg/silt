@@ -4,30 +4,6 @@ static int pulls_unit(InitEdgeType type) {
     return type == INIT_EDGE_REQUIRES || type == INIT_EDGE_WANTS;
 }
 
-static int edge_matches_precedence(const InitEdge* edge, uint16_t before,
-                                   uint16_t after) {
-    if (edge->type == INIT_EDGE_BEFORE) {
-        return edge->source == before && edge->target == after;
-    }
-    // Requires and After both wait for the target's readiness in v1.
-    return (edge->type == INIT_EDGE_REQUIRES || edge->type == INIT_EDGE_AFTER)
-        && edge->target == before && edge->source == after;
-}
-
-static int has_precedence(const InitManifest* manifest,
-                          const InitTransaction* transaction,
-                          uint16_t before, uint16_t after) {
-    if (!transaction->included[before] || !transaction->included[after]) {
-        return 0;
-    }
-    for (uint16_t index = 0; index < manifest->edge_count; index++) {
-        if (edge_matches_precedence(&manifest->edges[index], before, after)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 InitStatus init_transaction_plan(const InitManifest* manifest,
                                  const char* root_name,
                                  InitTransaction* transaction) {
@@ -71,6 +47,10 @@ InitStatus init_transaction_plan(const InitManifest* manifest,
         }
     }
 
+    // Build compact O(E) precedence bitset adjacency (PERF-06):
+    // adj_mask[before] has bit `after` set when `before` must precede `after`.
+    _Static_assert(INITD_MAX_UNITS <= 64U, "bitmask requires <= 64 units");
+    uint64_t adj_mask[INITD_MAX_UNITS] = { 0 };
     uint16_t indegree[INITD_MAX_UNITS] = { 0 };
     uint16_t level[INITD_MAX_UNITS] = { 0 };
     uint8_t emitted[INITD_MAX_UNITS] = { 0 };
@@ -79,12 +59,30 @@ InitStatus init_transaction_plan(const InitManifest* manifest,
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         if (transaction->included[unit]) included_count++;
     }
-    for (uint16_t before = 0; before < manifest->unit_count; before++) {
-        if (!transaction->included[before]) continue;
-        for (uint16_t after = 0; after < manifest->unit_count; after++) {
-            if (has_precedence(manifest, transaction, before, after)) {
-                indegree[after]++;
-            }
+
+    for (uint16_t index = 0; index < manifest->edge_count; index++) {
+        const InitEdge* edge = &manifest->edges[index];
+        uint16_t before = UINT16_MAX;
+        uint16_t after = UINT16_MAX;
+        if (edge->type == INIT_EDGE_BEFORE) {
+            before = edge->source;
+            after = edge->target;
+        } else if (edge->type == INIT_EDGE_REQUIRES
+                   || edge->type == INIT_EDGE_AFTER) {
+            before = edge->target;
+            after = edge->source;
+        } else {
+            continue;
+        }
+        if (before >= manifest->unit_count || after >= manifest->unit_count
+            || !transaction->included[before]
+            || !transaction->included[after]) {
+            continue;
+        }
+        uint64_t bit = 1ULL << after;
+        if ((adj_mask[before] & bit) == 0ULL) {
+            adj_mask[before] |= bit;
+            indegree[after]++;
         }
     }
 
@@ -105,11 +103,10 @@ InitStatus init_transaction_plan(const InitManifest* manifest,
         transaction->levels[job] = level[unit];
         emitted[unit] = 1;
 
-        for (uint16_t successor = 0; successor < manifest->unit_count;
-             successor++) {
-            if (!has_precedence(manifest, transaction, unit, successor)) {
-                continue;
-            }
+        uint64_t outgoing = adj_mask[unit];
+        while (outgoing != 0ULL) {
+            uint16_t successor = (uint16_t)__builtin_ctzll(outgoing);
+            outgoing &= outgoing - 1ULL;
             if (indegree[successor] == 0) return INIT_STATUS_CORRUPT;
             indegree[successor]--;
             if (level[successor] <= level[unit]) {

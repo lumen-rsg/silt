@@ -10,6 +10,7 @@
 
 extern uint32_t g_foreground_group;
 extern uint32_t g_tty_controller;
+extern volatile uint32_t g_sessiond_sigterm;
 
 // spawn.c
 uint32_t sessiond_startup_handle(const char* name, uint32_t type);
@@ -24,32 +25,43 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                              uint32_t domain, uint32_t console,
                              uint32_t system, uint32_t root,
                              uint32_t catalog, uint32_t tty, uint32_t ready,
-                             uint32_t tcpip, uint32_t auth, uint32_t power,
+                             uint32_t tcpip, uint32_t auth,
                              uint32_t gpu, uint32_t audio, const char* argv0);
 int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
                                      uint32_t domain, uint32_t console,
                                      uint32_t system, uint32_t root,
                                      uint32_t catalog, uint32_t tcpip,
-                                     uint32_t auth, uint32_t power,
-                                     uint32_t gpu, uint32_t audio);
+                                     uint32_t auth);
 int64_t sessiond_foreign_domain_probe(uint32_t factory, uint32_t executable,
                                       uint32_t manager_domain);
 
 // catalog.c
 typedef struct {
+    uint32_t process;
     uint32_t exit_event;
     uint32_t stop_event;
+    uint32_t reload_event;
     uint32_t wake_event;
+    uint32_t system;
     uint32_t started;
+    volatile uint32_t tty_event;
+    volatile uint32_t tty_needs_restore;
     volatile uint32_t stopping;
     volatile uint32_t exited;
     volatile uint32_t done;
     volatile int32_t exit_status;
 } SessionExitWatcher;
 
-int sessiond_watcher_init(SessionExitWatcher* watcher);
-int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t exit_event,
+void sessiond_install_sigterm_handler(uint32_t wake_event);
+void sessiond_audit_log(uint32_t system, int warn, const char* event,
+                        uint32_t pid, uint32_t uid, const char* status);
+
+int sessiond_watcher_init(SessionExitWatcher* watcher, uint32_t system);
+int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t process,
+                           uint32_t exit_event, uint32_t tty_event,
                            uint8_t* stack, size_t stack_size);
+void sessiond_watcher_set_tty_event(SessionExitWatcher* watcher,
+                                    uint32_t tty_event);
 void sessiond_watcher_stop(SessionExitWatcher* watcher);
 
 uint32_t sessiond_duplicate_tty_state_event(uint32_t tty);

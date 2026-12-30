@@ -223,14 +223,30 @@ static void handle_binding_loss(InitSupervisor* supervisor, uint64_t now_ms) {
     const InitManifest* manifest = supervisor->manifest;
     for (uint16_t index = 0; index < manifest->edge_count; index++) {
         const InitEdge* edge = &manifest->edges[index];
-        if (edge->type != INIT_EDGE_BINDS_TO) continue;
-        InitUnitRuntime* dependent = &supervisor->units[edge->source];
-        InitUnitState provider_state = supervisor->units[edge->target].state;
-        if ((dependent->state == INIT_STATE_READY
-             || dependent->state == INIT_STATE_STARTING)
-            && provider_state != INIT_STATE_READY) {
-            request_forced_stop(supervisor, edge->source,
-                                INIT_RESULT_DEPENDENCY, now_ms);
+        if (edge->type == INIT_EDGE_BINDS_TO) {
+            InitUnitRuntime* dependent = &supervisor->units[edge->source];
+            InitUnitState provider_state = supervisor->units[edge->target].state;
+            if ((dependent->state == INIT_STATE_READY
+                 || dependent->state == INIT_STATE_STARTING)
+                && provider_state != INIT_STATE_READY) {
+                request_forced_stop(supervisor, edge->source,
+                                    INIT_RESULT_DEPENDENCY, now_ms);
+            }
+        } else if (edge->type == INIT_EDGE_PART_OF) {
+            // PartOf= (GAP-03): when target stops, fails, or backs off for
+            // restart, propagate a stop to the dependent unit.
+            InitUnitRuntime* dependent = &supervisor->units[edge->source];
+            const InitUnitRuntime* target = &supervisor->units[edge->target];
+            if ((dependent->state == INIT_STATE_READY
+                 || dependent->state == INIT_STATE_STARTING)
+                && target->generation > 0
+                && (target->state == INIT_STATE_STOPPING
+                    || target->state == INIT_STATE_INACTIVE
+                    || target->state == INIT_STATE_FAILED
+                    || target->state == INIT_STATE_BACKOFF)) {
+                request_forced_stop(supervisor, edge->source,
+                                    INIT_RESULT_DEPENDENCY, now_ms);
+            }
         }
     }
 }
@@ -270,6 +286,7 @@ InitStatus init_supervisor_init(InitSupervisor* supervisor,
         runtime->desired_active = 0;
         runtime->transaction_member = 0;
         runtime->stop_for_failure = 0;
+        runtime->restart_requested = 0;
     }
     return INIT_STATUS_OK;
 }
@@ -329,12 +346,20 @@ InitStatus init_supervisor_step(InitSupervisor* supervisor, uint64_t now_ms) {
         } else if (runtime->state == INIT_STATE_STOPPING
                    && runtime->deadline_ms != 0
                    && now_ms >= runtime->deadline_ms) {
-            runtime->result = INIT_RESULT_STOP_TIMEOUT;
-            runtime->stop_for_failure = 1;
-            runtime->deadline_ms = 0;
-            (void)supervisor->backend.vtable->request_stop(
-                supervisor->backend.context, index, runtime->generation,
-                runtime->process_cookie, 1);
+            if (runtime->result == INIT_RESULT_STOP_TIMEOUT
+                && runtime->stop_for_failure) {
+                // Bounded forced-termination grace expired (GAP-03): mark
+                // unit failed so shutdown never hangs permanently.
+                complete_failure(supervisor, index,
+                                 INIT_RESULT_STOP_TIMEOUT, now_ms);
+            } else {
+                runtime->result = INIT_RESULT_STOP_TIMEOUT;
+                runtime->stop_for_failure = 1;
+                runtime->deadline_ms = add_deadline(now_ms, 1000U);
+                (void)supervisor->backend.vtable->request_stop(
+                    supervisor->backend.context, index, runtime->generation,
+                    runtime->process_cookie, 1);
+            }
         } else if (runtime->state == INIT_STATE_READY
                    && runtime->backoff_ms != 0
                    && unit->stable_ready_ms != 0
@@ -429,7 +454,43 @@ InitStatus init_supervisor_step(InitSupervisor* supervisor, uint64_t now_ms) {
             break;
         }
         if (supervisor->shutdown_cursor < 0) {
-            supervisor->shutdown_active = 0;
+            // Also stop any active units activated outside the original
+            // transaction (e.g., OnFailure= recovery units, GAP-03).
+            int pending_extra = 0;
+            for (uint16_t u = 0; u < supervisor->manifest->unit_count; u++) {
+                InitUnitRuntime* rt = &supervisor->units[u];
+                if (rt->state == INIT_STATE_INACTIVE
+                    || rt->state == INIT_STATE_FAILED) {
+                    continue;
+                }
+                if (rt->state == INIT_STATE_BACKOFF
+                    || rt->state == INIT_STATE_QUEUED
+                    || supervisor->manifest->units[u].kind
+                           != INIT_UNIT_SERVICE) {
+                    rt->state = INIT_STATE_INACTIVE;
+                    rt->result = INIT_RESULT_SUCCESS;
+                    rt->process_cookie = 0;
+                    rt->state_since_ms = now_ms;
+                    continue;
+                }
+                if (rt->state != INIT_STATE_STOPPING) {
+                    rt->state = INIT_STATE_STOPPING;
+                    rt->result = INIT_RESULT_NONE;
+                    rt->stop_for_failure = 0;
+                    rt->state_since_ms = now_ms;
+                    rt->deadline_ms = add_deadline(
+                        now_ms,
+                        supervisor->manifest->units[u].stop_timeout_ms);
+                    (void)supervisor->backend.vtable->request_stop(
+                        supervisor->backend.context, u, rt->generation,
+                        rt->process_cookie, 0);
+                }
+                pending_extra = 1;
+                break;
+            }
+            if (!pending_extra) {
+                supervisor->shutdown_active = 0;
+            }
         }
     }
 
@@ -456,6 +517,7 @@ InitStatus init_supervisor_shutdown(InitSupervisor* supervisor,
     supervisor->transaction_active = 0;
     for (uint16_t index = 0; index < supervisor->manifest->unit_count; index++) {
         supervisor->units[index].desired_active = 0;
+        supervisor->units[index].restart_requested = 0;
     }
     supervisor->shutdown_active = 1;
     supervisor->shutdown_cursor = (int16_t)supervisor->transaction.job_count - 1;
@@ -524,12 +586,143 @@ InitStatus init_supervisor_notify_exit(InitSupervisor* supervisor,
             >= definition->stable_ready_ms) {
         runtime->backoff_ms = definition->restart_delay_ms;
     }
+    if (runtime->restart_requested && runtime->desired_active
+        && !supervisor->shutdown_active) {
+        runtime->restart_requested = 0;
+        runtime->stop_for_failure = 0;
+        runtime->process_cookie = 0;
+        runtime->deadline_ms = 0;
+        runtime->state = INIT_STATE_QUEUED;
+        runtime->result = INIT_RESULT_NONE;
+        runtime->state_since_ms = now_ms;
+        return init_supervisor_step(supervisor, now_ms);
+    }
     InitUnitResult terminal = runtime->stop_for_failure
         ? runtime->result
-        : (supervisor->shutdown_active
-           && runtime->state == INIT_STATE_STOPPING)
+        : (runtime->state == INIT_STATE_STOPPING && !runtime->desired_active)
             ? INIT_RESULT_SUCCESS : result;
     complete_failure(supervisor, unit, terminal, now_ms);
+    return init_supervisor_step(supervisor, now_ms);
+}
+
+InitStatus init_supervisor_start_unit(InitSupervisor* supervisor,
+                                      uint16_t unit, uint64_t now_ms) {
+    if (!supervisor || unit >= supervisor->manifest->unit_count) {
+        return INIT_STATUS_INVALID_ARGUMENT;
+    }
+    if (supervisor->shutdown_active) return INIT_STATUS_BUSY;
+    const InitUnit* definition = &supervisor->manifest->units[unit];
+    if (definition->kind != INIT_UNIT_SERVICE) {
+        return INIT_STATUS_INVALID_ARGUMENT;
+    }
+    InitUnitRuntime* runtime = &supervisor->units[unit];
+    if (runtime->state == INIT_STATE_READY
+        || runtime->state == INIT_STATE_STARTING) {
+        runtime->desired_active = 1;
+        return INIT_STATUS_OK;
+    }
+    if (runtime->state == INIT_STATE_STOPPING) {
+        runtime->desired_active = 1;
+        runtime->restart_requested = 1;
+        return INIT_STATUS_OK;
+    }
+    runtime->desired_active = 1;
+    runtime->restart_requested = 0;
+    runtime->stop_for_failure = 0;
+    runtime->start_count = 0;
+    runtime->backoff_ms = 0;
+    runtime->restart_at_ms = 0;
+    runtime->state = INIT_STATE_QUEUED;
+    runtime->result = INIT_RESULT_NONE;
+    runtime->state_since_ms = now_ms;
+    return init_supervisor_step(supervisor, now_ms);
+}
+
+InitStatus init_supervisor_stop_unit(InitSupervisor* supervisor,
+                                     uint16_t unit, int force,
+                                     uint64_t now_ms) {
+    if (!supervisor || unit >= supervisor->manifest->unit_count) {
+        return INIT_STATUS_INVALID_ARGUMENT;
+    }
+    const InitUnit* definition = &supervisor->manifest->units[unit];
+    if (definition->kind != INIT_UNIT_SERVICE) {
+        return INIT_STATUS_INVALID_ARGUMENT;
+    }
+    InitUnitRuntime* runtime = &supervisor->units[unit];
+    runtime->desired_active = 0;
+    runtime->restart_requested = 0;
+    if (runtime->state == INIT_STATE_INACTIVE
+        || runtime->state == INIT_STATE_FAILED) {
+        return INIT_STATUS_OK;
+    }
+    if (runtime->state == INIT_STATE_QUEUED
+        || runtime->state == INIT_STATE_BACKOFF) {
+        runtime->state = INIT_STATE_INACTIVE;
+        runtime->result = INIT_RESULT_SUCCESS;
+        runtime->deadline_ms = 0;
+        runtime->restart_at_ms = 0;
+        runtime->state_since_ms = now_ms;
+        return init_supervisor_step(supervisor, now_ms);
+    }
+    if (runtime->state == INIT_STATE_STOPPING) {
+        if (force) {
+            runtime->deadline_ms = add_deadline(now_ms, 1000U);
+            (void)supervisor->backend.vtable->request_stop(
+                supervisor->backend.context, unit, runtime->generation,
+                runtime->process_cookie, 1);
+        }
+        return INIT_STATUS_OK;
+    }
+    runtime->state = INIT_STATE_STOPPING;
+    runtime->result = INIT_RESULT_NONE;
+    runtime->stop_for_failure = 0;
+    runtime->state_since_ms = now_ms;
+    runtime->deadline_ms = add_deadline(
+        now_ms, force ? 1000U : definition->stop_timeout_ms);
+    (void)supervisor->backend.vtable->request_stop(
+        supervisor->backend.context, unit, runtime->generation,
+        runtime->process_cookie, force ? 1 : 0);
+    return init_supervisor_step(supervisor, now_ms);
+}
+
+InitStatus init_supervisor_restart_unit(InitSupervisor* supervisor,
+                                        uint16_t unit, uint64_t now_ms) {
+    if (!supervisor || unit >= supervisor->manifest->unit_count) {
+        return INIT_STATUS_INVALID_ARGUMENT;
+    }
+    if (supervisor->shutdown_active) return INIT_STATUS_BUSY;
+    const InitUnit* definition = &supervisor->manifest->units[unit];
+    if (definition->kind != INIT_UNIT_SERVICE) {
+        return INIT_STATUS_INVALID_ARGUMENT;
+    }
+    InitUnitRuntime* runtime = &supervisor->units[unit];
+    runtime->desired_active = 1;
+    runtime->start_count = 0;
+    runtime->backoff_ms = 0;
+    runtime->restart_at_ms = 0;
+    if (runtime->state == INIT_STATE_INACTIVE
+        || runtime->state == INIT_STATE_FAILED
+        || runtime->state == INIT_STATE_BACKOFF
+        || runtime->state == INIT_STATE_QUEUED) {
+        runtime->restart_requested = 0;
+        runtime->stop_for_failure = 0;
+        runtime->state = INIT_STATE_QUEUED;
+        runtime->result = INIT_RESULT_NONE;
+        runtime->state_since_ms = now_ms;
+        return init_supervisor_step(supervisor, now_ms);
+    }
+    runtime->restart_requested = 1;
+    if (runtime->state == INIT_STATE_STOPPING) {
+        return INIT_STATUS_OK;
+    }
+    runtime->state = INIT_STATE_STOPPING;
+    runtime->result = INIT_RESULT_NONE;
+    runtime->stop_for_failure = 0;
+    runtime->state_since_ms = now_ms;
+    runtime->deadline_ms = add_deadline(now_ms, definition->stop_timeout_ms);
+    (void)supervisor->backend.vtable->request_stop(
+        supervisor->backend.context, unit, runtime->generation,
+        runtime->process_cookie, 0);
     return init_supervisor_step(supervisor, now_ms);
 }
 

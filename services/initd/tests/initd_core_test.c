@@ -625,6 +625,159 @@ static int test_multi_stage_targets(void) {
     return failed;
 }
 
+static int test_part_of_and_critical_actions(void) {
+    int failed = 0;
+    static InitManifest custom;
+    custom = g_manifest;
+    int named = init_manifest_find_unit(&custom, "named.service");
+    int tcpip = init_manifest_find_unit(&custom, "tcpip.service");
+    if (custom.edge_count >= INITD_MAX_EDGES) return 1;
+    custom.edges[custom.edge_count++] = (InitEdge) {
+        .source = (uint16_t)tcpip,
+        .target = (uint16_t)named,
+        .type = INIT_EDGE_PART_OF,
+    };
+    custom.units[tcpip].critical_action = INIT_CRITICAL_REBOOT;
+    custom.units[tcpip].flags |= INITD_UNIT_FLAG_CRITICAL;
+    custom.units[tcpip].start_limit_burst = 1;
+    custom.units[tcpip].restart_delay_ms = 1;
+    custom.units[tcpip].restart_backoff_max_ms = 1;
+
+    FakeBackend fake = { 0 };
+    static const InitBackendVTable vtable = {
+        .start = fake_start,
+        .request_stop = fake_stop,
+        .terminal_action = fake_terminal,
+    };
+    InitSupervisor supervisor;
+    failed += expect(init_supervisor_init(
+                         &supervisor, &custom,
+                         (InitBackend){ .vtable = &vtable, .context = &fake })
+                         == INIT_STATUS_OK
+                     && init_supervisor_start(&supervisor, "default.target", 0)
+                            == INIT_STATUS_OK,
+                     "part-of scenario starts");
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)named,
+                         supervisor.units[named].generation, 1)
+                         == INIT_STATUS_OK
+                     && init_supervisor_notify_ready(
+                            &supervisor, (uint16_t)tcpip,
+                            supervisor.units[tcpip].generation, 2)
+                            == INIT_STATUS_OK,
+                     "part-of units reach ready");
+
+    // When named crashes and enters BACKOFF, PartOf= must stop tcpip.
+    failed += expect(init_supervisor_notify_exit(
+                         &supervisor, (uint16_t)named,
+                         supervisor.units[named].generation,
+                         INIT_RESULT_SIGNAL, 3) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_STOPPING
+                     && supervisor.units[tcpip].result
+                            == INIT_RESULT_DEPENDENCY,
+                     "PartOf propagates stop when target fails/restarts");
+    // Complete tcpip stop, then recover named to READY so tcpip attempts
+    // restart and trips start_limit_burst=1 -> INIT_CRITICAL_REBOOT fires.
+    failed += expect(init_supervisor_notify_exit(
+                         &supervisor, (uint16_t)tcpip,
+                         supervisor.units[tcpip].generation,
+                         INIT_RESULT_SIGNAL, 4) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_BACKOFF,
+                     "tcpip enters backoff after PartOf stop");
+    uint64_t named_restart = supervisor.units[named].restart_at_ms;
+    failed += expect(init_supervisor_step(&supervisor, named_restart)
+                         == INIT_STATUS_OK
+                     && supervisor.units[named].state == INIT_STATE_STARTING
+                     && init_supervisor_notify_ready(
+                            &supervisor, (uint16_t)named,
+                            supervisor.units[named].generation,
+                            named_restart + 1U) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_FAILED
+                     && supervisor.units[tcpip].result
+                            == INIT_RESULT_RATE_LIMIT
+                     && fake.terminal_unit == (uint16_t)tcpip
+                     && fake.terminal_action == INIT_CRITICAL_REBOOT,
+                     "critical reboot terminal action triggered");
+    return failed;
+}
+
+static int test_runtime_unit_control(void) {
+    int failed = 0;
+    static InitManifest custom;
+    custom = g_manifest;
+    int named = init_manifest_find_unit(&custom, "named.service");
+    int tcpip = init_manifest_find_unit(&custom, "tcpip.service");
+    custom.units[tcpip].restart = INIT_RESTART_NO;
+
+    FakeBackend fake = { 0 };
+    static const InitBackendVTable vtable = {
+        .start = fake_start,
+        .request_stop = fake_stop,
+        .terminal_action = fake_terminal,
+    };
+    InitSupervisor supervisor;
+    failed += expect(init_supervisor_init(
+                         &supervisor, &custom,
+                         (InitBackend){ .vtable = &vtable, .context = &fake })
+                         == INIT_STATUS_OK
+                     && init_supervisor_start(&supervisor, "default.target", 0)
+                            == INIT_STATUS_OK
+                     && init_supervisor_notify_ready(
+                            &supervisor, (uint16_t)named,
+                            supervisor.units[named].generation, 1)
+                            == INIT_STATUS_OK
+                     && init_supervisor_notify_ready(
+                            &supervisor, (uint16_t)tcpip,
+                            supervisor.units[tcpip].generation, 2)
+                            == INIT_STATUS_OK,
+                     "runtime unit control setup reaches ready");
+
+    uint32_t gen1 = supervisor.units[tcpip].generation;
+    // Manual stop should cleanly transition to INACTIVE on exit without
+    // triggering failure or critical action.
+    failed += expect(init_supervisor_stop_unit(
+                         &supervisor, (uint16_t)tcpip, 0, 10) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_STOPPING
+                     && supervisor.units[tcpip].desired_active == 0
+                     && fake.stop_calls[tcpip] == 1
+                     && fake.last_force == 0,
+                     "stop_unit requests graceful stop");
+    failed += expect(init_supervisor_notify_exit(
+                         &supervisor, (uint16_t)tcpip, gen1,
+                         INIT_RESULT_SIGNAL, 11) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_INACTIVE
+                     && supervisor.units[tcpip].result == INIT_RESULT_SUCCESS
+                     && fake.terminal_action == INIT_CRITICAL_NONE,
+                     "manual stop exits cleanly without failure");
+
+    // Manual start should bring the stopped unit back to STARTING/READY.
+    failed += expect(init_supervisor_start_unit(
+                         &supervisor, (uint16_t)tcpip, 20) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_STARTING
+                     && supervisor.units[tcpip].generation == gen1 + 1U,
+                     "start_unit restarts inactive service");
+    failed += expect(init_supervisor_notify_ready(
+                         &supervisor, (uint16_t)tcpip, gen1 + 1U, 21)
+                         == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_READY,
+                     "manually started unit reaches ready");
+
+    // Manual restart works even when Restart=no.
+    failed += expect(init_supervisor_restart_unit(
+                         &supervisor, (uint16_t)tcpip, 30) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_STOPPING
+                     && supervisor.units[tcpip].restart_requested == 1,
+                     "restart_unit initiates graceful stop");
+    failed += expect(init_supervisor_notify_exit(
+                         &supervisor, (uint16_t)tcpip, gen1 + 1U,
+                         INIT_RESULT_SIGNAL, 31) == INIT_STATUS_OK
+                     && supervisor.units[tcpip].state == INIT_STATE_STARTING
+                     && supervisor.units[tcpip].generation == gen1 + 2U
+                     && supervisor.units[tcpip].restart_requested == 0,
+                     "restart_unit immediately launches fresh generation");
+    return failed;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <manifest>\n", argv[0]);
@@ -640,6 +793,8 @@ int main(int argc, char** argv) {
     if (!failed) failed += test_rate_limit_and_rescue();
     if (!failed) failed += test_shutdown_deadline();
     if (!failed) failed += test_multi_stage_targets();
+    if (!failed) failed += test_part_of_and_critical_actions();
+    if (!failed) failed += test_runtime_unit_control();
     if (failed) return 1;
     puts("initd_core_test: PASS");
     return 0;

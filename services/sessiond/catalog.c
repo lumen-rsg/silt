@@ -1,5 +1,69 @@
 #include "sessiond_internal.h"
 
+volatile uint32_t g_sessiond_sigterm;
+static volatile uint32_t g_sigterm_wake_event;
+
+static void sessiond_on_sigterm(int sig) {
+    (void)sig;
+    __atomic_store_n(&g_sessiond_sigterm, 1U, __ATOMIC_RELEASE);
+    uint32_t wake = __atomic_load_n(&g_sigterm_wake_event, __ATOMIC_ACQUIRE);
+    if (wake) (void)sys_event_signal(wake, 1);
+}
+
+void sessiond_install_sigterm_handler(uint32_t wake_event) {
+    __atomic_store_n(&g_sigterm_wake_event, wake_event, __ATOMIC_RELEASE);
+    (void)sys_sigaction(SIGTERM, sessiond_on_sigterm);
+}
+
+static size_t audit_append_str(char* buf, size_t cap, size_t pos,
+                               const char* s) {
+    if (!s) return pos;
+    for (size_t i = 0; s[i] && pos + 1U < cap; i++) {
+        buf[pos++] = s[i];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+static size_t audit_append_u64(char* buf, size_t cap, size_t pos,
+                               uint64_t val) {
+    char tmp[24];
+    size_t n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0 && pos + 1U < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+void sessiond_audit_log(uint32_t system, int warn, const char* event,
+                        uint32_t pid, uint32_t uid, const char* status) {
+    uint64_t ts_ms = system ? sys_rpc(system, SYSTEM_RPC_UPTIME, 0, 0) : 0ULL;
+    char line[224];
+    size_t pos = 0;
+    line[0] = '\0';
+    pos = audit_append_str(line, sizeof(line), pos, "AUDIT: ts_ms=");
+    pos = audit_append_u64(line, sizeof(line), pos, ts_ms);
+    pos = audit_append_str(line, sizeof(line), pos, " svc=sessiond event=");
+    pos = audit_append_str(line, sizeof(line), pos, event);
+    pos = audit_append_str(line, sizeof(line), pos, " pid=");
+    pos = audit_append_u64(line, sizeof(line), pos, pid);
+    pos = audit_append_str(line, sizeof(line), pos, " uid=");
+    pos = audit_append_u64(line, sizeof(line), pos, uid);
+    pos = audit_append_str(line, sizeof(line), pos, " status=");
+    pos = audit_append_str(line, sizeof(line), pos, status);
+    if (warn) neva_log_warn(line);
+    else neva_log_info(line);
+}
+
 static int valid_session_caller(const NevaServiceInvocation* call,
                                 const NevaProcessInfoV1* process_info) {
     return call->caller_pid == process_info->process_id
@@ -96,36 +160,96 @@ static NevaStatus foreground_change_access(uint32_t job_control, uint64_t sessio
 
 static void sessiond_watcher_thread(uint64_t arg) {
     SessionExitWatcher* watcher = (SessionExitWatcher*)(uintptr_t)arg;
-    uint32_t handles[2] = { watcher->exit_event, watcher->stop_event };
-    NevaStatus status = sys_event_wait_any(
-        handles, 2U, NEVA_DEADLINE_INFINITE, 0);
-    if (!__atomic_load_n(&watcher->stopping, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&watcher->exit_status, (int32_t)status, __ATOMIC_RELEASE);
-        __atomic_store_n(&watcher->exited, 1U, __ATOMIC_RELEASE);
-        if (watcher->wake_event) {
-            (void)sys_event_signal(watcher->wake_event, 1);
+    for (;;) {
+        if (__atomic_load_n(&watcher->stopping, __ATOMIC_ACQUIRE)) break;
+        if (watcher->process) {
+            NevaProcessInfoV1 pinfo;
+            if ((NevaStatus)(int64_t)sys_rpc(
+                    watcher->process, PROCESS_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&pinfo, sizeof(pinfo))
+                    != NEVA_STATUS_OK
+                || pinfo.state == NEVA_PROCESS_EXITED) {
+                __atomic_store_n(&watcher->exit_status, (int32_t)NEVA_STATUS_OK,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&watcher->exited, 1U, __ATOMIC_RELEASE);
+                if (watcher->wake_event) {
+                    (void)sys_event_signal(watcher->wake_event, 1);
+                }
+                break;
+            }
+        }
+        uint32_t tty_ev = __atomic_load_n(&watcher->tty_event, __ATOMIC_ACQUIRE);
+        uint32_t handles[4];
+        uint32_t count = 0;
+        handles[count++] = watcher->exit_event;
+        handles[count++] = watcher->stop_event;
+        handles[count++] = watcher->reload_event;
+        uint64_t deadline = NEVA_DEADLINE_INFINITE;
+
+        // Event-driven TTY restart observation (PERF-03): when tty_state_event
+        // is idle (WOULD_BLOCK), include it in the wait set so ttyd crashes
+        // wake sessiond immediately with zero idle polling. When tokens are
+        // already pending (OK), avoid consuming reader tokens.
+        if (tty_ev) {
+            NevaStatus peek = sys_event_wait(
+                tty_ev, 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK);
+            if (peek == NEVA_STATUS_PEER_RESTARTED
+                || peek == NEVA_STATUS_PEER_CLOSED
+                || peek == NEVA_STATUS_CANCELLED) {
+                __atomic_store_n(&watcher->tty_needs_restore, 1U,
+                                 __ATOMIC_RELEASE);
+                if (watcher->wake_event) {
+                    (void)sys_event_signal(watcher->wake_event, 1);
+                }
+                // Wait for main loop to update tty_event via reload_event.
+                (void)sys_event_wait_any(handles, count, NEVA_DEADLINE_INFINITE, 0);
+                continue;
+            } else if (peek == NEVA_STATUS_WOULD_BLOCK) {
+                handles[count++] = tty_ev;
+            } else if (peek == NEVA_STATUS_OK && watcher->system) {
+                uint64_t now = sys_rpc(watcher->system, SYSTEM_RPC_UPTIME, 0, 0);
+                deadline = (now + 250U) * 1000000ULL;
+            }
+        }
+
+        NevaStatus status = sys_event_wait_any(handles, count, deadline, 0);
+        if (__atomic_load_n(&watcher->stopping, __ATOMIC_ACQUIRE)) break;
+        if (!watcher->process && status != NEVA_STATUS_TIMED_OUT) {
+            __atomic_store_n(&watcher->exit_status, (int32_t)status,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&watcher->exited, 1U, __ATOMIC_RELEASE);
+            if (watcher->wake_event) {
+                (void)sys_event_signal(watcher->wake_event, 1);
+            }
+            break;
         }
     }
     __atomic_store_n(&watcher->done, 1U, __ATOMIC_RELEASE);
     sys_thread_exit(0, 0, 0);
 }
 
-int sessiond_watcher_init(SessionExitWatcher* watcher) {
+int sessiond_watcher_init(SessionExitWatcher* watcher, uint32_t system) {
     if (!watcher) return -1;
     *watcher = (SessionExitWatcher){ 0 };
+    watcher->system = system;
     watcher->wake_event = sys_event_create(0, UINT64_MAX);
     watcher->stop_event = sys_event_create(0, UINT64_MAX);
-    if (!watcher->wake_event || !watcher->stop_event) {
+    watcher->reload_event = sys_event_create(0, UINT64_MAX);
+    if (!watcher->wake_event || !watcher->stop_event
+        || !watcher->reload_event) {
         sessiond_watcher_stop(watcher);
         return -1;
     }
     return 0;
 }
 
-int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t exit_event,
+int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t process,
+                           uint32_t exit_event, uint32_t tty_event,
                            uint8_t* stack, size_t stack_size) {
     if (!watcher || !exit_event || !stack || stack_size < 4096U) return -1;
+    watcher->process = process;
     watcher->exit_event = exit_event;
+    __atomic_store_n(&watcher->tty_event, tty_event, __ATOMIC_RELEASE);
     watcher->started = 1U;
     NevaThreadCreateV1 req = {
         .magic = NEVA_THREAD_CREATE_MAGIC,
@@ -142,6 +266,16 @@ int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t exit_event,
     return 0;
 }
 
+void sessiond_watcher_set_tty_event(SessionExitWatcher* watcher,
+                                    uint32_t tty_event) {
+    if (!watcher) return;
+    __atomic_store_n(&watcher->tty_event, tty_event, __ATOMIC_RELEASE);
+    __atomic_store_n(&watcher->tty_needs_restore, 0U, __ATOMIC_RELEASE);
+    if (watcher->reload_event) {
+        (void)sys_event_signal(watcher->reload_event, 1);
+    }
+}
+
 void sessiond_watcher_stop(SessionExitWatcher* watcher) {
     if (!watcher) return;
     if (watcher->started) {
@@ -151,6 +285,10 @@ void sessiond_watcher_stop(SessionExitWatcher* watcher) {
             sys_yield();
         }
         watcher->started = 0U;
+    }
+    if (watcher->reload_event) {
+        (void)sys_handle_close(watcher->reload_event);
+        watcher->reload_event = 0;
     }
     if (watcher->stop_event) {
         (void)sys_handle_close(watcher->stop_event);
@@ -218,6 +356,10 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
         if (retained) (void)sys_handle_close(retained);
         if (call.handle) (void)sys_handle_close(call.handle);
         if (call.second_handle) (void)sys_handle_close(call.second_handle);
+        if (status != NEVA_STATUS_OK && status != NEVA_STATUS_INTERRUPTED) {
+            sessiond_audit_log(system, 1, "set_foreground", call.caller_pid,
+                               call.caller_euid, "deny");
+        }
         (void)sys_service_reply(binding, call.invocation, (uint64_t)(int64_t)status, 0);
         return 0;
     }
@@ -267,7 +409,10 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
                   job_control, child_info.process_id,
                   group_info->session_id, &inherited_info)
             : NEVA_INVALID_HANDLE;
-        if (!inherited) status = NEVA_STATUS_BAD_STATE;
+        if (status == NEVA_STATUS_OK && !inherited) {
+            status = NEVA_STATUS_BAD_STATE;
+        }
+        int left_inherited = 0;
         if (status == NEVA_STATUS_OK) {
             NevaProcessGroupMemberV1 leave = {
                 .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
@@ -281,8 +426,8 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
             status = (NevaStatus)(int64_t)sys_rpc(
                 job_control, JOB_CONTROL_RPC_LEAVE,
                 (uint64_t)(uintptr_t)&leave, sizeof(leave));
+            if (status == NEVA_STATUS_OK) left_inherited = 1;
         }
-        if (inherited) (void)sys_handle_close(inherited);
         uint32_t job_group = NEVA_INVALID_HANDLE;
         if (status == NEVA_STATUS_OK) {
             NevaProcessGroupCreateV1 create = {
@@ -299,13 +444,35 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
                 job_group = (uint32_t)result;
             } else {
                 status = (NevaStatus)result;
+                // SC-SEC-12: Re-join inherited group on CREATE_GROUP failure
+                // so the child is never orphaned outside all groups.
+                if (left_inherited && inherited) {
+                    NevaProcessGroupMemberV1 rejoin = {
+                        .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
+                        .version = NEVA_JOB_CONTROL_ABI_VERSION,
+                        .size = sizeof(rejoin),
+                        .process_handle = call.handle,
+                        .group_handle = inherited,
+                        .expected_process_generation = child_info.generation,
+                        .expected_group_generation = inherited_info.generation,
+                    };
+                    (void)sys_rpc(job_control, JOB_CONTROL_RPC_JOIN,
+                                  (uint64_t)(uintptr_t)&rejoin, sizeof(rejoin));
+                }
             }
+        }
+        if (inherited) (void)sys_handle_close(inherited);
+        if (status == NEVA_STATUS_ACCESS_DENIED) {
+            sessiond_audit_log(system, 1, "create_job", call.caller_pid,
+                               call.caller_euid, "deny");
         }
         NevaStatus reply = sys_service_reply(
             binding, call.invocation, (uint64_t)(int64_t)status, job_group);
         if (job_group && reply != NEVA_STATUS_OK) {
             (void)sys_handle_close(job_group);
         }
+        if (call.handle) (void)sys_handle_close(call.handle);
+        if (call.second_handle) (void)sys_handle_close(call.second_handle);
         return 0;
     }
     if (call.method == SESSION_CONTROL_RPC_JOIN_JOB) {
@@ -338,7 +505,10 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
                   job_control, child_info.process_id,
                   group_info->session_id, &inherited_info)
             : NEVA_INVALID_HANDLE;
-        if (!inherited) status = NEVA_STATUS_BAD_STATE;
+        if (status == NEVA_STATUS_OK && !inherited) {
+            status = NEVA_STATUS_BAD_STATE;
+        }
+        int left_inherited = 0;
         if (status == NEVA_STATUS_OK) {
             NevaProcessGroupMemberV1 leave = {
                 .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
@@ -352,8 +522,8 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
             status = (NevaStatus)(int64_t)sys_rpc(
                 job_control, JOB_CONTROL_RPC_LEAVE,
                 (uint64_t)(uintptr_t)&leave, sizeof(leave));
+            if (status == NEVA_STATUS_OK) left_inherited = 1;
         }
-        if (inherited) (void)sys_handle_close(inherited);
         if (status == NEVA_STATUS_OK) {
             NevaProcessGroupMemberV1 join = {
                 .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
@@ -367,10 +537,30 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
             status = (NevaStatus)(int64_t)sys_rpc(
                 job_control, JOB_CONTROL_RPC_JOIN,
                 (uint64_t)(uintptr_t)&join, sizeof(join));
+            if (status != NEVA_STATUS_OK && left_inherited && inherited) {
+                NevaProcessGroupMemberV1 rejoin = {
+                    .magic = NEVA_PROCESS_GROUP_MEMBER_MAGIC,
+                    .version = NEVA_JOB_CONTROL_ABI_VERSION,
+                    .size = sizeof(rejoin),
+                    .process_handle = call.handle,
+                    .group_handle = inherited,
+                    .expected_process_generation = child_info.generation,
+                    .expected_group_generation = inherited_info.generation,
+                };
+                (void)sys_rpc(job_control, JOB_CONTROL_RPC_JOIN,
+                              (uint64_t)(uintptr_t)&rejoin, sizeof(rejoin));
+            }
         }
+        if (inherited) (void)sys_handle_close(inherited);
         if (target_group) (void)sys_handle_close(target_group);
+        if (status == NEVA_STATUS_ACCESS_DENIED) {
+            sessiond_audit_log(system, 1, "join_job", call.caller_pid,
+                               call.caller_euid, "deny");
+        }
         (void)sys_service_reply(
             binding, call.invocation, (uint64_t)(int64_t)status, 0);
+        if (call.handle) (void)sys_handle_close(call.handle);
+        if (call.second_handle) (void)sys_handle_close(call.second_handle);
         return 0;
     }
     if (call.method >= SESSION_CONTROL_RPC_GETPGRP

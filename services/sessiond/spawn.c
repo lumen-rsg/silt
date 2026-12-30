@@ -119,12 +119,13 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t domain, uint32_t console,
                            uint32_t system, uint32_t root,
                            uint32_t catalog, uint32_t tty, uint32_t ready,
-                           uint32_t tcpip, uint32_t auth, uint32_t power,
+                           uint32_t tcpip, uint32_t auth,
                            uint32_t gpu, uint32_t audio, const char* argv0) {
     _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
+    // SC-SEC-04: Never pass power capability into unprivileged user shells.
     uint16_t count = 7U + (tcpip ? 1U : 0U) + (auth ? 1U : 0U)
-        + (power ? 1U : 0U) + (gpu ? 1U : 0U) + (audio ? 1U : 0U);
+        + (gpu ? 1U : 0U) + (audio ? 1U : 0U);
     uint16_t idx = 7U;
     size_t arg_bytes = (argv0 && argv0[0]) ? strlen(argv0) + 1U : 0U;
     if (arg_bytes > 64U) return NEVA_STATUS_INVALID_ARGUMENT;
@@ -181,10 +182,6 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                                    HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                                        | HANDLE_RIGHT_TRANSFER,
                                    "auth.login", &cursor) < 0)
-        || (power && append_binding(blob, idx++, power,
-                                    HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                                        | HANDLE_RIGHT_TRANSFER,
-                                    "power", &cursor) < 0)
         || (gpu && append_binding(blob, idx++, gpu,
                                   HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                                       | HANDLE_RIGHT_INSPECT
@@ -206,14 +203,14 @@ int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
                                    uint32_t domain, uint32_t console,
                                    uint32_t system, uint32_t root,
                                    uint32_t catalog, uint32_t tcpip,
-                                   uint32_t auth, uint32_t power,
-                                   uint32_t gpu, uint32_t audio) {
+                                   uint32_t auth) {
     static const char argv0[] = "sshd-launch";
     _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    uint16_t count = 7U + (power ? 1U : 0U) + (gpu ? 1U : 0U)
-        + (audio ? 1U : 0U);
-    uint16_t idx = 7U;
+    // SC-SEC-04 & SC-SEC-06: Remote SSH sessions must not receive raw UART read,
+    // host power control, GPU, or audio capabilities (console is write-only).
+    uint16_t count = 6U + (console ? 1U : 0U);
+    uint16_t idx = 6U;
     *spec = (NevaSpawnSpecV1){
         .magic = NEVA_SPAWN_SPEC_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -233,45 +230,30 @@ int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
     uint32_t cursor = spec->bindings_offset
         + spec->binding_count * sizeof(NevaSpawnHandleV1);
     spec->names_offset = cursor;
-    if (append_binding(blob, 0, console,
-                       HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-                           | HANDLE_RIGHT_RPC,
-                       "console", &cursor) < 0
-        || append_binding(blob, 1, system,
-                          HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
-                          "system", &cursor) < 0
-        || append_binding(blob, 2, root,
+    if (append_binding(blob, 0, system,
+                       HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC,
+                       "system", &cursor) < 0
+        || append_binding(blob, 1, root,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                               | HANDLE_RIGHT_INSPECT,
                           "fs.root", &cursor) < 0
-        || append_binding(blob, 3, catalog,
+        || append_binding(blob, 2, catalog,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
                           "catalog", &cursor) < 0
-        || append_binding(blob, 4, executable,
+        || append_binding(blob, 3, executable,
                           HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
                               | HANDLE_RIGHT_EXECUTE
                               | HANDLE_RIGHT_EXECUTE_MAP,
                           "self.exec", &cursor) < 0
-        || append_binding(blob, 5, tcpip,
+        || append_binding(blob, 4, tcpip,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
                           "tcpip", &cursor) < 0
-        || append_binding(blob, 6, auth,
+        || append_binding(blob, 5, auth,
                           HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
                           "auth", &cursor) < 0
-        || (power && append_binding(blob, idx++, power,
-                                    HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                                        | HANDLE_RIGHT_TRANSFER,
-                                    "power", &cursor) < 0)
-        || (gpu && append_binding(blob, idx++, gpu,
-                                  HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                                      | HANDLE_RIGHT_INSPECT
-                                      | HANDLE_RIGHT_TRANSFER,
-                                  "gpu", &cursor) < 0)
-        || (audio && append_binding(blob, idx++, audio,
-                                    HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
-                                        | HANDLE_RIGHT_INSPECT
-                                        | HANDLE_RIGHT_TRANSFER,
-                                    "audio", &cursor) < 0)) {
+        || (console && append_binding(blob, idx++, console,
+                                      HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                                      "console", &cursor) < 0)) {
         return NEVA_STATUS_BAD_STATE;
     }
     spec->names_length = cursor - spec->names_offset;

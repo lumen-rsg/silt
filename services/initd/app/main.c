@@ -282,13 +282,17 @@ void main(void) {
     }
     if (sys_event_signal(g_backend.boot_ready, 1) != NEVA_STATUS_OK) sys_exit(1);
     while (1) {
+        initd_capability_wait_runtime(&g_backend, &g_supervisor, 250U);
         uint64_t current = initd_now_ms();
         initd_capability_poll_controls_timeout(
-            &g_backend, &g_supervisor, current, 250U);
+            &g_backend, &g_supervisor, current, 0U);
         if (g_backend.power_action != 0) {
             initd_capability_execute_power_action(&g_backend, &g_supervisor);
         }
         initd_capability_poll_processes(&g_backend, &g_supervisor, current);
         (void)init_supervisor_step(&g_supervisor, initd_now_ms());
+        if (g_backend.power_action != 0) {
+            initd_capability_execute_power_action(&g_backend, &g_supervisor);
+        }
     }
 }

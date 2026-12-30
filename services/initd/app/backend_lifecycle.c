@@ -1,5 +1,123 @@
 #include "initd_app_internal.h"
 
+static size_t audit_append_str(char* buf, size_t cap, size_t pos,
+                               const char* s) {
+    if (!s) return pos;
+    for (size_t i = 0; s[i] && pos + 1U < cap; i++) {
+        buf[pos++] = s[i];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+static size_t audit_append_u64(char* buf, size_t cap, size_t pos,
+                               uint64_t val) {
+    char tmp[24];
+    size_t n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0 && pos + 1U < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+static void initd_audit_power(InitCapabilityBackend* context, int warn,
+                              uint32_t pid, uint32_t uid, const char* action,
+                              int force, const char* status) {
+    uint64_t ts_ms = (context && context->system)
+        ? sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0) : 0ULL;
+    char line[224];
+    size_t pos = 0;
+    line[0] = '\0';
+    pos = audit_append_str(line, sizeof(line), pos, "AUDIT: ts_ms=");
+    pos = audit_append_u64(line, sizeof(line), pos, ts_ms);
+    pos = audit_append_str(line, sizeof(line), pos, " svc=initd event=power");
+    pos = audit_append_str(line, sizeof(line), pos, " pid=");
+    pos = audit_append_u64(line, sizeof(line), pos, pid);
+    pos = audit_append_str(line, sizeof(line), pos, " uid=");
+    pos = audit_append_u64(line, sizeof(line), pos, uid);
+    pos = audit_append_str(line, sizeof(line), pos, " action=");
+    pos = audit_append_str(line, sizeof(line), pos, action);
+    pos = audit_append_str(line, sizeof(line), pos, " force=");
+    pos = audit_append_u64(line, sizeof(line), pos, force ? 1ULL : 0ULL);
+    pos = audit_append_str(line, sizeof(line), pos, " status=");
+    pos = audit_append_str(line, sizeof(line), pos, status);
+    if (warn) initd_log_warn(line);
+    else initd_log_info(line);
+}
+
+static void initd_audit_admin(InitCapabilityBackend* context, int warn,
+                              uint32_t pid, uint32_t uid, const char* action,
+                              const char* target, const char* status) {
+    uint64_t ts_ms = (context && context->system)
+        ? sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0) : 0ULL;
+    char line[224];
+    size_t pos = 0;
+    line[0] = '\0';
+    pos = audit_append_str(line, sizeof(line), pos, "AUDIT: ts_ms=");
+    pos = audit_append_u64(line, sizeof(line), pos, ts_ms);
+    pos = audit_append_str(line, sizeof(line), pos, " svc=initd event=");
+    pos = audit_append_str(line, sizeof(line), pos, action);
+    pos = audit_append_str(line, sizeof(line), pos, " pid=");
+    pos = audit_append_u64(line, sizeof(line), pos, pid);
+    pos = audit_append_str(line, sizeof(line), pos, " uid=");
+    pos = audit_append_u64(line, sizeof(line), pos, uid);
+    pos = audit_append_str(line, sizeof(line), pos, " target=");
+    pos = audit_append_str(line, sizeof(line), pos,
+                           (target && target[0]) ? target : "-");
+    pos = audit_append_str(line, sizeof(line), pos, " status=");
+    pos = audit_append_str(line, sizeof(line), pos, status);
+    if (warn) initd_log_warn(line);
+    else initd_log_info(line);
+}
+
+static void flush_fs_unit(InitCapabilityBackend* context,
+                          const InitManifest* manifest, uint16_t unit,
+                          uint64_t budget_ms) {
+    if (!context || !manifest || unit >= manifest->unit_count
+        || context->fs_flushed[unit]
+        || context->activation_remote[unit] == NEVA_INVALID_HANDLE
+        || !initd_unit_executable_is(manifest, unit, "fsd")) {
+        return;
+    }
+    uint64_t sync_deadline = (sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0)
+        + budget_ms) * 1000000ULL;
+    (void)sys_service_call(
+        context->activation_remote[unit],
+        MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT, 0, 0, 0, 0, sync_deadline);
+    (void)sys_service_call(
+        context->activation_remote[unit],
+        MOUNT_PROVIDER_RPC_FLUSH, 0, 0, 0, 0, sync_deadline);
+    context->fs_flushed[unit] = 1;
+    initd_log_kv(INITD_LOG_OK, "initd: filesystem synced unit=",
+                 init_manifest_string(manifest, manifest->units[unit].name));
+}
+
+static void flush_all_filesystems(InitCapabilityBackend* context,
+                                  const InitManifest* manifest,
+                                  uint64_t budget_ms) {
+    int any = 0;
+    for (uint16_t u = 0; u < manifest->unit_count; u++) {
+        if (!context->fs_flushed[u]
+            && context->activation_remote[u] != NEVA_INVALID_HANDLE
+            && initd_unit_executable_is(manifest, u, "fsd")) {
+            flush_fs_unit(context, manifest, u, budget_ms);
+            any = 1;
+        }
+    }
+    if (any) {
+        initd_log_ok("initd: filesystem synced");
+    }
+}
+
 static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                                    uint16_t unit, uint32_t generation,
                                    uint64_t* process_cookie) {
@@ -139,6 +257,16 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                    NEVA_SPAWN_TRANSFER_COPY, "power", 5) != INIT_STATUS_OK) {
             goto fail;
         }
+        if (context->admin_remote != NEVA_INVALID_HANDLE
+            && initd_append_binding(
+                   blob, &binding_count, &name_cursor,
+                   context->admin_remote,
+                   HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
+                       | HANDLE_RIGHT_TRANSFER,
+                   NEVA_SPAWN_TRANSFER_COPY, "initd.admin", 11)
+                   != INIT_STATUS_OK) {
+            goto fail;
+        }
     }
     if (definition->service_type == INIT_SERVICE_NOTIFY
         && initd_append_binding(blob, &binding_count, &name_cursor,
@@ -179,6 +307,17 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                    blob, &binding_count, &name_cursor, context->boot_ready,
                    HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC | HANDLE_RIGHT_TRANSFER,
                    NEVA_SPAWN_TRANSFER_COPY, "boot.ready", 10)
+                   != INIT_STATUS_OK) {
+            goto fail;
+        }
+        // SC-SEC-01: Grant private non-transferable AUTOLOGIN remote only to
+        // sessiond; public auth remote allows ONLY AUTH_LOGIN.
+        if (context->auth_autologin_remote != NEVA_INVALID_HANDLE
+            && initd_append_binding(
+                   blob, &binding_count, &name_cursor,
+                   context->auth_autologin_remote,
+                   HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC,
+                   NEVA_SPAWN_TRANSFER_COPY, "auth.autologin", 14)
                    != INIT_STATUS_OK) {
             goto fail;
         }
@@ -268,6 +407,7 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     }
     context->domain[unit] = domain;
     context->process[unit] = (uint32_t)process;
+    context->fs_flushed[unit] = 0;
     NevaProcessInfoV1 process_info;
     if ((NevaStatus)(int64_t)sys_rpc(
             context->process[unit], PROCESS_RPC_QUERY,
@@ -277,8 +417,14 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         goto spawned_fail;
     }
     context->process_pid[unit] = process_info.process_id;
-    (void)sys_handle_close(domain);
-    context->domain[unit] = 0;
+    // Acquire exit event for event-driven supervision (PERF-02).
+    int64_t exit_ev = (int64_t)sys_rpc(
+        context->process[unit], PROCESS_RPC_DUP_EXIT_EVENT, 0, 0);
+    if (exit_ev > 0 && exit_ev <= UINT32_MAX) {
+        context->exit_event[unit] = (uint32_t)exit_ev;
+    }
+    // Retain context->domain[unit] while active so forced stops can terminate
+    // all processes in the unit's domain (SC-SEC-14).
     *process_cookie = (uint32_t)process;
     initd_log_kv(INITD_LOG_INFO, "initd: start unit=",
                  init_manifest_string(manifest, definition->name));
@@ -290,6 +436,8 @@ spawned_fail:
     (void)sys_handle_close(context->process[unit]);
     (void)sys_handle_close(domain);
     context->process[unit] = 0;
+    context->domain[unit] = 0;
+    context->exit_event[unit] = 0;
     return INIT_STATUS_BACKEND;
 
 fail:
@@ -318,11 +466,18 @@ static InitStatus capability_stop(void* opaque, uint16_t unit,
         return INIT_STATUS_INVALID_ARGUMENT;
     }
     if (context->process[unit] == 0) return INIT_STATUS_OK;
+    if (context->shutting_down && !context->fs_flushed[unit]) {
+        flush_fs_unit(context, &g_manifest, unit, 2000U);
+    }
     uint32_t method = force ? PROCESS_RPC_TERMINATE : PROCESS_RPC_SIGNAL;
     uint64_t argument = force ? INIT_RESULT_SIGNAL : SIGTERM;
-    return (NevaStatus)(int64_t)sys_rpc(
-        context->process[unit], method, argument, 0) == NEVA_STATUS_OK
-        ? INIT_STATUS_OK : INIT_STATUS_BACKEND;
+    NevaStatus st = (NevaStatus)(int64_t)sys_rpc(
+        context->process[unit], method, argument, 0);
+    if (force && context->domain[unit] != 0) {
+        (void)sys_rpc(context->domain[unit], SERVICE_DOMAIN_RPC_TERMINATE,
+                      0, 0);
+    }
+    return st == NEVA_STATUS_OK ? INIT_STATUS_OK : INIT_STATUS_BACKEND;
 }
 
 static int capability_enter_rescue(InitCapabilityBackend* context) {
@@ -340,9 +495,12 @@ static int capability_enter_rescue(InitCapabilityBackend* context) {
         return -1;
     }
 
-    _Alignas(8) uint8_t blob[sizeof(NevaSpawnSpecV1) + sizeof(NevaSpawnHandleV1) + 7U] = { 0 };
+    // Pass both console and system (read+rpc+admin) so rescue shell can report
+    // diagnostics (uptime, mem, ps) and perform reboot/halt (GAP-05).
+    _Alignas(8) uint8_t blob[sizeof(NevaSpawnSpecV1)
+                             + 2U * sizeof(NevaSpawnHandleV1) + 13U] = { 0 };
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
-    uint32_t name_offset = sizeof(*spec) + sizeof(NevaSpawnHandleV1);
+    uint32_t name_offset = sizeof(*spec) + 2U * sizeof(NevaSpawnHandleV1);
     *spec = (NevaSpawnSpecV1){
         .magic = NEVA_SPAWN_SPEC_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -352,22 +510,33 @@ static int capability_enter_rescue(InitCapabilityBackend* context) {
         .domain_handle = domain,
         .arguments_offset = sizeof(*spec),
         .bindings_offset = sizeof(*spec),
-        .binding_count = 1,
+        .binding_count = 2,
         .names_offset = name_offset,
-        .names_length = 7,
+        .names_length = 13,
         .unit_id = UINT32_MAX,
         .instance_generation = 1,
     };
-    NevaSpawnHandleV1 entry = {
-        .source_handle = context->console,
-        .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
-            | HANDLE_RIGHT_RPC,
-        .transfer = NEVA_SPAWN_TRANSFER_COPY,
-        .name_length = 7,
-        .name_offset = name_offset,
+    NevaSpawnHandleV1 entries[2] = {
+        {
+            .source_handle = context->console,
+            .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
+                | HANDLE_RIGHT_RPC,
+            .transfer = NEVA_SPAWN_TRANSFER_COPY,
+            .name_length = 7,
+            .name_offset = name_offset,
+        },
+        {
+            .source_handle = context->system,
+            .requested_rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+                | HANDLE_RIGHT_ADMIN,
+            .transfer = NEVA_SPAWN_TRANSFER_COPY,
+            .name_length = 6,
+            .name_offset = name_offset + 7U,
+        },
     };
-    memcpy(blob + spec->bindings_offset, &entry, sizeof(entry));
+    memcpy(blob + spec->bindings_offset, entries, sizeof(entries));
     memcpy(blob + name_offset, "console", 7);
+    memcpy(blob + name_offset + 7U, "system", 6);
     int64_t process = sys_factory_spawn(context->factory, blob, sizeof(blob));
     (void)sys_handle_close((uint32_t)executable);
     if (process <= 0 || process > UINT32_MAX) {
@@ -384,12 +553,24 @@ static void capability_terminal_action(void* opaque, uint16_t unit,
                                        InitUnitResult result) {
     InitCapabilityBackend* context = (InitCapabilityBackend*)opaque;
     initd_log_terminal_action((uint16_t)(unit + 1U), (uint64_t)action,
-                                (uint64_t)result);
+                              (uint64_t)result);
     if (action == INIT_CRITICAL_RESCUE) {
         if (capability_enter_rescue(context) == 0) {
             initd_log_warn("RESCUE_TARGET: ENTERED");
         } else {
             initd_log_err("RESCUE_TARGET: FAILED");
+        }
+    } else if (action == INIT_CRITICAL_REBOOT) {
+        initd_log_warn("CRITICAL_ACTION: REBOOT");
+        if (context->power_action == 0) {
+            context->power_action = 2;
+            context->power_force = 0;
+        }
+    } else if (action == INIT_CRITICAL_HALT) {
+        initd_log_warn("CRITICAL_ACTION: HALT");
+        if (context->power_action == 0) {
+            context->power_action = 3;
+            context->power_force = 0;
         }
     }
 }
@@ -404,38 +585,209 @@ InitBackend initd_capability_backend(InitCapabilityBackend* context) {
     return (InitBackend){ .vtable = &capability_vtable, .context = context };
 }
 
-void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
-                                            InitSupervisor* supervisor,
-                                            uint64_t now_ms,
-                                            uint64_t timeout_ms) {
+static uint64_t next_supervisor_deadline_ms(const InitSupervisor* supervisor) {
+    uint64_t earliest = UINT64_MAX;
+    for (uint16_t u = 0; u < supervisor->manifest->unit_count; u++) {
+        const InitUnitRuntime* rt = &supervisor->units[u];
+        const InitUnit* def = &supervisor->manifest->units[u];
+        if (rt->state == INIT_STATE_BACKOFF && rt->restart_at_ms < earliest) {
+            earliest = rt->restart_at_ms;
+        }
+        if ((rt->state == INIT_STATE_STARTING
+             || rt->state == INIT_STATE_STOPPING
+             || (rt->state == INIT_STATE_READY && def->watchdog_ms != 0))
+            && rt->deadline_ms != 0 && rt->deadline_ms < earliest) {
+            earliest = rt->deadline_ms;
+        }
+        if (rt->state == INIT_STATE_READY && rt->backoff_ms != 0
+            && def->stable_ready_ms != 0) {
+            uint64_t stable_at = rt->ready_since_ms + def->stable_ready_ms;
+            if (stable_at < earliest) earliest = stable_at;
+        }
+    }
+    return earliest;
+}
+
+// Event-driven wait on control port + active unit exit events + next timer
+// deadline (PERF-02).
+void initd_capability_wait_runtime(InitCapabilityBackend* context,
+                                   InitSupervisor* supervisor,
+                                   uint64_t fallback_ms) {
     if (!context || !supervisor) return;
+    if (context->control_port) {
+        NevaServicePortInfoV1 pinfo = { 0 };
+        if ((NevaStatus)(int64_t)sys_rpc(
+                context->control_port, SERVICE_PORT_RPC_QUERY,
+                (uint64_t)(uintptr_t)&pinfo, sizeof(pinfo)) == NEVA_STATUS_OK
+            && pinfo.queued_calls > 0) {
+            return;
+        }
+    }
+
+    uint32_t events[NEVA_EVENT_WAIT_ANY_MAX];
+    uint32_t count = 0;
+    int overflow = 0;
+    if (context->control_event) {
+        events[count++] = context->control_event;
+    }
+    for (uint16_t u = 0; u < supervisor->manifest->unit_count; u++) {
+        if (!context->process[u]) continue;
+        if (!context->exit_event[u] || count >= NEVA_EVENT_WAIT_ANY_MAX) {
+            overflow = 1;
+            continue;
+        }
+        events[count++] = context->exit_event[u];
+    }
+
+    uint64_t now_ms = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
+    uint64_t next_ms = next_supervisor_deadline_ms(supervisor);
+    uint64_t deadline_ns = NEVA_DEADLINE_INFINITE;
+    if (next_ms != UINT64_MAX) {
+        if (next_ms <= now_ms) return;
+        deadline_ns = next_ms * 1000000ULL;
+    }
+    if (overflow || count == 0) {
+        uint64_t cap_ns = (now_ms + fallback_ms) * 1000000ULL;
+        if (deadline_ns == NEVA_DEADLINE_INFINITE || cap_ns < deadline_ns) {
+            deadline_ns = cap_ns;
+        }
+    }
+    if (count == 0) {
+        sys_sleep((uint32_t)fallback_ms);
+        return;
+    }
+    (void)sys_event_wait_any(events, count, deadline_ns, 0);
+}
+
+static int handle_one_control(InitCapabilityBackend* context,
+                              InitSupervisor* supervisor,
+                              uint64_t now_ms, uint64_t wait_ms) {
     uint32_t binding = context->control_binding;
-    if (!binding) return;
-    uint64_t receive_now = sys_rpc(
-        context->system, SYSTEM_RPC_UPTIME, 0, 0);
+    uint64_t receive_now = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
     NevaServiceInvocation invocation = sys_service_recv(
-        binding, (receive_now + timeout_ms) * 1000000ULL);
-    if (invocation.status != NEVA_STATUS_OK) return;
+        binding, (receive_now + wait_ms) * 1000000ULL);
+    if (invocation.status != NEVA_STATUS_OK) return 0;
+    if (invocation.handle) (void)sys_handle_close(invocation.handle);
+    if (invocation.second_handle) {
+        (void)sys_handle_close(invocation.second_handle);
+    }
+
     if (invocation.method == INITD_CONTROL_POWEROFF
         || invocation.method == INITD_CONTROL_REBOOT
         || invocation.method == INITD_CONTROL_HALT) {
+        const char* action_name = invocation.method == INITD_CONTROL_REBOOT
+            ? "reboot" : (invocation.method == INITD_CONTROL_HALT
+                          ? "halt" : "poweroff");
+        int force = (invocation.arg0 & INITD_POWER_FLAG_FORCE) != 0U;
         int64_t reply_status;
-        if (invocation.caller_euid != 0U && invocation.caller_euid != 1000U) {
+        // SC-SEC-04: Restrict poweroff/reboot/halt strictly to root (euid == 0).
+        if (invocation.caller_euid != 0U) {
             reply_status = NEVA_STATUS_ACCESS_DENIED;
+            initd_audit_power(context, 1, invocation.caller_pid,
+                              invocation.caller_euid, action_name, force,
+                              "deny");
         } else if (context->power_action != 0) {
             reply_status = INIT_STATUS_BUSY;
+            initd_audit_power(context, 1, invocation.caller_pid,
+                              invocation.caller_euid, action_name, force,
+                              "busy");
         } else {
             context->power_action = (uint8_t)(
                 invocation.method == INITD_CONTROL_REBOOT ? 2U
                 : (invocation.method == INITD_CONTROL_HALT ? 3U : 1U));
-            context->power_force = (uint8_t)(
-                (invocation.arg0 & INITD_POWER_FLAG_FORCE) != 0U);
+            context->power_force = (uint8_t)force;
             reply_status = NEVA_STATUS_OK;
+            initd_audit_power(context, 0, invocation.caller_pid,
+                              invocation.caller_euid, action_name, force, "ok");
         }
         (void)sys_service_reply(binding, invocation.invocation,
                                 (uint64_t)reply_status, 0);
-        return;
+        return 1;
     }
+
+    if (invocation.method == INITD_CONTROL_UNIT_STATUS
+        || invocation.method == INITD_CONTROL_UNIT_START
+        || invocation.method == INITD_CONTROL_UNIT_STOP
+        || invocation.method == INITD_CONTROL_UNIT_RESTART) {
+        const char* action_name =
+            invocation.method == INITD_CONTROL_UNIT_START ? "unit_start"
+            : invocation.method == INITD_CONTROL_UNIT_STOP ? "unit_stop"
+            : invocation.method == INITD_CONTROL_UNIT_RESTART ? "unit_restart"
+            : "unit_status";
+        // GAP-03: Runtime unit control RPCs require root (euid == 0).
+        if (invocation.caller_euid != 0U) {
+            initd_audit_admin(context, 1, invocation.caller_pid,
+                              invocation.caller_euid, action_name, "-", "deny");
+            (void)sys_service_reply(
+                binding, invocation.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+            return 1;
+        }
+        char unit_name[INITD_MAX_NAME + 1U];
+        if (invocation.payload_length < 2U
+            || invocation.payload_length > sizeof(unit_name)) {
+            initd_audit_admin(context, 1, invocation.caller_pid,
+                              invocation.caller_euid, action_name, "-",
+                              "invalid");
+            (void)sys_service_reply(
+                binding, invocation.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return 1;
+        }
+        memcpy(unit_name, (const char*)(uintptr_t)invocation.arg0,
+               invocation.payload_length);
+        if (unit_name[invocation.payload_length - 1U] != '\0') {
+            initd_audit_admin(context, 1, invocation.caller_pid,
+                              invocation.caller_euid, action_name, "-",
+                              "invalid");
+            (void)sys_service_reply(
+                binding, invocation.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return 1;
+        }
+        int unit = init_manifest_find_unit(supervisor->manifest, unit_name);
+        if (unit < 0) {
+            initd_audit_admin(context, 1, invocation.caller_pid,
+                              invocation.caller_euid, action_name, unit_name,
+                              "not_found");
+            (void)sys_service_reply(
+                binding, invocation.invocation,
+                (uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND, 0);
+            return 1;
+        }
+        if (invocation.method == INITD_CONTROL_UNIT_STATUS) {
+            const InitUnitRuntime* rt = &supervisor->units[unit];
+            uint64_t packed = ((uint64_t)(context->process_pid[unit]
+                                          & 0x7FFFFFFFU) << 32)
+                | ((uint64_t)(rt->generation & 0xFFFFU) << 16)
+                | ((uint64_t)(rt->result & 0xFFU) << 8)
+                | (uint64_t)(rt->state & 0xFFU);
+            (void)sys_service_reply(binding, invocation.invocation, packed, 0);
+            return 1;
+        }
+        InitStatus st;
+        if (invocation.method == INITD_CONTROL_UNIT_START) {
+            st = init_supervisor_start_unit(supervisor, (uint16_t)unit, now_ms);
+        } else if (invocation.method == INITD_CONTROL_UNIT_STOP) {
+            int force = (invocation.arg1 & INITD_POWER_FLAG_FORCE) != 0U;
+            st = init_supervisor_stop_unit(
+                supervisor, (uint16_t)unit, force, now_ms);
+        } else {
+            st = init_supervisor_restart_unit(
+                supervisor, (uint16_t)unit, now_ms);
+        }
+        int64_t reply_code = st == INIT_STATUS_OK ? NEVA_STATUS_OK
+            : st == INIT_STATUS_BUSY ? NEVA_STATUS_BUSY
+            : NEVA_STATUS_INVALID_ARGUMENT;
+        initd_audit_admin(context, st != INIT_STATUS_OK,
+                          invocation.caller_pid, invocation.caller_euid,
+                          action_name, unit_name,
+                          st == INIT_STATUS_OK ? "ok" : "err");
+        (void)sys_service_reply(binding, invocation.invocation,
+                                (uint64_t)reply_code, 0);
+        return 1;
+    }
+
     InitStatus status = INIT_STATUS_STALE;
     if (invocation.arg0 > 0
         && invocation.arg0 <= supervisor->manifest->unit_count) {
@@ -460,6 +812,33 @@ void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
     }
     (void)sys_service_reply(binding, invocation.invocation,
                             (uint64_t)(int64_t)status, 0);
+    return 1;
+}
+
+void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
+                                            InitSupervisor* supervisor,
+                                            uint64_t now_ms,
+                                            uint64_t timeout_ms) {
+    if (!context || !supervisor || !context->control_binding) return;
+    for (uint32_t drained = 0; drained < 8U; drained++) {
+        uint64_t wait_ms = (drained == 0 && timeout_ms > 0) ? timeout_ms : 0U;
+        if (wait_ms == 0 && context->control_port) {
+            NevaServicePortInfoV1 pinfo = { 0 };
+            if ((NevaStatus)(int64_t)sys_rpc(
+                    context->control_port, SERVICE_PORT_RPC_QUERY,
+                    (uint64_t)(uintptr_t)&pinfo, sizeof(pinfo))
+                    != NEVA_STATUS_OK
+                || pinfo.queued_calls == 0) {
+                return;
+            }
+            wait_ms = 1U;
+        } else if (wait_ms == 0) {
+            wait_ms = 1U;
+        }
+        if (!handle_one_control(context, supervisor, now_ms, wait_ms)) {
+            return;
+        }
+    }
 }
 
 void initd_capability_poll_controls(InitCapabilityBackend* context,
@@ -491,16 +870,30 @@ void initd_capability_poll_processes(InitCapabilityBackend* context,
             || waited.child_pid != info.process_id) {
             continue;
         }
+        // GAP-03: Classify signal deaths (128 + sig, 1..31) as INIT_RESULT_SIGNAL.
         InitUnitResult result = info.exit_status == 0
-            ? INIT_RESULT_SUCCESS : INIT_RESULT_EXIT_CODE;
+            ? INIT_RESULT_SUCCESS
+            : (info.exit_status > 128 && info.exit_status < 160)
+                  ? INIT_RESULT_SIGNAL : INIT_RESULT_EXIT_CODE;
         uint32_t generation = supervisor->units[unit].generation;
         (void)sys_handle_close(process);
         if (context->domain[unit]) {
             (void)sys_handle_close(context->domain[unit]);
         }
+        if (context->exit_event[unit]) {
+            (void)sys_handle_close(context->exit_event[unit]);
+        }
+        // sshd.service does not persist a live session across restarts;
+        // release its job_control so restarts register a fresh manager port.
+        if (context->job_control[unit]
+            && initd_unit_name_is(supervisor->manifest, unit, "sshd.service")) {
+            (void)sys_handle_close(context->job_control[unit]);
+            context->job_control[unit] = 0;
+        }
         context->process[unit] = 0;
         context->process_pid[unit] = 0;
         context->domain[unit] = 0;
+        context->exit_event[unit] = 0;
         (void)init_supervisor_notify_exit(
             supervisor, unit, generation, result, now_ms);
         initd_log_kv(INITD_LOG_INFO, "initd: exit unit=",
@@ -510,65 +903,14 @@ void initd_capability_poll_processes(InitCapabilityBackend* context,
     }
 }
 
-static int is_infra_service(const InitManifest* manifest, uint16_t unit) {
-    return initd_unit_executable_is(manifest, unit, "fsd")
-        || initd_unit_executable_is(manifest, unit, "vfsd")
-        || initd_unit_executable_is(manifest, unit, "named")
-        || initd_unit_executable_is(manifest, unit, "authd")
-        || initd_unit_executable_is(manifest, unit, "ttyd")
-        || initd_unit_executable_is(manifest, unit, "tcpipd");
-}
-
-static void stop_unit_group(InitCapabilityBackend* context,
-                            InitSupervisor* supervisor,
-                            const uint8_t* selected, uint64_t budget_ms) {
-    uint16_t count = supervisor->manifest->unit_count;
-    int any = 0;
-    for (uint16_t u = 0; u < count; u++) {
-        if (!selected[u] || context->process[u] == 0) continue;
-        (void)sys_rpc(context->process[u], PROCESS_RPC_SIGNAL, SIGTERM, 0);
-        any = 1;
-    }
-    if (!any) return;
-
-    uint64_t deadline = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0)
-        + budget_ms;
-    while (sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0) < deadline) {
-        initd_capability_poll_processes(context, supervisor, initd_now_ms());
-        int alive = 0;
-        for (uint16_t u = 0; u < count; u++) {
-            if (selected[u] && context->process[u] != 0) {
-                alive = 1;
-                break;
-            }
-        }
-        if (!alive) return;
-        sys_sleep(10);
-    }
-
-    any = 0;
-    for (uint16_t u = 0; u < count; u++) {
-        if (!selected[u] || context->process[u] == 0) continue;
-        (void)sys_rpc(context->process[u], PROCESS_RPC_TERMINATE,
-                      INIT_RESULT_SIGNAL, 0);
-        any = 1;
-    }
-    if (any) {
-        sys_sleep(50);
-        initd_capability_poll_processes(context, supervisor, initd_now_ms());
-    }
-}
-
 void initd_capability_execute_power_action(InitCapabilityBackend* context,
                                            InitSupervisor* supervisor) {
     if (!context || !supervisor || context->power_action == 0) return;
 
     const InitManifest* manifest = supervisor->manifest;
-    uint16_t count = manifest->unit_count;
-    for (uint16_t u = 0; u < count; u++) {
-        supervisor->units[u].desired_active = 0;
+    for (uint16_t u = 0; u < manifest->unit_count; u++) {
+        context->fs_flushed[u] = 0;
     }
-    supervisor->transaction_active = 0;
 
     if (context->power_action == 2) {
         initd_log_info("initd: rebooting system");
@@ -578,45 +920,29 @@ void initd_capability_execute_power_action(InitCapabilityBackend* context,
         initd_log_info("initd: shutting down system (poweroff)");
     }
 
-    int nevfs_unit = -1;
-    uint8_t leaf_mask[INITD_MAX_UNITS] = { 0 };
-    uint8_t mid_mask[INITD_MAX_UNITS] = { 0 };
-    uint8_t fs_mask[INITD_MAX_UNITS] = { 0 };
-    for (uint16_t u = 0; u < count; u++) {
-        if (initd_unit_name_is(manifest, u, "nevfsfs.service")
-            || initd_unit_executable_is(manifest, u, "fsd")) {
-            if (nevfs_unit < 0 || initd_unit_name_is(manifest, u, "nevfsfs.service")) {
-                nevfs_unit = (int)u;
+    // GAP-03: Drive reverse-topological init_supervisor_shutdown() with
+    // multi-filesystem provider flushing instead of hardcoded 3-bucket stops.
+    if (!context->power_force) {
+        context->shutting_down = 1;
+        uint64_t start_ms = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
+        uint64_t overall_deadline = start_ms + 10000ULL;
+        (void)init_supervisor_shutdown(supervisor, start_ms);
+        while (supervisor->shutdown_active) {
+            uint64_t now = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
+            if (now >= overall_deadline) {
+                initd_log_warn("initd: shutdown budget expired; forcing sync");
+                break;
             }
-            fs_mask[u] = 1;
-        } else if (is_infra_service(manifest, u)) {
-            mid_mask[u] = 1;
-        } else {
-            leaf_mask[u] = 1;
+            initd_capability_wait_runtime(context, supervisor, 50U);
+            now = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
+            initd_capability_poll_processes(context, supervisor, now);
+            (void)init_supervisor_step(supervisor, now);
         }
+        context->shutting_down = 0;
     }
 
-    if (!context->power_force) {
-        stop_unit_group(context, supervisor, leaf_mask, 2000U);
-        stop_unit_group(context, supervisor, mid_mask, 1500U);
-    }
-
-    if (nevfs_unit >= 0 && context->activation_remote[nevfs_unit] != NEVA_INVALID_HANDLE) {
-        uint64_t sync_budget_ms = context->power_force ? 500U : 2000U;
-        uint64_t sync_deadline = (sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0)
-            + sync_budget_ms) * 1000000ULL;
-        (void)sys_service_call(
-            context->activation_remote[nevfs_unit],
-            MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT, 0, 0, 0, 0, sync_deadline);
-        (void)sys_service_call(
-            context->activation_remote[nevfs_unit],
-            MOUNT_PROVIDER_RPC_FLUSH, 0, 0, 0, 0, sync_deadline);
-        initd_log_ok("initd: filesystem synced");
-    }
-
-    if (!context->power_force) {
-        stop_unit_group(context, supervisor, fs_mask, 1000U);
-    }
+    flush_all_filesystems(context, manifest,
+                          context->power_force ? 500U : 2000U);
 
     if (context->power_action == 2) {
         initd_log_ok("initd: system reboot");

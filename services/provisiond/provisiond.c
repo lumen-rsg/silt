@@ -7,9 +7,14 @@
 #define INITD_CONTROL_READY 1U
 #define PROVISION_BUF_MAX 8192U
 
+// SC-SEC-02: Never auto-unlock root/session with a hardcoded password in
+// production builds. Dev/test images that explicitly require a seeded password
+// must opt in at build time with -DSILT_DEV_SEED_PASSWORDS=1.
+#ifdef SILT_DEV_SEED_PASSWORDS
 static const char g_seed_hash[] =
     "$pbkdf2-sha256$10000$73696c74646576303030303030303031"
     "$40ac069d656cb97f50cf856510af91f07a988594ea6a72f6aedb91b48770f2aa";
+#endif
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -22,11 +27,12 @@ static uint32_t startup_handle(const char* name, uint32_t type) {
 
 static NevaServiceResult resolve_node(uint32_t root, const char* path,
                                       uint32_t flags, uint32_t rights) {
-    uint16_t length = (uint16_t)strlen(path);
+    size_t slen = strlen(path);
     _Alignas(8) uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX] = { 0 };
-    if (length == 0 || length > NEVA_FS_PATH_MAX) {
+    if (slen == 0 || slen > NEVA_FS_PATH_MAX) {
         return (NevaServiceResult){ .status = NEVA_STATUS_INVALID_ARGUMENT };
     }
+    uint16_t length = (uint16_t)slen;
     NevaFsResolveV1* request = (NevaFsResolveV1*)payload;
     *request = (NevaFsResolveV1){
         .magic = NEVA_RESOLVE_MAGIC,
@@ -58,16 +64,21 @@ static int account_file_present(uint32_t root, const char* path) {
     return valid;
 }
 
-static void ensure_file_meta(uint32_t root, const char* path, uint32_t mode,
-                             uint16_t uid, uint16_t gid) {
+static int ensure_file_meta(uint32_t root, const char* path, uint32_t mode,
+                            uint16_t uid, uint16_t gid) {
     NevaServiceResult opened = resolve_node(
         root, path, 0, HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_METADATA_WRITE);
-    if (opened.status != NEVA_STATUS_OK || !opened.handle) return;
+    if (opened.status != NEVA_STATUS_OK || !opened.handle) return -1;
     NevaRemoteFileInfoV1 info = { 0 };
-    if (sys_service_call(opened.handle, REMOTE_FILE_RPC_QUERY,
-                         (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
-                         NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK
-        && (info.uid != uid || info.gid != gid || (info.mode & 0777U) != mode)) {
+    NevaStatus qst = sys_service_call(
+        opened.handle, REMOTE_FILE_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, 0, 0, sizeof(info),
+        NEVA_DEADLINE_INFINITE).status;
+    int rc = 0;
+    if (qst != NEVA_STATUS_OK) {
+        rc = -1;
+    } else if (info.uid != uid || info.gid != gid
+               || (info.mode & 0777U) != mode) {
         NevaFileMetadataV1 meta = {
             .magic = NEVA_FILE_METADATA_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
@@ -79,15 +90,18 @@ static void ensure_file_meta(uint32_t root, const char* path, uint32_t mode,
             .owner_uid = uid,
             .owner_gid = gid,
         };
-        (void)sys_service_call(opened.handle, REMOTE_FILE_RPC_SET_METADATA,
-                               (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
-                               NEVA_DEADLINE_INFINITE);
+        if (sys_service_call(opened.handle, REMOTE_FILE_RPC_SET_METADATA,
+                             (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
+                             NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
+            rc = -1;
+        }
     }
     (void)sys_handle_close(opened.handle);
+    return rc;
 }
 
-static void ensure_dir(uint32_t root, const char* path, uint32_t mode,
-                       uint16_t uid, uint16_t gid) {
+static int ensure_dir(uint32_t root, const char* path, uint32_t mode,
+                      uint16_t uid, uint16_t gid) {
     NevaServiceResult opened = resolve_node(
         root, path, NEVA_RESOLVE_FLAG_DIRECTORY,
         HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ
@@ -98,64 +112,73 @@ static void ensure_dir(uint32_t root, const char* path, uint32_t mode,
         for (size_t i = 0; i < len; i++) {
             if (path[i] == '/') last_slash = path + i;
         }
-        if (last_slash && last_slash != path && last_slash[1] != '\0') {
-            char parent[NEVA_FS_PATH_MAX + 1U];
-            size_t plen = (size_t)(last_slash - path);
-            if (plen < sizeof(parent)) {
-                memcpy(parent, path, plen);
-                parent[plen] = '\0';
-                NevaServiceResult pdir = resolve_node(
-                    root, parent, NEVA_RESOLVE_FLAG_DIRECTORY,
-                    HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE
-                        | HANDLE_RIGHT_METADATA_READ);
-                if (pdir.status == NEVA_STATUS_OK && pdir.handle) {
-                    NevaDirectoryInfoV1 pinfo = { 0 };
-                    if (sys_service_call(
-                            pdir.handle, DIRECTORY_RPC_QUERY,
-                            (uint64_t)(uintptr_t)&pinfo, 0, 0, sizeof(pinfo),
-                            NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
-                        uint16_t llen = (uint16_t)strlen(last_slash + 1);
-                        _Alignas(8) uint8_t mut[sizeof(NevaFsMutationV1)
-                                    + NEVA_FS_COMPONENT_MAX] = { 0 };
-                        NevaFsMutationV1* req = (NevaFsMutationV1*)mut;
-                        *req = (NevaFsMutationV1){
-                            .magic = NEVA_MUTATION_MAGIC,
-                            .version = NEVA_FILESYSTEM_ABI_VERSION,
-                            .size = sizeof(*req),
-                            .name_offset = sizeof(*req),
-                            .name_length = llen,
-                            .kind = NEVA_FS_KIND_DIRECTORY,
-                            .flags = NEVA_MUTATION_FLAG_SET_OWNER,
-                            .requested_rights = HANDLE_RIGHT_METADATA_READ,
-                            .mode = mode,
-                            .expected_directory_generation =
-                                pinfo.directory_generation,
-                            .owner_uid = uid,
-                            .owner_gid = gid,
-                        };
-                        memcpy(mut + sizeof(*req), last_slash + 1, llen);
-                        NevaServiceResult created = sys_service_call(
-                            pdir.handle, DIRECTORY_RPC_CREATE,
-                            (uint64_t)(uintptr_t)mut, 0, 0,
-                            sizeof(*req) + llen, NEVA_DEADLINE_INFINITE);
-                        if (created.handle) {
-                            (void)sys_handle_close(created.handle);
-                        }
-                    }
-                    (void)sys_handle_close(pdir.handle);
-                }
+        if (!last_slash || last_slash == path || last_slash[1] == '\0') {
+            return -1;
+        }
+        size_t comp_len = strlen(last_slash + 1);
+        if (comp_len == 0 || comp_len > NEVA_FS_COMPONENT_MAX) {
+            return -1;
+        }
+        char parent[NEVA_FS_PATH_MAX + 1U];
+        size_t plen = (size_t)(last_slash - path);
+        if (plen >= sizeof(parent)) return -1;
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+        NevaServiceResult pdir = resolve_node(
+            root, parent, NEVA_RESOLVE_FLAG_DIRECTORY,
+            HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE
+                | HANDLE_RIGHT_METADATA_READ);
+        if (pdir.status != NEVA_STATUS_OK || !pdir.handle) return -1;
+
+        int rc = -1;
+        NevaDirectoryInfoV1 pinfo = { 0 };
+        if (sys_service_call(
+                pdir.handle, DIRECTORY_RPC_QUERY,
+                (uint64_t)(uintptr_t)&pinfo, 0, 0, sizeof(pinfo),
+                NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
+            uint16_t llen = (uint16_t)comp_len;
+            _Alignas(8) uint8_t mut[sizeof(NevaFsMutationV1)
+                        + NEVA_FS_COMPONENT_MAX] = { 0 };
+            NevaFsMutationV1* req = (NevaFsMutationV1*)mut;
+            *req = (NevaFsMutationV1){
+                .magic = NEVA_MUTATION_MAGIC,
+                .version = NEVA_FILESYSTEM_ABI_VERSION,
+                .size = sizeof(*req),
+                .name_offset = sizeof(*req),
+                .name_length = llen,
+                .kind = NEVA_FS_KIND_DIRECTORY,
+                .flags = NEVA_MUTATION_FLAG_SET_OWNER,
+                .requested_rights = HANDLE_RIGHT_METADATA_READ,
+                .mode = mode,
+                .expected_directory_generation =
+                    pinfo.directory_generation,
+                .owner_uid = uid,
+                .owner_gid = gid,
+            };
+            memcpy(mut + sizeof(*req), last_slash + 1, llen);
+            NevaServiceResult created = sys_service_call(
+                pdir.handle, DIRECTORY_RPC_CREATE,
+                (uint64_t)(uintptr_t)mut, 0, 0,
+                sizeof(*req) + llen, NEVA_DEADLINE_INFINITE);
+            if (created.handle) (void)sys_handle_close(created.handle);
+            if (created.status == NEVA_STATUS_OK
+                || created.status == NEVA_STATUS_ALREADY_EXISTS) {
+                rc = 0;
             }
         }
-        return;
+        (void)sys_handle_close(pdir.handle);
+        return rc;
     }
-    if (opened.status != NEVA_STATUS_OK || !opened.handle) return;
+    if (opened.status != NEVA_STATUS_OK || !opened.handle) return -1;
     NevaDirectoryInfoV1 dinfo = { 0 };
+    int rc = 0;
     if (sys_service_call(opened.handle, DIRECTORY_RPC_QUERY,
                          (uint64_t)(uintptr_t)&dinfo, 0, 0, sizeof(dinfo),
-                         NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK
-        && ((dinfo.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_OWNER) == 0
-            || dinfo.uid != uid || dinfo.gid != gid
-            || (dinfo.mode & 0777U) != mode)) {
+                         NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
+        rc = -1;
+    } else if ((dinfo.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_OWNER) == 0
+               || dinfo.uid != uid || dinfo.gid != gid
+               || (dinfo.mode & 0777U) != mode) {
         NevaFileMetadataV1 meta = {
             .magic = NEVA_FILE_METADATA_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
@@ -167,11 +190,14 @@ static void ensure_dir(uint32_t root, const char* path, uint32_t mode,
             .owner_uid = uid,
             .owner_gid = gid,
         };
-        (void)sys_service_call(opened.handle, DIRECTORY_RPC_SET_METADATA,
-                               (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
-                               NEVA_DEADLINE_INFINITE);
+        if (sys_service_call(opened.handle, DIRECTORY_RPC_SET_METADATA,
+                             (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta),
+                             NEVA_DEADLINE_INFINITE).status != NEVA_STATUS_OK) {
+            rc = -1;
+        }
     }
     (void)sys_handle_close(opened.handle);
+    return rc;
 }
 
 static int rewrite_account_lines(uint32_t root, const char* path,
@@ -185,7 +211,7 @@ static int rewrite_account_lines(uint32_t root, const char* path,
         root, path, 0,
         HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA
             | HANDLE_RIGHT_METADATA_READ);
-    if (opened.status != NEVA_STATUS_OK || !opened.handle) return 0;
+    if (opened.status != NEVA_STATUS_OK || !opened.handle) return -1;
 
     NevaRemoteFileInfoV1 info = { 0 };
     if (sys_service_call(opened.handle, REMOTE_FILE_RPC_QUERY,
@@ -194,7 +220,7 @@ static int rewrite_account_lines(uint32_t root, const char* path,
         || info.magic != NEVA_FILE_INFO_MAGIC || info.byte_size == 0
         || info.byte_size >= sizeof(src)) {
         (void)sys_handle_close(opened.handle);
-        return 0;
+        return -1;
     }
 
     uint32_t shm = sys_shm_create(4096U);
@@ -233,7 +259,11 @@ static int rewrite_account_lines(uint32_t root, const char* path,
         memcpy(src + off, mapping, chunk);
         off += chunk;
     }
-    if (st == NEVA_STATUS_OK) {
+
+    int rc = 0;
+    if (st != NEVA_STATUS_OK) {
+        rc = -1;
+    } else {
         size_t slen = (size_t)info.byte_size;
         size_t pos = 0;
         size_t dpos = 0;
@@ -267,8 +297,11 @@ static int rewrite_account_lines(uint32_t root, const char* path,
             }
             if (has_nl) dst[dpos++] = '\n';
         }
-        if (changed && !overflow) {
+        if (overflow) {
+            rc = -1;
+        } else if (changed) {
             NevaStatus wst = NEVA_STATUS_OK;
+            uint64_t expected_gen = info.change_generation;
             uint64_t woff = 0;
             while (woff < dpos) {
                 uint32_t chunk = (uint32_t)(dpos - woff > 4096U
@@ -289,7 +322,7 @@ static int rewrite_account_lines(uint32_t root, const char* path,
                     .offset = woff,
                     .data_region_handle = transfer,
                     .data_length = chunk,
-                    .expected_change_generation = 0,
+                    .expected_change_generation = expected_gen,
                 };
                 wst = sys_service_call(
                     opened.handle, REMOTE_FILE_RPC_WRITE_AT,
@@ -298,6 +331,15 @@ static int rewrite_account_lines(uint32_t root, const char* path,
                 (void)sys_handle_close(transfer);
                 if (wst != NEVA_STATUS_OK) break;
                 woff += chunk;
+                if (woff < dpos || dpos < slen) {
+                    NevaRemoteFileInfoV1 updated = { 0 };
+                    wst = sys_service_call(
+                        opened.handle, REMOTE_FILE_RPC_QUERY,
+                        (uint64_t)(uintptr_t)&updated, 0, 0, sizeof(updated),
+                        NEVA_DEADLINE_INFINITE).status;
+                    if (wst != NEVA_STATUS_OK) break;
+                    expected_gen = updated.change_generation;
+                }
             }
             if (wst == NEVA_STATUS_OK && dpos < slen) {
                 NevaFileResizeV1 rsz = {
@@ -305,7 +347,7 @@ static int rewrite_account_lines(uint32_t root, const char* path,
                     .version = NEVA_FILESYSTEM_ABI_VERSION,
                     .size = sizeof(rsz),
                     .byte_size = dpos,
-                    .expected_change_generation = 0,
+                    .expected_change_generation = expected_gen,
                 };
                 wst = sys_service_call(
                     opened.handle, REMOTE_FILE_RPC_RESIZE,
@@ -313,20 +355,23 @@ static int rewrite_account_lines(uint32_t root, const char* path,
                     NEVA_DEADLINE_INFINITE).status;
             }
             if (wst == NEVA_STATUS_OK) {
-                (void)sys_service_call(
+                wst = sys_service_call(
                     opened.handle, REMOTE_FILE_RPC_SYNC,
-                    0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+                    0, 0, 0, 0, NEVA_DEADLINE_INFINITE).status;
             }
+            if (wst != NEVA_STATUS_OK) rc = -1;
         }
     }
 
+    neva_secure_clear(mapping, 4096U);
     neva_secure_clear(src, sizeof(src));
     neva_secure_clear(dst, sizeof(dst));
     (void)sys_shm_unmap(shm);
     (void)sys_handle_close(opened.handle);
-    return 0;
+    return rc;
 }
 
+#ifdef SILT_DEV_SEED_PASSWORDS
 static int line_matches(const char* line, size_t len, const char* exact) {
     size_t elen = strlen(exact);
     return len == elen && memcmp(line, exact, elen) == 0;
@@ -354,6 +399,7 @@ static int seed_shadow_line(const char* line, size_t len, char* out, size_t cap,
     *out_len = need;
     return 1;
 }
+#endif
 
 static int normalize_passwd_line(const char* line, size_t len, char* out,
                                  size_t cap, size_t* out_len) {
@@ -398,15 +444,33 @@ void main(void) {
         || !account_file_present(root, "/etc/group")) sys_exit(1);
     neva_log_ok("PROVISION_VIEW: remote account grant/no bootstrap VFS PASS");
 
-    ensure_dir(root, "/home", 0755, 0, 0);
-    ensure_dir(root, "/home/session", 0755, 1000, 1000);
-    ensure_dir(root, "/var/lib/shell", 0755, 1000, 1000);
-    ensure_dir(root, "/root", 0700, 0, 0);
-    ensure_file_meta(root, "/etc/passwd", 0644, 0, 0);
-    ensure_file_meta(root, "/etc/group", 0644, 0, 0);
-    ensure_file_meta(root, "/etc/shadow", 0600, 0, 0);
-    (void)rewrite_account_lines(root, "/etc/shadow", seed_shadow_line);
-    (void)rewrite_account_lines(root, "/etc/passwd", normalize_passwd_line);
+    // Non-critical directories may be absent in minimal rootfs test profiles
+    // whose provision.service.unit only grants /etc; account-file hardening
+    // MUST fail closed.
+    (void)ensure_dir(root, "/home", 0755, 0, 0);
+    (void)ensure_dir(root, "/home/session", 0755, 1000, 1000);
+    (void)ensure_dir(root, "/var/lib/shell", 0755, 1000, 1000);
+    (void)ensure_dir(root, "/root", 0700, 0, 0);
+    // Persistent SSH host-key directory (isolated from shell/ly namespaces).
+    (void)ensure_dir(root, "/etc/ssh", 0700, 1000, 1000);
+    (void)ensure_file_meta(root, "/etc/ssh/sshd_config", 0644, 0, 0);
+
+    if (ensure_file_meta(root, "/etc/passwd", 0644, 0, 0) < 0
+        || ensure_file_meta(root, "/etc/group", 0644, 0, 0) < 0
+        || ensure_file_meta(root, "/etc/shadow", 0600, 0, 0) < 0) {
+        neva_log_err("provisiond: account metadata hardening failed");
+        sys_exit(1);
+    }
+#ifdef SILT_DEV_SEED_PASSWORDS
+    if (rewrite_account_lines(root, "/etc/shadow", seed_shadow_line) < 0) {
+        neva_log_err("provisiond: dev shadow seeding failed");
+        sys_exit(1);
+    }
+#endif
+    if (rewrite_account_lines(root, "/etc/passwd", normalize_passwd_line) < 0) {
+        neva_log_err("provisiond: passwd normalization failed");
+        sys_exit(1);
+    }
 
     neva_log_ok("provisiond: complete");
     notify_ready();
