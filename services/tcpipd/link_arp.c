@@ -1,22 +1,33 @@
 #include "tcpipd_internal.h"
 
+static int is_valid_unicast_mac(const uint8_t mac[ETH_ADDR_LEN]) {
+    // Reject multicast and broadcast MACs (bit 0 of first octet set).
+    if ((mac[0] & 0x01U) != 0) return 0;
+    uint8_t acc = 0;
+    for (int i = 0; i < ETH_ADDR_LEN; i++) acc |= mac[i];
+    return acc != 0;
+}
+
 int tcpip_eth_send(const uint8_t* dst_mac, uint16_t ethertype,
                     const uint8_t* payload, uint32_t len) {
-    uint8_t frame[FRAME_BUF_SIZE];
-    if (len + sizeof(EthHeader) > FRAME_BUF_SIZE) return -1;
+    if (!dst_mac || !payload || len > FRAME_BUF_SIZE - sizeof(EthHeader)) {
+        return -1;
+    }
+    uint32_t raw_total = (uint32_t)sizeof(EthHeader) + len;
+    uint32_t total = raw_total < 64U ? 64U : raw_total;
+    uint32_t slot = 0;
+    uint8_t* frame = tcpip_net_tx_acquire(total, &slot);
+    if (!frame) return -1;
 
     EthHeader* eth = (EthHeader*)frame;
-    for (int i = 0; i < ETH_ADDR_LEN; i++) eth->dst[i] = dst_mac[i];
-    for (int i = 0; i < ETH_ADDR_LEN; i++) eth->src[i] = g_mac[i];
+    memcpy(eth->dst, dst_mac, ETH_ADDR_LEN);
+    memcpy(eth->src, g_mac, ETH_ADDR_LEN);
     eth->type = htons(ethertype);
     memcpy(frame + sizeof(EthHeader), payload, len);
-
-    uint32_t total = (uint32_t)sizeof(EthHeader) + len;
-    if (total < 64U) {
-        memset(frame + total, 0, 64U - total);
-        total = 64U;
+    if (total > raw_total) {
+        memset(frame + raw_total, 0, total - raw_total);
     }
-    return tcpip_net_send(frame, total);
+    return tcpip_net_tx_commit(slot, total);
 }
 
 void tcpip_arp_send_request(uint32_t target_ip) {
@@ -49,10 +60,14 @@ static void arp_send_reply(uint32_t target_ip, const uint8_t* target_mac) {
 }
 
 void tcpip_arp_cache_update(uint32_t ip, const uint8_t* mac) {
+    if (!mac || !is_valid_unicast_ip(ip) || !is_valid_unicast_mac(mac)) return;
+    if (g_ip != 0 && ip == g_ip) return;
+
+    uint64_t now = tcpip_uptime_ms();
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
         if (g_arp_cache[i].valid && g_arp_cache[i].ip == ip) {
             memcpy(g_arp_cache[i].mac, mac, ETH_ADDR_LEN);
-            g_arp_cache[i].timestamp = tcpip_uptime_ms();
+            g_arp_cache[i].timestamp = now;
             return;
         }
     }
@@ -60,6 +75,12 @@ void tcpip_arp_cache_update(uint32_t ip, const uint8_t* mac) {
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
         if (!g_arp_cache[i].valid) { slot = i; break; }
+        if (now >= g_arp_cache[i].timestamp
+            && (now - g_arp_cache[i].timestamp) > ARP_CACHE_TTL_MS) {
+            g_arp_cache[i].valid = 0;
+            slot = i;
+            break;
+        }
         if (g_arp_cache[i].timestamp < oldest) {
             oldest = g_arp_cache[i].timestamp;
             slot = i;
@@ -67,17 +88,29 @@ void tcpip_arp_cache_update(uint32_t ip, const uint8_t* mac) {
     }
     g_arp_cache[slot].ip = ip;
     memcpy(g_arp_cache[slot].mac, mac, ETH_ADDR_LEN);
-    g_arp_cache[slot].timestamp = tcpip_uptime_ms();
+    g_arp_cache[slot].timestamp = now;
     g_arp_cache[slot].valid = 1;
 }
 
-static const uint8_t* arp_lookup(uint32_t ip) {
+static ArpEntry* arp_find_valid_entry(uint32_t ip) {
+    uint64_t now = tcpip_uptime_ms();
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
-        if (g_arp_cache[i].valid && g_arp_cache[i].ip == ip) {
-            return g_arp_cache[i].mac;
+        if (!g_arp_cache[i].valid) continue;
+        if (now >= g_arp_cache[i].timestamp
+            && (now - g_arp_cache[i].timestamp) > ARP_CACHE_TTL_MS) {
+            g_arp_cache[i].valid = 0;
+            continue;
+        }
+        if (g_arp_cache[i].ip == ip) {
+            return &g_arp_cache[i];
         }
     }
     return NULL;
+}
+
+static const uint8_t* arp_lookup(uint32_t ip) {
+    ArpEntry* e = arp_find_valid_entry(ip);
+    return e ? e->mac : NULL;
 }
 
 const uint8_t* tcpip_arp_resolve(uint32_t ip) {
@@ -101,22 +134,63 @@ static void arp_flush_pending(uint32_t ip, const uint8_t* mac) {
 }
 
 void tcpip_arp_process(const uint8_t* data, uint32_t len) {
-    if (len < sizeof(ArpPacket)) return;
+    if (!data || len < sizeof(ArpPacket)) return;
     const ArpPacket* arp = (const ArpPacket*)data;
+
+    // Validate ARP header fields (SN-NET-05).
+    if (ntohs(arp->hardware_type) != 1U
+        || ntohs(arp->protocol_type) != ETH_TYPE_IPV4
+        || arp->hardware_len != ETH_ADDR_LEN
+        || arp->protocol_len != 4U) {
+        return;
+    }
+
     uint16_t op = ntohs(arp->operation);
+    if (op != 1U && op != 2U) return;
+
     uint32_t sender_ip = ntohl(arp->sender_ip);
     uint32_t target_ip = ntohl(arp->target_ip);
 
-    if (sender_ip != 0) {
-        tcpip_arp_cache_update(sender_ip, arp->sender_mac);
-        arp_flush_pending(sender_ip, arp->sender_mac);
+    // Reject broadcast/multicast/zero MACs, invalid sender IPs, and own IP spoofing.
+    if (!is_valid_unicast_mac(arp->sender_mac)) return;
+    if (!is_valid_unicast_ip(sender_ip)) return;
+    if (g_ip != 0 && sender_ip == g_ip) return;
+    if (g_ip != 0 && g_subnet_mask != 0
+        && (sender_ip & g_subnet_mask) != (g_ip & g_subnet_mask)) {
+        return;
     }
-    if (g_arp_pending_ip == sender_ip) {
-        g_arp_pending_ip = 0;
-        g_arp_pending_count = 0;
+
+    int is_solicited_reply = (op == 2U && g_arp_pending_ip == sender_ip);
+    ArpEntry* existing = arp_find_valid_entry(sender_ip);
+
+    if (op == 2U) {
+        // Accept ARP reply only if we solicited it, or if addressed directly
+        // to us and not conflicting with a live cached MAC.
+        int directed_to_us = (g_ip != 0 && target_ip == g_ip
+                              && memcmp(arp->target_mac, g_mac, ETH_ADDR_LEN) == 0);
+        if (is_solicited_reply) {
+            tcpip_arp_cache_update(sender_ip, arp->sender_mac);
+            arp_flush_pending(sender_ip, arp->sender_mac);
+            g_arp_pending_ip = 0;
+            g_arp_pending_count = 0;
+        } else if (directed_to_us && existing != NULL
+                   && memcmp(existing->mac, arp->sender_mac, ETH_ADDR_LEN) == 0) {
+            existing->timestamp = tcpip_uptime_ms();
+        }
+        return;
     }
-    if (op == 1 && target_ip == g_ip) {
+
+    // op == 1 (ARP Request): only act on requests targeting our IP, and never
+    // overwrite a live cached entry with a different MAC from an unsolicited request.
+    if (g_ip != 0 && target_ip == g_ip) {
+        if (!existing || memcmp(existing->mac, arp->sender_mac, ETH_ADDR_LEN) == 0) {
+            tcpip_arp_cache_update(sender_ip, arp->sender_mac);
+            arp_flush_pending(sender_ip, arp->sender_mac);
+            if (g_arp_pending_ip == sender_ip) {
+                g_arp_pending_ip = 0;
+                g_arp_pending_count = 0;
+            }
+        }
         arp_send_reply(sender_ip, arp->sender_mac);
     }
 }
-

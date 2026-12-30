@@ -82,29 +82,33 @@ static PkgPackage* find_pkg_by_name(PkgPackage* arr, size_t count, const char* n
 static PkgPackage* clone_pkg_meta(const PkgPackage* src) {
     PkgPackage* dst = calloc(1, sizeof(PkgPackage));
     if (!dst) return NULL;
-    dst->name = strdup(src->name);
-    dst->version = strdup(src->version);
+    dst->name = strdup(src->name ? src->name : "");
+    dst->version = strdup(src->version ? src->version : "");
     dst->release = src->release;
     dst->arch = strdup(src->arch ? src->arch : "aarch64");
     dst->summary = strdup(src->summary ? src->summary : "");
     dst->license = strdup(src->license ? src->license : "");
     if (src->provides_count > 0) {
         dst->provides = calloc(src->provides_count, sizeof(char*));
+        if (!dst->provides) { pkg_package_free(dst); free(dst); return NULL; }
         for (size_t i = 0; i < src->provides_count; i++) dst->provides[i] = strdup(src->provides[i]);
         dst->provides_count = src->provides_count;
     }
     if (src->requires_count > 0) {
         dst->requires = calloc(src->requires_count, sizeof(char*));
+        if (!dst->requires) { pkg_package_free(dst); free(dst); return NULL; }
         for (size_t i = 0; i < src->requires_count; i++) dst->requires[i] = strdup(src->requires[i]);
         dst->requires_count = src->requires_count;
     }
     if (src->conflicts_count > 0) {
         dst->conflicts = calloc(src->conflicts_count, sizeof(char*));
+        if (!dst->conflicts) { pkg_package_free(dst); free(dst); return NULL; }
         for (size_t i = 0; i < src->conflicts_count; i++) dst->conflicts[i] = strdup(src->conflicts[i]);
         dst->conflicts_count = src->conflicts_count;
     }
     if (src->files_count > 0) {
         dst->files = calloc(src->files_count, sizeof(PkgFileEntry));
+        if (!dst->files) { pkg_package_free(dst); free(dst); return NULL; }
         for (size_t i = 0; i < src->files_count; i++) {
             dst->files[i].path = strdup(src->files[i].path);
             dst->files[i].mode = src->files[i].mode;
@@ -200,6 +204,7 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
 
     PkgdTxStep* steps = NULL;
     size_t step_count = 0;
+    size_t step_cap = 0;
     for (int i = 0; i < trans->steps.count; i++) {
         Id p = trans->steps.elements[i];
         Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
@@ -224,20 +229,28 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
             free(step.pkg_name);
             continue;
         }
-        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
-        if (!ns) {
-            pkgd_steps_free(steps, step_count);
-            free(step.pkg_name);
-            transaction_free(trans);
-            solver_free(solv);
-            queue_free(&job);
-            free(incoming_sids);
-            pool_free(pool);
-            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-            free(installed);
-            return -1;
+        if (step_count == step_cap) {
+            size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
+            PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
+            if (!ns) {
+                pkgd_steps_free(steps, step_count);
+                free(step.pkg_name);
+                if (step.old_pkg) {
+                    pkg_package_free(step.old_pkg);
+                    free(step.old_pkg);
+                }
+                transaction_free(trans);
+                solver_free(solv);
+                queue_free(&job);
+                free(incoming_sids);
+                pool_free(pool);
+                for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+                free(installed);
+                return -1;
+            }
+            steps = ns;
+            step_cap = ncap;
         }
-        steps = ns;
         steps[step_count++] = step;
     }
 
@@ -337,6 +350,7 @@ int pkgd_solve_remove(sqlite3* db,
 
     PkgdTxStep* steps = NULL;
     size_t step_count = 0;
+    size_t step_cap = 0;
     for (int i = 0; i < trans->steps.count; i++) {
         Id p = trans->steps.elements[i];
         Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
@@ -360,19 +374,27 @@ int pkgd_solve_remove(sqlite3* db,
         step.action = PKGD_STEP_ERASE;
         step.pkg_name = strdup(pname);
         if (oldp) step.old_pkg = clone_pkg_meta(oldp);
-        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
-        if (!ns) {
-            pkgd_steps_free(steps, step_count);
-            free(step.pkg_name);
-            transaction_free(trans);
-            solver_free(solv);
-            queue_free(&job);
-            pool_free(pool);
-            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-            free(installed);
-            return -1;
+        if (step_count == step_cap) {
+            size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
+            PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
+            if (!ns) {
+                pkgd_steps_free(steps, step_count);
+                free(step.pkg_name);
+                if (step.old_pkg) {
+                    pkg_package_free(step.old_pkg);
+                    free(step.old_pkg);
+                }
+                transaction_free(trans);
+                solver_free(solv);
+                queue_free(&job);
+                pool_free(pool);
+                for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+                free(installed);
+                return -1;
+            }
+            steps = ns;
+            step_cap = ncap;
         }
-        steps = ns;
         steps[step_count++] = step;
     }
 
@@ -468,6 +490,7 @@ int pkgd_solve_remote(sqlite3* db,
     PkgdTxStep* steps = NULL;
     const PkgCachedEntry** sources = NULL;
     size_t step_count = 0;
+    size_t step_cap = 0;
     for (int i = 0; i < trans->steps.count; i++) {
         Id p = trans->steps.elements[i];
         Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
@@ -503,27 +526,31 @@ int pkgd_solve_remote(sqlite3* db,
             continue;
         }
 
-        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
-        const PkgCachedEntry** nsrc = realloc(sources, (step_count + 1) * sizeof(PkgCachedEntry*));
-        if (!ns || !nsrc) {
-            free(step.pkg_name);
-            if (step.old_pkg) {
-                pkg_package_free(step.old_pkg);
-                free(step.old_pkg);
+        if (step_count == step_cap) {
+            size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
+            PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
+            if (ns) steps = ns;
+            const PkgCachedEntry** nsrc = ns ? realloc(sources, ncap * sizeof(PkgCachedEntry*)) : NULL;
+            if (nsrc) sources = nsrc;
+            if (!ns || !nsrc) {
+                free(step.pkg_name);
+                if (step.old_pkg) {
+                    pkg_package_free(step.old_pkg);
+                    free(step.old_pkg);
+                }
+                pkgd_steps_free(steps, step_count);
+                free(sources);
+                transaction_free(trans);
+                solver_free(solv);
+                queue_free(&job);
+                free(cached_sids);
+                pool_free(pool);
+                for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+                free(installed);
+                return -1;
             }
-            pkgd_steps_free(steps, step_count);
-            free(sources);
-            transaction_free(trans);
-            solver_free(solv);
-            queue_free(&job);
-            free(cached_sids);
-            pool_free(pool);
-            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-            free(installed);
-            return -1;
+            step_cap = ncap;
         }
-        steps = ns;
-        sources = nsrc;
         steps[step_count] = step;
         sources[step_count] = src;
         step_count++;
@@ -645,6 +672,7 @@ int pkgd_solve_autoremove(sqlite3* db,
 
     PkgdTxStep* steps = NULL;
     size_t step_count = 0;
+    size_t step_cap = 0;
     for (int i = 0; i < trans->steps.count; i++) {
         Id p = trans->steps.elements[i];
         Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
@@ -657,19 +685,27 @@ int pkgd_solve_autoremove(sqlite3* db,
         step.action = PKGD_STEP_ERASE;
         step.pkg_name = strdup(pname);
         if (oldp) step.old_pkg = clone_pkg_meta(oldp);
-        PkgdTxStep* ns = realloc(steps, (step_count + 1) * sizeof(PkgdTxStep));
-        if (!ns) {
-            pkgd_steps_free(steps, step_count);
-            free(step.pkg_name);
-            transaction_free(trans);
-            solver_free(solv);
-            queue_free(&job);
-            pool_free(pool);
-            for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-            free(installed);
-            return -1;
+        if (step_count == step_cap) {
+            size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
+            PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
+            if (!ns) {
+                pkgd_steps_free(steps, step_count);
+                free(step.pkg_name);
+                if (step.old_pkg) {
+                    pkg_package_free(step.old_pkg);
+                    free(step.old_pkg);
+                }
+                transaction_free(trans);
+                solver_free(solv);
+                queue_free(&job);
+                pool_free(pool);
+                for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+                free(installed);
+                return -1;
+            }
+            steps = ns;
+            step_cap = ncap;
         }
-        steps = ns;
         steps[step_count++] = step;
     }
 

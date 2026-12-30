@@ -15,12 +15,24 @@ _Static_assert(sizeof(FsdTreeNode) == 64, "tree node disk layout");
 _Static_assert(sizeof(FsdTreeImage) % 512U == 0, "tree sector layout");
 _Static_assert(FSD_TREE_END_SECTOR <= 83U * 8U, "tree must fit reserved journal");
 
+static uint32_t g_tree_crc32_table[256];
+static uint8_t g_tree_crc32_ready;
+
 static uint32_t crc32(const void* data, size_t length) {
+    if (!g_tree_crc32_ready) {
+        for (uint32_t i = 0; i < 256U; i++) {
+            uint32_t c = i;
+            for (unsigned bit = 0; bit < 8U; bit++) {
+                c = (c >> 1) ^ (0xedb88320U & (0U - (c & 1U)));
+            }
+            g_tree_crc32_table[i] = c;
+        }
+        g_tree_crc32_ready = 1;
+    }
     const uint8_t* bytes = data;
     uint32_t crc = UINT32_MAX;
     for (size_t i = 0; i < length; i++) {
-        crc ^= bytes[i];
-        for (unsigned bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+        crc = (crc >> 8) ^ g_tree_crc32_table[(crc ^ bytes[i]) & 0xFFU];
     }
     return ~crc;
 }

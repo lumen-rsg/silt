@@ -115,7 +115,14 @@ void main(int argc, char* argv[]) {
             binding, NEVA_DEADLINE_INFINITE);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
             || call.status == NEVA_STATUS_CANCELLED) continue;
-        if (call.status != NEVA_STATUS_OK) sys_exit(1);
+        if (call.status != NEVA_STATUS_OK) {
+            if (call.status == NEVA_STATUS_BAD_HANDLE
+                || call.status == NEVA_STATUS_STALE
+                || call.status == NEVA_STATUS_PEER_CLOSED) {
+                sys_exit(1);
+            }
+            continue;
+        }
         uint32_t reply_handle = 0;
         NevaStatus status;
         if (call.interface_id == NEVA_MOUNT_PROVIDER_INTERFACE_ID) {

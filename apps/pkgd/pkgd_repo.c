@@ -10,11 +10,68 @@
 #include <time.h>
 #include <unistd.h>
 
+int pkgd_repo_valid_filename(const char* name) {
+    if (!name || name[0] == '\0') return 0;
+    size_t len = strlen(name);
+    if (len >= 200U) return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strstr(name, "..") != NULL) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int ok = (c >= 'A' && c <= 'Z') ||
+                 (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') ||
+                 c == '.' || c == '_' || c == '+' || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int str_array_matches(char* const* a, size_t ac, char* const* b, size_t bc) {
+    if (ac != bc) return 0;
+    for (size_t i = 0; i < ac; i++) {
+        const char* sa = a[i] ? a[i] : "";
+        const char* sb = b[i] ? b[i] : "";
+        if (strcmp(sa, sb) != 0) return 0;
+    }
+    return 1;
+}
+
+static int verify_pkg_matches_entry(const PkgCachedEntry* entry,
+                                    const PkgPackage* pkg,
+                                    char* err,
+                                    size_t err_sz) {
+    if (!entry || !pkg || !pkg->name || !pkg->version || !pkg->arch ||
+        !entry->pkg.name || !entry->pkg.version || !entry->pkg.arch) {
+        snprintf(err, err_sz, "invalid package metadata for cross-verification");
+        return -1;
+    }
+    if (strcmp(pkg->name, entry->pkg.name) != 0 ||
+        strcmp(pkg->version, entry->pkg.version) != 0 ||
+        pkg->release != entry->pkg.release ||
+        strcmp(pkg->arch, entry->pkg.arch) != 0) {
+        snprintf(err, err_sz, "downloaded package %s-%s-%lld (%s) does not match solved %s-%s-%lld (%s)",
+                 pkg->name, pkg->version, (long long)pkg->release, pkg->arch,
+                 entry->pkg.name, entry->pkg.version, (long long)entry->pkg.release, entry->pkg.arch);
+        return -1;
+    }
+    if (!str_array_matches(pkg->provides, pkg->provides_count, entry->pkg.provides, entry->pkg.provides_count) ||
+        !str_array_matches(pkg->requires, pkg->requires_count, entry->pkg.requires, entry->pkg.requires_count) ||
+        !str_array_matches(pkg->conflicts, pkg->conflicts_count, entry->pkg.conflicts, entry->pkg.conflicts_count)) {
+        snprintf(err, err_sz, "downloaded package %s dependency metadata does not match repository index",
+                 pkg->name);
+        return -1;
+    }
+    return 0;
+}
+
 static int load_conf_repos(PkgRepoEntry** out_repos, size_t* out_count) {
     *out_repos = NULL;
     *out_count = 0;
     FILE* fp = fopen(PKGD_REPOS_CONF_PATH, "r");
     if (!fp) return 0;
+    size_t cap = 0;
     char line[1024];
     while (fgets(line, sizeof(line), fp)) {
         char* p = line;
@@ -29,11 +86,23 @@ static int load_conf_repos(PkgRepoEntry** out_repos, size_t* out_count) {
         size_t ulen = strlen(url);
         while (ulen > 0 && isspace((unsigned char)url[ulen - 1])) url[--ulen] = '\0';
         if (ulen == 0) continue;
-        PkgRepoEntry* nr = realloc(*out_repos, (*out_count + 1) * sizeof(PkgRepoEntry));
-        if (!nr) break;
-        *out_repos = nr;
-        (*out_repos)[*out_count].name = strdup(name);
-        (*out_repos)[*out_count].url = strdup(url);
+        if (*out_count == cap) {
+            size_t ncap = (cap == 0) ? 8 : (cap * 2);
+            PkgRepoEntry* nr = realloc(*out_repos, ncap * sizeof(PkgRepoEntry));
+            if (!nr) break;
+            *out_repos = nr;
+            cap = ncap;
+        }
+        char* dn = strdup(name);
+        char* du = strdup(url);
+        if (!dn || !du) {
+            free(dn);
+            free(du);
+            break;
+        }
+        (*out_repos)[*out_count].name = dn;
+        (*out_repos)[*out_count].url = du;
+        (*out_repos)[*out_count].synced_at = 0;
         (*out_count)++;
     }
     fclose(fp);
@@ -43,6 +112,7 @@ static int load_conf_repos(PkgRepoEntry** out_repos, size_t* out_count) {
 int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count) {
     *out_repos = NULL;
     *out_count = 0;
+    size_t cap = 0;
 
     PkgRepoEntry* conf = NULL;
     size_t conf_cnt = 0;
@@ -56,11 +126,23 @@ int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_
     }
 
     for (size_t i = 0; i < conf_cnt; i++) {
-        PkgRepoEntry* nr = realloc(*out_repos, (*out_count + 1) * sizeof(PkgRepoEntry));
-        if (!nr) break;
-        *out_repos = nr;
-        (*out_repos)[*out_count].name = strdup(conf[i].name);
-        (*out_repos)[*out_count].url = strdup(conf[i].url);
+        if (*out_count == cap) {
+            size_t ncap = (cap == 0) ? 8 : (cap * 2);
+            PkgRepoEntry* nr = realloc(*out_repos, ncap * sizeof(PkgRepoEntry));
+            if (!nr) break;
+            *out_repos = nr;
+            cap = ncap;
+        }
+        char* dn = strdup(conf[i].name);
+        char* du = strdup(conf[i].url);
+        if (!dn || !du) {
+            free(dn);
+            free(du);
+            break;
+        }
+        (*out_repos)[*out_count].name = dn;
+        (*out_repos)[*out_count].url = du;
+        (*out_repos)[*out_count].synced_at = 0;
         (*out_count)++;
     }
     pkgd_repos_free(conf, conf_cnt);
@@ -69,18 +151,33 @@ int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_
         int replaced = 0;
         for (size_t j = 0; j < *out_count; j++) {
             if (strcmp((*out_repos)[j].name, db_repos[i].name) == 0) {
-                free((*out_repos)[j].url);
-                (*out_repos)[j].url = strdup(db_repos[i].url);
+                char* du = strdup(db_repos[i].url);
+                if (du) {
+                    free((*out_repos)[j].url);
+                    (*out_repos)[j].url = du;
+                }
                 replaced = 1;
                 break;
             }
         }
         if (!replaced) {
-            PkgRepoEntry* nr = realloc(*out_repos, (*out_count + 1) * sizeof(PkgRepoEntry));
-            if (!nr) break;
-            *out_repos = nr;
-            (*out_repos)[*out_count].name = strdup(db_repos[i].name);
-            (*out_repos)[*out_count].url = strdup(db_repos[i].url);
+            if (*out_count == cap) {
+                size_t ncap = (cap == 0) ? 8 : (cap * 2);
+                PkgRepoEntry* nr = realloc(*out_repos, ncap * sizeof(PkgRepoEntry));
+                if (!nr) break;
+                *out_repos = nr;
+                cap = ncap;
+            }
+            char* dn = strdup(db_repos[i].name);
+            char* du = strdup(db_repos[i].url);
+            if (!dn || !du) {
+                free(dn);
+                free(du);
+                break;
+            }
+            (*out_repos)[*out_count].name = dn;
+            (*out_repos)[*out_count].url = du;
+            (*out_repos)[*out_count].synced_at = 0;
             (*out_count)++;
         }
     }
@@ -154,167 +251,6 @@ int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text) {
     return 0;
 }
 
-static int extract_json_string_field(const char* obj, size_t obj_len, const char* field, char* out, size_t out_sz) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", field);
-    size_t plen = strlen(pat);
-    const char* end = obj + obj_len;
-    for (const char* p = obj; p + plen < end; p++) {
-        if (memcmp(p, pat, plen) != 0) continue;
-        const char* q = p + plen;
-        while (q < end && isspace((unsigned char)*q)) q++;
-        if (q >= end || *q != ':') continue;
-        q++;
-        while (q < end && isspace((unsigned char)*q)) q++;
-        if (q >= end || *q != '"') continue;
-        q++;
-        size_t o = 0;
-        while (q < end && *q != '"') {
-            if (*q == '\\' && q + 1 < end) q++;
-            if (o + 1 < out_sz) out[o++] = *q;
-            q++;
-        }
-        out[o] = '\0';
-        return 0;
-    }
-    return -1;
-}
-
-static int extract_json_u64_field(const char* obj, size_t obj_len, const char* field, uint64_t* out_val) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", field);
-    size_t plen = strlen(pat);
-    const char* end = obj + obj_len;
-    for (const char* p = obj; p + plen < end; p++) {
-        if (memcmp(p, pat, plen) != 0) continue;
-        const char* q = p + plen;
-        while (q < end && isspace((unsigned char)*q)) q++;
-        if (q >= end || *q != ':') continue;
-        q++;
-        while (q < end && isspace((unsigned char)*q)) q++;
-        if (q >= end || !isdigit((unsigned char)*q)) continue;
-        uint64_t v = 0;
-        while (q < end && isdigit((unsigned char)*q)) {
-            v = v * 10ULL + (uint64_t)(*q - '0');
-            q++;
-        }
-        *out_val = v;
-        return 0;
-    }
-    return -1;
-}
-
-static int parse_repo_index_json(const char* repo_name,
-                                 const char* repo_url,
-                                 const uint8_t* idx_buf,
-                                 size_t idx_len,
-                                 PkgCachedEntry** out_entries,
-                                 size_t* out_count,
-                                 char* err,
-                                 size_t err_sz) {
-    *out_entries = NULL;
-    *out_count = 0;
-
-    const char* s = (const char*)idx_buf;
-    const char* end = s + idx_len;
-    const char* pkgs_key = NULL;
-    for (const char* p = s; p + 10 < end; p++) {
-        if (memcmp(p, "\"packages\"", 10) == 0) {
-            pkgs_key = p + 10;
-            break;
-        }
-    }
-    if (!pkgs_key) {
-        snprintf(err, err_sz, "index.json missing 'packages' array");
-        return -1;
-    }
-    const char* arr = pkgs_key;
-    while (arr < end && *arr != '[') arr++;
-    if (arr >= end) {
-        snprintf(err, err_sz, "index.json malformed 'packages' array");
-        return -1;
-    }
-    arr++;
-
-    const char* cur = arr;
-    while (cur < end) {
-        while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r' || *cur == ',')) cur++;
-        if (cur >= end || *cur == ']') break;
-        if (*cur != '{') {
-            pkgd_cached_entries_free(*out_entries, *out_count);
-            *out_entries = NULL;
-            *out_count = 0;
-            snprintf(err, err_sz, "unexpected token in packages array");
-            return -1;
-        }
-        const char* obj_start = cur;
-        int depth = 0;
-        int in_str = 0;
-        while (cur < end) {
-            char ch = *cur++;
-            if (in_str) {
-                if (ch == '\\' && cur < end) cur++;
-                else if (ch == '"') in_str = 0;
-            } else {
-                if (ch == '"') in_str = 1;
-                else if (ch == '{') depth++;
-                else if (ch == '}') {
-                    depth--;
-                    if (depth == 0) break;
-                }
-            }
-        }
-        if (depth != 0) {
-            pkgd_cached_entries_free(*out_entries, *out_count);
-            *out_entries = NULL;
-            *out_count = 0;
-            snprintf(err, err_sz, "unterminated package object in index.json");
-            return -1;
-        }
-        size_t obj_len = (size_t)(cur - obj_start);
-
-        PkgCachedEntry ce;
-        memset(&ce, 0, sizeof(ce));
-        if (spkg_parse_manifest_json(obj_start, obj_len, &ce.pkg, err, err_sz) != 0) {
-            pkgd_cached_entries_free(*out_entries, *out_count);
-            *out_entries = NULL;
-            *out_count = 0;
-            return -1;
-        }
-        char fname[256] = {0};
-        if (extract_json_string_field(obj_start, obj_len, "filename", fname, sizeof(fname)) != 0 ||
-            extract_json_string_field(obj_start, obj_len, "pkg_sha256", ce.pkg_sha256, sizeof(ce.pkg_sha256)) != 0) {
-            pkg_package_free(&ce.pkg);
-            pkgd_cached_entries_free(*out_entries, *out_count);
-            *out_entries = NULL;
-            *out_count = 0;
-            snprintf(err, err_sz, "package %s missing filename or pkg_sha256", ce.pkg.name);
-            return -1;
-        }
-        (void)extract_json_u64_field(obj_start, obj_len, "comp_size", &ce.comp_size);
-        (void)extract_json_u64_field(obj_start, obj_len, "raw_size", &ce.raw_size);
-        ce.repo_name = strdup(repo_name);
-        ce.repo_url = strdup(repo_url);
-        ce.filename = strdup(fname);
-
-        PkgCachedEntry* na = realloc(*out_entries, (*out_count + 1) * sizeof(PkgCachedEntry));
-        if (!na) {
-            pkg_package_free(&ce.pkg);
-            free(ce.repo_name);
-            free(ce.repo_url);
-            free(ce.filename);
-            pkgd_cached_entries_free(*out_entries, *out_count);
-            *out_entries = NULL;
-            *out_count = 0;
-            snprintf(err, err_sz, "out of memory");
-            return -1;
-        }
-        *out_entries = na;
-        (*out_entries)[(*out_count)++] = ce;
-    }
-    return 0;
-}
-
 int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz) {
     PkgRepoEntry* repos = NULL;
     size_t repo_cnt = 0;
@@ -341,8 +277,14 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
         char idx_url[1024], sig_url[1024];
         size_t ulen = strlen(repos[i].url);
         const char* sep = (ulen > 0 && repos[i].url[ulen - 1] == '/') ? "" : "/";
-        snprintf(idx_url, sizeof(idx_url), "%s%sindex.json", repos[i].url, sep);
-        snprintf(sig_url, sizeof(sig_url), "%s%sindex.json.sig", repos[i].url, sep);
+        int n1 = snprintf(idx_url, sizeof(idx_url), "%s%sindex.json", repos[i].url, sep);
+        int n2 = snprintf(sig_url, sizeof(sig_url), "%s%sindex.json.sig", repos[i].url, sep);
+        if (n1 <= 0 || (size_t)n1 >= sizeof(idx_url) || n2 <= 0 || (size_t)n2 >= sizeof(sig_url)) {
+            free(out);
+            pkgd_repos_free(repos, repo_cnt);
+            snprintf(err, err_sz, "repository '%s' URL too long", repos[i].name);
+            return -1;
+        }
 
         uint8_t *idx_buf = NULL, *sig_buf = NULL;
         size_t idx_len = 0, sig_len = 0;
@@ -369,7 +311,10 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
 
         PkgCachedEntry* entries = NULL;
         size_t entry_cnt = 0;
-        if (parse_repo_index_json(repos[i].name, repos[i].url, idx_buf, idx_len, &entries, &entry_cnt, err, err_sz) != 0) {
+        PkgRepoIndexMeta meta;
+        memset(&meta, 0, sizeof(meta));
+        if (spkg_parse_repo_index_json(repos[i].name, repos[i].url, idx_buf, idx_len,
+                                       &entries, &entry_cnt, &meta, err, err_sz) != 0) {
             free(idx_buf);
             free(out);
             pkgd_repos_free(repos, repo_cnt);
@@ -377,7 +322,32 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
         }
         free(idx_buf);
 
-        if (pkgd_db_replace_repo_cache(db, repos[i].name, repos[i].url, entries, entry_cnt) != 0) {
+        if (meta.has_expires_at) {
+            time_t now = time(NULL);
+            if (meta.expires_at <= 0 || (now > 0 && (int64_t)now > meta.expires_at)) {
+                pkgd_cached_entries_free(entries, entry_cnt);
+                free(out);
+                pkgd_repos_free(repos, repo_cnt);
+                snprintf(err, err_sz, "repository '%s' metadata has expired", repos[i].name);
+                return -1;
+            }
+        }
+        if (meta.has_serial) {
+            int64_t prev_serial = 0;
+            (void)pkgd_db_get_repo_serial(db, repos[i].name, &prev_serial);
+            if (prev_serial > 0 && meta.serial < prev_serial) {
+                pkgd_cached_entries_free(entries, entry_cnt);
+                free(out);
+                pkgd_repos_free(repos, repo_cnt);
+                snprintf(err, err_sz,
+                         "repository '%s' metadata rollback detected (serial %lld < %lld)",
+                         repos[i].name, (long long)meta.serial, (long long)prev_serial);
+                return -1;
+            }
+        }
+
+        if (pkgd_db_replace_repo_cache(db, repos[i].name, repos[i].url, entries, entry_cnt,
+                                       meta.has_serial ? meta.serial : 0) != 0) {
             pkgd_cached_entries_free(entries, entry_cnt);
             free(out);
             pkgd_repos_free(repos, repo_cnt);
@@ -389,8 +359,18 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
         int n = snprintf(line, sizeof(line), "Updated '%s': %zu package(s).\n", repos[i].name, entry_cnt);
         if (n > 0) {
             if (len + (size_t)n + 1 > cap) {
-                while (cap < len + (size_t)n + 1) cap *= 2;
-                out = realloc(out, cap);
+                size_t ncap = cap;
+                while (ncap < len + (size_t)n + 1) ncap *= 2;
+                char* nout = realloc(out, ncap);
+                if (!nout) {
+                    pkgd_cached_entries_free(entries, entry_cnt);
+                    free(out);
+                    pkgd_repos_free(repos, repo_cnt);
+                    snprintf(err, err_sz, "out of memory");
+                    return -1;
+                }
+                out = nout;
+                cap = ncap;
             }
             memcpy(out + len, line, (size_t)n + 1);
             len += (size_t)n;
@@ -404,10 +384,11 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
 }
 
 static uint8_t* read_file_all(const char* path, size_t* out_len) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > 64ULL * 1024ULL * 1024ULL) {
         close(fd);
         return NULL;
     }
@@ -439,12 +420,20 @@ static uint8_t* read_file_all(const char* path, size_t* out_len) {
 }
 
 int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_pkg, char* err, size_t err_sz) {
+    if (!entry || !pkgd_repo_valid_filename(entry->filename)) {
+        snprintf(err, err_sz, "invalid package filename");
+        return -1;
+    }
     if (pkgd_ensure_dir(PKGD_CACHE_DIR) != 0) {
         snprintf(err, err_sz, "cannot create %s", PKGD_CACHE_DIR);
         return -1;
     }
     char cache_path[512];
-    snprintf(cache_path, sizeof(cache_path), "%s/%s", PKGD_CACHE_DIR, entry->filename);
+    int cn = snprintf(cache_path, sizeof(cache_path), "%s/%s", PKGD_CACHE_DIR, entry->filename);
+    if (cn <= 0 || (size_t)cn >= sizeof(cache_path)) {
+        snprintf(err, err_sz, "cache path too long");
+        return -1;
+    }
 
     uint8_t* blob = NULL;
     size_t blob_len = 0;
@@ -463,7 +452,11 @@ int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_p
         char url[1024];
         size_t ulen = strlen(entry->repo_url);
         const char* sep = (ulen > 0 && entry->repo_url[ulen - 1] == '/') ? "" : "/";
-        snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
+        int un = snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
+        if (un <= 0 || (size_t)un >= sizeof(url)) {
+            snprintf(err, err_sz, "package URL too long");
+            return -1;
+        }
         if (pkgd_http_get(url, &blob, &blob_len, err, err_sz) != 0) {
             return -1;
         }
@@ -472,7 +465,8 @@ int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_p
             snprintf(err, err_sz, "downloaded %s SHA-256 mismatch", entry->filename);
             return -1;
         }
-        int wfd = open(cache_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        unlink(cache_path);
+        int wfd = open(cache_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
         if (wfd >= 0) {
             size_t off = 0;
             while (off < blob_len) {
@@ -481,6 +475,7 @@ int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_p
                     if (errno == EINTR) continue;
                     break;
                 }
+                if (w == 0) break;
                 off += (size_t)w;
             }
             close(wfd);
@@ -489,7 +484,12 @@ int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_p
 
     int rc = spkg_load_and_verify(blob, blob_len, PKGD_KEYS_PATH, out_pkg, err, err_sz);
     free(blob);
-    return rc;
+    if (rc != 0) return rc;
+    if (verify_pkg_matches_entry(entry, out_pkg, err, err_sz) != 0) {
+        pkg_package_free(out_pkg);
+        return -1;
+    }
+    return 0;
 }
 
 int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
@@ -498,12 +498,20 @@ int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
                                          PkgPackage* out_pkg,
                                          char* err,
                                          size_t err_sz) {
+    if (!entry || !pkgd_repo_valid_filename(entry->filename)) {
+        snprintf(err, err_sz, "invalid package filename");
+        return -1;
+    }
     if (pkgd_ensure_dir(PKGD_CACHE_DIR) != 0) {
         snprintf(err, err_sz, "cannot create %s", PKGD_CACHE_DIR);
         return -1;
     }
     char cache_path[512];
-    snprintf(cache_path, sizeof(cache_path), "%s/%s", PKGD_CACHE_DIR, entry->filename);
+    int cn = snprintf(cache_path, sizeof(cache_path), "%s/%s", PKGD_CACHE_DIR, entry->filename);
+    if (cn <= 0 || (size_t)cn >= sizeof(cache_path)) {
+        snprintf(err, err_sz, "cache path too long");
+        return -1;
+    }
 
     char hex[65] = {0};
     int have_cached = (sha256_hex_file(cache_path, hex, NULL) == 0 && strcmp(hex, entry->pkg_sha256) == 0);
@@ -511,11 +519,20 @@ int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
         char url[1024];
         size_t ulen = strlen(entry->repo_url);
         const char* sep = (ulen > 0 && entry->repo_url[ulen - 1] == '/') ? "" : "/";
-        snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
+        int un = snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
+        if (un <= 0 || (size_t)un >= sizeof(url)) {
+            snprintf(err, err_sz, "package URL too long");
+            return -1;
+        }
 
         char tmp_path[544];
         snprintf(tmp_path, sizeof(tmp_path), "%s.part", cache_path);
-        if (pkgd_http_get_to_file(url, tmp_path, err, err_sz) != 0) {
+        unlink(tmp_path);
+        uint64_t max_dl = 0;
+        if (entry->comp_size > 0 && entry->comp_size <= 510ULL * 1024ULL * 1024ULL) {
+            max_dl = entry->comp_size + 2ULL * 1024ULL * 1024ULL;
+        }
+        if (pkgd_http_get_to_file_capped(url, tmp_path, max_dl, err, err_sz) != 0) {
             return -1;
         }
         if (sha256_hex_file(tmp_path, hex, NULL) != 0 || strcmp(hex, entry->pkg_sha256) != 0) {
@@ -531,5 +548,15 @@ int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
         }
     }
 
-    return spkg_load_and_verify_file(cache_path, PKGD_KEYS_PATH, dl_stage_dir, step_idx, out_pkg, err, err_sz);
+    if (spkg_load_and_verify_file(cache_path, PKGD_KEYS_PATH, dl_stage_dir, step_idx, out_pkg, err, err_sz) != 0) {
+        return -1;
+    }
+    if (verify_pkg_matches_entry(entry, out_pkg, err, err_sz) != 0) {
+        for (size_t i = 0; i < out_pkg->files_count; i++) {
+            if (out_pkg->files[i].staged_path) unlink(out_pkg->files[i].staged_path);
+        }
+        pkg_package_free(out_pkg);
+        return -1;
+    }
+    return 0;
 }

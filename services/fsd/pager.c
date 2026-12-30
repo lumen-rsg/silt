@@ -4,16 +4,93 @@
 
 static _Alignas(USER_PAGE_SIZE) uint8_t g_pager_prefill_buf[(1U + FSD_PAGER_PREFILL_PAGES) * USER_PAGE_SIZE];
 
+static inline uint32_t page_cache_limit(const FsdState* state) {
+    return (state && state->nevfs_native)
+        ? FSD_PAGE_CACHE_MAX : FSD_PAGE_CACHE_OVERLAY_LIMIT;
+}
+
+static inline uint32_t pager_oid_bucket(uint64_t object_id) {
+    uint64_t h = object_id ^ (object_id >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (uint32_t)(h & (FSD_PAGER_OID_HASH_SIZE - 1U));
+}
+
+static inline uint32_t pager_node_bucket(uint32_t node) {
+    return (node * 2654435761U) & (FSD_PAGER_NODE_HASH_SIZE - 1U);
+}
+
+static void pager_hash_init(FsdState* state) {
+    if (!state || state->pager_hash_ready) return;
+    for (uint32_t i = 0; i < FSD_PAGER_OID_HASH_SIZE; i++) {
+        state->pager_oid_hash[i] = -1;
+    }
+    for (uint32_t i = 0; i < FSD_PAGER_NODE_HASH_SIZE; i++) {
+        state->pager_node_hash[i] = -1;
+    }
+    for (uint32_t i = 0; i < FSD_PAGER_BINDING_MAX; i++) {
+        state->pager_bindings[i].next_oid_slot = -1;
+        state->pager_bindings[i].next_node_slot = -1;
+    }
+    state->pager_control_count = 0;
+    state->pager_hash_ready = 1;
+}
+
+static void pager_hash_unlink(FsdState* state, uint32_t slot_index) {
+    if (!state || !state->pager_hash_ready || slot_index >= FSD_PAGER_BINDING_MAX) return;
+    FsdPagerBinding* b = &state->pager_bindings[slot_index];
+    if (b->object_id == 0) return;
+
+    uint32_t ob = pager_oid_bucket(b->object_id);
+    int16_t* link = &state->pager_oid_hash[ob];
+    while (*link >= 0) {
+        if ((uint32_t)*link == slot_index) {
+            *link = b->next_oid_slot;
+            break;
+        }
+        link = &state->pager_bindings[*link].next_oid_slot;
+    }
+    b->next_oid_slot = -1;
+
+    uint32_t nb = pager_node_bucket(b->node);
+    link = &state->pager_node_hash[nb];
+    while (*link >= 0) {
+        if ((uint32_t)*link == slot_index) {
+            *link = b->next_node_slot;
+            break;
+        }
+        link = &state->pager_bindings[*link].next_node_slot;
+    }
+    b->next_node_slot = -1;
+}
+
+static void pager_hash_insert(FsdState* state, uint32_t slot_index) {
+    if (!state || !state->pager_hash_ready || slot_index >= FSD_PAGER_BINDING_MAX) return;
+    FsdPagerBinding* b = &state->pager_bindings[slot_index];
+    if (b->object_id == 0) return;
+
+    uint32_t ob = pager_oid_bucket(b->object_id);
+    b->next_oid_slot = state->pager_oid_hash[ob];
+    state->pager_oid_hash[ob] = (int16_t)slot_index;
+
+    uint32_t nb = pager_node_bucket(b->node);
+    b->next_node_slot = state->pager_node_hash[nb];
+    state->pager_node_hash[nb] = (int16_t)slot_index;
+}
+
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port) {
+    pager_hash_init(state);
+    int64_t result = sys_pager_create(port, FSD_QUEUE_DEPTH, 0);
+    if (result <= 0 || result > UINT32_MAX) return (int)-result + 100;
+    uint32_t pager = (uint32_t)result;
+#if !NEVA_SILT_MINIMAL || defined(FSD_ENABLE_FAULT_INJECTION)
     if (sys_pager_create(port, 0, 0) != NEVA_STATUS_INVALID_ARGUMENT
         || sys_pager_create(port, NEVA_PAGER_MAX_CACHE_PAGES + 1U, 0)
                != NEVA_STATUS_INVALID_ARGUMENT
         || sys_pager_create(port, 1, 1) != NEVA_STATUS_INVALID_ARGUMENT) {
+        (void)sys_handle_close(pager);
         return 1;
     }
-    int64_t result = sys_pager_create(port, FSD_QUEUE_DEPTH, 0);
-    if (result <= 0 || result > UINT32_MAX) return (int)-result + 100;
-    uint32_t pager = (uint32_t)result;
     NevaPagerInfoV1 info = { 0 };
     uint32_t control = fsd_startup_handle(
         "control", NEVA_OBJECT_TYPE_REMOTE_OBJECT);
@@ -72,6 +149,7 @@ int fsd_initialize_pager_administration(FsdState* state, uint32_t port) {
         (void)sys_handle_close(pager);
         return stage;
     }
+#endif
     state->pager = pager;
     return 0;
 }
@@ -80,10 +158,12 @@ int fsd_initialize_pager_administration(FsdState* state, uint32_t port) {
 static FsdPagerBinding* pager_binding_find(FsdState* state,
                                            uint64_t object_id) {
     if (!state || object_id == 0) return NULL;
-    for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
-        if (state->pager_bindings[index].object_id == object_id) {
-            return &state->pager_bindings[index];
-        }
+    pager_hash_init(state);
+    int16_t idx = state->pager_oid_hash[pager_oid_bucket(object_id)];
+    while (idx >= 0) {
+        FsdPagerBinding* b = &state->pager_bindings[idx];
+        if (b->object_id == object_id) return b;
+        idx = b->next_oid_slot;
     }
     return NULL;
 }
@@ -92,8 +172,11 @@ static FsdPagerBinding* pager_binding_find_reusable(
         FsdState* state, uint32_t node, uint64_t backing_generation,
         uint64_t size_bytes) {
     if (!state || backing_generation == 0 || size_bytes == 0) return NULL;
-    for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
-        FsdPagerBinding* binding = &state->pager_bindings[index];
+    pager_hash_init(state);
+    int16_t idx = state->pager_node_hash[pager_node_bucket(node)];
+    while (idx >= 0) {
+        FsdPagerBinding* binding = &state->pager_bindings[idx];
+        idx = binding->next_node_slot;
         if (!binding->vmo_control || binding->node != node
             || binding->backing_generation != backing_generation
             || binding->size_bytes != size_bytes) {
@@ -128,23 +211,41 @@ static uint32_t pager_vmo_rights(const FsdState* state, uint32_t node,
 
 void fsd_pager_invalidate_inode(FsdState* state, uint32_t ino) {
     if (!state) return;
-    for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
-        FsdPagerBinding* binding = &state->pager_bindings[index];
-        if (binding->object_id == 0 || binding->node != ino) continue;
-        for (uint32_t c = 0; c < FSD_PAGE_CACHE_LIMIT; c++) {
+    pager_hash_init(state);
+    uint32_t limit = page_cache_limit(state);
+    int16_t idx = state->pager_node_hash[pager_node_bucket(ino)];
+    while (idx >= 0) {
+        FsdPagerBinding* binding = &state->pager_bindings[idx];
+        int16_t next_idx = binding->next_node_slot;
+        if (binding->object_id == 0 || binding->node != ino) {
+            idx = next_idx;
+            continue;
+        }
+        for (uint32_t c = 0; c < limit; c++) {
             if (state->page_cache[c].valid
                 && state->page_cache[c].vmo_object_id == binding->object_id) {
                 state->page_cache[c] = (FsdPageCacheEntry){ 0 };
             }
         }
-        if (binding->vmo_control) (void)sys_handle_close(binding->vmo_control);
-        *binding = (FsdPagerBinding){ 0 };
+        if (binding->vmo_control) {
+            if (binding->size_bytes > 0) {
+                (void)sys_vmo_invalidate(
+                    binding->vmo_control, 0, binding->size_bytes, 0,
+                    binding->object_generation, PAGER_INVALIDATE_DISCARD_CLEAN);
+            }
+            (void)sys_handle_close(binding->vmo_control);
+            if (state->pager_control_count > 0) state->pager_control_count--;
+        }
+        pager_hash_unlink(state, (uint32_t)idx);
+        *binding = (FsdPagerBinding){ .next_oid_slot = -1, .next_node_slot = -1 };
+        idx = next_idx;
     }
 }
 
 static int binding_has_cached_page(const FsdState* state, uint64_t object_id) {
     if (!state || object_id == 0) return 0;
-    for (uint32_t c = 0; c < FSD_PAGE_CACHE_LIMIT; c++) {
+    uint32_t limit = page_cache_limit(state);
+    for (uint32_t c = 0; c < limit; c++) {
         if (state->page_cache[c].valid
             && state->page_cache[c].vmo_object_id == object_id) {
             return 1;
@@ -154,12 +255,8 @@ static int binding_has_cached_page(const FsdState* state, uint64_t object_id) {
 }
 
 static void pager_trim_control_handles(FsdState* state, uint32_t max_controls) {
-    if (!state) return;
-    uint32_t active = 0;
-    for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
-        if (state->pager_bindings[index].vmo_control != 0) active++;
-    }
-    while (active > max_controls) {
+    if (!state || state->pager_control_count <= max_controls) return;
+    while (state->pager_control_count > max_controls) {
         FsdPagerBinding* victim = NULL;
         FsdPagerBinding* fallback = NULL;
         for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
@@ -178,7 +275,7 @@ static void pager_trim_control_handles(FsdState* state, uint32_t max_controls) {
         if (!victim) break;
         (void)sys_handle_close(victim->vmo_control);
         victim->vmo_control = 0;
-        active--;
+        if (state->pager_control_count > 0) state->pager_control_count--;
     }
 }
 
@@ -190,6 +287,7 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
                                        uint64_t size_bytes,
                                        FsdPagerBinding** binding_out) {
     if (!binding_out || *binding_out) return NEVA_STATUS_INVALID_ARGUMENT;
+    pager_hash_init(state);
     NevaVmObjectInfoV1 info = { 0 };
     NevaStatus status = (NevaStatus)(int64_t)sys_rpc(
         vmo, VM_OBJECT_RPC_QUERY, (uint64_t)(uintptr_t)&info, sizeof(info));
@@ -198,10 +296,12 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
         return status == NEVA_STATUS_OK ? NEVA_STATUS_BAD_STATE : status;
     }
     FsdPagerBinding* slot = NULL;
+    uint32_t slot_index = 0;
     for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
         FsdPagerBinding* binding = &state->pager_bindings[index];
         if (binding->object_id == 0) {
             slot = binding;
+            slot_index = index;
             break;
         }
     }
@@ -215,26 +315,39 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
                     (uint64_t)(uintptr_t)&qinfo, sizeof(qinfo))
                 != NEVA_STATUS_OK) {
                 (void)sys_handle_close(binding->vmo_control);
+                if (state->pager_control_count > 0) state->pager_control_count--;
+                pager_hash_unlink(state, index);
                 slot = binding;
+                slot_index = index;
                 break;
             }
         }
     }
     if (!slot) {
         FsdPagerBinding* fallback = &state->pager_bindings[0];
+        uint32_t fallback_index = 0;
         for (uint32_t index = 0; index < FSD_PAGER_BINDING_MAX; index++) {
             FsdPagerBinding* b = &state->pager_bindings[index];
             if (b->last_used_seq < fallback->last_used_seq) {
                 fallback = b;
+                fallback_index = index;
             }
             if (!binding_has_cached_page(state, b->object_id)) {
                 if (!slot || b->last_used_seq < slot->last_used_seq) {
                     slot = b;
+                    slot_index = index;
                 }
             }
         }
-        if (!slot) slot = fallback;
-        if (slot->vmo_control) (void)sys_handle_close(slot->vmo_control);
+        if (!slot) {
+            slot = fallback;
+            slot_index = fallback_index;
+        }
+        if (slot->vmo_control) {
+            (void)sys_handle_close(slot->vmo_control);
+            if (state->pager_control_count > 0) state->pager_control_count--;
+        }
+        pager_hash_unlink(state, slot_index);
     }
     *slot = (FsdPagerBinding){
         .object_id = info.object_id,
@@ -246,7 +359,11 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
         .pager = pager,
         .node = node,
         .inode_generation = inode_generation,
+        .next_oid_slot = -1,
+        .next_node_slot = -1,
     };
+    state->pager_control_count++;
+    pager_hash_insert(state, slot_index);
     pager_trim_control_handles(state, FSD_PAGER_CONTROL_MAX);
     *binding_out = slot;
     return NEVA_STATUS_OK;
@@ -255,10 +372,14 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
 static FsdPageCacheEntry* page_cache_find(
         FsdState* state, uint64_t vmo_object_id, uint64_t page_index) {
     if (!state || vmo_object_id == 0) return NULL;
-    for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+    uint32_t limit = page_cache_limit(state);
+    for (uint32_t index = 0; index < limit; index++) {
         FsdPageCacheEntry* entry = &state->page_cache[index];
         if (entry->valid && entry->vmo_object_id == vmo_object_id
             && entry->page_index == page_index) {
+            state->page_cache_sequence++;
+            if (state->page_cache_sequence == 0) state->page_cache_sequence = 1;
+            entry->sequence = state->page_cache_sequence;
             return entry;
         }
     }
@@ -268,7 +389,8 @@ static FsdPageCacheEntry* page_cache_find(
 static uint64_t page_cache_resident_entries(const FsdState* state) {
     uint64_t resident = 0;
     if (!state) return 0;
-    for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+    uint32_t limit = page_cache_limit(state);
+    for (uint32_t index = 0; index < limit; index++) {
         if (state->page_cache[index].valid) resident++;
     }
     return resident;
@@ -283,27 +405,28 @@ static NevaStatus page_cache_prepare_supply(
         const NevaPagerFaultV1* fault) {
     if (!state || !binding || !fault) return NEVA_STATUS_INVALID_ARGUMENT;
     if (binding->pager != state->pager) return NEVA_STATUS_OK;
+    uint32_t limit = page_cache_limit(state);
     FsdPageCacheEntry* stale = page_cache_find(
         state, binding->object_id, fault->page_index);
     if (stale) page_cache_remove(stale);
-    if (page_cache_resident_entries(state) < FSD_PAGE_CACHE_LIMIT) {
+    if (page_cache_resident_entries(state) < limit) {
         return NEVA_STATUS_OK;
     }
 
-    uint32_t attempted = 0;
-    while (attempted != (1U << FSD_PAGE_CACHE_LIMIT) - 1U) {
-        uint32_t victim_index = FSD_PAGE_CACHE_LIMIT;
+    uint8_t attempted[FSD_PAGE_CACHE_MAX] = { 0 };
+    for (uint32_t tries = 0; tries < limit; tries++) {
+        uint32_t victim_index = limit;
         uint64_t victim_sequence = UINT64_MAX;
-        for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+        for (uint32_t index = 0; index < limit; index++) {
             FsdPageCacheEntry* entry = &state->page_cache[index];
-            if ((attempted & (1U << index)) == 0 && entry->valid
+            if (!attempted[index] && entry->valid
                 && !entry->dirty && entry->sequence < victim_sequence) {
                 victim_index = index;
                 victim_sequence = entry->sequence;
             }
         }
-        if (victim_index == FSD_PAGE_CACHE_LIMIT) break;
-        attempted |= 1U << victim_index;
+        if (victim_index == limit) break;
+        attempted[victim_index] = 1;
         FsdPageCacheEntry* victim = &state->page_cache[victim_index];
         FsdPagerBinding* victim_binding = pager_binding_find(
             state, victim->vmo_object_id);
@@ -347,7 +470,8 @@ static NevaStatus page_cache_commit_supply(
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     if (binding->pager != state->pager) return NEVA_STATUS_OK;
-    for (uint32_t index = 0; index < FSD_PAGE_CACHE_LIMIT; index++) {
+    uint32_t limit = page_cache_limit(state);
+    for (uint32_t index = 0; index < limit; index++) {
         FsdPageCacheEntry* entry = &state->page_cache[index];
         if (entry->valid) continue;
         state->page_cache_sequence++;
@@ -464,7 +588,7 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
             .magic = NEVA_PAGER_CACHE_INFO_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
             .size = sizeof(*info),
-            .quota_pages = FSD_PAGE_CACHE_LIMIT,
+            .quota_pages = page_cache_limit(state),
             .volume_id = state->volume_id,
             .object_id = stable_file_id,
             .object_generation = (uint32_t)backing_generation,
@@ -541,7 +665,10 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         uint32_t duplicate = sys_handle_dup(
             (uint32_t)created, pager_vmo_rights(state, node, is_exec));
         if (!duplicate) {
-            *binding = (FsdPagerBinding){ 0 };
+            uint32_t b_idx = (uint32_t)(binding - state->pager_bindings);
+            pager_hash_unlink(state, b_idx);
+            if (state->pager_control_count > 0) state->pager_control_count--;
+            *binding = (FsdPagerBinding){ .next_oid_slot = -1, .next_node_slot = -1 };
             (void)sys_handle_close((uint32_t)created);
             return NEVA_STATUS_NO_MEMORY;
         }
@@ -641,6 +768,7 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
             && mapping < (int64_t)USER_MMAP_TOP) {
             memcpy(state->overlay.data + file_offset,
                    (const void*)(uintptr_t)mapping, valid_bytes);
+#if !NEVA_SILT_MINIMAL || defined(FSD_ENABLE_FAULT_INJECTION)
             if (valid_bytes >= 2
                 && ((fault->page_index == 0
                      && state->overlay.data[file_offset] == 'T'
@@ -667,15 +795,24 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
             } else if (fsd_journal_commit(state) == 0) {
                 durable = NEVA_STATUS_OK;
             }
+#else
+            if (fsd_journal_commit(state) == 0) {
+                durable = NEVA_STATUS_OK;
+            }
+#endif
         }
         NevaStatus status = sys_pager_mark_clean(
             binding->pager, fault->object_id, fault->page_index,
             fault->fault_cookie, grant.frame_id, durable);
+#if !NEVA_SILT_MINIMAL || defined(FSD_ENABLE_FAULT_INJECTION)
         NevaStatus duplicate = status == NEVA_STATUS_OK
             ? sys_pager_mark_clean(
                   binding->pager, fault->object_id, fault->page_index,
                   fault->fault_cookie, grant.frame_id, durable)
             : NEVA_STATUS_STALE;
+#else
+        NevaStatus duplicate = NEVA_STATUS_STALE;
+#endif
         (void)sys_handle_close(call->handle);
         if (status == NEVA_STATUS_OK && duplicate == NEVA_STATUS_STALE) {
             if (durable == NEVA_STATUS_OK) {

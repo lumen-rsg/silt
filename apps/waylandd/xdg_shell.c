@@ -18,18 +18,71 @@ static void copy_str(char* dst, size_t cap, const char* src) {
     dst[i] = '\0';
 }
 
+void waylandd_toplevel_send_configure(WaylanddToplevel* tl, int32_t width,
+                                      int32_t height, int resizing) {
+    if (!tl || !tl->resource || !tl->xdg_surface || !tl->xdg_surface->resource) {
+        return;
+    }
+    WaylanddXdgSurface* xs = tl->xdg_surface;
+    WaylanddCompositor* comp = tl->comp;
+    if (!comp) return;
+
+    struct wl_array states;
+    wl_array_init(&states);
+    if (xs->surface && (comp->seat.kbd_focus == xs->surface
+                        || comp->seat.kbd_focus == NULL)) {
+        uint32_t* s = wl_array_add(&states, sizeof(uint32_t));
+        if (s) *s = XDG_TOPLEVEL_STATE_ACTIVATED;
+    }
+    if (tl->maximized) {
+        uint32_t* s = wl_array_add(&states, sizeof(uint32_t));
+        if (s) *s = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    }
+    if (resizing) {
+        uint32_t* s = wl_array_add(&states, sizeof(uint32_t));
+        if (s) *s = XDG_TOPLEVEL_STATE_RESIZING;
+    }
+    xdg_toplevel_send_configure(tl->resource, width, height, &states);
+    wl_array_release(&states);
+
+    uint32_t serial = wl_display_next_serial(comp->display);
+    xs->last_configure_serial = serial;
+    xs->configured = 1;
+    xdg_surface_send_configure(xs->resource, serial);
+}
+
+void waylandd_toplevel_request_close(WaylanddToplevel* tl) {
+    if (!tl || !tl->resource) return;
+    xdg_toplevel_send_close(tl->resource);
+}
+
 static void toplevel_destroy_resource(struct wl_resource* resource) {
     WaylanddToplevel* tl = wl_resource_get_user_data(resource);
     if (!tl) return;
+    wl_resource_set_user_data(resource, NULL);
+
+    WaylanddCompositor* comp = tl->comp;
+    if (comp) {
+        waylandd_seat_cancel_grab(&comp->seat, tl);
+        if (tl->mapped) {
+            waylandd_damage_toplevel(comp, tl);
+        }
+    }
+    int had_focus = 0;
     if (tl->xdg_surface) {
-        if (tl->xdg_surface->comp->seat.kbd_focus == tl->xdg_surface->surface) {
-            waylandd_seat_set_kbd_focus(&tl->xdg_surface->comp->seat, NULL);
+        if (comp && tl->xdg_surface->surface
+            && comp->seat.kbd_focus == tl->xdg_surface->surface) {
+            waylandd_seat_set_kbd_focus(&comp->seat, NULL);
+            had_focus = 1;
         }
         tl->xdg_surface->toplevel = NULL;
-        tl->xdg_surface->comp->dirty = 1;
+        tl->xdg_surface = NULL;
     }
     wl_list_remove(&tl->link);
     free(tl);
+    if (comp && had_focus) {
+        waylandd_focus_topmost_toplevel(comp, NULL);
+    }
 }
 
 static void toplevel_destroy(struct wl_client* client,
@@ -49,8 +102,12 @@ static void toplevel_set_title(struct wl_client* client,
                                const char* title) {
     (void)client;
     WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl) return;
     copy_str(tl->title, sizeof(tl->title), title);
-    tl->xdg_surface->comp->dirty = 1;
+    if (tl->comp && tl->mapped) {
+        waylandd_damage_rect(tl->comp, tl->x, tl->y - WAYLANDD_TITLEBAR_H,
+                             tl->width, WAYLANDD_TITLEBAR_H);
+    }
 }
 
 static void toplevel_set_app_id(struct wl_client* client,
@@ -58,6 +115,7 @@ static void toplevel_set_app_id(struct wl_client* client,
                                 const char* app_id) {
     (void)client;
     WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl) return;
     copy_str(tl->app_id, sizeof(tl->app_id), app_id);
 }
 
@@ -69,37 +127,92 @@ static void toplevel_show_window_menu(struct wl_client* client,
 }
 
 static void toplevel_move(struct wl_client* client, struct wl_resource* resource,
-                          struct wl_resource* seat, uint32_t serial) {
-    (void)client; (void)resource; (void)seat; (void)serial;
+                          struct wl_resource* seat_res, uint32_t serial) {
+    (void)client; (void)seat_res;
+    WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl || !tl->comp || !tl->mapped || !tl->xdg_surface
+        || !tl->xdg_surface->surface) {
+        return;
+    }
+    WaylanddSeat* seat = &tl->comp->seat;
+    if (!seat->left_btn_down || serial != seat->last_btn_serial) return;
+    waylandd_seat_start_move(seat, tl);
 }
 
 static void toplevel_resize(struct wl_client* client,
                             struct wl_resource* resource,
-                            struct wl_resource* seat,
+                            struct wl_resource* seat_res,
                             uint32_t serial, uint32_t edges) {
-    (void)client; (void)resource; (void)seat; (void)serial; (void)edges;
+    (void)client; (void)seat_res;
+    WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl || !tl->comp || !tl->mapped || !tl->xdg_surface
+        || !tl->xdg_surface->surface) {
+        return;
+    }
+    if (edges > XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT) return;
+    WaylanddSeat* seat = &tl->comp->seat;
+    if (!seat->left_btn_down || serial != seat->last_btn_serial) return;
+    waylandd_seat_start_resize(seat, tl, edges);
 }
 
 static void toplevel_set_max_size(struct wl_client* client,
                                   struct wl_resource* resource,
                                   int32_t width, int32_t height) {
-    (void)client; (void)resource; (void)width; (void)height;
+    (void)client;
+    WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl || width < 0 || height < 0) return;
+    tl->max_width = width;
+    tl->max_height = height;
 }
 
 static void toplevel_set_min_size(struct wl_client* client,
                                   struct wl_resource* resource,
                                   int32_t width, int32_t height) {
-    (void)client; (void)resource; (void)width; (void)height;
+    (void)client;
+    WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl || width < 0 || height < 0) return;
+    tl->min_width = width;
+    tl->min_height = height;
 }
 
 static void toplevel_set_maximized(struct wl_client* client,
                                    struct wl_resource* resource) {
-    (void)client; (void)resource;
+    (void)client;
+    WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl || !tl->comp || !tl->xdg_surface) return;
+    if (!tl->maximized) {
+        tl->saved_x = tl->x;
+        tl->saved_y = tl->y;
+        tl->saved_width = tl->width;
+        tl->saved_height = tl->height;
+        tl->maximized = 1;
+        if (tl->mapped) waylandd_damage_toplevel(tl->comp, tl);
+        tl->x = WAYLANDD_BORDER_W;
+        tl->y = WAYLANDD_TITLEBAR_H + WAYLANDD_BORDER_W;
+        int32_t mw = (int32_t)tl->comp->width - 2 * WAYLANDD_BORDER_W;
+        int32_t mh = (int32_t)tl->comp->height - WAYLANDD_TITLEBAR_H
+                     - 2 * WAYLANDD_BORDER_W;
+        if (mw > 0 && mh > 0) {
+            waylandd_toplevel_send_configure(tl, mw, mh, 0);
+        }
+        if (tl->mapped) waylandd_damage_toplevel(tl->comp, tl);
+    }
 }
 
 static void toplevel_unset_maximized(struct wl_client* client,
                                      struct wl_resource* resource) {
-    (void)client; (void)resource;
+    (void)client;
+    WaylanddToplevel* tl = wl_resource_get_user_data(resource);
+    if (!tl || !tl->comp || !tl->xdg_surface) return;
+    if (tl->maximized) {
+        if (tl->mapped) waylandd_damage_toplevel(tl->comp, tl);
+        tl->maximized = 0;
+        tl->x = tl->saved_x;
+        tl->y = tl->saved_y;
+        waylandd_toplevel_send_configure(tl, tl->saved_width,
+                                         tl->saved_height, 0);
+        if (tl->mapped) waylandd_damage_toplevel(tl->comp, tl);
+    }
 }
 
 static void toplevel_set_fullscreen(struct wl_client* client,
@@ -138,8 +251,35 @@ static const struct xdg_toplevel_interface g_toplevel_impl = {
 static void xdg_surface_destroy_resource(struct wl_resource* resource) {
     WaylanddXdgSurface* xs = wl_resource_get_user_data(resource);
     if (!xs) return;
-    if (xs->surface) xs->surface->xdg_surface = NULL;
+    wl_resource_set_user_data(resource, NULL);
+
+    WaylanddCompositor* comp = xs->comp;
+    WaylanddToplevel* tl = xs->toplevel;
+    int had_focus = 0;
+
+    if (tl) {
+        if (comp) {
+            waylandd_seat_cancel_grab(&comp->seat, tl);
+            if (tl->mapped) {
+                waylandd_damage_toplevel(comp, tl);
+            }
+        }
+        tl->mapped = 0;
+        tl->xdg_surface = NULL;
+        xs->toplevel = NULL;
+    }
+    if (xs->surface) {
+        if (comp && comp->seat.kbd_focus == xs->surface) {
+            waylandd_seat_set_kbd_focus(&comp->seat, NULL);
+            had_focus = 1;
+        }
+        xs->surface->xdg_surface = NULL;
+        xs->surface = NULL;
+    }
     free(xs);
+    if (comp && had_focus) {
+        waylandd_focus_topmost_toplevel(comp, tl);
+    }
 }
 
 static void xdg_surface_destroy(struct wl_client* client,
@@ -152,6 +292,16 @@ static void xdg_surface_get_toplevel(struct wl_client* client,
                                      struct wl_resource* resource,
                                      uint32_t id) {
     WaylanddXdgSurface* xs = wl_resource_get_user_data(resource);
+    if (!xs || !xs->surface) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_DEFUNCT_SURFACES,
+                               "xdg_surface has no wl_surface");
+        return;
+    }
+    if (xs->toplevel != NULL) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE,
+                               "xdg_surface already has a toplevel role");
+        return;
+    }
     struct wl_resource* tl_res = wl_resource_create(
         client, &xdg_toplevel_interface,
         wl_resource_get_version(resource), id);
@@ -166,6 +316,7 @@ static void xdg_surface_get_toplevel(struct wl_client* client,
         return;
     }
     uint32_t idx = xs->comp->next_window_idx++;
+    tl->comp = xs->comp;
     tl->xdg_surface = xs;
     tl->resource = tl_res;
     tl->x = 40 + (int)(idx % 6U) * 48;
@@ -197,6 +348,7 @@ static void xdg_surface_ack_configure(struct wl_client* client,
                                       uint32_t serial) {
     (void)client;
     WaylanddXdgSurface* xs = wl_resource_get_user_data(resource);
+    if (!xs) return;
     if (serial == xs->last_configure_serial) xs->acked = 1;
 }
 
@@ -286,6 +438,16 @@ static void wm_base_get_xdg_surface(struct wl_client* client,
                                     struct wl_resource* surface_res) {
     WaylanddCompositor* comp = wl_resource_get_user_data(resource);
     WaylanddSurface* surface = wl_resource_get_user_data(surface_res);
+    if (!surface) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE,
+                               "invalid wl_surface");
+        return;
+    }
+    if (surface->xdg_surface != NULL) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE,
+                               "wl_surface already has an xdg_surface");
+        return;
+    }
     struct wl_resource* xs_res = wl_resource_create(
         client, &xdg_surface_interface,
         wl_resource_get_version(resource), id);
@@ -344,18 +506,127 @@ void waylandd_focus_toplevel(WaylanddCompositor* comp, WaylanddToplevel* tl) {
     wl_list_remove(&tl->link);
     wl_list_insert(comp->toplevels.prev, &tl->link);
     waylandd_seat_set_kbd_focus(&comp->seat, tl->xdg_surface->surface);
-    comp->dirty = 1;
+    waylandd_damage_toplevel(comp, tl);
+}
+
+void waylandd_focus_topmost_toplevel(WaylanddCompositor* comp,
+                                     WaylanddToplevel* exclude) {
+    if (!comp) return;
+    WaylanddToplevel* tl;
+    wl_list_for_each_reverse(tl, &comp->toplevels, link) {
+        if (tl == exclude || !tl->mapped) continue;
+        if (!tl->xdg_surface || !tl->xdg_surface->surface) continue;
+        waylandd_focus_toplevel(comp, tl);
+        return;
+    }
+}
+
+void waylandd_cycle_toplevel_focus(WaylanddCompositor* comp) {
+    if (!comp || wl_list_empty(&comp->toplevels)) return;
+    WaylanddToplevel* first_mapped = NULL;
+    WaylanddToplevel* tl;
+    wl_list_for_each(tl, &comp->toplevels, link) {
+        if (!tl->mapped || !tl->xdg_surface || !tl->xdg_surface->surface) {
+            continue;
+        }
+        if (tl->xdg_surface->surface != comp->seat.kbd_focus) {
+            first_mapped = tl;
+            break;
+        }
+    }
+    if (first_mapped) {
+        waylandd_focus_toplevel(comp, first_mapped);
+    }
 }
 
 WaylanddToplevel* waylandd_toplevel_at(WaylanddCompositor* comp,
                                        int32_t x, int32_t y) {
     WaylanddToplevel* tl;
     wl_list_for_each_reverse(tl, &comp->toplevels, link) {
-        if (!tl->mapped) continue;
-        if (x >= tl->x && x < tl->x + tl->width
-            && y >= tl->y && y < tl->y + tl->height) {
+        if (!tl->mapped || !tl->xdg_surface || !tl->xdg_surface->surface) {
+            continue;
+        }
+        if ((int64_t)x >= (int64_t)tl->x
+            && (int64_t)x < (int64_t)tl->x + (int64_t)tl->width
+            && (int64_t)y >= (int64_t)tl->y
+            && (int64_t)y < (int64_t)tl->y + (int64_t)tl->height) {
             return tl;
         }
+    }
+    return NULL;
+}
+
+WaylanddToplevel* waylandd_toplevel_frame_at(WaylanddCompositor* comp,
+                                             int32_t x, int32_t y,
+                                             int* hit_region,
+                                             uint32_t* resize_edges) {
+    if (hit_region) *hit_region = WAYLANDD_HIT_CLIENT;
+    if (resize_edges) *resize_edges = XDG_TOPLEVEL_RESIZE_EDGE_NONE;
+
+    WaylanddToplevel* tl;
+    wl_list_for_each_reverse(tl, &comp->toplevels, link) {
+        if (!tl->mapped || !tl->xdg_surface || !tl->xdg_surface->surface) {
+            continue;
+        }
+        int64_t fx0 = (int64_t)tl->x - WAYLANDD_BORDER_W;
+        int64_t fy0 = (int64_t)tl->y - WAYLANDD_TITLEBAR_H - WAYLANDD_BORDER_W;
+        int64_t fx1 = (int64_t)tl->x + (int64_t)tl->width + WAYLANDD_BORDER_W;
+        int64_t fy1 = (int64_t)tl->y + (int64_t)tl->height + WAYLANDD_BORDER_W;
+        if ((int64_t)x < fx0 || (int64_t)x >= fx1
+            || (int64_t)y < fy0 || (int64_t)y >= fy1) {
+            continue;
+        }
+
+        // Check close button in top-right of titlebar.
+        if (tl->width >= WAYLANDD_CLOSE_BTN_W + 4) {
+            int64_t bx0 = (int64_t)tl->x + (int64_t)tl->width
+                          - WAYLANDD_CLOSE_BTN_W - 2;
+            int64_t by0 = (int64_t)tl->y - WAYLANDD_TITLEBAR_H + 3;
+            int64_t bx1 = bx0 + WAYLANDD_CLOSE_BTN_W;
+            int64_t by1 = (int64_t)tl->y - 3;
+            if ((int64_t)x >= bx0 && (int64_t)x < bx1
+                && (int64_t)y >= by0 && (int64_t)y < by1) {
+                if (hit_region) *hit_region = WAYLANDD_HIT_CLOSE;
+                return tl;
+            }
+        }
+
+        // Check titlebar drag region.
+        if ((int64_t)x >= (int64_t)tl->x
+            && (int64_t)x < (int64_t)tl->x + (int64_t)tl->width
+            && (int64_t)y >= (int64_t)tl->y - WAYLANDD_TITLEBAR_H
+            && (int64_t)y < (int64_t)tl->y) {
+            if (hit_region) *hit_region = WAYLANDD_HIT_TITLEBAR;
+            return tl;
+        }
+
+        // Check client region.
+        if ((int64_t)x >= (int64_t)tl->x
+            && (int64_t)x < (int64_t)tl->x + (int64_t)tl->width
+            && (int64_t)y >= (int64_t)tl->y
+            && (int64_t)y < (int64_t)tl->y + (int64_t)tl->height) {
+            if (hit_region) *hit_region = WAYLANDD_HIT_CLIENT;
+            return tl;
+        }
+
+        // Border / corner resize grab.
+        uint32_t edges = XDG_TOPLEVEL_RESIZE_EDGE_NONE;
+        if ((int64_t)x < (int64_t)tl->x) {
+            edges |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+        } else if ((int64_t)x >= (int64_t)tl->x + (int64_t)tl->width) {
+            edges |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+        }
+        if ((int64_t)y < (int64_t)tl->y - WAYLANDD_TITLEBAR_H) {
+            edges |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+        } else if ((int64_t)y >= (int64_t)tl->y + (int64_t)tl->height) {
+            edges |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+        }
+        if (edges == XDG_TOPLEVEL_RESIZE_EDGE_NONE) {
+            edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT;
+        }
+        if (hit_region) *hit_region = WAYLANDD_HIT_RESIZE;
+        if (resize_edges) *resize_edges = edges;
+        return tl;
     }
     return NULL;
 }

@@ -65,6 +65,9 @@ NevaStatus vfsd_serve_synthetic_file(const NevaServiceInvocation* call) {
             || io->data_length > content_length - io->offset) {
             return is_null ? NEVA_STATUS_OK : NEVA_STATUS_INVALID_ARGUMENT;
         }
+        NevaStatus shm_status = vfsd_shm_validate(
+            call->handle, io->data_offset, io->data_length, 1);
+        if (shm_status != NEVA_STATUS_OK) return shm_status;
         uint8_t* mapping = (uint8_t*)sys_shm_map(call->handle);
         if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
         memcpy(mapping + io->data_offset, content + io->offset, io->data_length);

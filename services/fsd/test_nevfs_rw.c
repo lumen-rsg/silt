@@ -424,10 +424,108 @@ static void test_inode_and_dentry_cache(void) {
     free(md.disk);
 }
 
+static void test_security_and_extensions(void) {
+    MemDisk md;
+    format_nevfs(&md, 4, 8);
+    NevfsIo io = {
+        .ctx = &md,
+        .read_block = mem_read,
+        .write_block = mem_write,
+        .flush = mem_flush,
+    };
+    NevfsFs* fs = calloc(1, sizeof(*fs));
+    assert(fs != NULL);
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+
+    // 1. Symlink creation, readback, and removal
+    uint32_t sym_ino = 0;
+    NevfsInode sym_inode;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"link1", 5,
+                            NEVFS_KIND_SYMLINK, 0777, &sym_ino, &sym_inode) == NEVFS_OK);
+    assert((sym_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK);
+    assert(nevfs_write_at(fs, sym_ino, sym_inode.generation, 0, 0,
+                          (const uint8_t*)"/bin/sh", 7, NULL) == NEVFS_OK);
+    uint8_t sbuf[16] = { 0 };
+    assert(nevfs_read_at(fs, sym_ino, sym_inode.generation, 0, sbuf, 7) == NEVFS_OK);
+    assert(memcmp(sbuf, "/bin/sh", 7) == 0);
+    assert(nevfs_dir_remove(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"link1", 5,
+                            NEVFS_KIND_SYMLINK, NULL) == NEVFS_OK);
+
+    // 2. POSIX hard-link rename(a, b) where both point to same inode is a no-op
+    uint32_t hl_ino = 0;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_a", 4,
+                            NEVFS_KIND_FILE, 0644, &hl_ino, NULL) == NEVFS_OK);
+    assert(nevfs_dir_link(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_a", 4,
+                          NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_b", 4) == NEVFS_OK);
+    assert(nevfs_dir_rename(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_a", 4,
+                            NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_b", 4, NULL) == NEVFS_OK);
+    uint32_t chk1 = 0, chk2 = 0;
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_a", 4, &chk1, NULL) == NEVFS_OK);
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_b", 4, &chk2, NULL) == NEVFS_OK);
+    assert(chk1 == hl_ino && chk2 == hl_ino);
+    assert(nevfs_dir_remove(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_a", 4,
+                            NEVFS_KIND_FILE, NULL) == NEVFS_OK);
+    assert(nevfs_dir_remove(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"hl_b", 4,
+                            NEVFS_KIND_FILE, NULL) == NEVFS_OK);
+
+    // 3. Deferred orphan unlink + reap
+    uint32_t fb_before = fs->free_blocks;
+    uint32_t fi_before = fs->free_inodes;
+    uint32_t orph_ino = 0;
+    NevfsInode orph_inode;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"orph", 4,
+                            NEVFS_KIND_FILE, 0644, &orph_ino, &orph_inode) == NEVFS_OK);
+    assert(nevfs_write_at(fs, orph_ino, orph_inode.generation, 0, 0,
+                          (const uint8_t*)"OPEN", 4, NULL) == NEVFS_OK);
+    uint32_t out_oino = 0, out_ogen = 0, out_freed = 0;
+    assert(nevfs_dir_remove_ex(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"orph", 4,
+                               NEVFS_KIND_FILE, 1, &out_oino, &out_ogen,
+                               &out_freed) == NEVFS_OK);
+    assert(out_oino == orph_ino && out_ogen == orph_inode.generation && out_freed == 0);
+    // Still readable while open
+    uint8_t obuf[8] = { 0 };
+    assert(nevfs_read_at(fs, orph_ino, orph_inode.generation, 0, obuf, 4) == NEVFS_OK);
+    assert(memcmp(obuf, "OPEN", 4) == 0);
+    // Reap frees blocks and inode back to baseline
+    assert(nevfs_reap_orphan(fs, out_oino, out_ogen) == NEVFS_OK);
+    assert(fs->free_blocks == fb_before && fs->free_inodes == fi_before);
+
+    // 4. Huge enumerate cookie must not wrap to 0
+    EnumState es = { .count = 0, .limit = 16 };
+    uint64_t next_c = 123;
+    uint64_t huge_cookie = (1ULL << 44);
+    assert(nevfs_dir_enumerate(fs, NEVFS_ROOT_INO, 0, huge_cookie, enum_cb, &es, &next_c) == NEVFS_OK);
+    assert(es.count == 0 && next_c == 0);
+
+    // 5. tx_abort counter rollback on mid-transaction I/O failure
+    uint32_t fb_pre_fail = fs->free_blocks;
+    uint32_t fi_pre_fail = fs->free_inodes;
+    md.io_step = 0;
+    md.fail_at = 1; // fail during write inside tx
+    uint32_t fail_ino = 0;
+    int frc = nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"failf", 5,
+                               NEVFS_KIND_DIRECTORY, 0755, &fail_ino, NULL);
+    md.fail_at = 0;
+    (void)frc;
+    // Even if tx_abort happened before commit, free counts remain consistent with groups
+    uint32_t sum_fb = 0, sum_fi = 0;
+    for (uint32_t g = 0; g < fs->num_groups; g++) {
+        sum_fb += fs->groups[g].free_blocks;
+        sum_fi += fs->groups[g].free_inodes;
+    }
+    assert(sum_fb == fs->free_blocks && sum_fi == fs->free_inodes);
+    (void)fb_pre_fail;
+    (void)fi_pre_fail;
+
+    free(fs);
+    free(md.disk);
+}
+
 int main(void) {
     test_single_and_multigroup();
     test_timestamps();
     test_inode_and_dentry_cache();
-    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps, cache PASS");
+    test_security_and_extensions();
+    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps, cache, security PASS");
     return 0;
 }

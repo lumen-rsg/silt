@@ -77,6 +77,13 @@ typedef struct {
     uint64_t raw_size;
 } PkgCachedEntry;
 
+typedef struct {
+    int has_expires_at;
+    int64_t expires_at;
+    int has_serial;
+    int64_t serial;
+} PkgRepoIndexMeta;
+
 /* spkg_verify.c */
 void pkg_package_free(PkgPackage* pkg);
 int spkg_verify_ed25519_detached(const char* keys_path,
@@ -84,6 +91,15 @@ int spkg_verify_ed25519_detached(const char* keys_path,
                                  size_t data_len,
                                  const uint8_t sig[64]);
 int spkg_parse_manifest_json(const char* json, size_t json_len, PkgPackage* out_pkg, char* err, size_t err_sz);
+int spkg_parse_repo_index_json(const char* repo_name,
+                               const char* repo_url,
+                               const uint8_t* idx_buf,
+                               size_t idx_len,
+                               PkgCachedEntry** out_entries,
+                               size_t* out_count,
+                               PkgRepoIndexMeta* out_meta,
+                               char* err,
+                               size_t err_sz);
 int spkg_load_and_verify(const uint8_t* blob,
                          size_t blob_len,
                          const char* keys_path,
@@ -126,6 +142,15 @@ int pkgd_db_record_backup(sqlite3* db,
                           uint64_t old_size,
                           const char* old_sha256);
 int pkgd_db_apply_pkg_changes(sqlite3* db, const PkgdTxStep* steps, size_t step_count);
+int pkgd_db_apply_pkg_changes_and_commit_tx(sqlite3* db,
+                                            int64_t tx_id,
+                                            const PkgdTxStep* steps,
+                                            size_t step_count);
+int pkgd_db_apply_undo_changes(sqlite3* db,
+                               int64_t target_tx_id,
+                               int64_t new_tx_id,
+                               const PkgdTxStep* steps,
+                               size_t step_count);
 int pkgd_db_format_list(sqlite3* db, int as_json, char** out_text);
 int pkgd_db_format_info(sqlite3* db, const char* name, int as_json, char** out_text);
 int pkgd_db_format_search(sqlite3* db, const char* query, int as_json, char** out_text);
@@ -152,16 +177,24 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
                                const char* repo_name,
                                const char* repo_url,
                                const PkgCachedEntry* entries,
-                               size_t count);
+                               size_t count,
+                               int64_t serial);
 int pkgd_db_get_repo_synced_at(sqlite3* db, const char* repo_name, int64_t* out_synced_at);
+int pkgd_db_get_repo_serial(sqlite3* db, const char* repo_name, int64_t* out_serial);
 int pkgd_db_load_repo_cache(sqlite3* db, PkgCachedEntry** out_entries, size_t* out_count);
 void pkgd_cached_entries_free(PkgCachedEntry* entries, size_t count);
 
 /* pkgd_http.c */
 int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err, size_t err_sz);
 int pkgd_http_get_to_file(const char* url, const char* dst_path, char* err, size_t err_sz);
+int pkgd_http_get_to_file_capped(const char* url,
+                                 const char* dst_path,
+                                 uint64_t max_bytes,
+                                 char* err,
+                                 size_t err_sz);
 
 /* pkgd_repo.c */
+int pkgd_repo_valid_filename(const char* name);
 int pkgd_repo_list_effective(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count);
 int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text);
 int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz);

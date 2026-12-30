@@ -1,12 +1,22 @@
 #include "fsd_internal.h"
 
+static uint32_t g_journal_crc32_table[256];
+static uint8_t g_journal_crc32_ready;
+
 static uint32_t crc32_bytes(const uint8_t* bytes, size_t length) {
+    if (!g_journal_crc32_ready) {
+        for (uint32_t i = 0; i < 256U; i++) {
+            uint32_t c = i;
+            for (uint32_t bit = 0; bit < 8U; bit++) {
+                c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U)));
+            }
+            g_journal_crc32_table[i] = c;
+        }
+        g_journal_crc32_ready = 1;
+    }
     uint32_t crc = 0xFFFFFFFFU;
     for (size_t i = 0; i < length; i++) {
-        crc ^= bytes[i];
-        for (uint32_t bit = 0; bit < 8; bit++) {
-            crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
-        }
+        crc = (crc >> 8) ^ g_journal_crc32_table[(crc ^ bytes[i]) & 0xFFU];
     }
     return ~crc;
 }

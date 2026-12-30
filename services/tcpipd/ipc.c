@@ -1,5 +1,103 @@
 #include "tcpipd_internal.h"
 
+typedef struct {
+    uint32_t tgid;
+    uint64_t start_time_ns;
+} Port22Grant;
+
+static Port22Grant g_port22_grant;
+
+static int port22_has_listener(void) {
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        if (g_sockets[i].active && g_sockets[i].type == SOCK_STREAM
+            && g_sockets[i].local_port == 22U
+            && g_sockets[i].tcp_state == TCP_LISTEN) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void tcpip_grant_port22(uint32_t caller_tid) {
+    if (caller_tid == 0) return;
+    TcpipCallerInfo info = { 0 };
+    if (tcpip_lookup_caller(caller_tid, &info) != 0 || info.tgid == 0) {
+        return;
+    }
+    // Never transfer or grant port-22 authority while sshd is actively listening
+    // on port 22, so child shells forked by sshd cannot acquire the grant.
+    if (port22_has_listener()) {
+        return;
+    }
+    g_port22_grant.tgid = info.tgid;
+    g_port22_grant.start_time_ns = info.start_time_ns;
+}
+
+static int tcpip_caller_has_port22_grant(const TcpipCallerInfo* caller) {
+    if (!caller || caller->tgid == 0 || g_port22_grant.tgid == 0) return 0;
+    return g_port22_grant.tgid == caller->tgid
+        && g_port22_grant.start_time_ns == caller->start_time_ns;
+}
+
+static void caller_identity(uint32_t tid, uint32_t* out_tgid, uint32_t* out_uid) {
+    TcpipCallerInfo info;
+    if (tcpip_lookup_caller(tid, &info) == 0) {
+        if (out_tgid) *out_tgid = info.tgid;
+        if (out_uid) *out_uid = info.uid;
+    } else {
+        if (out_tgid) *out_tgid = tid;
+        if (out_uid) *out_uid = UINT32_MAX;
+    }
+}
+
+static void socket_add_owner(Socket* s, uint32_t tgid) {
+    if (!s || tgid == 0) return;
+    for (uint8_t i = 0; i < s->owner_count && i < SOCKET_MAX_OWNERS; i++) {
+        if (s->owners[i] == tgid) return;
+    }
+    if (s->owner_count < SOCKET_MAX_OWNERS) {
+        s->owners[s->owner_count++] = tgid;
+    }
+}
+
+static int socket_authorize(Socket* s, uint32_t caller_tid) {
+    if (!s || !s->active || caller_tid == 0) return 0;
+    // Fast path: creator thread or primary owner tgid.
+    if (caller_tid == s->owner_tid || caller_tid == s->owner_tgid) {
+        return 1;
+    }
+    for (uint8_t i = 0; i < s->owner_count && i < SOCKET_MAX_OWNERS; i++) {
+        if (s->owners[i] == caller_tid) return 1;
+    }
+    // Slow path: sibling thread in same process, or descendant after TCPIP_ADDREF.
+    TcpipCallerInfo info;
+    if (tcpip_lookup_caller(caller_tid, &info) == 0) {
+        for (uint8_t i = 0; i < s->owner_count && i < SOCKET_MAX_OWNERS; i++) {
+            if (s->owners[i] == info.tgid) return 1;
+        }
+        if (s->inheritable) {
+            uint32_t child_tgid = 0;
+            if (tcpip_is_descendant_of_owners(
+                    caller_tid, s->owners, s->owner_count, &child_tgid)) {
+                socket_add_owner(s, child_tgid);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static Socket* socket_resolve(uint64_t raw_id, uint32_t caller_tid) {
+    if (raw_id > 0x7FFFU) return NULL;
+    int idx = (int)(raw_id & 0x7FU);
+    uint8_t gen = (uint8_t)((raw_id >> 7) & 0xFFU);
+    if (idx < 0 || idx >= MAX_SOCKETS || gen == 0) return NULL;
+    Socket* s = &g_sockets[idx];
+    if (!s->active || s->generation != gen) return NULL;
+    if (!socket_authorize(s, caller_tid)) return NULL;
+    return s;
+}
+
 static int socket_alloc(void) {
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (!g_sockets[i].active) return i;
@@ -16,12 +114,29 @@ static int socket_alloc(void) {
         }
     }
     if (victim >= 0) {
-        tcpip_free_ooo_queue(&g_sockets[victim]);
-        g_sockets[victim].tcp_state = TCP_CLOSED;
-        g_sockets[victim].active = 0;
+        tcpip_socket_teardown(&g_sockets[victim]);
         return victim;
     }
     return -1;
+}
+
+static void abort_pending_children(Socket* ls) {
+    if (!ls) return;
+    for (int i = 0; i < ls->pending_count; i++) {
+        int cidx = ls->pending[i];
+        if (cidx < 0 || cidx >= MAX_SOCKETS || !g_sockets[cidx].active) continue;
+        Socket* child = &g_sockets[cidx];
+        if (child->tcp_state == TCP_SYN_RECEIVED
+            || child->tcp_state == TCP_ESTABLISHED
+            || child->tcp_state == TCP_CLOSE_WAIT) {
+            tcpip_tcp_send_rst(child->local_ip, child->remote_ip,
+                               child->local_port, child->remote_port,
+                               child->seq_num);
+        }
+        child->parent_idx = -1;
+        tcpip_socket_teardown(child);
+    }
+    ls->pending_count = 0;
 }
 
 void tcpip_handle_request(IpcMessage* msg) {
@@ -43,41 +158,100 @@ void tcpip_handle_request(IpcMessage* msg) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED, 0);
             return;
         }
+        uint32_t tgid = msg->from_pid;
+        uint32_t uid = UINT32_MAX;
+        caller_identity(msg->from_pid, &tgid, &uid);
+
+        uint8_t next_gen = g_slot_gen[idx] == 255U ? 1U : (uint8_t)(g_slot_gen[idx] + 1U);
+        g_slot_gen[idx] = next_gen;
+
         Socket* s = &g_sockets[idx];
         memset(s, 0, sizeof(*s));
         s->active = 1;
         s->refcount = 1;
-        s->type = type;
+        s->generation = next_gen;
+        s->type = (uint8_t)type;
+        s->owner_tid = msg->from_pid;
+        s->owner_tgid = tgid;
+        s->owner_uid = uid;
+        s->owners[0] = tgid;
+        s->owner_count = 1;
+        s->hash_next = -1;
+        s->parent_idx = -1;
         s->udp_head = -1;
         s->udp_tail = -1;
         s->ooo_head = -1;
         s->tcp_state = (type == SOCK_STREAM) ? TCP_CLOSED : 0;
-        sys_ipc_reply((uint64_t)idx, 0);
+        sys_ipc_reply((uint64_t)socket_encode_id(idx, next_gen), 0);
         break;
     }
 
     case TCPIP_BIND: {
-        int idx = (int)msg->arg0;
-        uint32_t ip = (uint32_t)(msg->arg1 >> 32);
-        uint16_t port = (uint16_t)(msg->arg1 & 0xFFFFU);
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
+        if (s->type == SOCK_STREAM && s->tcp_state != TCP_CLOSED) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        int idx = tcpip_socket_index(s);
+        uint32_t ip = (uint32_t)(msg->arg1 >> 32);
+        uint16_t port = (uint16_t)(msg->arg1 & 0xFFFFU);
+
+        // Require euid == 0 to bind privileged ports < 1024 (SN-NET-01),
+        // except TCP port 22 for holders of the dedicated tcpip.sshd remote.
+        TcpipCallerInfo caller = { 0 };
+        int have_caller = (tcpip_lookup_caller(msg->from_pid, &caller) == 0);
+        uint32_t caller_uid = have_caller ? caller.uid : UINT32_MAX;
+        if (port != 0 && port < 1024U) {
+            int allowed = (have_caller && caller_uid == 0U);
+            if (!allowed && s->type == SOCK_STREAM && port == 22U
+                && have_caller && tcpip_caller_has_port22_grant(&caller)) {
+                allowed = 1;
+            }
+            if (!allowed) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+                return;
+            }
+        }
+
         if (port == 0) port = tcpip_alloc_ephemeral_port();
-        Socket* s = &g_sockets[idx];
+
+        // Consistent SO_REUSEADDR conflict enforcement (SN-NET-01).
         for (int i = 0; i < MAX_SOCKETS; i++) {
             if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
                 || g_sockets[i].local_port != port) {
                 continue;
             }
-            if (g_sockets[i].local_ip == 0 || ip == 0 || g_sockets[i].local_ip == ip) {
-                if (!s->reuseaddr || g_sockets[i].tcp_state == TCP_LISTEN) {
-                    sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
-                    return;
+            const Socket* other = &g_sockets[i];
+            int ip_overlap = (other->local_ip == 0 || ip == 0 || other->local_ip == ip);
+            if (!ip_overlap) continue;
+
+            int allow_reuse = 0;
+            if (s->type == SOCK_STREAM) {
+                if (s->reuseaddr && other->tcp_state == TCP_TIME_WAIT) {
+                    allow_reuse = 1;
+                } else if (s->reuseaddr && other->reuseaddr
+                           && other->local_ip != ip
+                           && other->tcp_state != TCP_LISTEN
+                           && (caller_uid == 0U || other->owner_uid == caller_uid)) {
+                    allow_reuse = 1;
+                }
+            } else {
+                // UDP: both sockets must opt into SO_REUSEADDR and belong to same user/root.
+                if (s->reuseaddr && other->reuseaddr
+                    && (caller_uid == 0U || other->owner_uid == caller_uid)) {
+                    allow_reuse = 1;
                 }
             }
+            if (!allow_reuse) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
+                return;
+            }
         }
+
         s->local_ip = ip;
         s->local_port = port;
         sys_ipc_reply(0, 0);
@@ -85,14 +259,17 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_LISTEN: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         if (s->type != SOCK_STREAM) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+            return;
+        }
+        if (s->tcp_state != TCP_CLOSED && s->tcp_state != TCP_LISTEN) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
             return;
         }
         if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
@@ -102,12 +279,11 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_ACCEPT: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         if (s->tcp_state != TCP_LISTEN) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
             return;
@@ -130,19 +306,31 @@ void tcpip_handle_request(IpcMessage* msg) {
             s->pending[i - 1] = s->pending[i];
         }
         s->pending_count--;
-        sys_ipc_reply((uint64_t)new_idx, 0);
+
+        Socket* child = &g_sockets[new_idx];
+        uint32_t tgid = msg->from_pid;
+        uint32_t uid = UINT32_MAX;
+        caller_identity(msg->from_pid, &tgid, &uid);
+        child->parent_idx = -1;
+        child->owner_tid = msg->from_pid;
+        child->owner_tgid = tgid;
+        child->owner_uid = uid;
+        child->owners[0] = tgid;
+        child->owner_count = 1;
+        child->inheritable = 0;
+
+        sys_ipc_reply((uint64_t)socket_encode_id(new_idx, child->generation), 0);
         break;
     }
 
     case TCPIP_CONNECT: {
-        int idx = (int)msg->arg0;
-        uint32_t dst_ip = (uint32_t)(msg->arg1 >> 32);
-        uint16_t dst_port = (uint16_t)(msg->arg1 & 0xFFFFU);
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
+        uint32_t dst_ip = (uint32_t)(msg->arg1 >> 32);
+        uint16_t dst_port = (uint16_t)(msg->arg1 & 0xFFFFU);
         if (s->type == SOCK_DGRAM && dst_ip == 0 && dst_port == 0) {
             s->remote_ip = 0;
             s->remote_port = 0;
@@ -161,6 +349,11 @@ void tcpip_handle_request(IpcMessage* msg) {
             sys_ipc_reply(0, 0);
             return;
         }
+        // Reject TCPIP_CONNECT unless TCP socket is in TCP_CLOSED (SN-NET-04).
+        if (s->tcp_state != TCP_CLOSED) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
         s->remote_ip = dst_ip;
         s->remote_port = dst_port;
         if (s->local_ip == 0) {
@@ -168,38 +361,54 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
         if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
         s->last_error = 0;
+        s->send_buf_head = 0;
         s->send_buf_len = 0;
+        s->recv_buf_head = 0;
         s->recv_buf_len = 0;
         tcpip_free_ooo_queue(s);
+        tcpip_socket_init_tcp_cc(s);
         s->retransmit_count = 0;
-        uint32_t isn = (uint32_t)(tcpip_uptime_ms() ^ ((uint32_t)g_my_pid << 16)
-                                  ^ ((uint32_t)s->local_port << 8) ^ (uint32_t)idx);
+
+        uint32_t isn = tcpip_generate_isn(s->local_ip, s->local_port, dst_ip, dst_port);
+        uint64_t now = tcpip_uptime_ms();
         s->tcp_state = TCP_SYN_SENT;
-        tcpip_tcp_send_segment(s->local_ip, dst_ip, s->local_port, dst_port,
-                         isn, 0, TCP_SYN, NULL, 0);
         s->seq_num = isn + 1U;
         s->send_una_seq = s->seq_num;
-        s->retransmit_time = tcpip_uptime_ms() + TCP_RETRANSMIT_MS;
+        s->retransmit_time = now + TCP_RTO_INIT_MS;
+        s->rtt_measuring = 1;
+        s->rtt_seq = isn;
+        s->rtt_time = now;
+
+        tcpip_tcp_hash_add(s);
+        tcpip_tcp_send_segment(s->local_ip, dst_ip, s->local_port, dst_port,
+                               isn, 0, TCP_SYN, NULL, 0);
         sys_ipc_reply(0, 0);
         break;
     }
 
     case TCPIP_SEND: {
-        int idx = (int)msg->arg1;
-        uint32_t data_len = msg->buf_len;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
+        uint32_t data_len = msg->buf_len;
+        if (data_len > TCPIP_IPC_MAX_BUF) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
         if (s->type == SOCK_DGRAM) {
             if (s->remote_port == 0) {
                 sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_STATE, 0);
                 return;
             }
             if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
-            tcpip_udp_send_packet(s->remote_ip, s->local_port, s->remote_port,
-                            ipc_buf, data_len);
+            int rc = tcpip_udp_send_packet(s->remote_ip, s->local_port, s->remote_port,
+                                           ipc_buf, data_len);
+            if (rc < 0) {
+                sys_ipc_reply((uint64_t)(int64_t)rc, 0);
+                return;
+            }
             sys_ipc_reply((uint64_t)data_len, 0);
             return;
         }
@@ -216,34 +425,30 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
         uint32_t accept = data_len <= free_space ? data_len : free_space;
         if (accept > 0) {
-            memcpy(g_sock_send_bufs[idx] + s->send_buf_len, ipc_buf, accept);
-            uint32_t off = 0;
-            while (off < accept) {
-                uint32_t seg = accept - off;
-                if (seg > TCP_MSS) seg = TCP_MSS;
-                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                           s->local_port, s->remote_port,
-                                           s->seq_num, s->ack_num, TCP_ACK | TCP_PSH,
-                                           g_sock_send_bufs[idx] + s->send_buf_len + off,
-                                           (uint16_t)seg, tcpip_socket_window(s));
-                s->seq_num += seg;
-                off += seg;
+            if (tcpip_ensure_send_buf(s) < 0) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
+                return;
             }
+            tcpip_ring_write(s->send_buf, s->send_buf_head, s->send_buf_len,
+                             ipc_buf, accept);
             s->send_buf_len += accept;
-            s->retransmit_time = tcpip_uptime_ms() + TCP_RETRANSMIT_MS;
+            tcpip_tcp_transmit(s);
         }
         sys_ipc_reply((uint64_t)accept, 0);
         break;
     }
 
     case TCPIP_RECV: {
-        int idx = (int)(msg->arg1 & 0xFFFFU);
+        uint64_t raw_id = msg->arg1 & 0xFFFFU;
         int peek = (int)((msg->arg1 >> 16) & 1U);
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(raw_id, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
+        uint32_t req_len = msg->buf_len;
+        if (req_len > TCPIP_IPC_MAX_BUF) req_len = TCPIP_IPC_MAX_BUF;
+
         if (s->type == SOCK_DGRAM) {
             if (s->udp_head < 0) {
                 sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK, 0);
@@ -251,7 +456,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             }
             int slot_idx = s->udp_head;
             UdpPacketSlot* pkt = &g_udp_pool[slot_idx];
-            uint32_t copy_len = pkt->len <= msg->buf_len ? pkt->len : msg->buf_len;
+            uint32_t copy_len = pkt->len <= req_len ? pkt->len : req_len;
             if (copy_len > 0) memcpy(ipc_buf, pkt->data, copy_len);
             if (!peek) {
                 s->udp_head = pkt->next;
@@ -263,18 +468,17 @@ void tcpip_handle_request(IpcMessage* msg) {
             sys_ipc_reply((uint64_t)copy_len, 0);
             return;
         }
-        if (s->recv_buf_len > 0) {
+        if (s->recv_buf_len > 0 && s->recv_buf) {
             uint32_t old_win = tcpip_socket_window(s);
-            uint32_t copy_len = s->recv_buf_len <= msg->buf_len
-                ? s->recv_buf_len : msg->buf_len;
-            if (copy_len > 0) memcpy(ipc_buf, g_sock_recv_bufs[idx], copy_len);
+            uint32_t copy_len = s->recv_buf_len <= req_len ? s->recv_buf_len : req_len;
+            if (copy_len > 0) {
+                tcpip_ring_read_at(s->recv_buf, s->recv_buf_head, 0,
+                                   ipc_buf, copy_len);
+            }
             if (!peek && copy_len > 0) {
-                uint32_t rem = s->recv_buf_len - copy_len;
-                if (rem > 0) {
-                    memmove(g_sock_recv_bufs[idx],
-                            g_sock_recv_bufs[idx] + copy_len, rem);
-                }
-                s->recv_buf_len = rem;
+                // O(1) circular ring consume (PERF-NET-02).
+                s->recv_buf_head = (s->recv_buf_head + copy_len) & SOCK_BUF_MASK;
+                s->recv_buf_len -= copy_len;
                 uint32_t new_win = tcpip_socket_window(s);
                 if ((s->tcp_state == TCP_ESTABLISHED
                      || s->tcp_state == TCP_FIN_WAIT_1
@@ -308,12 +512,11 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_CLOSE: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         if (s->refcount > 1U) {
             s->refcount--;
             sys_ipc_reply(0, 0);
@@ -322,83 +525,111 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->refcount = 0;
         tcpip_free_ooo_queue(s);
         if (s->type == SOCK_DGRAM) {
-            tcpip_free_udp_queue(s);
-            s->active = 0;
-            tcpip_notify_state();
+            tcpip_notify_socket(s);
+            tcpip_socket_teardown(s);
             sys_ipc_reply(0, 0);
             return;
         }
+        if (s->tcp_state == TCP_LISTEN) {
+            // Free/abort all queued pending[] child sockets on listener close (SN-NET-04).
+            abort_pending_children(s);
+            tcpip_notify_socket(s);
+            tcpip_socket_teardown(s);
+            sys_ipc_reply(0, 0);
+            return;
+        }
+        // Release receive buffer eagerly since application closed its descriptor.
+        if (s->recv_buf) {
+            (void)sys_munmap(s->recv_buf, SOCK_BUF_CAP);
+            s->recv_buf = NULL;
+            s->recv_buf_head = 0;
+            s->recv_buf_len = 0;
+        }
         if (s->tcp_state == TCP_ESTABLISHED) {
             if (!s->shut_wr) {
-                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                           s->local_port, s->remote_port,
-                                           s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
-                                           NULL, 0, tcpip_socket_window(s));
-                s->seq_num++;
                 s->shut_wr = 1;
+                s->fin_pending = 1;
+                tcpip_tcp_transmit(s);
             }
             s->tcp_state = TCP_FIN_WAIT_1;
             s->retransmit_time = tcpip_uptime_ms() + 3000U;
+            tcpip_notify_socket(s);
         } else if (s->tcp_state == TCP_CLOSE_WAIT) {
             if (!s->shut_wr) {
-                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                           s->local_port, s->remote_port,
-                                           s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
-                                           NULL, 0, tcpip_socket_window(s));
-                s->seq_num++;
                 s->shut_wr = 1;
+                s->fin_pending = 1;
+                tcpip_tcp_transmit(s);
             }
             s->tcp_state = TCP_LAST_ACK;
             s->retransmit_time = tcpip_uptime_ms() + 3000U;
+            tcpip_notify_socket(s);
         } else if (s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_FIN_WAIT_2
                    || s->tcp_state == TCP_CLOSING || s->tcp_state == TCP_LAST_ACK) {
             s->retransmit_time = tcpip_uptime_ms() + 3000U;
+            tcpip_notify_socket(s);
         } else if (s->tcp_state != TCP_TIME_WAIT) {
-            s->tcp_state = TCP_CLOSED;
-            s->active = 0;
+            tcpip_notify_socket(s);
+            tcpip_socket_teardown(s);
+        } else {
+            // TIME_WAIT with refcount == 0: free send_buf immediately, keep slot until timer.
+            if (s->send_buf) {
+                (void)sys_munmap(s->send_buf, SOCK_BUF_CAP);
+                s->send_buf = NULL;
+                s->send_buf_head = 0;
+                s->send_buf_len = 0;
+            }
+            tcpip_notify_socket(s);
         }
-        tcpip_notify_state();
         sys_ipc_reply(0, 0);
         break;
     }
 
     case TCPIP_SENDTO: {
         uint64_t packed = msg->arg1;
-        int idx = (int)((packed >> 16) & 0xFFFFU);
+        uint64_t raw_id = (packed >> 16) & 0xFFFFU;
         uint32_t dst_ip = (uint32_t)(packed >> 32);
         uint16_t dst_port = (uint16_t)(packed & 0xFFFFU);
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active
-            || g_sockets[idx].type != SOCK_DGRAM) {
+        Socket* s = socket_resolve(raw_id, msg->from_pid);
+        if (!s || s->type != SOCK_DGRAM) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
+        if (dst_port == 0 || msg->buf_len > TCPIP_IPC_MAX_BUF) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
         if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
-        tcpip_udp_send_packet(dst_ip, s->local_port, dst_port, ipc_buf, msg->buf_len);
+        int rc = tcpip_udp_send_packet(dst_ip, s->local_port, dst_port,
+                                       ipc_buf, msg->buf_len);
+        if (rc < 0) {
+            sys_ipc_reply((uint64_t)(int64_t)rc, 0);
+            return;
+        }
         sys_ipc_reply((uint64_t)msg->buf_len, 0);
         break;
     }
 
     case TCPIP_RECVFROM: {
-        int idx = (int)(msg->arg1 & 0xFFFFU);
+        uint64_t raw_id = msg->arg1 & 0xFFFFU;
         int peek = (int)((msg->arg1 >> 16) & 1U);
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active
-            || g_sockets[idx].type != SOCK_DGRAM) {
+        Socket* s = socket_resolve(raw_id, msg->from_pid);
+        if (!s || s->type != SOCK_DGRAM) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        if (msg->buf_len < sizeof(NevaTcpipUdpHeaderV1)) {
+        uint32_t req_len = msg->buf_len;
+        if (req_len > TCPIP_IPC_MAX_BUF) req_len = TCPIP_IPC_MAX_BUF;
+        if (req_len < sizeof(NevaTcpipUdpHeaderV1)) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         if (s->udp_head < 0) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK, 0);
             return;
         }
         int slot_idx = s->udp_head;
         UdpPacketSlot* pkt = &g_udp_pool[slot_idx];
-        uint32_t max_payload = msg->buf_len - (uint32_t)sizeof(NevaTcpipUdpHeaderV1);
+        uint32_t max_payload = req_len - (uint32_t)sizeof(NevaTcpipUdpHeaderV1);
         uint32_t copy_len = pkt->len <= max_payload ? pkt->len : max_payload;
         NevaTcpipUdpHeaderV1 hdr = {
             .src_ip = pkt->src_ip,
@@ -429,61 +660,55 @@ void tcpip_handle_request(IpcMessage* msg) {
         break;
 
     case TCPIP_POLL: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)TCPIP_READY_ERR, 0);
             return;
         }
-        sys_ipc_reply((uint64_t)tcpip_socket_ready_mask(&g_sockets[idx]), 0);
+        sys_ipc_reply((uint64_t)tcpip_socket_ready_mask(s), 0);
         break;
     }
 
     case TCPIP_SHUTDOWN: {
-        int idx = (int)msg->arg0;
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
         int how = (int)msg->arg1;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         if (how == 0 || how == 2) s->shut_rd = 1;
         if ((how == 1 || how == 2) && !s->shut_wr) {
             s->shut_wr = 1;
             if (s->type == SOCK_STREAM
                 && (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT)) {
-                tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                           s->local_port, s->remote_port,
-                                           s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
-                                           NULL, 0, tcpip_socket_window(s));
-                s->seq_num++;
+                s->fin_pending = 1;
+                tcpip_tcp_transmit(s);
                 s->tcp_state = (s->tcp_state == TCP_ESTABLISHED)
                     ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;
             }
         }
-        tcpip_notify_state();
+        tcpip_notify_socket(s);
         sys_ipc_reply(0, 0);
         break;
     }
 
     case TCPIP_GETSOCKNAME: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         uint32_t ip = s->local_ip ? s->local_ip : g_ip;
         sys_ipc_reply(((uint64_t)ip << 32) | (uint64_t)s->local_port, 0);
         break;
     }
 
     case TCPIP_GETPEERNAME: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         if (s->remote_port == 0) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND, 0);
             return;
@@ -493,12 +718,11 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_GETSTATE: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
         uint64_t val = ((uint64_t)(uint32_t)s->last_error << 32)
                      | (uint32_t)s->tcp_state;
         sys_ipc_reply(val, 0);
@@ -506,26 +730,31 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_GETTYPE: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        sys_ipc_reply((uint64_t)g_sockets[idx].type, 0);
+        sys_ipc_reply((uint64_t)s->type, 0);
         break;
     }
 
     case TCPIP_DUP_EVENT: {
-        if (!g_state_event) {
-            int64_t ev = sys_event_create(0, 64);
-            if (ev <= 0 || ev > UINT32_MAX) {
-                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
+        // Supports per-socket wait event when arg0 != 0 (encoded sock_id) and
+        // per-process wait event when arg0 == 0 (ABI-compatible with libc/musl, PERF-NET-04).
+        uint32_t dup = 0;
+        if (msg->arg0 != 0) {
+            Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+            if (!s) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
                 return;
             }
-            g_state_event = (uint32_t)ev;
+            dup = tcpip_dup_socket_event(s);
+        } else {
+            uint32_t tgid = msg->from_pid;
+            caller_identity(msg->from_pid, &tgid, NULL);
+            dup = tcpip_dup_pid_event(tgid);
         }
-        uint32_t dup = sys_handle_dup(
-            g_state_event, HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
         if (!dup) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NO_MEMORY, 0);
             return;
@@ -540,14 +769,13 @@ void tcpip_handle_request(IpcMessage* msg) {
         break;
 
     case TCPIP_SETOPT: {
-        int idx = (int)msg->arg0;
-        uint32_t opt = (uint32_t)(msg->arg1 >> 32);
-        uint32_t val = (uint32_t)(msg->arg1 & 0xFFFFFFFFU);
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        Socket* s = &g_sockets[idx];
+        uint32_t opt = (uint32_t)(msg->arg1 >> 32);
+        uint32_t val = (uint32_t)(msg->arg1 & 0xFFFFFFFFU);
         if (opt == TCPIP_OPT_REUSEADDR) s->reuseaddr = val ? 1 : 0;
         else if (opt == TCPIP_OPT_NODELAY) s->nodelay = val ? 1 : 0;
         sys_ipc_reply(0, 0);
@@ -555,19 +783,27 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_ADDREF: {
-        int idx = (int)msg->arg0;
-        if (idx < 0 || idx >= MAX_SOCKETS || !g_sockets[idx].active) {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
             return;
         }
-        g_sockets[idx].refcount++;
+        // Prevent uint16_t refcount overflow (SN-NET-08).
+        if (s->refcount == UINT16_MAX) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_OVERFLOW, 0);
+            return;
+        }
+        s->refcount++;
+        s->inheritable = 1;
         sys_ipc_reply(0, 0);
         break;
     }
 
     case TCPIP_RENDEZVOUS_REGISTER: {
+        uint32_t tgid = msg->from_pid;
+        caller_identity(msg->from_pid, &tgid, NULL);
         int64_t rc = tcpip_rendezvous_register(
-            msg->arg0, msg->arg1, msg->handle);
+            tgid, msg->arg0, msg->arg1, msg->handle);
         sys_ipc_reply((uint64_t)rc, 0);
         break;
     }
@@ -581,7 +817,9 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_RENDEZVOUS_UNREGISTER: {
-        int64_t rc = tcpip_rendezvous_unregister(msg->arg0, msg->arg1);
+        uint32_t tgid = msg->from_pid;
+        caller_identity(msg->from_pid, &tgid, NULL);
+        int64_t rc = tcpip_rendezvous_unregister(tgid, msg->arg0, msg->arg1);
         sys_ipc_reply((uint64_t)rc, 0);
         break;
     }
@@ -591,4 +829,3 @@ void tcpip_handle_request(IpcMessage* msg) {
         break;
     }
 }
-

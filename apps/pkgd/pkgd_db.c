@@ -18,36 +18,81 @@ static int exec_sql(sqlite3* db, const char* sql, char* err, size_t err_sz) {
     return 0;
 }
 
-static char* str_array_to_json(char** arr, size_t count) {
-    size_t cap = 32;
-    for (size_t i = 0; i < count; i++) {
-        cap += strlen(arr[i]) * 2 + 4;
+static void sb_append_n(char** buf, size_t* len, size_t* cap, const char* s, size_t slen) {
+    if (slen == 0 && *buf != NULL) return;
+    if (*len + slen + 1 > *cap) {
+        size_t ncap = (*cap == 0) ? 512 : *cap;
+        while (ncap < *len + slen + 1) ncap *= 2;
+        char* nb = realloc(*buf, ncap);
+        if (!nb) return;
+        *buf = nb;
+        *cap = ncap;
     }
-    char* out = malloc(cap);
-    if (!out) return NULL;
-    size_t pos = 0;
-    out[pos++] = '[';
-    for (size_t i = 0; i < count; i++) {
-        if (i > 0) out[pos++] = ',';
-        out[pos++] = '"';
-        for (const char* s = arr[i]; *s; s++) {
-            if (*s == '"' || *s == '\\') out[pos++] = '\\';
-            out[pos++] = *s;
+    if (slen > 0) memcpy(*buf + *len, s, slen);
+    *len += slen;
+    (*buf)[*len] = '\0';
+}
+
+static void sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
+    sb_append_n(buf, len, cap, s, strlen(s));
+}
+
+void pkgd_json_append_escaped(char** buf, size_t* len, size_t* cap, const char* s) {
+    sb_append_n(buf, len, cap, "\"", 1);
+    if (s) {
+        const unsigned char* p = (const unsigned char*)s;
+        while (*p) {
+            const unsigned char* span = p;
+            while (*p && *p >= 0x20U && *p != '"' && *p != '\\') p++;
+            if (p > span) {
+                sb_append_n(buf, len, cap, (const char*)span, (size_t)(p - span));
+            }
+            if (!*p) break;
+            if (*p == '"') sb_append_n(buf, len, cap, "\\\"", 2);
+            else if (*p == '\\') sb_append_n(buf, len, cap, "\\\\", 2);
+            else if (*p == '\n') sb_append_n(buf, len, cap, "\\n", 2);
+            else if (*p == '\r') sb_append_n(buf, len, cap, "\\r", 2);
+            else if (*p == '\t') sb_append_n(buf, len, cap, "\\t", 2);
+            else if (*p == '\b') sb_append_n(buf, len, cap, "\\b", 2);
+            else if (*p == '\f') sb_append_n(buf, len, cap, "\\f", 2);
+            else {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
+                sb_append_n(buf, len, cap, esc, 6);
+            }
+            p++;
         }
-        out[pos++] = '"';
     }
-    out[pos++] = ']';
-    out[pos] = '\0';
+    sb_append_n(buf, len, cap, "\"", 1);
+}
+
+static char* str_array_to_json(char** arr, size_t count) {
+    char* out = NULL;
+    size_t len = 0, cap = 0;
+    sb_append_n(&out, &len, &cap, "[", 1);
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0) sb_append_n(&out, &len, &cap, ",", 1);
+        pkgd_json_append_escaped(&out, &len, &cap, arr[i] ? arr[i] : "");
+    }
+    sb_append_n(&out, &len, &cap, "]", 1);
     return out;
+}
+
+static int db_hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
 }
 
 static void parse_json_str_array_simple(const char* json, char*** out_arr, size_t* out_count) {
     *out_arr = NULL;
     *out_count = 0;
     if (!json || json[0] != '[') return;
+    size_t arr_cap = 0;
     const char* p = json + 1;
     while (*p) {
-        while (*p && (*p == ' ' || *p == ',' || *p == '\t')) p++;
+        while (*p && (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
         if (*p == ']' || *p == '\0') break;
         if (*p != '"') break;
         p++;
@@ -56,7 +101,29 @@ static void parse_json_str_array_simple(const char* json, char*** out_arr, size_
         char* buf = malloc(cap);
         if (!buf) break;
         while (*p && *p != '"') {
-            if (*p == '\\' && p[1] != '\0') p++;
+            char ch = *p++;
+            if (ch == '\\' && *p != '\0') {
+                char esc = *p++;
+                if (esc == 'n') ch = '\n';
+                else if (esc == 'r') ch = '\r';
+                else if (esc == 't') ch = '\t';
+                else if (esc == 'b') ch = '\b';
+                else if (esc == 'f') ch = '\f';
+                else if (esc == 'u' && p[0] && p[1] && p[2] && p[3]) {
+                    int h0 = db_hex_val(p[0]);
+                    int h1 = db_hex_val(p[1]);
+                    int h2 = db_hex_val(p[2]);
+                    int h3 = db_hex_val(p[3]);
+                    if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                        ch = (char)(((h0 << 12) | (h1 << 8) | (h2 << 4) | h3) & 0xFF);
+                        p += 4;
+                    } else {
+                        ch = esc;
+                    }
+                } else {
+                    ch = esc;
+                }
+            }
             if (len + 2 > cap) {
                 cap *= 2;
                 char* nb = realloc(buf, cap);
@@ -66,16 +133,20 @@ static void parse_json_str_array_simple(const char* json, char*** out_arr, size_
                 }
                 buf = nb;
             }
-            buf[len++] = *p++;
+            buf[len++] = ch;
         }
         if (*p == '"') p++;
         buf[len] = '\0';
-        char** na = realloc(*out_arr, (*out_count + 1) * sizeof(char*));
-        if (!na) {
-            free(buf);
-            break;
+        if (*out_count == arr_cap) {
+            size_t ncap = (arr_cap == 0) ? 8 : (arr_cap * 2);
+            char** na = realloc(*out_arr, ncap * sizeof(char*));
+            if (!na) {
+                free(buf);
+                break;
+            }
+            *out_arr = na;
+            arr_cap = ncap;
         }
-        *out_arr = na;
         (*out_arr)[(*out_count)++] = buf;
     }
 }
@@ -119,45 +190,7 @@ void pkgd_format_signed_size(int64_t bytes, char* buf, size_t sz) {
     snprintf(buf, sz, "%c%s", bytes < 0 ? '-' : '+', mag);
 }
 
-static void sb_append(char** buf, size_t* len, size_t* cap, const char* s);
-
-void pkgd_json_append_escaped(char** buf, size_t* len, size_t* cap, const char* s) {
-    sb_append(buf, len, cap, "\"");
-    if (s) {
-        for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
-            char esc[8];
-            if (*p == '"') sb_append(buf, len, cap, "\\\"");
-            else if (*p == '\\') sb_append(buf, len, cap, "\\\\");
-            else if (*p == '\n') sb_append(buf, len, cap, "\\n");
-            else if (*p == '\r') sb_append(buf, len, cap, "\\r");
-            else if (*p == '\t') sb_append(buf, len, cap, "\\t");
-            else if (*p < 0x20U) {
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
-                sb_append(buf, len, cap, esc);
-            } else {
-                esc[0] = (char)*p;
-                esc[1] = '\0';
-                sb_append(buf, len, cap, esc);
-            }
-        }
-    }
-    sb_append(buf, len, cap, "\"");
-}
-
-static void sb_append(char** buf, size_t* len, size_t* cap, const char* s) {
-    size_t slen = strlen(s);
-    if (*len + slen + 1 > *cap) {
-        size_t ncap = (*cap == 0) ? 512 : *cap;
-        while (ncap < *len + slen + 1) ncap *= 2;
-        char* nb = realloc(*buf, ncap);
-        if (!nb) return;
-        *buf = nb;
-        *cap = ncap;
-    }
-    memcpy(*buf + *len, s, slen);
-    *len += slen;
-    (*buf)[*len] = '\0';
-}
+/* sb_append and pkgd_json_append_escaped defined above */
 
 int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
     if (pkgd_ensure_dir("/var/lib/pkg") != 0) {
@@ -246,7 +279,8 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
         ");"
         "CREATE TABLE IF NOT EXISTS repo_sync ("
         "  repo_name TEXT PRIMARY KEY,"
-        "  synced_at INTEGER NOT NULL"
+        "  synced_at INTEGER NOT NULL,"
+        "  serial INTEGER NOT NULL DEFAULT 0"
         ");";
     if (exec_sql(db, kSchema, err, err_sz) != 0) {
         sqlite3_close(db);
@@ -301,12 +335,56 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
     } else {
         sqlite3_finalize(chk);
     }
+    if (sqlite3_prepare_v2(db, "SELECT serial FROM repo_sync LIMIT 0", -1, &chk, NULL) != SQLITE_OK) {
+        if (exec_sql(db,
+                     "ALTER TABLE repo_sync ADD COLUMN serial INTEGER NOT NULL DEFAULT 0;",
+                     err,
+                     err_sz) != 0) {
+            sqlite3_close(db);
+            return -1;
+        }
+    } else {
+        sqlite3_finalize(chk);
+    }
     *out_db = db;
     return 0;
 }
 
 void pkgd_db_close(sqlite3* db) {
     if (db) sqlite3_close(db);
+}
+
+static int load_pkg_files_stmt(sqlite3_stmt* st, PkgPackage* pkg) {
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
+    sqlite3_bind_text(st, 1, pkg->name, -1, SQLITE_STATIC);
+    size_t cap = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char* path = (const char*)sqlite3_column_text(st, 0);
+        uint32_t mode = (uint32_t)sqlite3_column_int64(st, 1);
+        uint64_t size = (uint64_t)sqlite3_column_int64(st, 2);
+        const char* sha = (const char*)sqlite3_column_text(st, 3);
+        uint8_t is_cfg = (uint8_t)(sqlite3_column_int(st, 4) != 0);
+        if (pkg->files_count == cap) {
+            size_t ncap = (cap == 0) ? 16 : (cap * 2);
+            PkgFileEntry* nf = realloc(pkg->files, ncap * sizeof(PkgFileEntry));
+            if (!nf) {
+                sqlite3_reset(st);
+                return -1;
+            }
+            pkg->files = nf;
+            cap = ncap;
+        }
+        PkgFileEntry* fe = &pkg->files[pkg->files_count++];
+        memset(fe, 0, sizeof(*fe));
+        fe->path = strdup(path ? path : "");
+        fe->mode = mode;
+        fe->size = size;
+        fe->is_config = is_cfg;
+        if (sha) snprintf(fe->sha256_hex, sizeof(fe->sha256_hex), "%s", sha);
+    }
+    sqlite3_reset(st);
+    return 0;
 }
 
 static int load_pkg_files(sqlite3* db, PkgPackage* pkg) {
@@ -318,32 +396,12 @@ static int load_pkg_files(sqlite3* db, PkgPackage* pkg) {
                            NULL) != SQLITE_OK) {
         return -1;
     }
-    sqlite3_bind_text(st, 1, pkg->name, -1, SQLITE_STATIC);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        const char* path = (const char*)sqlite3_column_text(st, 0);
-        uint32_t mode = (uint32_t)sqlite3_column_int64(st, 1);
-        uint64_t size = (uint64_t)sqlite3_column_int64(st, 2);
-        const char* sha = (const char*)sqlite3_column_text(st, 3);
-        uint8_t is_cfg = (uint8_t)(sqlite3_column_int(st, 4) != 0);
-        PkgFileEntry* nf = realloc(pkg->files, (pkg->files_count + 1) * sizeof(PkgFileEntry));
-        if (!nf) {
-            sqlite3_finalize(st);
-            return -1;
-        }
-        pkg->files = nf;
-        PkgFileEntry* fe = &pkg->files[pkg->files_count++];
-        memset(fe, 0, sizeof(*fe));
-        fe->path = strdup(path ? path : "");
-        fe->mode = mode;
-        fe->size = size;
-        fe->is_config = is_cfg;
-        if (sha) snprintf(fe->sha256_hex, sizeof(fe->sha256_hex), "%s", sha);
-    }
+    int rc = load_pkg_files_stmt(st, pkg);
     sqlite3_finalize(st);
-    return 0;
+    return rc;
 }
 
-static void fill_pkg_from_row(sqlite3* db, sqlite3_stmt* st, PkgPackage* pkg) {
+static void fill_pkg_from_row(sqlite3* db, sqlite3_stmt* st, sqlite3_stmt* files_st, PkgPackage* pkg) {
     memset(pkg, 0, sizeof(*pkg));
     const char* name = (const char*)sqlite3_column_text(st, 0);
     const char* ver = (const char*)sqlite3_column_text(st, 1);
@@ -367,7 +425,8 @@ static void fill_pkg_from_row(sqlite3* db, sqlite3_stmt* st, PkgPackage* pkg) {
     parse_json_str_array_simple(prov, &pkg->provides, &pkg->provides_count);
     parse_json_str_array_simple(req, &pkg->requires, &pkg->requires_count);
     parse_json_str_array_simple(conf, &pkg->conflicts, &pkg->conflicts_count);
-    load_pkg_files(db, pkg);
+    if (files_st) (void)load_pkg_files_stmt(files_st, pkg);
+    else (void)load_pkg_files(db, pkg);
 }
 
 int pkgd_db_load_installed(sqlite3* db, PkgPackage** out_pkgs, size_t* out_count) {
@@ -383,15 +442,36 @@ int pkgd_db_load_installed(sqlite3* db, PkgPackage** out_pkgs, size_t* out_count
             NULL) != SQLITE_OK) {
         return -1;
     }
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        PkgPackage* np = realloc(*out_pkgs, (*out_count + 1) * sizeof(PkgPackage));
-        if (!np) {
-            sqlite3_finalize(st);
-            return -1;
-        }
-        *out_pkgs = np;
-        fill_pkg_from_row(db, st, &(*out_pkgs)[(*out_count)++]);
+    sqlite3_stmt* files_st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT path, mode, size, sha256, is_config FROM pkg_files WHERE pkg_name = ?1 ORDER BY path",
+            -1,
+            &files_st,
+            NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
     }
+    size_t cap = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        if (*out_count == cap) {
+            size_t ncap = (cap == 0) ? 16 : (cap * 2);
+            PkgPackage* np = realloc(*out_pkgs, ncap * sizeof(PkgPackage));
+            if (!np) {
+                sqlite3_finalize(files_st);
+                sqlite3_finalize(st);
+                for (size_t i = 0; i < *out_count; i++) pkg_package_free(&(*out_pkgs)[i]);
+                free(*out_pkgs);
+                *out_pkgs = NULL;
+                *out_count = 0;
+                return -1;
+            }
+            *out_pkgs = np;
+            cap = ncap;
+        }
+        fill_pkg_from_row(db, st, files_st, &(*out_pkgs)[(*out_count)++]);
+    }
+    sqlite3_finalize(files_st);
     sqlite3_finalize(st);
     return 0;
 }
@@ -410,7 +490,7 @@ int pkgd_db_get_package(sqlite3* db, const char* name, PkgPackage* out_pkg) {
     sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
     int found = 0;
     if (sqlite3_step(st) == SQLITE_ROW) {
-        fill_pkg_from_row(db, st, out_pkg);
+        fill_pkg_from_row(db, st, NULL, out_pkg);
         found = 1;
     }
     sqlite3_finalize(st);
@@ -600,7 +680,7 @@ static int upsert_package_in_db(sqlite3* db, const PkgPackage* pkg) {
     free(conf_j);
     if (rc != SQLITE_DONE) return -1;
 
-    for (size_t i = 0; i < pkg->files_count; i++) {
+    if (pkg->files_count > 0) {
         sqlite3_stmt* ins = NULL;
         if (sqlite3_prepare_v2(
                 db,
@@ -610,15 +690,22 @@ static int upsert_package_in_db(sqlite3* db, const PkgPackage* pkg) {
                 NULL) != SQLITE_OK) {
             return -1;
         }
-        sqlite3_bind_text(ins, 1, pkg->name, -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 2, pkg->files[i].path, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(ins, 3, (sqlite3_int64)pkg->files[i].mode);
-        sqlite3_bind_int64(ins, 4, (sqlite3_int64)pkg->files[i].size);
-        sqlite3_bind_text(ins, 5, pkg->files[i].sha256_hex, -1, SQLITE_STATIC);
-        sqlite3_bind_int(ins, 6, pkg->files[i].is_config ? 1 : 0);
-        rc = sqlite3_step(ins);
+        for (size_t i = 0; i < pkg->files_count; i++) {
+            sqlite3_reset(ins);
+            sqlite3_clear_bindings(ins);
+            sqlite3_bind_text(ins, 1, pkg->name, -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 2, pkg->files[i].path, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 3, (sqlite3_int64)pkg->files[i].mode);
+            sqlite3_bind_int64(ins, 4, (sqlite3_int64)pkg->files[i].size);
+            sqlite3_bind_text(ins, 5, pkg->files[i].sha256_hex, -1, SQLITE_STATIC);
+            sqlite3_bind_int(ins, 6, pkg->files[i].is_config ? 1 : 0);
+            rc = sqlite3_step(ins);
+            if (rc != SQLITE_DONE) {
+                sqlite3_finalize(ins);
+                return -1;
+            }
+        }
         sqlite3_finalize(ins);
-        if (rc != SQLITE_DONE) return -1;
     }
     return 0;
 }
@@ -642,8 +729,7 @@ static int delete_package_in_db(sqlite3* db, const char* name) {
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
-int pkgd_db_apply_pkg_changes(sqlite3* db, const PkgdTxStep* steps, size_t step_count) {
-    if (exec_sql(db, "BEGIN IMMEDIATE", NULL, 0) != 0) return -1;
+static int apply_steps_in_tx(sqlite3* db, const PkgdTxStep* steps, size_t step_count) {
     for (size_t i = 0; i < step_count; i++) {
         int rc = 0;
         if (steps[i].action == PKGD_STEP_ERASE) {
@@ -651,10 +737,52 @@ int pkgd_db_apply_pkg_changes(sqlite3* db, const PkgdTxStep* steps, size_t step_
         } else if (steps[i].new_pkg) {
             rc = upsert_package_in_db(db, steps[i].new_pkg);
         }
-        if (rc != 0) {
-            exec_sql(db, "ROLLBACK", NULL, 0);
-            return -1;
-        }
+        if (rc != 0) return -1;
+    }
+    return 0;
+}
+
+int pkgd_db_apply_pkg_changes(sqlite3* db, const PkgdTxStep* steps, size_t step_count) {
+    if (exec_sql(db, "BEGIN IMMEDIATE", NULL, 0) != 0) return -1;
+    if (apply_steps_in_tx(db, steps, step_count) != 0) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
+    }
+    if (exec_sql(db, "COMMIT", NULL, 0) != 0) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
+    }
+    return 0;
+}
+
+int pkgd_db_apply_pkg_changes_and_commit_tx(sqlite3* db,
+                                            int64_t tx_id,
+                                            const PkgdTxStep* steps,
+                                            size_t step_count) {
+    if (exec_sql(db, "BEGIN IMMEDIATE", NULL, 0) != 0) return -1;
+    if (apply_steps_in_tx(db, steps, step_count) != 0 ||
+        pkgd_db_set_tx_state(db, tx_id, "COMMITTED") != 0) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
+    }
+    if (exec_sql(db, "COMMIT", NULL, 0) != 0) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
+    }
+    return 0;
+}
+
+int pkgd_db_apply_undo_changes(sqlite3* db,
+                               int64_t target_tx_id,
+                               int64_t new_tx_id,
+                               const PkgdTxStep* steps,
+                               size_t step_count) {
+    if (exec_sql(db, "BEGIN IMMEDIATE", NULL, 0) != 0) return -1;
+    if (apply_steps_in_tx(db, steps, step_count) != 0 ||
+        pkgd_db_set_tx_state(db, target_tx_id, "UNDONE") != 0 ||
+        pkgd_db_set_tx_state(db, new_tx_id, "COMMITTED") != 0) {
+        exec_sql(db, "ROLLBACK", NULL, 0);
+        return -1;
     }
     if (exec_sql(db, "COMMIT", NULL, 0) != 0) {
         exec_sql(db, "ROLLBACK", NULL, 0);
@@ -1070,15 +1198,24 @@ int pkgd_db_load_repos(sqlite3* db, PkgRepoEntry** out_repos, size_t* out_count)
     if (sqlite3_prepare_v2(db, "SELECT name, url FROM repos ORDER BY name", -1, &st, NULL) != SQLITE_OK) {
         return -1;
     }
+    size_t cap = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
-        PkgRepoEntry* nr = realloc(*out_repos, (*out_count + 1) * sizeof(PkgRepoEntry));
-        if (!nr) {
-            sqlite3_finalize(st);
-            return -1;
+        if (*out_count == cap) {
+            size_t ncap = (cap == 0) ? 8 : (cap * 2);
+            PkgRepoEntry* nr = realloc(*out_repos, ncap * sizeof(PkgRepoEntry));
+            if (!nr) {
+                sqlite3_finalize(st);
+                pkgd_repos_free(*out_repos, *out_count);
+                *out_repos = NULL;
+                *out_count = 0;
+                return -1;
+            }
+            *out_repos = nr;
+            cap = ncap;
         }
-        *out_repos = nr;
         (*out_repos)[*out_count].name = strdup((const char*)sqlite3_column_text(st, 0));
         (*out_repos)[*out_count].url = strdup((const char*)sqlite3_column_text(st, 1));
+        (*out_repos)[*out_count].synced_at = 0;
         (*out_count)++;
     }
     sqlite3_finalize(st);
@@ -1098,7 +1235,8 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
                                const char* repo_name,
                                const char* repo_url,
                                const PkgCachedEntry* entries,
-                               size_t count) {
+                               size_t count,
+                               int64_t serial) {
     if (exec_sql(db, "BEGIN IMMEDIATE", NULL, 0) != 0) return -1;
     sqlite3_stmt* del = NULL;
     if (sqlite3_prepare_v2(db, "DELETE FROM repo_cache WHERE repo_name = ?1", -1, &del, NULL) != SQLITE_OK) {
@@ -1113,7 +1251,7 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
         return -1;
     }
 
-    for (size_t i = 0; i < count; i++) {
+    if (count > 0) {
         sqlite3_stmt* ins = NULL;
         if (sqlite3_prepare_v2(
                 db,
@@ -1126,29 +1264,39 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
             exec_sql(db, "ROLLBACK", NULL, 0);
             return -1;
         }
-        sqlite3_bind_text(ins, 1, repo_name, -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 2, entries[i].pkg.name, -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 3, entries[i].pkg.version, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(ins, 4, entries[i].pkg.release);
-        sqlite3_bind_text(ins, 5, entries[i].pkg.arch ? entries[i].pkg.arch : "aarch64", -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 6, entries[i].pkg.summary ? entries[i].pkg.summary : "", -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 7, entries[i].filename, -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 8, entries[i].pkg_sha256, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(ins, 9, (sqlite3_int64)entries[i].comp_size);
-        sqlite3_bind_int64(ins, 10, (sqlite3_int64)entries[i].raw_size);
-        sqlite3_bind_text(ins, 11, repo_url, -1, SQLITE_STATIC);
-        sqlite3_bind_text(ins, 12, entries[i].pkg.raw_manifest_json ? entries[i].pkg.raw_manifest_json : "{}", -1, SQLITE_STATIC);
-        rc = sqlite3_step(ins);
-        sqlite3_finalize(ins);
-        if (rc != SQLITE_DONE) {
-            exec_sql(db, "ROLLBACK", NULL, 0);
-            return -1;
+        for (size_t i = 0; i < count; i++) {
+            sqlite3_reset(ins);
+            sqlite3_clear_bindings(ins);
+            sqlite3_bind_text(ins, 1, repo_name, -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 2, entries[i].pkg.name, -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 3, entries[i].pkg.version, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 4, entries[i].pkg.release);
+            sqlite3_bind_text(ins, 5, entries[i].pkg.arch ? entries[i].pkg.arch : "aarch64", -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 6, entries[i].pkg.summary ? entries[i].pkg.summary : "", -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 7, entries[i].filename, -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 8, entries[i].pkg_sha256, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 9, (sqlite3_int64)entries[i].comp_size);
+            sqlite3_bind_int64(ins, 10, (sqlite3_int64)entries[i].raw_size);
+            sqlite3_bind_text(ins, 11, repo_url, -1, SQLITE_STATIC);
+            sqlite3_bind_text(ins, 12, entries[i].pkg.raw_manifest_json ? entries[i].pkg.raw_manifest_json : "{}", -1, SQLITE_STATIC);
+            rc = sqlite3_step(ins);
+            if (rc != SQLITE_DONE) {
+                sqlite3_finalize(ins);
+                exec_sql(db, "ROLLBACK", NULL, 0);
+                return -1;
+            }
         }
+        sqlite3_finalize(ins);
+    }
+
+    int64_t store_serial = serial;
+    if (store_serial <= 0) {
+        (void)pkgd_db_get_repo_serial(db, repo_name, &store_serial);
     }
     sqlite3_stmt* sync_st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "INSERT OR REPLACE INTO repo_sync (repo_name, synced_at) VALUES (?1, ?2)",
+            "INSERT OR REPLACE INTO repo_sync (repo_name, synced_at, serial) VALUES (?1, ?2, ?3)",
             -1,
             &sync_st,
             NULL) != SQLITE_OK) {
@@ -1157,6 +1305,7 @@ int pkgd_db_replace_repo_cache(sqlite3* db,
     }
     sqlite3_bind_text(sync_st, 1, repo_name, -1, SQLITE_STATIC);
     sqlite3_bind_int64(sync_st, 2, (sqlite3_int64)time(NULL));
+    sqlite3_bind_int64(sync_st, 3, store_serial);
     int sync_rc = sqlite3_step(sync_st);
     sqlite3_finalize(sync_st);
     if (sync_rc != SQLITE_DONE) {
@@ -1185,6 +1334,21 @@ int pkgd_db_get_repo_synced_at(sqlite3* db, const char* repo_name, int64_t* out_
     return 0;
 }
 
+int pkgd_db_get_repo_serial(sqlite3* db, const char* repo_name, int64_t* out_serial) {
+    if (!out_serial) return -1;
+    *out_serial = 0;
+    sqlite3_stmt* st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT serial FROM repo_sync WHERE repo_name = ?1", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, repo_name, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        *out_serial = sqlite3_column_int64(st, 0);
+    }
+    sqlite3_finalize(st);
+    return 0;
+}
+
 int pkgd_db_load_repo_cache(sqlite3* db, PkgCachedEntry** out_entries, size_t* out_count) {
     *out_entries = NULL;
     *out_count = 0;
@@ -1198,6 +1362,7 @@ int pkgd_db_load_repo_cache(sqlite3* db, PkgCachedEntry** out_entries, size_t* o
             NULL) != SQLITE_OK) {
         return -1;
     }
+    size_t cap = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
         const char* rname = (const char*)sqlite3_column_text(st, 0);
         const char* rurl = (const char*)sqlite3_column_text(st, 1);
@@ -1218,16 +1383,23 @@ int pkgd_db_load_repo_cache(sqlite3* db, PkgCachedEntry** out_entries, size_t* o
         if (sha) snprintf(ce.pkg_sha256, sizeof(ce.pkg_sha256), "%s", sha);
         ce.comp_size = csz;
         ce.raw_size = rsz;
-        PkgCachedEntry* na = realloc(*out_entries, (*out_count + 1) * sizeof(PkgCachedEntry));
-        if (!na) {
-            pkg_package_free(&ce.pkg);
-            free(ce.repo_name);
-            free(ce.repo_url);
-            free(ce.filename);
-            sqlite3_finalize(st);
-            return -1;
+        if (*out_count == cap) {
+            size_t ncap = (cap == 0) ? 16 : (cap * 2);
+            PkgCachedEntry* na = realloc(*out_entries, ncap * sizeof(PkgCachedEntry));
+            if (!na) {
+                pkg_package_free(&ce.pkg);
+                free(ce.repo_name);
+                free(ce.repo_url);
+                free(ce.filename);
+                sqlite3_finalize(st);
+                pkgd_cached_entries_free(*out_entries, *out_count);
+                *out_entries = NULL;
+                *out_count = 0;
+                return -1;
+            }
+            *out_entries = na;
+            cap = ncap;
         }
-        *out_entries = na;
         (*out_entries)[(*out_count)++] = ce;
     }
     sqlite3_finalize(st);

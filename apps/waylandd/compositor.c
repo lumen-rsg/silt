@@ -1,7 +1,70 @@
 #include "waylandd.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void rect_union_clamped(WaylanddRect* dst, int64_t x0, int64_t y0,
+                               int64_t x1, int64_t y1,
+                               int64_t max_w, int64_t max_h) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > max_w) x1 = max_w;
+    if (y1 > max_h) y1 = max_h;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    if (!dst->valid) {
+        dst->x0 = (int32_t)x0;
+        dst->y0 = (int32_t)y0;
+        dst->x1 = (int32_t)x1;
+        dst->y1 = (int32_t)y1;
+        dst->valid = 1;
+    } else {
+        if (x0 < dst->x0) dst->x0 = (int32_t)x0;
+        if (y0 < dst->y0) dst->y0 = (int32_t)y0;
+        if (x1 > dst->x1) dst->x1 = (int32_t)x1;
+        if (y1 > dst->y1) dst->y1 = (int32_t)y1;
+    }
+}
+
+void waylandd_damage_rect(WaylanddCompositor* comp, int32_t x, int32_t y,
+                          int32_t w, int32_t h) {
+    if (!comp || w <= 0 || h <= 0) return;
+    int64_t x0 = (int64_t)x;
+    int64_t y0 = (int64_t)y;
+    int64_t x1 = x0 + (int64_t)w;
+    int64_t y1 = y0 + (int64_t)h;
+    rect_union_clamped(&comp->damage, x0, y0, x1, y1,
+                       (int64_t)comp->width, (int64_t)comp->height);
+    if (comp->damage.valid) {
+        comp->dirty = 1;
+    }
+}
+
+void waylandd_damage_full(WaylanddCompositor* comp) {
+    if (!comp) return;
+    comp->full_damage = 1;
+    comp->damage.x0 = 0;
+    comp->damage.y0 = 0;
+    comp->damage.x1 = (int32_t)comp->width;
+    comp->damage.y1 = (int32_t)comp->height;
+    comp->damage.valid = (comp->width > 0 && comp->height > 0);
+    comp->dirty = 1;
+}
+
+void waylandd_damage_toplevel(WaylanddCompositor* comp,
+                              const WaylanddToplevel* tl) {
+    if (!comp || !tl || tl->width <= 0 || tl->height <= 0) return;
+    int64_t x0 = (int64_t)tl->x - WAYLANDD_BORDER_W;
+    int64_t y0 = (int64_t)tl->y - WAYLANDD_TITLEBAR_H - WAYLANDD_BORDER_W;
+    int64_t x1 = (int64_t)tl->x + (int64_t)tl->width + WAYLANDD_BORDER_W;
+    int64_t y1 = (int64_t)tl->y + (int64_t)tl->height + WAYLANDD_BORDER_W;
+    rect_union_clamped(&comp->damage, x0, y0, x1, y1,
+                       (int64_t)comp->width, (int64_t)comp->height);
+    if (comp->damage.valid) {
+        comp->dirty = 1;
+    }
+}
 
 static void clear_buffer_ref(struct wl_resource** ref,
                              struct wl_listener* listener) {
@@ -31,11 +94,28 @@ static void on_pending_buffer_destroy(struct wl_listener* listener,
 static void surface_destroy_resource(struct wl_resource* resource) {
     WaylanddSurface* surface = wl_resource_get_user_data(resource);
     if (!surface) return;
-    if (surface->comp->seat.kbd_focus == surface) {
-        waylandd_seat_set_kbd_focus(&surface->comp->seat, NULL);
+    wl_resource_set_user_data(resource, NULL);
+
+    WaylanddCompositor* comp = surface->comp;
+    WaylanddToplevel* lost_tl = NULL;
+    if (surface->xdg_surface) {
+        if (surface->xdg_surface->toplevel) {
+            lost_tl = surface->xdg_surface->toplevel;
+            waylandd_seat_cancel_grab(&comp->seat, lost_tl);
+            if (lost_tl->mapped) {
+                waylandd_damage_toplevel(comp, lost_tl);
+                lost_tl->mapped = 0;
+            }
+        }
+        surface->xdg_surface->surface = NULL;
+        surface->xdg_surface = NULL;
     }
-    if (surface->comp->seat.ptr_focus == surface) {
-        surface->comp->seat.ptr_focus = NULL;
+    if (comp->seat.kbd_focus == surface) {
+        waylandd_seat_set_kbd_focus(&comp->seat, NULL);
+        waylandd_focus_topmost_toplevel(comp, lost_tl);
+    }
+    if (comp->seat.ptr_focus == surface) {
+        comp->seat.ptr_focus = NULL;
     }
     clear_buffer_ref(&surface->buffer_resource,
                      &surface->buffer_destroy_listener);
@@ -45,10 +125,16 @@ static void surface_destroy_resource(struct wl_resource* resource) {
     WaylanddFrameCallback* tmp;
     wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
         wl_list_remove(&cb->link);
+        if (cb->resource) {
+            wl_resource_set_user_data(cb->resource, NULL);
+        }
         free(cb);
     }
     wl_list_for_each_safe(cb, tmp, &surface->pending_frame_callbacks, link) {
         wl_list_remove(&cb->link);
+        if (cb->resource) {
+            wl_resource_set_user_data(cb->resource, NULL);
+        }
         free(cb);
     }
     wl_list_remove(&surface->link);
@@ -69,6 +155,7 @@ static void surface_attach(struct wl_client* client,
     (void)x;
     (void)y;
     WaylanddSurface* surface = wl_resource_get_user_data(resource);
+    if (!surface) return;
     clear_buffer_ref(&surface->pending_buffer,
                      &surface->pending_buffer_destroy_listener);
     surface->has_pending_buffer = 1;
@@ -81,21 +168,34 @@ static void surface_attach(struct wl_client* client,
     }
 }
 
+static void accumulate_surface_damage(WaylanddSurface* surface,
+                                      int32_t x, int32_t y,
+                                      int32_t width, int32_t height) {
+    if (!surface || width <= 0 || height <= 0) return;
+    int64_t x0 = (int64_t)x;
+    int64_t y0 = (int64_t)y;
+    int64_t x1 = x0 + (int64_t)width;
+    int64_t y1 = y0 + (int64_t)height;
+    rect_union_clamped(&surface->pending_damage, x0, y0, x1, y1,
+                       WAYLANDD_MAX_SURFACE_DIM, WAYLANDD_MAX_SURFACE_DIM);
+    if (surface->pending_damage.valid) {
+        surface->has_pending_damage = 1;
+    }
+}
+
 static void surface_damage(struct wl_client* client,
                            struct wl_resource* resource,
                            int32_t x, int32_t y,
                            int32_t width, int32_t height) {
     (void)client;
-    (void)resource;
-    (void)x;
-    (void)y;
-    (void)width;
-    (void)height;
+    WaylanddSurface* surface = wl_resource_get_user_data(resource);
+    accumulate_surface_damage(surface, x, y, width, height);
 }
 
 static void frame_callback_destroy(struct wl_resource* resource) {
     WaylanddFrameCallback* cb = wl_resource_get_user_data(resource);
     if (cb) {
+        wl_resource_set_user_data(resource, NULL);
         wl_list_remove(&cb->link);
         free(cb);
     }
@@ -104,6 +204,7 @@ static void frame_callback_destroy(struct wl_resource* resource) {
 static void surface_frame(struct wl_client* client,
                           struct wl_resource* resource, uint32_t callback) {
     WaylanddSurface* surface = wl_resource_get_user_data(resource);
+    if (!surface) return;
     struct wl_resource* cb_res = wl_resource_create(
         client, &wl_callback_interface, 1, callback);
     if (!cb_res) {
@@ -141,7 +242,35 @@ static void surface_commit(struct wl_client* client,
                            struct wl_resource* resource) {
     (void)client;
     WaylanddSurface* surface = wl_resource_get_user_data(resource);
+    if (!surface) return;
+    WaylanddCompositor* comp = surface->comp;
+    int buffer_updated = 0;
+
     if (surface->has_pending_buffer) {
+        buffer_updated = 1;
+        if (surface->pending_buffer) {
+            struct wl_shm_buffer* check_buf =
+                wl_shm_buffer_get(surface->pending_buffer);
+            if (check_buf) {
+                int32_t bw = wl_shm_buffer_get_width(check_buf);
+                int32_t bh = wl_shm_buffer_get_height(check_buf);
+                int32_t bstride = wl_shm_buffer_get_stride(check_buf);
+                if (bw <= 0 || bh <= 0
+                    || bw > WAYLANDD_MAX_SURFACE_DIM
+                    || bh > WAYLANDD_MAX_SURFACE_DIM
+                    || (int64_t)bstride < (int64_t)bw * 4
+                    || (bstride % 4) != 0) {
+                    clear_buffer_ref(&surface->pending_buffer,
+                                     &surface->pending_buffer_destroy_listener);
+                    surface->has_pending_buffer = 0;
+                    wl_resource_post_error(
+                        resource, WL_DISPLAY_ERROR_INVALID_OBJECT,
+                        "invalid shm buffer dimensions or stride");
+                    return;
+                }
+            }
+        }
+
         if (surface->buffer_resource
             && surface->buffer_resource != surface->pending_buffer) {
             wl_buffer_send_release(surface->buffer_resource);
@@ -169,6 +298,7 @@ static void surface_commit(struct wl_client* client,
         surface->has_pending_buffer = 0;
     }
 
+    int had_frame_callbacks = !wl_list_empty(&surface->pending_frame_callbacks);
     wl_list_insert_list(surface->frame_callbacks.prev,
                         &surface->pending_frame_callbacks);
     wl_list_init(&surface->pending_frame_callbacks);
@@ -176,38 +306,70 @@ static void surface_commit(struct wl_client* client,
     if (surface->xdg_surface) {
         WaylanddXdgSurface* xs = surface->xdg_surface;
         if (!xs->configured) {
-            uint32_t serial = wl_display_next_serial(surface->comp->display);
-            xs->last_configure_serial = serial;
-            xs->configured = 1;
             if (xs->toplevel) {
-                struct wl_array states;
-                wl_array_init(&states);
-                if (surface->comp->seat.kbd_focus == surface
-                    || surface->comp->seat.kbd_focus == NULL) {
-                    uint32_t* s = wl_array_add(&states, sizeof(uint32_t));
-                    if (s) *s = 4U; // XDG_TOPLEVEL_STATE_ACTIVATED
-                }
-                wl_resource_post_event(
-                    xs->toplevel->resource, 0U, 0, 0, &states);
-                wl_array_release(&states);
+                waylandd_toplevel_send_configure(xs->toplevel, 0, 0, 0);
+            } else {
+                uint32_t serial = wl_display_next_serial(comp->display);
+                xs->last_configure_serial = serial;
+                xs->configured = 1;
+                wl_resource_post_event(xs->resource, 0U, serial);
             }
-            wl_resource_post_event(xs->resource, 0U, serial);
         }
         if (xs->toplevel) {
+            WaylanddToplevel* tl = xs->toplevel;
             if (surface->buffer_resource && surface->width > 0
                 && surface->height > 0) {
-                xs->toplevel->width = surface->width;
-                xs->toplevel->height = surface->height;
-                if (!xs->toplevel->mapped) {
-                    xs->toplevel->mapped = 1;
-                    waylandd_focus_toplevel(surface->comp, xs->toplevel);
+                int was_mapped = tl->mapped;
+                int size_changed = (tl->width != surface->width
+                                    || tl->height != surface->height);
+                if (was_mapped && size_changed) {
+                    waylandd_damage_toplevel(comp, tl);
+                }
+                tl->width = surface->width;
+                tl->height = surface->height;
+                if (!was_mapped) {
+                    tl->mapped = 1;
+                    waylandd_damage_toplevel(comp, tl);
+                    if (comp->seat.kbd_focus == NULL) {
+                        waylandd_focus_toplevel(comp, tl);
+                    }
+                } else if (size_changed) {
+                    waylandd_damage_toplevel(comp, tl);
+                } else if (surface->has_pending_damage
+                           && surface->pending_damage.valid) {
+                    int32_t dx0 = surface->pending_damage.x0;
+                    int32_t dy0 = surface->pending_damage.y0;
+                    int32_t dx1 = surface->pending_damage.x1;
+                    int32_t dy1 = surface->pending_damage.y1;
+                    if (dx1 > tl->width) dx1 = tl->width;
+                    if (dy1 > tl->height) dy1 = tl->height;
+                    if (dx0 < dx1 && dy0 < dy1) {
+                        waylandd_damage_rect(comp, tl->x + dx0, tl->y + dy0,
+                                             dx1 - dx0, dy1 - dy0);
+                    }
+                } else if (buffer_updated) {
+                    waylandd_damage_toplevel(comp, tl);
                 }
             } else if (!surface->buffer_resource) {
-                xs->toplevel->mapped = 0;
+                if (tl->mapped) {
+                    waylandd_seat_cancel_grab(&comp->seat, tl);
+                    waylandd_damage_toplevel(comp, tl);
+                    tl->mapped = 0;
+                    if (comp->seat.kbd_focus == surface) {
+                        waylandd_seat_set_kbd_focus(&comp->seat, NULL);
+                        waylandd_focus_topmost_toplevel(comp, tl);
+                    }
+                }
             }
         }
     }
-    surface->comp->dirty = 1;
+
+    surface->has_pending_damage = 0;
+    surface->pending_damage.valid = 0;
+
+    if (had_frame_callbacks) {
+        comp->dirty = 1;
+    }
 }
 
 static void surface_set_buffer_transform(struct wl_client* client,
@@ -231,11 +393,8 @@ static void surface_damage_buffer(struct wl_client* client,
                                   int32_t x, int32_t y,
                                   int32_t width, int32_t height) {
     (void)client;
-    (void)resource;
-    (void)x;
-    (void)y;
-    (void)width;
-    (void)height;
+    WaylanddSurface* surface = wl_resource_get_user_data(resource);
+    accumulate_surface_damage(surface, x, y, width, height);
 }
 
 static const struct wl_surface_interface g_surface_impl = {
@@ -383,48 +542,90 @@ int waylandd_compositor_init(WaylanddCompositor* comp) {
                           comp, bind_output)) {
         return -1;
     }
+    waylandd_damage_full(comp);
     return 0;
 }
 
-static void fill_rect(WaylanddCompositor* comp, int x, int y, int w, int h,
-                      uint32_t color) {
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + w > (int)comp->width ? (int)comp->width : x + w;
-    int y1 = y + h > (int)comp->height ? (int)comp->height : y + h;
-    uint32_t pitch = comp->stride / 4U;
-    for (int py = y0; py < y1; py++) {
-        uint32_t* row = comp->fb_pixels + (uint32_t)py * pitch;
-        for (int px = x0; px < x1; px++) {
+static void fill_rect_clipped(uint32_t* pixels, uint32_t pitch,
+                              const WaylanddRect* clip,
+                              int64_t x, int64_t y, int64_t w, int64_t h,
+                              uint32_t color) {
+    if (w <= 0 || h <= 0) return;
+    int64_t x0 = x > clip->x0 ? x : clip->x0;
+    int64_t y0 = y > clip->y0 ? y : clip->y0;
+    int64_t x1 = (x + w) < clip->x1 ? (x + w) : clip->x1;
+    int64_t y1 = (y + h) < clip->y1 ? (y + h) : clip->y1;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    for (int64_t py = y0; py < y1; py++) {
+        uint32_t* row = pixels + (size_t)py * (size_t)pitch;
+        for (int64_t px = x0; px < x1; px++) {
             row[px] = color;
         }
     }
 }
 
-static uint32_t blend_argb(uint32_t dst, uint32_t src) {
+static inline uint32_t mul_div255(uint32_t c, uint32_t a) {
+    uint32_t x = c * a + 128U;
+    return (x + (x >> 8)) >> 8;
+}
+
+static inline uint32_t blend_premul_argb(uint32_t dst, uint32_t src) {
     uint32_t a = src >> 24;
     if (a == 255U) return src;
-    if (a == 0U) return dst;
+    if (src == 0U) return dst;
     uint32_t inv = 255U - a;
-    uint32_t r = (((src >> 16) & 0xFFU) * a + ((dst >> 16) & 0xFFU) * inv) / 255U;
-    uint32_t g = (((src >> 8) & 0xFFU) * a + ((dst >> 8) & 0xFFU) * inv) / 255U;
-    uint32_t b = ((src & 0xFFU) * a + (dst & 0xFFU) * inv) / 255U;
+    uint32_t r = ((src >> 16) & 0xFFU) + mul_div255((dst >> 16) & 0xFFU, inv);
+    uint32_t g = ((src >> 8) & 0xFFU) + mul_div255((dst >> 8) & 0xFFU, inv);
+    uint32_t b = (src & 0xFFU) + mul_div255(dst & 0xFFU, inv);
+    if (r > 255U) r = 255U;
+    if (g > 255U) g = 255U;
+    if (b > 255U) b = 255U;
     return 0xFF000000U | (r << 16) | (g << 8) | b;
 }
 
-static void draw_cursor(WaylanddCompositor* comp, int32_t cx, int32_t cy) {
+static void draw_close_button(uint32_t* pixels, uint32_t pitch,
+                              const WaylanddRect* clip,
+                              const WaylanddToplevel* tl, int focused) {
+    if (tl->width < WAYLANDD_CLOSE_BTN_W + 4) return;
+    int64_t bx = (int64_t)tl->x + (int64_t)tl->width - WAYLANDD_CLOSE_BTN_W - 2;
+    int64_t by = (int64_t)tl->y - WAYLANDD_TITLEBAR_H + 3;
+    int64_t bw = WAYLANDD_CLOSE_BTN_W;
+    int64_t bh = WAYLANDD_TITLEBAR_H - 6;
+    uint32_t btn_col = focused ? 0xFFC04848U : 0xFF603838U;
+    fill_rect_clipped(pixels, pitch, clip, bx, by, bw, bh, btn_col);
+
+    // Draw an 'X' glyph inside the close button.
+    int64_t cx0 = bx + 5;
+    int64_t cy0 = by + 4;
+    for (int64_t i = 0; i < 10; i++) {
+        int64_t px1 = cx0 + i;
+        int64_t px2 = cx0 + 9 - i;
+        int64_t py = cy0 + i;
+        if (py >= clip->y0 && py < clip->y1) {
+            if (px1 >= clip->x0 && px1 < clip->x1) {
+                pixels[(size_t)py * (size_t)pitch + (size_t)px1] = 0xFFFFFFFFU;
+            }
+            if (px2 >= clip->x0 && px2 < clip->x1) {
+                pixels[(size_t)py * (size_t)pitch + (size_t)px2] = 0xFFFFFFFFU;
+            }
+        }
+    }
+}
+
+static void draw_cursor(uint32_t* pixels, uint32_t pitch,
+                        const WaylanddRect* clip, int32_t cx, int32_t cy) {
     static const uint8_t arrow[8] = {
         0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xE0, 0xB0, 0x18,
     };
-    uint32_t pitch = comp->stride / 4U;
     for (int dy = 0; dy < 8; dy++) {
-        int py = cy + dy;
-        if (py < 0 || py >= (int)comp->height) continue;
+        int64_t py = (int64_t)cy + dy;
+        if (py < clip->y0 || py >= clip->y1) continue;
         for (int dx = 0; dx < 8; dx++) {
-            int px = cx + dx;
-            if (px < 0 || px >= (int)comp->width) continue;
+            int64_t px = (int64_t)cx + dx;
+            if (px < clip->x0 || px >= clip->x1) continue;
             if ((arrow[dy] & (0x80U >> dx)) != 0) {
-                comp->fb_pixels[(uint32_t)py * pitch + (uint32_t)px] = 0xFFFFFFFFU;
+                pixels[(size_t)py * (size_t)pitch + (size_t)px] = 0xFFFFFFFFU;
             }
         }
     }
@@ -434,70 +635,167 @@ void waylandd_repaint(WaylanddCompositor* comp) {
     if (!comp->dirty) return;
     comp->dirty = 0;
 
-    if (!comp->fb_pixels) {
-        comp->fb_pixels = calloc(comp->fb_bytes, 1U);
-        if (!comp->fb_pixels) return;
+    WaylanddRect clip = {0};
+    if (comp->full_damage) {
+        clip.x0 = 0;
+        clip.y0 = 0;
+        clip.x1 = (int32_t)comp->width;
+        clip.y1 = (int32_t)comp->height;
+        clip.valid = (comp->width > 0 && comp->height > 0);
+    } else {
+        clip = comp->damage;
     }
+    comp->full_damage = 0;
+    comp->damage.valid = 0;
 
-    fill_rect(comp, 0, 0, (int)comp->width, (int)comp->height, 0xFF182028U);
-
-    WaylanddToplevel* tl;
-    wl_list_for_each(tl, &comp->toplevels, link) {
-        if (!tl->mapped || !tl->xdg_surface || !tl->xdg_surface->surface) {
-            continue;
+    if (clip.valid && clip.x0 < clip.x1 && clip.y0 < clip.y1) {
+        if (!comp->fb_pixels) {
+            comp->fb_pixels = calloc(comp->fb_bytes, 1U);
+            if (!comp->fb_pixels) goto send_callbacks;
         }
-        WaylanddSurface* surf = tl->xdg_surface->surface;
-        if (!surf->buffer_resource) continue;
-        struct wl_shm_buffer* shm_buf =
-            wl_shm_buffer_get(surf->buffer_resource);
-        if (!shm_buf) continue;
-
-        int focused = (comp->seat.kbd_focus == surf);
-        uint32_t border_col = focused ? 0xFF5882B4U : 0xFF384454U;
-        uint32_t title_col = focused ? 0xFF2E3B4EU : 0xFF222A35U;
-        fill_rect(comp,
-                  tl->x - WAYLANDD_BORDER_W,
-                  tl->y - WAYLANDD_TITLEBAR_H - WAYLANDD_BORDER_W,
-                  tl->width + 2 * WAYLANDD_BORDER_W,
-                  tl->height + WAYLANDD_TITLEBAR_H + 2 * WAYLANDD_BORDER_W,
-                  border_col);
-        fill_rect(comp, tl->x, tl->y - WAYLANDD_TITLEBAR_H,
-                  tl->width, WAYLANDD_TITLEBAR_H, title_col);
-
-        wl_shm_buffer_begin_access(shm_buf);
-        const uint8_t* src_base = wl_shm_buffer_get_data(shm_buf);
-        int32_t src_stride = wl_shm_buffer_get_stride(shm_buf);
-        uint32_t fmt = wl_shm_buffer_get_format(shm_buf);
-        int bw = wl_shm_buffer_get_width(shm_buf);
-        int bh = wl_shm_buffer_get_height(shm_buf);
-        uint32_t dst_pitch = comp->stride / 4U;
-
-        for (int sy = 0; sy < bh; sy++) {
-            int dy = tl->y + sy;
-            if (dy < 0 || dy >= (int)comp->height) continue;
-            const uint32_t* srow =
-                (const uint32_t*)(src_base + (size_t)sy * (size_t)src_stride);
-            uint32_t* drow = comp->fb_pixels + (uint32_t)dy * dst_pitch;
-            for (int sx = 0; sx < bw; sx++) {
-                int dx = tl->x + sx;
-                if (dx < 0 || dx >= (int)comp->width) continue;
-                uint32_t px = srow[sx];
-                if (fmt == WL_SHM_FORMAT_ARGB8888) {
-                    drow[dx] = blend_argb(drow[dx], px);
-                } else {
-                    drow[dx] = px | 0xFF000000U;
-                }
+        if (comp->is_virtio_gpu && !comp->shadow_pixels && comp->fb_bytes > 0) {
+            comp->shadow_pixels = calloc(comp->fb_bytes, 1U);
+            if (comp->shadow_pixels) {
+                clip.x0 = 0;
+                clip.y0 = 0;
+                clip.x1 = (int32_t)comp->width;
+                clip.y1 = (int32_t)comp->height;
             }
         }
-        wl_shm_buffer_end_access(shm_buf);
+
+        uint32_t* target = comp->shadow_pixels ? comp->shadow_pixels
+                                               : comp->fb_pixels;
+        uint32_t dst_pitch = comp->stride / 4U;
+
+        fill_rect_clipped(target, dst_pitch, &clip,
+                          0, 0, (int64_t)comp->width, (int64_t)comp->height,
+                          0xFF182028U);
+
+        WaylanddToplevel* tl;
+        wl_list_for_each(tl, &comp->toplevels, link) {
+            if (!tl->mapped || !tl->xdg_surface || !tl->xdg_surface->surface) {
+                continue;
+            }
+            WaylanddSurface* surf = tl->xdg_surface->surface;
+            if (!surf->buffer_resource) continue;
+            struct wl_shm_buffer* shm_buf =
+                wl_shm_buffer_get(surf->buffer_resource);
+            if (!shm_buf) continue;
+
+            int64_t frame_x0 = (int64_t)tl->x - WAYLANDD_BORDER_W;
+            int64_t frame_y0 = (int64_t)tl->y - WAYLANDD_TITLEBAR_H
+                               - WAYLANDD_BORDER_W;
+            int64_t frame_w = (int64_t)tl->width + 2 * WAYLANDD_BORDER_W;
+            int64_t frame_h = (int64_t)tl->height + WAYLANDD_TITLEBAR_H
+                              + 2 * WAYLANDD_BORDER_W;
+            if (frame_x0 >= clip.x1 || frame_y0 >= clip.y1
+                || frame_x0 + frame_w <= clip.x0
+                || frame_y0 + frame_h <= clip.y0) {
+                continue;
+            }
+
+            int focused = (comp->seat.kbd_focus == surf);
+            uint32_t border_col = focused ? 0xFF5882B4U : 0xFF384454U;
+            uint32_t title_col = focused ? 0xFF2E3B4EU : 0xFF222A35U;
+            fill_rect_clipped(target, dst_pitch, &clip,
+                              frame_x0, frame_y0, frame_w, frame_h,
+                              border_col);
+            fill_rect_clipped(target, dst_pitch, &clip,
+                              (int64_t)tl->x,
+                              (int64_t)tl->y - WAYLANDD_TITLEBAR_H,
+                              (int64_t)tl->width, WAYLANDD_TITLEBAR_H,
+                              title_col);
+            draw_close_button(target, dst_pitch, &clip, tl, focused);
+
+            wl_shm_buffer_begin_access(shm_buf);
+            const uint8_t* src_base = wl_shm_buffer_get_data(shm_buf);
+            int32_t src_stride = wl_shm_buffer_get_stride(shm_buf);
+            uint32_t fmt = wl_shm_buffer_get_format(shm_buf);
+            int32_t bw = wl_shm_buffer_get_width(shm_buf);
+            int32_t bh = wl_shm_buffer_get_height(shm_buf);
+
+            if (src_base && bw > 0 && bh > 0
+                && bw <= WAYLANDD_MAX_SURFACE_DIM
+                && bh <= WAYLANDD_MAX_SURFACE_DIM
+                && (int64_t)src_stride >= (int64_t)bw * 4
+                && (src_stride % 4) == 0) {
+                int64_t dst_x0 = (int64_t)tl->x;
+                int64_t dst_y0 = (int64_t)tl->y;
+                int64_t vis_x0 = dst_x0 > clip.x0 ? dst_x0 : clip.x0;
+                int64_t vis_y0 = dst_y0 > clip.y0 ? dst_y0 : clip.y0;
+                int64_t vis_x1 = (dst_x0 + bw) < clip.x1
+                                     ? (dst_x0 + bw) : clip.x1;
+                int64_t vis_y1 = (dst_y0 + bh) < clip.y1
+                                     ? (dst_y0 + bh) : clip.y1;
+
+                if (vis_x0 < vis_x1 && vis_y0 < vis_y1) {
+                    int32_t sx_start = (int32_t)(vis_x0 - dst_x0);
+                    int32_t sx_count = (int32_t)(vis_x1 - vis_x0);
+                    int32_t sy_start = (int32_t)(vis_y0 - dst_y0);
+                    int32_t sy_end = (int32_t)(vis_y1 - dst_y0);
+
+                    if (fmt == WL_SHM_FORMAT_XRGB8888) {
+                        size_t row_bytes = (size_t)sx_count * sizeof(uint32_t);
+                        for (int32_t sy = sy_start; sy < sy_end; sy++) {
+                            size_t dy = (size_t)(dst_y0 + sy);
+                            const uint32_t* srow = (const uint32_t*)(
+                                src_base + (size_t)sy * (size_t)src_stride);
+                            uint32_t* drow = target + dy * (size_t)dst_pitch
+                                             + (size_t)vis_x0;
+                            memcpy(drow, srow + (size_t)sx_start, row_bytes);
+                        }
+                    } else if (fmt == WL_SHM_FORMAT_ARGB8888) {
+                        for (int32_t sy = sy_start; sy < sy_end; sy++) {
+                            size_t dy = (size_t)(dst_y0 + sy);
+                            const uint32_t* srow = (const uint32_t*)(
+                                src_base + (size_t)sy * (size_t)src_stride);
+                            uint32_t* drow = target + dy * (size_t)dst_pitch
+                                             + (size_t)vis_x0;
+                            const uint32_t* sp = srow + (size_t)sx_start;
+                            for (int32_t i = 0; i < sx_count; i++) {
+                                drow[i] = blend_premul_argb(drow[i], sp[i]);
+                            }
+                        }
+                    } else {
+                        for (int32_t sy = sy_start; sy < sy_end; sy++) {
+                            size_t dy = (size_t)(dst_y0 + sy);
+                            const uint32_t* srow = (const uint32_t*)(
+                                src_base + (size_t)sy * (size_t)src_stride);
+                            uint32_t* drow = target + dy * (size_t)dst_pitch
+                                             + (size_t)vis_x0;
+                            const uint32_t* sp = srow + (size_t)sx_start;
+                            for (int32_t i = 0; i < sx_count; i++) {
+                                drow[i] = sp[i] | 0xFF000000U;
+                            }
+                        }
+                    }
+                }
+            }
+            wl_shm_buffer_end_access(shm_buf);
+        }
+
+        if (comp->input_count > 0) {
+            draw_cursor(target, dst_pitch, &clip,
+                        comp->seat.ptr_x, comp->seat.ptr_y);
+        }
+
+        if (target == comp->shadow_pixels && comp->fb_pixels) {
+            size_t copy_bytes =
+                (size_t)(clip.x1 - clip.x0) * sizeof(uint32_t);
+            for (int32_t py = clip.y0; py < clip.y1; py++) {
+                size_t off = (size_t)py * (size_t)dst_pitch + (size_t)clip.x0;
+                memcpy(comp->fb_pixels + off, comp->shadow_pixels + off,
+                       copy_bytes);
+            }
+        }
+
+        waylandd_backend_flush(
+            comp, (uint32_t)clip.x0, (uint32_t)clip.y0,
+            (uint32_t)(clip.x1 - clip.x0), (uint32_t)(clip.y1 - clip.y0));
     }
 
-    if (comp->input_count > 0) {
-        draw_cursor(comp, comp->seat.ptr_x, comp->seat.ptr_y);
-    }
-
-    waylandd_backend_flush(comp, 0, 0, comp->width, comp->height);
-
+send_callbacks:
+    ;
     uint32_t now_ms = waylandd_backend_uptime_ms(comp);
     WaylanddSurface* surf;
     wl_list_for_each(surf, &comp->surfaces, link) {

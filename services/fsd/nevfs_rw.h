@@ -23,9 +23,14 @@
 #define NEVFS_S_IFMT 0xF000U
 #define NEVFS_S_IFREG 0x8000U
 #define NEVFS_S_IFDIR 0x4000U
+#define NEVFS_S_IFLNK 0xA000U
 
 #define NEVFS_KIND_FILE 1U
 #define NEVFS_KIND_DIRECTORY 2U
+#define NEVFS_KIND_SYMLINK 3U
+
+#define NEVFS_LINK_MAX 65000U
+#define NEVFS_FLUSH_BATCH_THRESHOLD 16U
 
 typedef enum {
     NEVFS_OK = 0,
@@ -101,6 +106,9 @@ typedef struct {
     uint8_t journal_enabled;
     uint8_t journal_replayed;
     uint8_t tx_data_dirty;
+    uint8_t deferred_flush;
+    uint8_t tx_active;
+    uint32_t unflushed_tx;
     uint32_t journal_start;
     uint32_t journal_max_entries;
     uint32_t journal_seq;
@@ -108,6 +116,11 @@ typedef struct {
     uint32_t tx_count;
     uint32_t tx_blocks[NEVFS_TX_MAX_BLOCKS];
     uint8_t tx_data[NEVFS_TX_MAX_BLOCKS][NEVFS_BLOCK_SIZE];
+    uint32_t tx_snap_free_blocks;
+    uint32_t tx_snap_free_inodes;
+    uint16_t tx_snap_group_fb[NEVFS_MAX_GROUPS];
+    uint16_t tx_snap_group_fi[NEVFS_MAX_GROUPS];
+    uint16_t tx_snap_group_dirs[NEVFS_MAX_GROUPS];
     uint64_t mount_seq;
 
     /* Persistent scratch buffers inside .bss so no 4 KiB stack arrays exist. */
@@ -159,6 +172,13 @@ int nevfs_dir_remove(NevfsFs* fs, uint32_t parent_ino,
                      uint32_t expected_parent_gen, const uint8_t* name,
                      uint16_t name_len, uint16_t expected_kind,
                      uint32_t* freed_ino_out);
+int nevfs_dir_remove_ex(NevfsFs* fs, uint32_t parent_ino,
+                        uint32_t expected_parent_gen, const uint8_t* name,
+                        uint16_t name_len, uint16_t expected_kind,
+                        int defer_destroy, uint32_t* orphan_ino_out,
+                        uint32_t* orphan_gen_out, uint32_t* freed_ino_out);
+int nevfs_reap_orphan(NevfsFs* fs, uint32_t ino, uint32_t expected_gen);
+void nevfs_set_deferred_flush(NevfsFs* fs, int enable);
 int nevfs_dir_rename(NevfsFs* fs, uint32_t src_dir_ino, uint32_t src_dir_gen,
                      const uint8_t* src_name, uint16_t src_len,
                      uint32_t dst_dir_ino, uint32_t dst_dir_gen,

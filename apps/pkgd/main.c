@@ -2,14 +2,19 @@
 
 #include <errno.h>
 #include "libneva.h"
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#define INITD_CONTROL_READY 1U
+#define INITD_CONTROL_READY       1U
+#define PKGD_CLIENT_IO_TIMEOUT_S  30
+#define PKGD_CLIENT_IO_TIMEOUT_MS (PKGD_CLIENT_IO_TIMEOUT_S * 1000)
 
 static void notify_initd_ready(void) {
     NevaStartupHandleV1 rec;
@@ -25,10 +30,31 @@ static void notify_initd_ready(void) {
     }
 }
 
+static int wait_client_io(int fd, short events) {
+    for (;;) {
+        struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
+        int rc = poll(&pfd, 1, PKGD_CLIENT_IO_TIMEOUT_MS);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if ((pfd.revents & POLLNVAL) != 0) {
+            errno = EBADF;
+            return -1;
+        }
+        return 0;
+    }
+}
+
 static int read_exact(int fd, void* buf, size_t len) {
     uint8_t* p = buf;
     size_t got = 0;
     while (got < len) {
+        if (wait_client_io(fd, POLLIN) != 0) return -1;
         ssize_t r = read(fd, p + got, len - got);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -44,11 +70,13 @@ static int write_exact(int fd, const void* buf, size_t len) {
     const uint8_t* p = buf;
     size_t sent = 0;
     while (sent < len) {
+        if (wait_client_io(fd, POLLOUT) != 0) return -1;
         ssize_t w = write(fd, p + sent, len - sent);
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (w == 0) return -1;
         sent += (size_t)w;
     }
     return 0;
@@ -260,7 +288,7 @@ static void handle_install_or_upgrade(sqlite3* db,
     }
     char err[512] = {0};
     for (uint32_t i = 0; i < count; i++) {
-        if (off + 4 > payload_len) {
+        if (off > payload_len || payload_len - off < 4U) {
             for (uint32_t j = 0; j < i; j++) pkg_package_free(&pkgs[j]);
             free(pkgs);
             send_resp(fd, -1, "truncated package stream\n");
@@ -268,7 +296,7 @@ static void handle_install_or_upgrade(sqlite3* db,
         }
         uint32_t blen = read_u32_le(payload + off);
         off += 4;
-        if (off + blen > payload_len) {
+        if (blen > payload_len - off) {
             for (uint32_t j = 0; j < i; j++) pkg_package_free(&pkgs[j]);
             free(pkgs);
             send_resp(fd, -1, "truncated package blob\n");
@@ -332,12 +360,132 @@ static void handle_install_or_upgrade(sqlite3* db,
     send_resp(fd, 0, out);
 }
 
+static int cmd_is_mutating(uint32_t cmd) {
+    switch (cmd) {
+    case PKGD_CMD_INSTALL_LOCAL:
+    case PKGD_CMD_UPGRADE_LOCAL:
+    case PKGD_CMD_REMOVE:
+    case PKGD_CMD_HISTORY_UNDO:
+    case PKGD_CMD_UPDATE:
+    case PKGD_CMD_INSTALL_REMOTE:
+    case PKGD_CMD_UPGRADE_REMOTE:
+    case PKGD_CMD_REPO_ADD:
+    case PKGD_CMD_REPO_REMOVE:
+    case PKGD_CMD_AUTOREMOVE:
+    case PKGD_CMD_CLEAN:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int verify_peer_root(int cfd, char* err, size_t err_sz) {
+    if (cfd < 0) {
+        snprintf(err, err_sz, "permission denied: invalid peer descriptor\n");
+        return -1;
+    }
+    struct ucred cred;
+    socklen_t clen = sizeof(cred);
+    memset(&cred, 0, sizeof(cred));
+    errno = 0;
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0) {
+        int saved_errno = errno;
+        snprintf(err, err_sz, "permission denied: peer credentials unavailable (%s)\n",
+                 strerror(saved_errno));
+        return -1;
+    }
+    if (clen != sizeof(cred)) {
+        snprintf(err, err_sz, "permission denied: invalid peer credentials size\n");
+        return -1;
+    }
+    if (cred.uid != 0) {
+        snprintf(err, err_sz, "permission denied: root required (uid=%u)\n", (unsigned)cred.uid);
+        return -1;
+    }
+    return 0;
+}
+
+static int valid_repo_name(const char* name) {
+    if (!name || name[0] == '\0' || strlen(name) >= 64) return 0;
+    for (const unsigned char* p = (const unsigned char*)name; *p; p++) {
+        int ok = (*p >= 'A' && *p <= 'Z') ||
+                 (*p >= 'a' && *p <= 'z') ||
+                 (*p >= '0' && *p <= '9') ||
+                 *p == '.' || *p == '_' || *p == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int valid_repo_url(const char* url) {
+    if (!url || (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0)) {
+        return 0;
+    }
+    size_t len = strlen(url);
+    if (len < 10 || len >= 512) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c <= 0x20U || c == 0x7fU) return 0;
+    }
+    return 1;
+}
+
+static int split_newline_names(const char* arg, char** out_buf, char*** out_names, size_t* out_count) {
+    *out_buf = NULL;
+    *out_names = NULL;
+    *out_count = 0;
+    if (!arg || arg[0] == '\0') return 0;
+    char* buf = strdup(arg);
+    if (!buf) return -1;
+    char** names = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    char* line = buf;
+    while (*line) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl++ = '\0';
+        if (line[0] != '\0') {
+            if (count == cap) {
+                size_t ncap = (cap == 0) ? 8 : (cap * 2);
+                char** nn = realloc(names, ncap * sizeof(char*));
+                if (!nn) {
+                    free(names);
+                    free(buf);
+                    return -1;
+                }
+                names = nn;
+                cap = ncap;
+            }
+            names[count++] = line;
+        }
+        if (!nl) break;
+        line = nl;
+    }
+    *out_buf = buf;
+    *out_names = names;
+    *out_count = count;
+    return 0;
+}
+
 static void handle_client(sqlite3* db, int cfd) {
+    struct timeval tv;
+    tv.tv_sec = PKGD_CLIENT_IO_TIMEOUT_S;
+    tv.tv_usec = 0;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     PkgdReqHeader req;
     if (read_exact(cfd, &req, sizeof(req)) != 0) return;
     if (req.magic != PKGD_PROTO_MAGIC) {
         send_resp(cfd, -1, "invalid protocol magic\n");
         return;
+    }
+    if (cmd_is_mutating(req.cmd)) {
+        char auth_err[192] = {0};
+        if (verify_peer_root(cfd, auth_err, sizeof(auth_err)) != 0) {
+            send_resp(cfd, -1, auth_err);
+            return;
+        }
     }
     if (req.payload_len > 16U * 1024U * 1024U) {
         send_resp(cfd, -1, "request too large\n");
@@ -345,7 +493,7 @@ static void handle_client(sqlite3* db, int cfd) {
     }
     uint8_t* payload = NULL;
     if (req.payload_len > 0) {
-        payload = malloc(req.payload_len + 1);
+        payload = malloc((size_t)req.payload_len + 1U);
         if (!payload) {
             send_resp(cfd, -1, "out of memory\n");
             return;
@@ -371,21 +519,12 @@ static void handle_client(sqlite3* db, int cfd) {
         handle_install_or_upgrade(db, cfd, true, req.flags, payload, req.payload_len);
         break;
     case PKGD_CMD_REMOVE: {
-        char* names_buf = strdup(arg);
+        char* names_buf = NULL;
         char** names = NULL;
         size_t name_count = 0;
-        if (names_buf) {
-            char* line = names_buf;
-            while (*line) {
-                char* nl = strchr(line, '\n');
-                if (nl) *nl++ = '\0';
-                if (line[0] != '\0') {
-                    names = realloc(names, (name_count + 1) * sizeof(char*));
-                    names[name_count++] = line;
-                }
-                if (!nl) break;
-                line = nl;
-            }
+        if (split_newline_names(arg, &names_buf, &names, &name_count) != 0) {
+            send_resp(cfd, -1, "out of memory\n");
+            break;
         }
         PkgdTxStep* steps = NULL;
         size_t step_count = 0;
@@ -520,7 +659,12 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         *sp++ = '\0';
         while (*sp == ' ') sp++;
-        if (copy[0] == '\0' || sp[0] == '\0' || pkgd_db_repo_add(db, copy, sp) != 0) {
+        if (!valid_repo_name(copy) || !valid_repo_url(sp)) {
+            free(copy);
+            send_resp(cfd, -1, "invalid repository name or URL\n");
+            break;
+        }
+        if (pkgd_db_repo_add(db, copy, sp) != 0) {
             free(copy);
             send_resp(cfd, -1, "repo add failed\n");
             break;
@@ -546,21 +690,12 @@ static void handle_client(sqlite3* db, int cfd) {
     case PKGD_CMD_INSTALL_REMOTE:
     case PKGD_CMD_UPGRADE_REMOTE: {
         bool is_upgrade = (req.cmd == PKGD_CMD_UPGRADE_REMOTE);
-        char* names_buf = strdup(arg);
+        char* names_buf = NULL;
         char** names = NULL;
         size_t name_count = 0;
-        if (names_buf) {
-            char* line = names_buf;
-            while (*line) {
-                char* nl = strchr(line, '\n');
-                if (nl) *nl++ = '\0';
-                if (line[0] != '\0') {
-                    names = realloc(names, (name_count + 1) * sizeof(char*));
-                    names[name_count++] = line;
-                }
-                if (!nl) break;
-                line = nl;
-            }
+        if (split_newline_names(arg, &names_buf, &names, &name_count) != 0) {
+            send_resp(cfd, -1, "out of memory\n");
+            break;
         }
         if (!is_upgrade && name_count == 0) {
             free(names);
@@ -796,6 +931,7 @@ int main(void) {
     }
     (void)pkgd_db_seed_base_packages(db);
 
+    (void)chmod("/var/lib/pkg", 0700);
     unlink(PKGD_SOCK_PATH);
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) {
@@ -807,12 +943,16 @@ int main(void) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", PKGD_SOCK_PATH);
-    if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    mode_t old_um = umask(0077);
+    int bind_rc = bind(srv, (struct sockaddr*)&addr, sizeof(addr));
+    umask(old_um);
+    if (bind_rc != 0) {
         fprintf(stderr, "pkgd: bind(%s) failed: %s\n", PKGD_SOCK_PATH, strerror(errno));
         close(srv);
         pkgd_db_close(db);
         return 1;
     }
+    (void)chmod(PKGD_SOCK_PATH, 0600);
     if (listen(srv, 16) != 0) {
         fprintf(stderr, "pkgd: listen failed: %s\n", strerror(errno));
         close(srv);

@@ -6,6 +6,7 @@
 #include "filesystem_service.h"
 #include "fsd_tree.h"
 #include "nevfs_rw.h"
+#include "shm.h"
 
 #define INITD_CONTROL_READY 1U
 #define FSD_QUEUE_DEPTH 8U
@@ -24,11 +25,36 @@
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
 #define FSD_PAGER_BINDING_MAX 2048U
 #define FSD_PAGER_CONTROL_MAX 256U
+#define FSD_PAGER_OID_HASH_SIZE 4096U
+#define FSD_PAGER_NODE_HASH_SIZE 1024U
+#define FSD_ORPHAN_MAX 64U
+#define FSD_FILE_LOCK_MAX 128U
+#define FSD_FAT32_NODE_MAX 256U
+#define FSD_DELEGATED_CRED_MAGIC 0x56435244ULL
+#define FSD_BATCH_LOOKUP_MAGIC 0x56424C4BULL
+#define FSD_FILE_RPC_LOCK 9U
+#define FSD_FILE_LOCK_MAGIC 0x314B4C46U
+#define FSD_FILE_LOCK_SHARED 1U
+#define FSD_FILE_LOCK_EXCLUSIVE 2U
+#define FSD_FILE_LOCK_UNLOCK 3U
+#define FSD_FILE_LOCK_GETLK 4U
+#define FSD_FILE_LOCK_FLAG_NONBLOCK (1U << 0)
 #define FSD_NEVFS_TAG_MASK 0xF000000000000000ULL
+#define FSD_NEVFS_CAP_MASK 0x0F00000000000000ULL
+#define FSD_DIR_CAP_READ (1ULL << 56)
+#define FSD_DIR_CAP_WRITE (1ULL << 57)
+#define FSD_DIR_CAP_EXEC (1ULL << 58)
+#define FSD_DIR_CAP_ADMIN (1ULL << 59)
 #define FSD_NEVFS_DIR_TAG 0x1000000000000000ULL
 #define FSD_NEVFS_FILE_TAG 0x2000000000000000ULL
 #define FSD_NEVFS_PAGER_TAG 0x3000000000000000ULL
-#define FSD_PAGE_CACHE_LIMIT 2U
+#define FSD_FAT32_DIR_TAG 0x4000000000000000ULL
+#define FSD_FAT32_FILE_TAG 0x5000000000000000ULL
+#define FSD_EXT4_DIR_TAG 0x6000000000000000ULL
+#define FSD_EXT4_FILE_TAG 0x7000000000000000ULL
+#define FSD_PAGE_CACHE_OVERLAY_LIMIT 2U
+#define FSD_PAGE_CACHE_MAX 256U
+#define FSD_PAGE_CACHE_LIMIT FSD_PAGE_CACHE_MAX
 #define FSD_EXECUTABLE_CACHE_LIMIT 64U
 #define FSD_JOURNAL_HEADER_SECTOR 24ULL
 #define FSD_JOURNAL_PAYLOAD_SECTOR 25ULL
@@ -93,10 +119,73 @@ typedef struct {
     uint32_t pager;
     uint32_t node;
     uint32_t inode_generation;
+    int16_t next_oid_slot;
+    int16_t next_node_slot;
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
     uint8_t async_batch_delay_injected;
 } FsdPagerBinding;
+
+typedef struct {
+    uint32_t ino;
+    uint32_t gen;
+} FsdOrphan;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t op;
+    uint32_t flags;
+    uint64_t start;
+    uint64_t length;
+    uint32_t holder_pid;
+    uint32_t holder_op;
+} FsdFileLockReqV1;
+
+typedef struct {
+    uint8_t active;
+    uint8_t kind;
+    uint32_t ino;
+    uint32_t gen;
+    uint32_t owner_pid;
+    uint64_t start;
+    uint64_t end;
+} FsdFileLockEntry;
+
+typedef struct {
+    uint8_t valid;
+    uint8_t is_dir;
+    uint32_t start_cluster;
+    uint32_t dir_sector_lo;
+    uint16_t dir_offset;
+    uint32_t size;
+} FsdFat32Node;
+
+typedef struct {
+    uint32_t reserved_sectors;
+    uint32_t num_fats;
+    uint32_t fat_size;
+    uint32_t sectors_per_cluster;
+    uint32_t root_cluster;
+    uint64_t total_sectors;
+    uint64_t data_start;
+    uint32_t total_clusters;
+    FsdFat32Node nodes[FSD_FAT32_NODE_MAX];
+    uint32_t node_count;
+} FsdFat32State;
+
+typedef struct {
+    uint32_t block_size;
+    uint32_t inode_size;
+    uint32_t block_count;
+    uint32_t inodes_count;
+    uint32_t blocks_per_group;
+    uint32_t inodes_per_group;
+    uint32_t desc_size;
+    uint32_t first_data_block;
+    uint32_t gdt_block;
+} FsdExt4State;
 
 typedef struct {
     uint64_t filesystem_id;
@@ -147,14 +236,52 @@ typedef struct {
     FsdOverlay journal_payload;
     FsdOverlay journal_home;
     FsdPagerBinding pager_bindings[FSD_PAGER_BINDING_MAX];
+    int16_t pager_oid_hash[FSD_PAGER_OID_HASH_SIZE];
+    int16_t pager_node_hash[FSD_PAGER_NODE_HASH_SIZE];
+    uint32_t pager_control_count;
+    uint8_t pager_hash_ready;
     uint64_t pager_use_seq;
-    FsdPageCacheEntry page_cache[FSD_PAGE_CACHE_LIMIT];
+    FsdPageCacheEntry page_cache[FSD_PAGE_CACHE_MAX];
     uint64_t page_cache_sequence;
     uint64_t page_cache_policy_evictions;
     uint64_t page_cache_busy_victims;
+    uint32_t ext4_block_size;
+    uint32_t ext4_inode_size;
+    uint32_t ext4_block_count;
+    uint32_t ext4_inodes_per_group;
+    FsdFat32State fat32;
+    FsdExt4State ext4;
+    uint8_t fat32_dynamic;
+    uint8_t ext4_dynamic;
+    FsdOrphan orphans[FSD_ORPHAN_MAX];
+    uint32_t orphan_count;
+    FsdFileLockEntry file_locks[FSD_FILE_LOCK_MAX];
     NevfsFs nevfs;
     uint8_t nevfs_native;
 } FsdState;
+
+static inline NevaStatus fsd_shm_validate(uint32_t handle, uint64_t offset,
+                                          uint64_t length, int require_write) {
+    if (handle == NEVA_INVALID_HANDLE) return NEVA_STATUS_BAD_HANDLE;
+    NevaShmInfoV1 info = { 0 };
+    NevaStatus q = (NevaStatus)(int64_t)sys_rpc5(
+        handle, SHM_RPC_QUERY,
+        (uint64_t)(uintptr_t)&info, sizeof(info), handle);
+    if (q != NEVA_STATUS_OK) return NEVA_STATUS_BAD_HANDLE;
+    if (info.magic != NEVA_SHM_INFO_MAGIC
+        || info.version != NEVA_SHM_ABI_VERSION
+        || info.size != sizeof(info)) {
+        return NEVA_STATUS_BAD_STATE;
+    }
+    uint32_t need = require_write ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ;
+    if ((info.rights & need) == 0) {
+        return NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (offset > info.byte_size || length > info.byte_size - offset) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    return NEVA_STATUS_OK;
+}
 
 static inline void fsd_barrier(void) {
     neva_memory_barrier();
@@ -193,10 +320,22 @@ int fsd_block_extent(FsdState* state, uint8_t opcode, uint64_t sector,
 // fat32.c
 int fsd_parse_fat32(FsdState* state);
 int fsd_init_fat32_nodes(FsdState* state);
+uint64_t fsd_fat32_root_object_id(const FsdState* state);
+NevaStatus fsd_fat32_serve_directory(FsdState* state, uint32_t port,
+                                     const NevaServiceInvocation* call,
+                                     uint32_t* reply_handle);
+NevaStatus fsd_fat32_serve_file(FsdState* state,
+                                const NevaServiceInvocation* call);
 
 // ext4.c
 int fsd_parse_ext4(FsdState* state);
 int fsd_init_ext4_nodes(FsdState* state);
+uint64_t fsd_ext4_root_object_id(const FsdState* state);
+NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
+                                    const NevaServiceInvocation* call,
+                                    uint32_t* reply_handle);
+NevaStatus fsd_ext4_serve_file(FsdState* state,
+                               const NevaServiceInvocation* call);
 
 // nevfs.c
 void fsd_nevfs_cache_reset(void);
@@ -204,15 +343,26 @@ int fsd_parse_nevfs(FsdState* state);
 int fsd_init_nevfs_nodes(FsdState* state);
 NevaStatus fsd_nevfs_status(int rc);
 uint64_t fsd_nevfs_object_id(uint64_t tag, uint32_t ino, uint32_t gen);
+uint64_t fsd_nevfs_dir_object_id(uint32_t ino, uint32_t gen, uint64_t caps);
 int fsd_nevfs_decode_id(uint64_t object_id, uint64_t expected_tag,
                         uint32_t* ino_out, uint32_t* gen_out);
+int fsd_nevfs_decode_id_caps(uint64_t object_id, uint64_t expected_tag,
+                             uint32_t* ino_out, uint32_t* gen_out,
+                             uint64_t* caps_out);
 
 // nodes.c
+uint64_t fsd_dir_caps_from_rights(uint32_t rights);
+uint32_t fsd_dir_allowed_rights(uint64_t dir_caps);
 uint32_t fsd_nevfs_file_method_mask(const NevfsInode* inode,
                                     uint32_t requested_rights);
 uint32_t fsd_mint_nevfs_inode(FsdState* state, uint32_t port, uint32_t ino,
                               const NevfsInode* inode,
                               uint32_t requested_rights);
+uint32_t fsd_mint_nevfs_inode_caps(FsdState* state, uint32_t port, uint32_t ino,
+                                   const NevfsInode* inode,
+                                   uint32_t requested_rights,
+                                   uint64_t dir_caps);
+void fsd_reap_orphans(FsdState* state, uint32_t port);
 
 // journal.c
 int fsd_journal_flush(FsdState* state);
@@ -270,6 +420,7 @@ NevaStatus fsd_serve_directory(FsdState* state, uint32_t port,
                                uint32_t* reply_handle);
 
 // file.c
+void fsd_file_locks_clear_inode(FsdState* state, uint32_t ino);
 NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
                           const NevaServiceInvocation* call,
                           uint32_t* reply_handle);

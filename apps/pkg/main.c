@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#define PKG_MAX_RESP_PAYLOAD (16U * 1024U * 1024U)
+#define PKG_MAX_REQ_PAYLOAD  (16U * 1024U * 1024U)
 
 static int read_exact(int fd, void* buf, size_t len) {
     uint8_t* p = buf;
@@ -34,6 +38,7 @@ static int write_exact(int fd, const void* buf, size_t len) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (w == 0) return -1;
         sent += (size_t)w;
     }
     return 0;
@@ -50,8 +55,10 @@ static uint8_t* read_file_bytes(const char* path, size_t* out_len) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > PKG_MAX_REQ_PAYLOAD) {
         close(fd);
+        if (st.st_size >= 0 && (uint64_t)st.st_size > PKG_MAX_REQ_PAYLOAD) errno = EFBIG;
         return NULL;
     }
     size_t cap = (size_t)st.st_size;
@@ -119,8 +126,13 @@ static int send_pkgd_request_ex(uint32_t cmd,
             return 1;
         }
         char* body = NULL;
+        if (resp.payload_len > PKG_MAX_RESP_PAYLOAD) {
+            fprintf(stderr, "pkg: response payload too large (%u bytes)\n", resp.payload_len);
+            close(fd);
+            return 1;
+        }
         if (resp.payload_len > 0) {
-            body = malloc(resp.payload_len + 1);
+            body = malloc((size_t)resp.payload_len + 1U);
             if (!body) {
                 close(fd);
                 return 1;
@@ -202,7 +214,11 @@ static int do_spkg_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count
     size_t total = 4;
     uint8_t** blobs = calloc((size_t)count, sizeof(uint8_t*));
     size_t* lens = calloc((size_t)count, sizeof(size_t));
-    if (!blobs || !lens) return 1;
+    if (!blobs || !lens) {
+        free(blobs);
+        free(lens);
+        return 1;
+    }
 
     for (int i = 0; i < count; i++) {
         blobs[i] = read_file_bytes(paths[i], &lens[i]);
@@ -213,7 +229,16 @@ static int do_spkg_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count
             free(lens);
             return 1;
         }
-        total += 4 + lens[i];
+        if (lens[i] > UINT32_MAX - 4U ||
+            total > (size_t)UINT32_MAX - 4U - lens[i] ||
+            total + 4U + lens[i] > PKG_MAX_REQ_PAYLOAD) {
+            fprintf(stderr, "pkg: combined package payload exceeds limit\n");
+            for (int j = 0; j <= i; j++) free(blobs[j]);
+            free(blobs);
+            free(lens);
+            return 1;
+        }
+        total += 4U + lens[i];
     }
 
     uint8_t* payload = malloc(total);
@@ -249,7 +274,12 @@ static int is_local_spkg_arg(const char* arg) {
 static int do_remote_names_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count, char** names) {
     size_t total = 0;
     for (int i = 0; i < count; i++) {
-        total += strlen(names[i]) + 1;
+        size_t nlen = strlen(names[i]);
+        if (nlen >= PKG_MAX_REQ_PAYLOAD || total > PKG_MAX_REQ_PAYLOAD - nlen - 1U) {
+            fprintf(stderr, "pkg: argument list too large\n");
+            return 1;
+        }
+        total += nlen + 1U;
     }
     char* payload = malloc(total > 0 ? total : 1);
     if (!payload) return 1;

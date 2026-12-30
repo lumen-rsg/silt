@@ -86,6 +86,7 @@ uint32_t vfsd_mint_object(uint32_t type, uint64_t interface_id,
 
 void main(void) {
     if (read_manifest() < 0) sys_exit(1);
+    vfsd_init_rule_index();
     g_mounts[0] = (VfsMount){
         .name = "fat32", .name_length = 5,
         .provider = startup_handle("fat32", NEVA_OBJECT_TYPE_MOUNT_PROVIDER),
@@ -122,14 +123,21 @@ void main(void) {
             binding, NEVA_DEADLINE_INFINITE);
         if (call.status == NEVA_STATUS_WOULD_BLOCK
             || call.status == NEVA_STATUS_CANCELLED) continue;
-        if (call.status != NEVA_STATUS_OK) sys_exit(1);
+        if (call.status != NEVA_STATUS_OK) {
+            if (call.status == NEVA_STATUS_BAD_HANDLE
+                || call.status == NEVA_STATUS_STALE
+                || call.status == NEVA_STATUS_PEER_CLOSED) {
+                sys_exit(1);
+            }
+            continue;
+        }
         uint32_t reply_handle = 0;
         NevaStatus status = call.interface_id == NEVA_NAMESPACE_INTERFACE_ID
             ? vfsd_serve_namespace(&call, &reply_handle)
             : call.interface_id == NEVA_DIRECTORY_INTERFACE_ID
                 ? vfsd_serve_private_tmp_directory(&call, &reply_handle)
                 : call.interface_id == NEVA_FILE_INTERFACE_ID
-                    ? (vfsd_private_tmp_file_slot(call.object_id, NULL) >= 0
+                    ? (vfsd_private_tmp_file_slot(call.object_id, NULL, NULL) >= 0
                            ? vfsd_serve_private_tmp_file(&call)
                            : vfsd_serve_synthetic_file(&call))
                     : NEVA_STATUS_BAD_HANDLE;

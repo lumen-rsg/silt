@@ -265,15 +265,31 @@ uint64_t fsd_nevfs_object_id(uint64_t tag, uint32_t ino, uint32_t gen) {
         | ((uint64_t)ino & 0xFFFFFFULL);
 }
 
-int fsd_nevfs_decode_id(uint64_t object_id, uint64_t expected_tag,
-                        uint32_t* ino_out, uint32_t* gen_out) {
+uint64_t fsd_nevfs_dir_object_id(uint32_t ino, uint32_t gen, uint64_t caps) {
+    return FSD_NEVFS_DIR_TAG | (caps & FSD_NEVFS_CAP_MASK)
+        | (((uint64_t)gen & 0xFFFFFFFFULL) << 24)
+        | ((uint64_t)ino & 0xFFFFFFULL);
+}
+
+int fsd_nevfs_decode_id_caps(uint64_t object_id, uint64_t expected_tag,
+                             uint32_t* ino_out, uint32_t* gen_out,
+                             uint64_t* caps_out) {
     if ((object_id & FSD_NEVFS_TAG_MASK) != expected_tag) return -1;
+    uint64_t caps = object_id & FSD_NEVFS_CAP_MASK;
+    if (expected_tag != FSD_NEVFS_DIR_TAG && caps != 0) return -1;
     uint32_t ino = (uint32_t)(object_id & 0xFFFFFFULL);
     uint32_t gen = (uint32_t)((object_id >> 24) & 0xFFFFFFFFULL);
     if (ino < NEVFS_ROOT_INO || gen == 0) return -1;
     if (ino_out) *ino_out = ino;
     if (gen_out) *gen_out = gen;
+    if (caps_out) *caps_out = caps;
     return 0;
+}
+
+int fsd_nevfs_decode_id(uint64_t object_id, uint64_t expected_tag,
+                        uint32_t* ino_out, uint32_t* gen_out) {
+    return fsd_nevfs_decode_id_caps(object_id, expected_tag,
+                                    ino_out, gen_out, NULL);
 }
 
 int fsd_parse_nevfs(FsdState* state) {
@@ -290,6 +306,7 @@ int fsd_parse_nevfs(FsdState* state) {
     if (nevfs_mount(&state->nevfs, io, state->sector_count) != NEVFS_OK) {
         return -1;
     }
+    nevfs_set_deferred_flush(&state->nevfs, 1);
     state->nevfs_native = 1;
     return 0;
 }
