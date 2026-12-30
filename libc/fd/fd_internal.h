@@ -107,6 +107,12 @@ int silt_fd_open_normalized(const char* path, int flags, mode_t mode);
 NevaServiceResult silt_fd_mutate_path(const char* path, uint32_t rights,
                                       mode_t mode, uint32_t kind, uint32_t method);
 void silt_fd_fill_file_stat(const NevaRemoteFileInfoV1* info, struct stat* status);
+int silt_fd_remote_lock(uint32_t handle, uint32_t op, uint32_t flags,
+                        uint64_t start, uint64_t length, uint32_t want_op,
+                        uint32_t* holder_pid_out, uint32_t* holder_op_out);
+void silt_fd_release_file_lock(SiltOpenDescription* desc);
+int silt_fd_fcntl_lock(int descriptor, SiltOpenDescription* desc,
+                       int command, void* flock_ptr);
 
 // Stream helpers (fd_stream.c)
 int silt_fd_stream_io(uint32_t handle, int status_flags, void* buffer,

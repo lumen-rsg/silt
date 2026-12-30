@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 static int expect(int condition, const char* message) {
     if (condition) return 0;
@@ -12,6 +13,7 @@ static int expect(int condition, const char* message) {
 int main(void) {
     int failures = 0;
 
+    // 1. IPv4 / UDP / DHCP tests.
     uint8_t frame[42] = {0};
     frame[12] = 0x08;
     frame[13] = 0x00;
@@ -49,6 +51,121 @@ int main(void) {
     failures += expect(net_dhcp_message_type(
         dhcp, sizeof(dhcp), &message_type) < 0,
         "truncated DHCP option accepted");
+
+    // 2. IPv6 / ICMPv6 / TCP / UDP frame parsing & loopback ::1 tests (GAP-NET-01).
+    uint8_t frame6[14 + 40 + 12] = {0};
+    frame6[12] = 0x86;
+    frame6[13] = 0xDD;
+    frame6[14] = 0x60; // version 6
+    frame6[18] = 0x00;
+    frame6[19] = 12;   // payload_len = 12 (UDP 8 + 4 bytes)
+    frame6[20] = NET_IP_PROTO_UDP;
+    frame6[21] = 64;   // hop limit
+    frame6[14 + 23] = 1; // src = ::1
+    frame6[14 + 39] = 1; // dst = ::1
+    frame6[54] = 0x04; frame6[55] = 0xD2; // src_port = 1234
+    frame6[56] = 0x16; frame6[57] = 0x2E; // dst_port = 5678
+    frame6[58] = 0x00; frame6[59] = 12;   // udp_len = 12
+    frame6[62] = 's'; frame6[63] = 'i'; frame6[64] = 'l'; frame6[65] = 't';
+
+    uint16_t udp6_csum = net_ipv6_upper_checksum(
+        frame6 + 14 + 8, frame6 + 14 + 24, NET_IP_PROTO_UDP, frame6 + 54, 12);
+    frame6[60] = (uint8_t)(udp6_csum >> 8);
+    frame6[61] = (uint8_t)(udp6_csum & 0xFFU);
+
+    failures += expect(net_packet_parse(frame6, sizeof(frame6), &packet) == 0
+                       && packet.ethertype == NET_ETH_TYPE_IPV6
+                       && packet.ip_protocol == NET_IP_PROTO_UDP
+                       && packet.source_port == 1234
+                       && packet.destination_port == 5678
+                       && packet.payload_size == 4,
+                       "valid IPv6/UDP loopback frame rejected");
+    failures += expect(net_ipv6_upper_checksum(
+        frame6 + 14 + 8, frame6 + 14 + 24, NET_IP_PROTO_UDP, frame6 + 54, 12) == 0,
+        "IPv6 UDP checksum verification failed");
+    failures += expect(net_ipv6_is_loopback(frame6 + 14 + 8)
+                       && net_ipv6_is_loopback(frame6 + 14 + 24),
+                       "IPv6 ::1 loopback detection failed");
+
+    // Truncated IPv6 header and oversized payload_len must be rejected.
+    failures += expect(net_packet_parse(frame6, 14 + 39, &packet) < 0,
+                       "truncated IPv6 header accepted");
+    frame6[19] = 100;
+    failures += expect(net_packet_parse(frame6, sizeof(frame6), &packet) < 0,
+                       "oversized IPv6 payload_len accepted");
+
+    // 3. IPv6 EUI-64 link-local, solicited-node multicast, multicast MAC, IPv4-mapped helpers.
+    const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    uint8_t ll[16], snm[16], mmac[6], v4m[16];
+    net_ipv6_make_link_local(mac, ll);
+    const uint8_t expected_ll[16] = {
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xFF, 0xFE, 0x12, 0x34, 0x56
+    };
+    failures += expect(memcmp(ll, expected_ll, 16) == 0
+                       && net_ipv6_is_link_local(ll),
+                       "EUI-64 link-local derivation mismatch");
+
+    net_ipv6_make_solicited_node_mcast(ll, snm);
+    net_ipv6_multicast_mac(snm, mmac);
+    failures += expect(net_ipv6_is_multicast(snm)
+                       && snm[11] == 0x01 && snm[12] == 0xFF
+                       && snm[13] == 0x12 && snm[14] == 0x34 && snm[15] == 0x56
+                       && mmac[0] == 0x33 && mmac[1] == 0x33
+                       && mmac[2] == 0xFF && mmac[3] == 0x12
+                       && mmac[4] == 0x34 && mmac[5] == 0x56,
+                       "solicited-node multicast or MAC mismatch");
+
+    net_ipv6_from_v4mapped(0x0A00020FU, v4m);
+    uint32_t decoded_v4 = 0;
+    failures += expect(net_ipv6_is_v4mapped(v4m, &decoded_v4)
+                       && decoded_v4 == 0x0A00020FU,
+                       "IPv4-mapped IPv6 round-trip failed");
+
+    // 4. ICMPv6 Echo + NDP option parsing (valid + zero-length DoS guard + RA prefix).
+    uint8_t icmp6_frame[14 + 40 + 8] = {0};
+    icmp6_frame[12] = 0x86; icmp6_frame[13] = 0xDD;
+    icmp6_frame[14] = 0x60; icmp6_frame[19] = 8;
+    icmp6_frame[20] = NET_IP_PROTO_ICMPV6; icmp6_frame[21] = 255;
+    memcpy(icmp6_frame + 14 + 8, ll, 16);
+    memcpy(icmp6_frame + 14 + 24, snm, 16);
+    icmp6_frame[54] = 128; // Echo Request
+    uint16_t icmp6_csum = net_ipv6_upper_checksum(
+        ll, snm, NET_IP_PROTO_ICMPV6, icmp6_frame + 54, 8);
+    icmp6_frame[56] = (uint8_t)(icmp6_csum >> 8);
+    icmp6_frame[57] = (uint8_t)(icmp6_csum & 0xFFU);
+    failures += expect(net_packet_parse(icmp6_frame, sizeof(icmp6_frame), &packet) == 0
+                       && packet.ip_protocol == NET_IP_PROTO_ICMPV6
+                       && net_ipv6_upper_checksum(ll, snm, NET_IP_PROTO_ICMPV6,
+                                                  packet.transport, packet.transport_size) == 0,
+                       "valid ICMPv6 frame rejected");
+
+    uint8_t ndp_opts[8] = { NET_NDP_OPT_SRC_LLADDR, 1, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    uint8_t parsed_mac[6] = {0};
+    failures += expect(net_ndp_find_lladdr_option(ndp_opts, sizeof(ndp_opts),
+                                                  NET_NDP_OPT_SRC_LLADDR, parsed_mac) == 0
+                       && memcmp(parsed_mac, ndp_opts + 2, 6) == 0,
+                       "valid NDP SLLAO rejected");
+    ndp_opts[1] = 0; // malformed zero-length option
+    failures += expect(net_ndp_find_lladdr_option(ndp_opts, sizeof(ndp_opts),
+                                                  NET_NDP_OPT_SRC_LLADDR, parsed_mac) < 0,
+                       "zero-length NDP option accepted");
+
+    uint8_t ra_opts[32] = {0};
+    ra_opts[0] = NET_NDP_OPT_PREFIX_INFO;
+    ra_opts[1] = 4;    // 32 bytes
+    ra_opts[2] = 64;   // /64
+    ra_opts[3] = 0xC0; // L | A flags
+    ra_opts[6] = 0x0E; ra_opts[7] = 0x10; // 3600s valid lifetime
+    ra_opts[16] = 0x20; ra_opts[17] = 0x01; ra_opts[18] = 0x0D; ra_opts[19] = 0xB8;
+    uint8_t prefix[16] = {0};
+    uint8_t plen = 0;
+    uint32_t vlt = 0;
+    failures += expect(net_ndp_parse_ra_prefix(ra_opts, sizeof(ra_opts),
+                                               prefix, &plen, &vlt) == 0
+                       && plen == 64 && vlt == 3600U
+                       && prefix[0] == 0x20 && prefix[1] == 0x01
+                       && prefix[2] == 0x0D && prefix[3] == 0xB8,
+                       "valid RA prefix option rejected");
 
     if (failures != 0) return 1;
     puts("test_net_packet: PASS");

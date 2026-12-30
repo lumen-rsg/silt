@@ -23,10 +23,30 @@ static uint32_t tcp_hash_bucket(uint16_t local_port, uint32_t remote_ip,
     return h & (TCP_HASH_BUCKETS - 1U);
 }
 
+static uint32_t tcp_hash_bucket6(uint16_t local_port, const uint8_t remote_ip6[16],
+                                 uint16_t remote_port) {
+    uint32_t f = 0;
+    for (int i = 0; i < 16; i += 4) {
+        uint32_t w = ((uint32_t)remote_ip6[i] << 24)
+                   | ((uint32_t)remote_ip6[i + 1] << 16)
+                   | ((uint32_t)remote_ip6[i + 2] << 8)
+                   | (uint32_t)remote_ip6[i + 3];
+        f ^= w;
+    }
+    return tcp_hash_bucket(local_port, f, remote_port);
+}
+
+static uint32_t tcp_hash_bucket_sock(const Socket* s) {
+    if (s->peer_is_v6) {
+        return tcp_hash_bucket6(s->local_port, s->remote_ip6, s->remote_port);
+    }
+    return tcp_hash_bucket(s->local_port, s->remote_ip, s->remote_port);
+}
+
 void tcpip_tcp_hash_remove(Socket* s) {
     if (!s || !s->in_hash) return;
     int idx = tcpip_socket_index(s);
-    uint32_t b = tcp_hash_bucket(s->local_port, s->remote_ip, s->remote_port);
+    uint32_t b = tcp_hash_bucket_sock(s);
     int prev = -1;
     int cur = g_tcp_hash[b];
     while (cur >= 0) {
@@ -64,7 +84,7 @@ void tcpip_tcp_hash_add(Socket* s) {
     if (!s) return;
     if (s->in_hash) tcpip_tcp_hash_remove(s);
     int idx = tcpip_socket_index(s);
-    uint32_t b = tcp_hash_bucket(s->local_port, s->remote_ip, s->remote_port);
+    uint32_t b = tcp_hash_bucket_sock(s);
     s->hash_next = g_tcp_hash[b];
     g_tcp_hash[b] = idx;
     s->in_hash = 1;
@@ -87,6 +107,22 @@ uint32_t tcpip_generate_isn(uint32_t local_ip, uint16_t local_port,
     tuple[11] = (uint8_t)(remote_port);
 
     // RFC 6528: M (4us tick clock = 250 ticks/ms) + F(secret, 4-tuple).
+    uint32_t clock_ticks = (uint32_t)(tcpip_uptime_ms() * 250ULL);
+    uint64_t h = tcpip_siphash24((const uint8_t*)g_net_secret,
+                                 tuple, sizeof(tuple));
+    return clock_ticks + (uint32_t)(h ^ (h >> 32));
+}
+
+uint32_t tcpip_generate_isn6(const uint8_t local_ip6[16], uint16_t local_port,
+                             const uint8_t remote_ip6[16], uint16_t remote_port) {
+    uint8_t tuple[36];
+    memcpy(tuple, local_ip6, 16);
+    memcpy(tuple + 16, remote_ip6, 16);
+    tuple[32] = (uint8_t)(local_port >> 8);
+    tuple[33] = (uint8_t)(local_port);
+    tuple[34] = (uint8_t)(remote_port >> 8);
+    tuple[35] = (uint8_t)(remote_port);
+
     uint32_t clock_ticks = (uint32_t)(tcpip_uptime_ms() * 250ULL);
     uint64_t h = tcpip_siphash24((const uint8_t*)g_net_secret,
                                  tuple, sizeof(tuple));
@@ -118,7 +154,8 @@ int tcpip_ensure_send_buf(Socket* s) {
     if (!s) return -1;
     if (s->send_buf) return 0;
     void* mem = sys_mmap(NULL, SOCK_BUF_CAP, VM_PROT_READ | VM_PROT_WRITE,
-                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0);
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+                         0, 0);
     if (!mem || mem == NEVA_MAP_FAILED) return -1;
     s->send_buf = (uint8_t*)mem;
     s->send_buf_head = 0;
@@ -131,7 +168,8 @@ int tcpip_ensure_recv_buf(Socket* s) {
     if (!s) return -1;
     if (s->recv_buf) return 0;
     void* mem = sys_mmap(NULL, SOCK_BUF_CAP, VM_PROT_READ | VM_PROT_WRITE,
-                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0);
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+                         0, 0);
     if (!mem || mem == NEVA_MAP_FAILED) return -1;
     s->recv_buf = (uint8_t*)mem;
     s->recv_buf_head = 0;
@@ -342,12 +380,12 @@ static uint32_t tcp_ooo_drain(Socket* s) {
 
 static Socket* tcp_find_socket(uint32_t dst_ip, uint16_t local_port,
                                uint32_t remote_ip, uint16_t remote_port) {
-    // O(1) hash lookup for connected/half-open TCP 4-tuples (PERF-NET-06).
+    // O(1) hash lookup for connected/half-open IPv4 TCP 4-tuples (PERF-NET-06).
     uint32_t b = tcp_hash_bucket(local_port, remote_ip, remote_port);
     int cur = g_tcp_hash[b];
     while (cur >= 0) {
         Socket* s = &g_sockets[cur];
-        if (s->active && s->type == SOCK_STREAM
+        if (s->active && s->type == SOCK_STREAM && !s->peer_is_v6
             && s->tcp_state != TCP_LISTEN
             && s->local_port == local_port
             && s->remote_ip == remote_ip
@@ -356,16 +394,58 @@ static Socket* tcp_find_socket(uint32_t dst_ip, uint16_t local_port,
         }
         cur = s->hash_next;
     }
+    Socket* dual_fallback = NULL;
     for (int i = 0; i < MAX_SOCKETS; i++) {
         Socket* s = &g_sockets[i];
-        if (s->active && s->type == SOCK_STREAM
-            && s->tcp_state == TCP_LISTEN
-            && s->local_port == local_port
-            && (s->local_ip == 0 || s->local_ip == dst_ip)) {
-            return s;
+        if (!s->active || s->type != SOCK_STREAM
+            || s->tcp_state != TCP_LISTEN
+            || s->local_port != local_port) {
+            continue;
+        }
+        if (s->family != TCPIP_AF_INET6) {
+            if (s->local_ip == dst_ip) return s;
+            if (s->local_ip == 0 && !dual_fallback) dual_fallback = s;
+        } else if (!s->v6only) {
+            uint32_t mapped = 0;
+            if (net_ipv6_is_v4mapped(s->local_ip6, &mapped) && mapped == dst_ip) {
+                return s;
+            }
+            if (net_ipv6_is_unspec(s->local_ip6) && !dual_fallback) {
+                dual_fallback = s;
+            }
         }
     }
-    return NULL;
+    return dual_fallback;
+}
+
+static Socket* tcp_find_socket6(const uint8_t dst_ip6[16], uint16_t local_port,
+                                const uint8_t remote_ip6[16], uint16_t remote_port) {
+    uint32_t b = tcp_hash_bucket6(local_port, remote_ip6, remote_port);
+    int cur = g_tcp_hash[b];
+    while (cur >= 0) {
+        Socket* s = &g_sockets[cur];
+        if (s->active && s->type == SOCK_STREAM && s->peer_is_v6
+            && s->tcp_state != TCP_LISTEN
+            && s->local_port == local_port
+            && s->remote_port == remote_port
+            && memcmp(s->remote_ip6, remote_ip6, 16) == 0) {
+            return s;
+        }
+        cur = s->hash_next;
+    }
+    Socket* wild_fallback = NULL;
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        Socket* s = &g_sockets[i];
+        if (!s->active || s->type != SOCK_STREAM || s->family != TCPIP_AF_INET6
+            || s->tcp_state != TCP_LISTEN || s->local_port != local_port) {
+            continue;
+        }
+        if (memcmp(s->local_ip6, dst_ip6, 16) == 0) return s;
+        if (net_ipv6_is_unspec(s->local_ip6) && !wild_fallback) {
+            wild_fallback = s;
+        }
+    }
+    return wild_fallback;
 }
 
 static uint16_t tcp_checksum(uint32_t src_ip, uint32_t dst_ip,
@@ -438,12 +518,77 @@ void tcpip_tcp_send_segment_win(uint32_t src_ip, uint32_t dst_ip, uint16_t src_p
     (void)tcpip_ipv4_send_from(eff_src, dst_ip, IP_PROTO_TCP, buf, total);
 }
 
+static void tcp_send_v6_segment_win(const uint8_t src_ip6[16],
+                                    const uint8_t dst_ip6[16],
+                                    uint16_t src_port, uint16_t dst_port,
+                                    uint32_t seq, uint32_t ack, uint8_t flags,
+                                    const uint8_t* data, uint16_t data_len,
+                                    uint16_t window) {
+    uint8_t buf[FRAME_BUF_SIZE - sizeof(EthHeader) - sizeof(Ipv6Header)];
+    uint32_t hdr_len = (uint32_t)sizeof(TcpHeader);
+    int with_mss = ((flags & TCP_SYN) != 0 && data_len == 0);
+    if (with_mss) hdr_len += 4U;
+    uint32_t total = hdr_len + data_len;
+    if (total > sizeof(buf)) return;
+
+    TcpHeader* tcp = (TcpHeader*)buf;
+    tcp->src_port = htons(src_port);
+    tcp->dst_port = htons(dst_port);
+    tcp->seq_num = htonl(seq);
+    tcp->ack_num = htonl(ack);
+    tcp->data_offset = (uint8_t)((hdr_len / 4U) << 4);
+    tcp->flags = flags;
+    tcp->window = htons(window);
+    tcp->checksum = 0;
+    tcp->urgent_ptr = 0;
+    if (with_mss) {
+        buf[sizeof(TcpHeader) + 0] = 2U;
+        buf[sizeof(TcpHeader) + 1] = 4U;
+        buf[sizeof(TcpHeader) + 2] = (uint8_t)(TCP_MSS_V6 >> 8);
+        buf[sizeof(TcpHeader) + 3] = (uint8_t)(TCP_MSS_V6 & 0xFFU);
+    }
+    if (data && data_len > 0) memcpy(buf + hdr_len, data, data_len);
+
+    uint8_t eff_src[16];
+    if (src_ip6 && !net_ipv6_is_unspec(src_ip6)) {
+        memcpy(eff_src, src_ip6, 16);
+    } else {
+        tcpip_ipv6_select_src(dst_ip6, eff_src);
+    }
+    tcp->checksum = htons(net_ipv6_upper_checksum(eff_src, dst_ip6, IP_PROTO_TCP,
+                                                  buf, total));
+    (void)tcpip_ipv6_send_from(eff_src, dst_ip6, IP_PROTO_TCP, 64, buf, total);
+}
+
+void tcpip_tcp_send_sock_segment_win(const Socket* s, uint32_t seq, uint32_t ack,
+                                     uint8_t flags, const uint8_t* data,
+                                     uint16_t data_len, uint16_t window) {
+    if (!s) return;
+    if (s->peer_is_v6) {
+        tcp_send_v6_segment_win(s->local_ip6, s->remote_ip6,
+                                s->local_port, s->remote_port,
+                                seq, ack, flags, data, data_len, window);
+    } else {
+        tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
+                                   s->local_port, s->remote_port,
+                                   seq, ack, flags, data, data_len, window);
+    }
+}
+
+void tcpip_tcp_send_sock_rst(const Socket* s, uint32_t seq) {
+    if (!s) return;
+    tcpip_tcp_send_sock_segment_win(s, seq, 0, TCP_RST, NULL, 0, (uint16_t)TCP_WINDOW);
+}
+
 static void tcp_send_ring_segment(Socket* s, uint32_t off, uint16_t seg_len,
                                   uint8_t flags) {
     uint8_t buf[FRAME_BUF_SIZE - sizeof(EthHeader) - sizeof(Ipv4Header)];
     uint32_t hdr_len = (uint32_t)sizeof(TcpHeader);
+    uint32_t max_payload = s->peer_is_v6
+        ? (FRAME_BUF_SIZE - (uint32_t)sizeof(EthHeader) - (uint32_t)sizeof(Ipv6Header))
+        : (FRAME_BUF_SIZE - (uint32_t)sizeof(EthHeader) - (uint32_t)sizeof(Ipv4Header));
     uint32_t total = hdr_len + seg_len;
-    if (!s->send_buf || total > sizeof(buf)) return;
+    if (!s->send_buf || total > max_payload) return;
 
     TcpHeader* tcp = (TcpHeader*)buf;
     tcp->src_port = htons(s->local_port);
@@ -459,10 +604,22 @@ static void tcp_send_ring_segment(Socket* s, uint32_t off, uint16_t seg_len,
         tcpip_ring_read_at(s->send_buf, s->send_buf_head, off,
                            buf + hdr_len, seg_len);
     }
-    uint32_t eff_src = s->local_ip
-        ? s->local_ip : (is_loopback_ip(s->remote_ip) ? s->remote_ip : g_ip);
-    tcp->checksum = htons(tcp_checksum(eff_src, s->remote_ip, buf, total));
-    (void)tcpip_ipv4_send_from(eff_src, s->remote_ip, IP_PROTO_TCP, buf, total);
+    if (s->peer_is_v6) {
+        uint8_t eff_src[16];
+        if (!net_ipv6_is_unspec(s->local_ip6)) {
+            memcpy(eff_src, s->local_ip6, 16);
+        } else {
+            tcpip_ipv6_select_src(s->remote_ip6, eff_src);
+        }
+        tcp->checksum = htons(net_ipv6_upper_checksum(eff_src, s->remote_ip6,
+                                                      IP_PROTO_TCP, buf, total));
+        (void)tcpip_ipv6_send_from(eff_src, s->remote_ip6, IP_PROTO_TCP, 64, buf, total);
+    } else {
+        uint32_t eff_src = s->local_ip
+            ? s->local_ip : (is_loopback_ip(s->remote_ip) ? s->remote_ip : g_ip);
+        tcp->checksum = htons(tcp_checksum(eff_src, s->remote_ip, buf, total));
+        (void)tcpip_ipv4_send_from(eff_src, s->remote_ip, IP_PROTO_TCP, buf, total);
+    }
 }
 
 void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
@@ -494,17 +651,18 @@ void tcpip_tcp_transmit(Socket* s) {
 
     uint64_t now = tcpip_uptime_ms();
     uint32_t eff_wnd = s->snd_wnd < s->cwnd ? s->snd_wnd : s->cwnd;
+    uint32_t mss = s->peer_is_v6 ? TCP_MSS_V6 : TCP_MSS;
 
     while (s->send_buf && s->snd_nxt_off < s->send_buf_len
            && s->snd_nxt_off < eff_wnd) {
         uint32_t avail_data = s->send_buf_len - s->snd_nxt_off;
         uint32_t avail_wnd = eff_wnd - s->snd_nxt_off;
         uint32_t seg = avail_data < avail_wnd ? avail_data : avail_wnd;
-        if (seg > TCP_MSS) seg = TCP_MSS;
+        if (seg > mss) seg = mss;
 
         // Nagle algorithm when TCP_NODELAY is not set and connection is not closing.
         if (!s->nodelay && !s->fin_pending && !s->shut_wr
-            && seg < TCP_MSS && s->snd_nxt_off > 0
+            && seg < mss && s->snd_nxt_off > 0
             && (s->snd_nxt_off + seg == s->send_buf_len)) {
             break;
         }
@@ -523,10 +681,9 @@ void tcpip_tcp_transmit(Socket* s) {
     }
 
     if (s->fin_pending && s->snd_nxt_off == s->send_buf_len) {
-        tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                   s->local_port, s->remote_port,
-                                   s->seq_num, s->ack_num, TCP_FIN | TCP_ACK,
-                                   NULL, 0, tcpip_socket_window(s));
+        tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num,
+                                        TCP_FIN | TCP_ACK, NULL, 0,
+                                        tcpip_socket_window(s));
         s->seq_num++;
         s->fin_pending = 0;
         if (s->retransmit_time == 0) {
@@ -549,8 +706,9 @@ void tcpip_tcp_retransmit_una(Socket* s) {
             s->snd_nxt_off = 1U;
             s->seq_num = s->send_una_seq + 1U;
         } else {
+            uint32_t mss = s->peer_is_v6 ? TCP_MSS_V6 : TCP_MSS;
             if (s->snd_nxt_off > 0 && seg > s->snd_nxt_off) seg = s->snd_nxt_off;
-            if (seg > TCP_MSS) seg = TCP_MSS;
+            if (seg > mss) seg = mss;
             if (s->snd_nxt_off == 0) {
                 s->snd_nxt_off = seg;
                 s->seq_num = s->send_una_seq + seg;
@@ -559,10 +717,9 @@ void tcpip_tcp_retransmit_una(Socket* s) {
         tcp_send_ring_segment(s, 0, (uint16_t)seg, TCP_ACK | TCP_PSH);
     } else if ((s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_LAST_ACK)
                && !s->fin_pending) {
-        tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                   s->local_port, s->remote_port,
-                                   s->seq_num - 1U, s->ack_num, TCP_FIN | TCP_ACK,
-                                   NULL, 0, tcpip_socket_window(s));
+        tcpip_tcp_send_sock_segment_win(s, s->seq_num - 1U, s->ack_num,
+                                        TCP_FIN | TCP_ACK, NULL, 0,
+                                        tcpip_socket_window(s));
     }
 }
 
@@ -656,13 +813,22 @@ static void tcp_deliver_payload(Socket* s, uint32_t seq, const uint8_t* payload,
     }
 }
 
-void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
-                        const uint8_t* data, uint32_t len) {
-    if (!data || len < sizeof(TcpHeader)) return;
+static void tcp_send_raw_rst(int is_v6, uint32_t src_ip, uint32_t dst_ip,
+                             const uint8_t* src_ip6, const uint8_t* dst_ip6,
+                             uint16_t src_port, uint16_t dst_port,
+                             uint32_t seq, uint32_t ack, uint8_t flags) {
+    if (is_v6) {
+        tcp_send_v6_segment_win(src_ip6, dst_ip6, src_port, dst_port,
+                                seq, ack, flags, NULL, 0, (uint16_t)TCP_WINDOW);
+    } else {
+        tcpip_tcp_send_segment(src_ip, dst_ip, src_port, dst_port,
+                               seq, ack, flags, NULL, 0);
+    }
+}
 
-    // Verify inbound TCP pseudo-header checksum before dispatch (SN-NET-02).
-    if (tcp_checksum(src_ip, dst_ip, data, len) != 0) return;
-
+static void tcp_process_common(int is_v6, uint32_t src_ip, uint32_t dst_ip,
+                               const uint8_t* src_ip6, const uint8_t* dst_ip6,
+                               const uint8_t* data, uint32_t len) {
     const TcpHeader* tcp = (const TcpHeader*)data;
     uint16_t src_port = ntohs(tcp->src_port);
     uint16_t dst_port = ntohs(tcp->dst_port);
@@ -678,10 +844,11 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
 
     // RFC 5961 RST validation (SN-NET-03).
     if (flags & TCP_RST) {
-        Socket* s = tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
+        Socket* s = is_v6
+            ? tcp_find_socket6(dst_ip6, dst_port, src_ip6, src_port)
+            : tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
         if (!s || s->tcp_state == TCP_LISTEN) return;
         if (s->tcp_state == TCP_SYN_SENT) {
-            // In SYN_SENT, RST is acceptable iff ACK is set and acknowledges SYN.
             if (!(flags & TCP_ACK) || ack != s->seq_num) return;
             tcpip_free_ooo_queue(s);
             tcpip_tcp_hash_remove(s);
@@ -697,10 +864,8 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
             return;
         }
         if (seq != s->ack_num) {
-            // RFC 5961 Section 3.2: in-window but non-exact RST elicits a challenge ACK.
-            tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
-                                       s->seq_num, s->ack_num, TCP_ACK,
-                                       NULL, 0, tcpip_socket_window(s));
+            tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                            NULL, 0, tcpip_socket_window(s));
             return;
         }
         tcpip_free_ooo_queue(s);
@@ -715,17 +880,19 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
     }
 
     if ((flags & TCP_SYN) && !(flags & TCP_ACK)) {
-        Socket* ls = tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
+        Socket* ls = is_v6
+            ? tcp_find_socket6(dst_ip6, dst_port, src_ip6, src_port)
+            : tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
         if (ls && ls->tcp_state == TCP_SYN_RECEIVED && seq == ls->ack_num - 1U) {
-            // Retransmitted SYN for an existing half-open connection: re-send SYN+ACK.
-            tcpip_tcp_send_segment(ls->local_ip, src_ip, dst_port, src_port,
-                                   ls->seq_num - 1U, ls->ack_num,
-                                   TCP_SYN | TCP_ACK, NULL, 0);
+            tcpip_tcp_send_sock_segment_win(ls, ls->seq_num - 1U, ls->ack_num,
+                                            TCP_SYN | TCP_ACK, NULL, 0,
+                                            (uint16_t)TCP_WINDOW);
             return;
         }
         if (!ls || ls->tcp_state != TCP_LISTEN) {
-            tcpip_tcp_send_rst_ack(dst_ip, src_ip, dst_port, src_port,
-                                   0, seq + payload_len + 1U);
+            tcp_send_raw_rst(is_v6, dst_ip, src_ip, dst_ip6, src_ip6,
+                             dst_port, src_port, 0, seq + payload_len + 1U,
+                             TCP_RST | TCP_ACK);
             return;
         }
         int idx = -1;
@@ -733,8 +900,9 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
             if (!g_sockets[i].active) { idx = i; break; }
         }
         if (idx < 0 || ls->pending_count >= MAX_PENDING_CONNS) {
-            tcpip_tcp_send_rst_ack(dst_ip, src_ip, dst_port, src_port,
-                                   0, seq + payload_len + 1U);
+            tcp_send_raw_rst(is_v6, dst_ip, src_ip, dst_ip6, src_ip6,
+                             dst_port, src_port, 0, seq + payload_len + 1U,
+                             TCP_RST | TCP_ACK);
             return;
         }
 
@@ -747,6 +915,9 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         ns->refcount = 1;
         ns->generation = next_gen;
         ns->type = SOCK_STREAM;
+        ns->family = ls->family;
+        ns->v6only = ls->v6only;
+        ns->peer_is_v6 = (uint8_t)(is_v6 ? 1 : 0);
         ns->owner_tid = ls->owner_tid;
         ns->owner_tgid = ls->owner_tgid;
         ns->owner_uid = ls->owner_uid;
@@ -757,15 +928,24 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         ns->udp_head = -1;
         ns->udp_tail = -1;
         ns->ooo_head = -1;
-        ns->local_ip = dst_ip;
         ns->local_port = dst_port;
-        ns->remote_ip = src_ip;
         ns->remote_port = src_port;
+        if (is_v6) {
+            memcpy(ns->local_ip6, dst_ip6, 16);
+            memcpy(ns->remote_ip6, src_ip6, 16);
+        } else {
+            ns->local_ip = dst_ip;
+            ns->remote_ip = src_ip;
+            net_ipv6_from_v4mapped(dst_ip, ns->local_ip6);
+            net_ipv6_from_v4mapped(src_ip, ns->remote_ip6);
+        }
         ns->tcp_state = TCP_SYN_RECEIVED;
         tcpip_socket_init_tcp_cc(ns);
         ns->snd_wnd = peer_win;
 
-        uint32_t isn = tcpip_generate_isn(dst_ip, dst_port, src_ip, src_port);
+        uint32_t isn = is_v6
+            ? tcpip_generate_isn6(dst_ip6, dst_port, src_ip6, src_port)
+            : tcpip_generate_isn(dst_ip, dst_port, src_ip, src_port);
         uint64_t now = tcpip_uptime_ms();
         ns->ack_num = seq + 1U;
         ns->seq_num = isn + 1U;
@@ -778,19 +958,25 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         ns->rtt_time = now;
 
         tcpip_tcp_hash_add(ns);
-        tcpip_tcp_send_segment(ns->local_ip, src_ip, dst_port, src_port,
-                               isn, ns->ack_num, TCP_SYN | TCP_ACK, NULL, 0);
+        tcpip_tcp_send_sock_segment_win(ns, isn, ns->ack_num,
+                                        TCP_SYN | TCP_ACK, NULL, 0,
+                                        (uint16_t)TCP_WINDOW);
         ls->pending[ls->pending_count++] = idx;
         return;
     }
 
-    Socket* s = tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
+    Socket* s = is_v6
+        ? tcp_find_socket6(dst_ip6, dst_port, src_ip6, src_port)
+        : tcp_find_socket(dst_ip, dst_port, src_ip, src_port);
     if (!s || s->tcp_state == TCP_LISTEN) {
         if (flags & TCP_ACK) {
-            tcpip_tcp_send_rst(dst_ip, src_ip, dst_port, src_port, ack);
+            tcp_send_raw_rst(is_v6, dst_ip, src_ip, dst_ip6, src_ip6,
+                             dst_port, src_port, ack, 0, TCP_RST);
         } else {
-            tcpip_tcp_send_rst_ack(dst_ip, src_ip, dst_port, src_port,
-                                   0, seq + payload_len + ((flags & TCP_FIN) ? 1U : 0U));
+            tcp_send_raw_rst(is_v6, dst_ip, src_ip, dst_ip6, src_ip6,
+                             dst_port, src_port, 0,
+                             seq + payload_len + ((flags & TCP_FIN) ? 1U : 0U),
+                             TCP_RST | TCP_ACK);
         }
         return;
     }
@@ -798,9 +984,8 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
     switch (s->tcp_state) {
     case TCP_SYN_SENT:
         if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) {
-            // Verify exact ACK of our SYN (SN-NET-03).
             if (ack != s->seq_num) {
-                tcpip_tcp_send_rst(s->local_ip, src_ip, dst_port, src_port, ack);
+                tcpip_tcp_send_sock_rst(s, ack);
                 return;
             }
             if (s->rtt_measuring && s->retransmit_count == 0) {
@@ -814,24 +999,21 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
             s->tcp_state = TCP_ESTABLISHED;
             s->retransmit_count = 0;
             s->retransmit_time = 0;
-            tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
-                                       s->seq_num, s->ack_num, TCP_ACK,
-                                       NULL, 0, tcpip_socket_window(s));
+            tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                            NULL, 0, tcpip_socket_window(s));
             tcpip_notify_socket(s);
         }
         break;
 
     case TCP_SYN_RECEIVED:
         if (flags & TCP_ACK) {
-            // Verify exact ACK of our SYN+ACK and valid sequence number (SN-NET-03).
             if (ack != s->seq_num) {
-                tcpip_tcp_send_rst(s->local_ip, src_ip, dst_port, src_port, ack);
+                tcpip_tcp_send_sock_rst(s, ack);
                 return;
             }
             if (!tcp_seq_in_window(seq, s->ack_num, tcpip_socket_window(s) + 1U)) {
-                tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
-                                           s->seq_num, s->ack_num, TCP_ACK,
-                                           NULL, 0, tcpip_socket_window(s));
+                tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                                NULL, 0, tcpip_socket_window(s));
                 return;
             }
             if (s->rtt_measuring && s->retransmit_count == 0) {
@@ -859,9 +1041,8 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 if (send_ack) {
                     s->ack_pending = 0;
                     s->ack_packets = 0;
-                    tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
-                                               s->seq_num, s->ack_num, TCP_ACK,
-                                               NULL, 0, tcpip_socket_window(s));
+                    tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                                    NULL, 0, tcpip_socket_window(s));
                 }
             }
             tcpip_notify_socket(s);
@@ -890,7 +1071,6 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                     uint32_t total_acked = (uint32_t)diff;
                     uint32_t acked = total_acked > s->snd_nxt_off
                         ? s->snd_nxt_off : total_acked;
-                    // Karn's algorithm: sample RTT only on non-retransmitted segments.
                     if (s->rtt_measuring && s->retransmit_count == 0
                         && (int32_t)(ack - s->rtt_seq) > 0) {
                         uint32_t r = now >= s->rtt_time
@@ -898,22 +1078,18 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                         tcp_rtt_update(s, r);
                         s->rtt_measuring = 0;
                     }
-                    // O(1) circular ring advance (PERF-NET-02).
                     s->send_buf_head = (s->send_buf_head + acked) & SOCK_BUF_MASK;
                     s->send_buf_len -= acked;
                     s->send_una_seq += total_acked;
                     s->snd_nxt_off -= acked;
                     s->retransmit_count = 0;
 
-                    // Exit fast recovery if we were in it.
                     if (s->dup_ack_count >= 3U) {
                         s->cwnd = s->ssthresh;
                     } else if (s->cwnd < s->ssthresh) {
-                        // RFC 5681 Slow Start.
                         uint32_t inc = acked < TCP_MSS ? acked : TCP_MSS;
                         s->cwnd += inc;
                     } else {
-                        // RFC 5681 Congestion Avoidance.
                         uint32_t inc = (TCP_MSS * TCP_MSS) / (s->cwnd ? s->cwnd : TCP_MSS);
                         if (inc == 0) inc = 1U;
                         s->cwnd += inc;
@@ -925,19 +1101,16 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                         ? (now + (s->rto_ms ? s->rto_ms : TCP_RTO_INIT_MS)) : 0;
                     state_changed = 1;
 
-                    // Free send buffer eagerly if closed and drained.
                     if (s->send_buf_len == 0 && s->refcount == 0 && s->send_buf) {
                         (void)sys_munmap(s->send_buf, SOCK_BUF_CAP);
                         s->send_buf = NULL;
                         s->send_buf_head = 0;
                     }
 
-                    // Push queued unsent bytes or deferred FIN.
                     tcpip_tcp_transmit(s);
                 } else if (diff == 0 && payload_len == 0
                            && !(flags & (TCP_SYN | TCP_FIN))
                            && s->snd_nxt_off > 0 && peer_win == old_wnd) {
-                    // RFC 5681 Fast Retransmit on 3 duplicate ACKs (PERF-NET-01).
                     if (s->dup_ack_count < 255U) s->dup_ack_count++;
                     if (s->dup_ack_count == 3U) {
                         uint32_t half = s->snd_nxt_off / 2U;
@@ -954,7 +1127,6 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                     }
                 } else if (diff == 0 && peer_win > old_wnd
                            && s->send_buf_len > s->snd_nxt_off) {
-                    // Peer opened its receive window: resume sending.
                     tcpip_tcp_transmit(s);
                 }
             }
@@ -991,7 +1163,6 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         } else if (s->tcp_state == TCP_FIN_WAIT_1 && (flags & TCP_ACK)
                    && !s->fin_pending && s->send_buf_len == 0
                    && ack == s->seq_num) {
-            // Exact ACK verification for our FIN (SN-NET-03).
             s->tcp_state = TCP_FIN_WAIT_2;
             s->retransmit_count = 0;
             s->retransmit_time = (s->refcount == 0) ? (now + 3000U) : 0;
@@ -1001,16 +1172,14 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         if (send_ack) {
             s->ack_pending = 0;
             s->ack_packets = 0;
-            tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
-                                       s->seq_num, s->ack_num, TCP_ACK, NULL, 0,
-                                       tcpip_socket_window(s));
+            tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                            NULL, 0, tcpip_socket_window(s));
         }
         if (state_changed) tcpip_notify_socket(s);
         break;
     }
 
     case TCP_CLOSING:
-        // Verify exact ACK and seq bounds (SN-NET-03).
         if ((flags & TCP_ACK) && ack == s->seq_num
             && tcp_seq_in_window(seq, s->ack_num, tcpip_socket_window(s) + 1U)) {
             s->tcp_state = TCP_CLOSED;
@@ -1020,7 +1189,6 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         break;
 
     case TCP_LAST_ACK:
-        // Advance any remaining buffered outbound bytes before checking final FIN ACK.
         if ((flags & TCP_ACK) && s->send_buf_len > 0) {
             uint32_t fin_extra = s->fin_pending ? 0U : 1U;
             int32_t diff = (int32_t)(ack - s->send_una_seq);
@@ -1037,7 +1205,6 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                 tcpip_tcp_transmit(s);
             }
         }
-        // Verify exact ACK and seq bounds (SN-NET-03).
         if ((flags & TCP_ACK) && !s->fin_pending && s->send_buf_len == 0
             && ack == s->seq_num
             && tcp_seq_in_window(seq, s->ack_num, tcpip_socket_window(s) + 1U)) {
@@ -1048,18 +1215,34 @@ void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
         break;
 
     case TCP_TIME_WAIT:
-        // Re-ACK retransmitted FINs in TIME_WAIT.
         if ((flags & TCP_FIN)
             && tcp_seq_in_window(seq, s->ack_num - 1U, tcpip_socket_window(s) + 2U)) {
-            tcpip_tcp_send_segment_win(s->local_ip, src_ip, dst_port, src_port,
-                                       s->seq_num, s->ack_num, TCP_ACK, NULL, 0,
-                                       tcpip_socket_window(s));
+            tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                            NULL, 0, tcpip_socket_window(s));
         }
         break;
 
     default:
         break;
     }
+}
+
+void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
+                       const uint8_t* data, uint32_t len) {
+    if (!data || len < sizeof(TcpHeader)) return;
+    // Verify inbound TCPv4 pseudo-header checksum before dispatch (SN-NET-02).
+    if (tcp_checksum(src_ip, dst_ip, data, len) != 0) return;
+    tcp_process_common(0, src_ip, dst_ip, NULL, NULL, data, len);
+}
+
+void tcpip_tcp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        const uint8_t* data, uint32_t len) {
+    if (!src_ip6 || !dst_ip6 || !data || len < sizeof(TcpHeader)) return;
+    // Verify inbound TCPv6 pseudo-header checksum before dispatch (SN-NET-02).
+    if (net_ipv6_upper_checksum(src_ip6, dst_ip6, IP_PROTO_TCP, data, len) != 0) {
+        return;
+    }
+    tcp_process_common(1, 0, 0, src_ip6, dst_ip6, data, len);
 }
 
 void tcpip_tcp_flush_acks(void) {
@@ -1070,10 +1253,8 @@ void tcpip_tcp_flush_acks(void) {
         s->ack_packets = 0;
         if (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT
             || s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_FIN_WAIT_2) {
-            tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                       s->local_port, s->remote_port,
-                                       s->seq_num, s->ack_num, TCP_ACK,
-                                       NULL, 0, tcpip_socket_window(s));
+            tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num, TCP_ACK,
+                                            NULL, 0, tcpip_socket_window(s));
         }
     }
 }

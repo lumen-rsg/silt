@@ -8,12 +8,36 @@ ssize_t sendto(int sockfd, const void* buf, size_t len, int flags,
     }
     int sock_id = -1;
     int status_flags = 0;
-    if (silt_descriptor_get_socket(sockfd, &sock_id, &status_flags) < 0) return -1;
+    uint32_t sock_flags = 0;
+    if (silt_descriptor_get_socket_ex(
+            sockfd, &sock_id, &status_flags, &sock_flags) < 0) {
+        return -1;
+    }
     if (!buf && len > 0) { errno = EFAULT; return -1; }
     uint32_t ep = silt_tcpip_endpoint();
     if (ep == NEVA_INVALID_HANDLE) { errno = EACCES; return -1; }
 
     if (dest_addr) {
+        if ((sock_flags & SILT_SOCK_FLAG_IPV6) != 0) {
+            if (addrlen < sizeof(struct sockaddr_in6)) { errno = EINVAL; return -1; }
+            const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)dest_addr;
+            if (sin6->sin6_family != AF_INET6) { errno = EAFNOSUPPORT; return -1; }
+            if (len > TCPIP_IPC_CHUNK) { errno = EMSGSIZE; return -1; }
+            _Alignas(8) uint8_t tmp[sizeof(TcpipAddr6V1) + TCPIP_IPC_CHUNK];
+            TcpipAddr6V1 a6 = {
+                .port = ntohs(sin6->sin6_port),
+                .data_len = 0,
+                .scope_id = sin6->sin6_scope_id,
+            };
+            memcpy(a6.addr, sin6->sin6_addr.s6_addr, sizeof(a6.addr));
+            memcpy(tmp, &a6, sizeof(a6));
+            if (len > 0) memcpy(tmp + sizeof(a6), buf, len);
+            int64_t rc = (int64_t)sys_ipc_call_buf(
+                ep, TCPIP_SENDTO6, tmp, (uint32_t)(sizeof(a6) + len),
+                (uint64_t)(uint32_t)sock_id, 0);
+            if (rc < 0) { errno = silt_tcpip_errno(rc); return -1; }
+            return (ssize_t)rc;
+        }
         if (addrlen < sizeof(struct sockaddr_in)) { errno = EINVAL; return -1; }
         const struct sockaddr_in* sin = (const struct sockaddr_in*)dest_addr;
         if (sin->sin_family != AF_INET) { errno = EAFNOSUPPORT; return -1; }
@@ -74,7 +98,11 @@ ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
     }
     int sock_id = -1;
     int status_flags = 0;
-    if (silt_descriptor_get_socket(sockfd, &sock_id, &status_flags) < 0) return -1;
+    uint32_t sock_flags = 0;
+    if (silt_descriptor_get_socket_ex(
+            sockfd, &sock_id, &status_flags, &sock_flags) < 0) {
+        return -1;
+    }
     if (!buf && len > 0) { errno = EFAULT; return -1; }
     uint32_t ep = silt_tcpip_endpoint();
     if (ep == NEVA_INVALID_HANDLE) { errno = EACCES; return -1; }
@@ -85,6 +113,36 @@ ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
                   | ((flags & MSG_PEEK) ? (1ULL << 16) : 0ULL);
 
     if (src_addr) {
+        if ((sock_flags & SILT_SOCK_FLAG_IPV6) != 0) {
+            _Alignas(8) uint8_t tmp[sizeof(TcpipAddr6V1) + TCPIP_IPC_CHUNK];
+            uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
+            uint32_t req_len = (uint32_t)sizeof(TcpipAddr6V1) + max_pay;
+            uint64_t arg1_v6 = (uint64_t)(uint32_t)sock_id
+                | ((flags & MSG_PEEK) ? (1ULL << 32) : 0ULL);
+            for (;;) {
+                int64_t rc = (int64_t)sys_ipc_call_buf(
+                    ep, TCPIP_RECVFROM6, tmp, req_len, arg1_v6, 0);
+                if (rc >= 0) {
+                    TcpipAddr6V1 hdr;
+                    memcpy(&hdr, tmp, sizeof(hdr));
+                    uint32_t copy = (uint32_t)rc;
+                    if (copy > len) copy = (uint32_t)len;
+                    if (copy > 0) memcpy(buf, tmp + sizeof(hdr), copy);
+                    silt_fill_sockaddr_in6(src_addr, addrlen, &hdr);
+                    return (ssize_t)copy;
+                }
+                if (rc == NEVA_STATUS_WOULD_BLOCK) {
+                    if (nonblock) { errno = EAGAIN; return -1; }
+                    if (silt_tcpip_wait_state(
+                            ep, sock_id, TCPIP_READY_READ, NEVA_DEADLINE_INFINITE, epoch) < 0) {
+                        return -1;
+                    }
+                    continue;
+                }
+                errno = silt_tcpip_errno(rc);
+                return -1;
+            }
+        }
         _Alignas(8) uint8_t tmp[sizeof(NevaTcpipUdpHeaderV1) + TCPIP_IPC_CHUNK];
         uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
         uint32_t req_len = (uint32_t)sizeof(NevaTcpipUdpHeaderV1) + max_pay;

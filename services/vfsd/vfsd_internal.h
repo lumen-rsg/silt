@@ -90,6 +90,7 @@ typedef struct {
     uint16_t data_length;
     uint16_t mode;
     uint32_t generation;
+    uint32_t change_generation;
     uint64_t mtime_sec;
     char name[NEVA_FS_COMPONENT_MAX];
     uint8_t data[VFSD_TMP_DATA_MAX];

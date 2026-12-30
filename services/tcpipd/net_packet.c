@@ -7,51 +7,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ETH_HEADER_SIZE 14U
-#define IPV4_HEADER_MIN 20U
-#define UDP_HEADER_SIZE 8U
-#define TCP_HEADER_MIN  20U
-#define ICMP_HEADER_MIN 8U
-#define ARP_PACKET_SIZE 28U
-#define DHCP_FIXED_SIZE 240U
+#define ETH_HEADER_SIZE   14U
+#define IPV4_HEADER_MIN   20U
+#define IPV6_HEADER_SIZE  40U
+#define UDP_HEADER_SIZE   8U
+#define TCP_HEADER_MIN    20U
+#define ICMP_HEADER_MIN   8U
+#define ICMPV6_HEADER_MIN 8U
+#define ARP_PACKET_SIZE   28U
+#define DHCP_FIXED_SIZE   240U
 
 static uint16_t read_be16(const uint8_t* data) {
     return (uint16_t)((uint16_t)data[0] << 8 | data[1]);
 }
 
-int net_packet_parse(const void* frame, size_t size, NetPacketView* view) {
-    if (!frame || !view || size < ETH_HEADER_SIZE) return -1;
-    const uint8_t* bytes = frame;
-    *view = (NetPacketView){0};
-    view->ethertype = read_be16(bytes + 12);
-    view->ethernet_payload = bytes + ETH_HEADER_SIZE;
-    view->ethernet_payload_size = size - ETH_HEADER_SIZE;
+static uint32_t read_be32(const uint8_t* data) {
+    return ((uint32_t)data[0] << 24)
+         | ((uint32_t)data[1] << 16)
+         | ((uint32_t)data[2] << 8)
+         | (uint32_t)data[3];
+}
 
-    if (view->ethertype == NET_ETH_TYPE_ARP) {
-        if (view->ethernet_payload_size < ARP_PACKET_SIZE) return -1;
-        view->payload = view->ethernet_payload;
-        view->payload_size = ARP_PACKET_SIZE;
-        return 0;
-    }
-    if (view->ethertype != NET_ETH_TYPE_IPV4) return 0;
-
-    const uint8_t* ip = view->ethernet_payload;
-    size_t available = view->ethernet_payload_size;
-    if (available < IPV4_HEADER_MIN || (ip[0] >> 4) != 4) return -1;
-    size_t header_size = (size_t)(ip[0] & 0x0FU) * 4;
-    uint16_t total_size = read_be16(ip + 2);
-    uint16_t fragment = read_be16(ip + 6);
-    if (header_size < IPV4_HEADER_MIN || header_size > total_size
-        || total_size > available || (fragment & 0x3FFFU) != 0) {
-        return -1;
-    }
-
-    view->ip_protocol = ip[9];
-    view->transport = ip + header_size;
-    view->transport_size = total_size - header_size;
-    view->payload = view->transport;
-    view->payload_size = view->transport_size;
-
+static int parse_transport(NetPacketView* view) {
     if (view->ip_protocol == NET_IP_PROTO_UDP) {
         if (view->transport_size < UDP_HEADER_SIZE) return -1;
         uint16_t udp_size = read_be16(view->transport + 4);
@@ -72,8 +49,59 @@ int net_packet_parse(const void* frame, size_t size, NetPacketView* view) {
     } else if (view->ip_protocol == NET_IP_PROTO_ICMP
                && view->transport_size < ICMP_HEADER_MIN) {
         return -1;
+    } else if (view->ip_protocol == NET_IP_PROTO_ICMPV6
+               && view->transport_size < ICMPV6_HEADER_MIN) {
+        return -1;
     }
     return 0;
+}
+
+int net_packet_parse(const void* frame, size_t size, NetPacketView* view) {
+    if (!frame || !view || size < ETH_HEADER_SIZE) return -1;
+    const uint8_t* bytes = frame;
+    *view = (NetPacketView){0};
+    view->ethertype = read_be16(bytes + 12);
+    view->ethernet_payload = bytes + ETH_HEADER_SIZE;
+    view->ethernet_payload_size = size - ETH_HEADER_SIZE;
+
+    if (view->ethertype == NET_ETH_TYPE_ARP) {
+        if (view->ethernet_payload_size < ARP_PACKET_SIZE) return -1;
+        view->payload = view->ethernet_payload;
+        view->payload_size = ARP_PACKET_SIZE;
+        return 0;
+    }
+    if (view->ethertype == NET_ETH_TYPE_IPV6) {
+        const uint8_t* ip6 = view->ethernet_payload;
+        size_t available = view->ethernet_payload_size;
+        if (available < IPV6_HEADER_SIZE || (ip6[0] >> 4) != 6U) return -1;
+        uint16_t payload_len = read_be16(ip6 + 4);
+        if ((size_t)IPV6_HEADER_SIZE + (size_t)payload_len > available) return -1;
+        view->ip_protocol = ip6[6];
+        view->transport = ip6 + IPV6_HEADER_SIZE;
+        view->transport_size = payload_len;
+        view->payload = view->transport;
+        view->payload_size = view->transport_size;
+        return parse_transport(view);
+    }
+    if (view->ethertype != NET_ETH_TYPE_IPV4) return 0;
+
+    const uint8_t* ip = view->ethernet_payload;
+    size_t available = view->ethernet_payload_size;
+    if (available < IPV4_HEADER_MIN || (ip[0] >> 4) != 4) return -1;
+    size_t header_size = (size_t)(ip[0] & 0x0FU) * 4;
+    uint16_t total_size = read_be16(ip + 2);
+    uint16_t fragment = read_be16(ip + 6);
+    if (header_size < IPV4_HEADER_MIN || header_size > total_size
+        || total_size > available || (fragment & 0x3FFFU) != 0) {
+        return -1;
+    }
+
+    view->ip_protocol = ip[9];
+    view->transport = ip + header_size;
+    view->transport_size = total_size - header_size;
+    view->payload = view->transport;
+    view->payload_size = view->transport_size;
+    return parse_transport(view);
 }
 
 int net_dhcp_message_type(const void* packet, size_t size, uint8_t* message_type) {
@@ -102,4 +130,171 @@ int net_dhcp_message_type(const void* packet, size_t size, uint8_t* message_type
     if (found == 0) return -1;
     *message_type = found;
     return 0;
+}
+
+static void csum_accum(uint32_t* sum, const uint8_t* data, size_t len) {
+    uint64_t acc = *sum;
+    size_t i = 0;
+    for (; i + 1U < len; i += 2U) {
+        acc += (uint64_t)(((uint32_t)data[i] << 8) | (uint32_t)data[i + 1U]);
+    }
+    if (i < len) {
+        acc += (uint64_t)((uint32_t)data[i] << 8);
+    }
+    while (acc >> 32) {
+        acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    }
+    uint32_t s = (uint32_t)acc;
+    while (s >> 16) s = (s & 0xFFFFU) + (s >> 16);
+    *sum = s;
+}
+
+uint16_t net_ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
+                                 uint8_t next_hdr, const void* payload,
+                                 size_t payload_len) {
+    uint32_t sum = 0;
+    uint8_t pseudo_tail[8];
+    uint32_t len32 = (uint32_t)payload_len;
+    pseudo_tail[0] = (uint8_t)((len32 >> 24) & 0xFFU);
+    pseudo_tail[1] = (uint8_t)((len32 >> 16) & 0xFFU);
+    pseudo_tail[2] = (uint8_t)((len32 >> 8) & 0xFFU);
+    pseudo_tail[3] = (uint8_t)(len32 & 0xFFU);
+    pseudo_tail[4] = 0;
+    pseudo_tail[5] = 0;
+    pseudo_tail[6] = 0;
+    pseudo_tail[7] = next_hdr;
+
+    csum_accum(&sum, src, 16);
+    csum_accum(&sum, dst, 16);
+    csum_accum(&sum, pseudo_tail, 8);
+    if (payload && payload_len > 0) {
+        csum_accum(&sum, (const uint8_t*)payload, payload_len);
+    }
+    while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+void net_ipv6_make_link_local(const uint8_t mac[6], uint8_t out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = 0;
+    out[0] = 0xFEU;
+    out[1] = 0x80U;
+    out[8] = (uint8_t)(mac[0] ^ 0x02U);
+    out[9] = mac[1];
+    out[10] = mac[2];
+    out[11] = 0xFFU;
+    out[12] = 0xFEU;
+    out[13] = mac[3];
+    out[14] = mac[4];
+    out[15] = mac[5];
+}
+
+void net_ipv6_make_solicited_node_mcast(const uint8_t target[16], uint8_t out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = 0;
+    out[0] = 0xFFU;
+    out[1] = 0x02U;
+    out[11] = 0x01U;
+    out[12] = 0xFFU;
+    out[13] = target[13];
+    out[14] = target[14];
+    out[15] = target[15];
+}
+
+void net_ipv6_multicast_mac(const uint8_t dst_ip6[16], uint8_t mac_out[6]) {
+    mac_out[0] = 0x33U;
+    mac_out[1] = 0x33U;
+    mac_out[2] = dst_ip6[12];
+    mac_out[3] = dst_ip6[13];
+    mac_out[4] = dst_ip6[14];
+    mac_out[5] = dst_ip6[15];
+}
+
+int net_ipv6_is_unspec(const uint8_t addr[16]) {
+    uint8_t acc = 0;
+    for (int i = 0; i < 16; i++) acc |= addr[i];
+    return acc == 0;
+}
+
+int net_ipv6_is_loopback(const uint8_t addr[16]) {
+    for (int i = 0; i < 15; i++) {
+        if (addr[i] != 0) return 0;
+    }
+    return addr[15] == 1U;
+}
+
+int net_ipv6_is_multicast(const uint8_t addr[16]) {
+    return addr[0] == 0xFFU;
+}
+
+int net_ipv6_is_link_local(const uint8_t addr[16]) {
+    return addr[0] == 0xFEU && (addr[1] & 0xC0U) == 0x80U;
+}
+
+int net_ipv6_is_v4mapped(const uint8_t addr[16], uint32_t* ipv4_out) {
+    for (int i = 0; i < 10; i++) {
+        if (addr[i] != 0) return 0;
+    }
+    if (addr[10] != 0xFFU || addr[11] != 0xFFU) return 0;
+    if (ipv4_out) {
+        *ipv4_out = read_be32(addr + 12);
+    }
+    return 1;
+}
+
+void net_ipv6_from_v4mapped(uint32_t ipv4, uint8_t out[16]) {
+    for (int i = 0; i < 10; i++) out[i] = 0;
+    out[10] = 0xFFU;
+    out[11] = 0xFFU;
+    out[12] = (uint8_t)((ipv4 >> 24) & 0xFFU);
+    out[13] = (uint8_t)((ipv4 >> 16) & 0xFFU);
+    out[14] = (uint8_t)((ipv4 >> 8) & 0xFFU);
+    out[15] = (uint8_t)(ipv4 & 0xFFU);
+}
+
+int net_ndp_find_lladdr_option(const void* opts, size_t opts_len,
+                               uint8_t opt_type, uint8_t mac_out[6]) {
+    if (!opts || !mac_out) return -1;
+    const uint8_t* p = (const uint8_t*)opts;
+    size_t pos = 0;
+    while (pos + 2U <= opts_len) {
+        uint8_t type = p[pos];
+        uint8_t len_units = p[pos + 1U];
+        if (len_units == 0) return -1; // RFC 4861: zero-length option is malformed
+        size_t opt_bytes = (size_t)len_units * 8U;
+        if (opt_bytes > opts_len - pos) return -1;
+        if (type == opt_type && opt_bytes >= 8U) {
+            for (int i = 0; i < 6; i++) mac_out[i] = p[pos + 2U + (size_t)i];
+            return 0;
+        }
+        pos += opt_bytes;
+    }
+    return -1;
+}
+
+int net_ndp_parse_ra_prefix(const void* opts, size_t opts_len,
+                            uint8_t prefix_out[16], uint8_t* prefix_len_out,
+                            uint32_t* valid_lifetime_out) {
+    if (!opts || !prefix_out || !prefix_len_out) return -1;
+    const uint8_t* p = (const uint8_t*)opts;
+    size_t pos = 0;
+    while (pos + 2U <= opts_len) {
+        uint8_t type = p[pos];
+        uint8_t len_units = p[pos + 1U];
+        if (len_units == 0) return -1;
+        size_t opt_bytes = (size_t)len_units * 8U;
+        if (opt_bytes > opts_len - pos) return -1;
+        if (type == NET_NDP_OPT_PREFIX_INFO && opt_bytes == 32U) {
+            uint8_t plen = p[pos + 2U];
+            uint8_t flags = p[pos + 3U];
+            uint32_t valid_lt = read_be32(p + pos + 4U);
+            // Require Autonomous flag (0x40), /64 prefix, and non-zero valid lifetime.
+            if (plen == 64U && (flags & 0x40U) != 0 && valid_lt > 0) {
+                for (int i = 0; i < 16; i++) prefix_out[i] = p[pos + 16U + (size_t)i];
+                *prefix_len_out = plen;
+                if (valid_lifetime_out) *valid_lifetime_out = valid_lt;
+                return 0;
+            }
+        }
+        pos += opt_bytes;
+    }
+    return -1;
 }

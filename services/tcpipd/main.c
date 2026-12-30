@@ -162,9 +162,23 @@ static void update_next_timer_deadline(void) {
     if (g_net_ready && g_arp_pending_ip != 0) {
         consider_deadline(&earliest, g_arp_pending_time);
     }
-    if (g_net_ready && g_dhcp_state > 0 && g_dhcp_state < 4
-        && g_dhcp_retries < DHCP_MAX_RETRIES) {
-        consider_deadline(&earliest, g_dhcp_retry_time);
+    if (g_net_ready && g_ndp_pending_active) {
+        consider_deadline(&earliest, g_ndp_pending_time);
+    }
+    if (g_net_ready && g_dhcp_state != DHCP_STATE_INIT) {
+        if (g_dhcp_state == DHCP_STATE_SELECTING || g_dhcp_state == DHCP_STATE_REQUESTING) {
+            if (g_dhcp_retries < DHCP_MAX_RETRIES) {
+                consider_deadline(&earliest, g_dhcp_retry_time);
+            }
+        } else if (g_dhcp_state == DHCP_STATE_BOUND) {
+            consider_deadline(&earliest, g_dhcp_t1_time);
+        } else if (g_dhcp_state == DHCP_STATE_RENEWING) {
+            consider_deadline(&earliest, g_dhcp_retry_time);
+            consider_deadline(&earliest, g_dhcp_t2_time);
+        } else if (g_dhcp_state == DHCP_STATE_REBINDING) {
+            consider_deadline(&earliest, g_dhcp_retry_time);
+            consider_deadline(&earliest, g_dhcp_expire_time);
+        }
     }
     for (int i = 0; i < MAX_SOCKETS; i++) {
         const Socket* s = &g_sockets[i];
@@ -229,6 +243,9 @@ static void process_frame(const uint8_t* frame, uint32_t len) {
         // Route all IPv4 traffic (including DHCP) through IPv4 + UDP checksum & martian checks.
         tcpip_ipv4_process(packet.ethernet_payload, (uint32_t)packet.ethernet_payload_size);
         break;
+    case ETH_TYPE_IPV6:
+        tcpip_ipv6_process(packet.ethernet_payload, (uint32_t)packet.ethernet_payload_size);
+        break;
     default:
         break;
     }
@@ -262,19 +279,8 @@ static void process_timers(void) {
         }
     }
 
-    if (g_net_ready && g_dhcp_state > 0 && g_dhcp_state < 4
-        && now >= g_dhcp_retry_time) {
-        if (g_dhcp_retries < DHCP_MAX_RETRIES) {
-            g_dhcp_retries++;
-            g_dhcp_retry_time = now + DHCP_RETRY_MS;
-            if (g_dhcp_state == 3 && g_dhcp_offered_ip != 0) {
-                tcpip_dhcp_build_packet(DHCPREQUEST, g_dhcp_offered_ip);
-            } else {
-                g_dhcp_state = 1;
-                tcpip_dhcp_build_packet(DHCPDISCOVER, 0);
-            }
-        }
-    }
+    tcpip_dhcp_timer_tick(now);
+    tcpip_ndp_timer_tick(now);
 
     for (int i = 0; i < MAX_SOCKETS; i++) {
         Socket* s = &g_sockets[i];
@@ -284,9 +290,8 @@ static void process_timers(void) {
             && now >= s->retransmit_time) {
             if (s->retransmit_count < TCP_MAX_RETRIES) {
                 s->rtt_measuring = 0;
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                       s->local_port, s->remote_port,
-                                       s->seq_num - 1U, 0, TCP_SYN, NULL, 0);
+                tcpip_tcp_send_sock_segment_win(s, s->seq_num - 1U, 0, TCP_SYN,
+                                                NULL, 0, (uint16_t)TCP_WINDOW);
                 s->retransmit_count++;
                 uint32_t next_rto = s->rto_ms ? (s->rto_ms * 2U) : (TCP_RTO_INIT_MS * 2U);
                 if (next_rto > TCP_RTO_MAX_MS) next_rto = TCP_RTO_MAX_MS;
@@ -312,10 +317,9 @@ static void process_timers(void) {
             }
             if (s->retransmit_time > 0 && now >= s->retransmit_time) {
                 s->rtt_measuring = 0;
-                tcpip_tcp_send_segment(s->local_ip, s->remote_ip,
-                                       s->local_port, s->remote_port,
-                                       s->seq_num - 1U, s->ack_num,
-                                       TCP_SYN | TCP_ACK, NULL, 0);
+                tcpip_tcp_send_sock_segment_win(s, s->seq_num - 1U, s->ack_num,
+                                                TCP_SYN | TCP_ACK, NULL, 0,
+                                                (uint16_t)TCP_WINDOW);
                 s->retransmit_count++;
                 uint32_t next_rto = s->rto_ms ? (s->rto_ms * 2U) : (TCP_RTO_INIT_MS * 2U);
                 if (next_rto > TCP_RTO_MAX_MS) next_rto = TCP_RTO_MAX_MS;
@@ -414,6 +418,7 @@ static int dispatch_ipc_message(IpcMessage* msg) {
             // timer_wake_thread never re-observes the already-expired deadline.
             process_timers();
             (void)tcpip_drain_loopback();
+            (void)tcpip_drain_loopback6();
             (void)tcpip_net_flush_tx();
             update_next_timer_deadline();
             sys_ipc_reply(0, 0);
@@ -494,6 +499,7 @@ void main(void) {
         g_gateway_ip = pack_ip(10, 0, 2, 2);
         g_subnet_mask = pack_ip(255, 255, 255, 0);
         g_dns_ip = pack_ip(10, 0, 2, 3);
+        tcpip_ipv6_init();
         tcpip_dhcp_start();
         (void)tcpip_net_flush_tx();
         if (spawn_helper_thread(rx_wake_thread, g_rx_stack,
@@ -517,11 +523,13 @@ void main(void) {
             busy = 0;
             if (drain_packets()) busy = 1;
             if (tcpip_drain_loopback()) busy = 1;
+            if (tcpip_drain_loopback6()) busy = 1;
             IpcMessage msg;
             while (sys_ipc_poll(&msg) != (uint64_t)-1) {
                 if (dispatch_ipc_message(&msg)) busy = 1;
             }
             if (tcpip_drain_loopback()) busy = 1;
+            if (tcpip_drain_loopback6()) busy = 1;
             process_timers();
             (void)tcpip_net_flush_tx();
         }

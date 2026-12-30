@@ -13,14 +13,59 @@
 #define ETH_ADDR_LEN     6
 #define ETH_TYPE_ARP     0x0806
 #define ETH_TYPE_IPV4    0x0800
+#define ETH_TYPE_IPV6    0x86DD
 
 #define IP_PROTO_ICMP    1
 #define IP_PROTO_TCP     6
 #define IP_PROTO_UDP     17
+#define IP_PROTO_ICMPV6  58
 #define IP_VERSION_IHL   0x45
 
-#define ICMP_TYPE_ECHO_REPLY   0
-#define ICMP_TYPE_ECHO_REQUEST 8
+#define ICMP_TYPE_ECHO_REPLY     0
+#define ICMP_TYPE_ECHO_REQUEST   8
+#define ICMPV6_TYPE_ECHO_REQUEST 128
+#define ICMPV6_TYPE_ECHO_REPLY   129
+#define ICMPV6_TYPE_RS           133
+#define ICMPV6_TYPE_RA           134
+#define ICMPV6_TYPE_NS           135
+#define ICMPV6_TYPE_NA           136
+
+#define TCPIP_AF_INET   2U
+#define TCPIP_AF_INET6  10U
+
+// Wave 3 IPv6 IPC opcodes (backwards-compatible extension after TCPIP_GETTYPE = 25).
+#define TCPIP_SOCKET6      26
+#define TCPIP_BIND6        27
+#define TCPIP_CONNECT6     28
+#define TCPIP_ACCEPT6      29
+#define TCPIP_SENDTO6      30
+#define TCPIP_RECVFROM6    31
+#define TCPIP_GETSOCKNAME6 32
+#define TCPIP_GETPEERNAME6 33
+#define TCPIP_GETADDR6     34
+#define TCPIP_GETOPT       35
+
+#define TCPIP_OPT_IPV6_V6ONLY 3U
+
+typedef struct {
+    uint8_t  addr[16];
+    uint16_t port;
+    uint16_t data_len;
+    uint32_t scope_id;
+} TcpipAddr6V1;
+
+_Static_assert(sizeof(TcpipAddr6V1) == 24, "TcpipAddr6V1 layout changed");
+
+typedef struct {
+    uint8_t  link_local[16];
+    uint8_t  global[16];
+    uint32_t flags;
+} TcpipAddr6InfoV1;
+
+_Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed");
+
+#define TCPIP_ADDR6_FLAG_LINK_LOCAL (1U << 0)
+#define TCPIP_ADDR6_FLAG_GLOBAL     (1U << 1)
 
 #define TCP_FIN   0x01
 #define TCP_SYN   0x02
@@ -32,6 +77,14 @@
 #define DHCPOFFER    2
 #define DHCPREQUEST  3
 #define DHCPACK      5
+#define DHCPNAK      6
+
+#define DHCP_STATE_INIT       0
+#define DHCP_STATE_SELECTING  1
+#define DHCP_STATE_REQUESTING 3
+#define DHCP_STATE_BOUND      4
+#define DHCP_STATE_RENEWING   5
+#define DHCP_STATE_REBINDING  6
 
 #define TCP_CLOSED       TCPIP_TCP_CLOSED
 #define TCP_LISTEN       TCPIP_TCP_LISTEN
@@ -60,9 +113,13 @@
 #define ARP_CACHE_SIZE         32
 #define ARP_CACHE_TTL_MS       120000U
 #define ARP_PENDING_PKTS       4
+#define NDP_CACHE_SIZE         32
+#define NDP_CACHE_TTL_MS       120000U
+#define NDP_PENDING_PKTS       4
 #define LO_QUEUE_CAP           16
 #define TCP_WINDOW             16384U
 #define TCP_MSS                1400U
+#define TCP_MSS_V6             1380U
 #define TCP_RTO_INIT_MS        500U
 #define TCP_RTO_MIN_MS         200U
 #define TCP_RTO_MAX_MS         30000U
@@ -71,6 +128,7 @@
 #define TCP_MAX_RETRIES        6
 #define FRAME_BUF_SIZE         1514U
 #define UDP_MAX_IPV4_PAYLOAD   (FRAME_BUF_SIZE - 14U - 20U - 8U)
+#define UDP_MAX_IPV6_PAYLOAD   (FRAME_BUF_SIZE - 14U - 40U - 8U)
 #define DHCP_RETRY_MS          500U
 #define DHCP_MAX_RETRIES       6
 #define TCPIP_IPC_MAX_BUF      4088U
@@ -136,8 +194,21 @@ typedef struct {
 } IcmpHeader;
 
 typedef struct {
+    uint32_t ver_tc_fl;
+    uint16_t payload_len;
+    uint8_t  next_hdr;
+    uint8_t  hop_limit;
+    uint8_t  src[16];
+    uint8_t  dst[16];
+} Ipv6Header;
+
+_Static_assert(sizeof(Ipv6Header) == 40, "Ipv6Header must be 40 bytes");
+
+typedef struct {
     uint8_t  used;
+    uint8_t  is_v6;
     uint32_t src_ip;
+    uint8_t  src_ip6[16];
     uint16_t src_port;
     uint16_t len;
     int      next;
@@ -155,6 +226,9 @@ typedef struct {
 typedef struct {
     uint8_t  active;
     uint8_t  type;
+    uint8_t  family;
+    uint8_t  v6only;
+    uint8_t  peer_is_v6;
     uint8_t  shut_rd;
     uint8_t  shut_wr;
     uint8_t  reuseaddr;
@@ -180,6 +254,8 @@ typedef struct {
     uint16_t local_port;
     uint32_t remote_ip;
     uint16_t remote_port;
+    uint8_t  local_ip6[16];
+    uint8_t  remote_ip6[16];
     int32_t  last_error;
 
     int      hash_next;
@@ -280,6 +356,19 @@ extern int      g_dhcp_retries;
 extern uint64_t g_dhcp_retry_time;
 extern uint32_t g_dhcp_server_ip;
 extern uint32_t g_dhcp_offered_ip;
+extern uint64_t g_dhcp_t1_time;
+extern uint64_t g_dhcp_t2_time;
+extern uint64_t g_dhcp_expire_time;
+
+// IPv6 state (ipv6.c)
+extern uint8_t  g_ip6_ll[16];
+extern int      g_ip6_ll_valid;
+extern uint8_t  g_ip6_global[16];
+extern int      g_ip6_global_valid;
+extern uint8_t  g_ip6_gateway[16];
+extern int      g_ip6_gateway_valid;
+extern uint64_t g_ndp_pending_time;
+extern int      g_ndp_pending_active;
 
 extern uint32_t g_system_h;
 extern uint32_t g_net_h;
@@ -393,20 +482,39 @@ void tcpip_ipv4_deliver_payload(uint32_t src_ip, uint32_t dst_ip,
 void tcpip_ipv4_process(const uint8_t* data, uint32_t len);
 int tcpip_drain_loopback(void);
 
+// ipv6.c
+void tcpip_ipv6_init(void);
+void tcpip_ipv6_select_src(const uint8_t dst_ip6[16], uint8_t src_out[16]);
+int tcpip_ipv6_is_own_addr(const uint8_t addr[16]);
+int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                         uint8_t next_hdr, uint8_t hop_limit,
+                         const uint8_t* payload, uint32_t len);
+void tcpip_ipv6_process(const uint8_t* data, uint32_t len);
+int tcpip_drain_loopback6(void);
+void tcpip_ndp_timer_tick(uint64_t now);
+
 // udp_dhcp.c
 int tcpip_udp_send_packet(uint32_t dst_ip, uint16_t src_port,
                           uint16_t dst_port, const uint8_t* data,
                           uint32_t len);
+int tcpip_udp6_send_packet(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                           uint16_t src_port, uint16_t dst_port,
+                           const uint8_t* data, uint32_t len);
 void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t* data, uint32_t len);
+void tcpip_udp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        const uint8_t* data, uint32_t len);
 void tcpip_dhcp_build_packet(uint8_t msg_type, uint32_t requested_ip);
 void tcpip_dhcp_process(const uint8_t* data, uint32_t len);
 void tcpip_dhcp_start(void);
+void tcpip_dhcp_timer_tick(uint64_t now);
 
 // tcp.c
 void tcpip_tcp_init(void);
 uint32_t tcpip_generate_isn(uint32_t local_ip, uint16_t local_port,
                             uint32_t remote_ip, uint16_t remote_port);
+uint32_t tcpip_generate_isn6(const uint8_t local_ip6[16], uint16_t local_port,
+                             const uint8_t remote_ip6[16], uint16_t remote_port);
 uint16_t tcpip_alloc_ephemeral_port(void);
 int tcpip_socket_index(const Socket* s);
 int tcpip_ensure_send_buf(Socket* s);
@@ -429,6 +537,10 @@ void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip,
                             uint16_t src_port, uint16_t dst_port,
                             uint32_t seq, uint32_t ack, uint8_t flags,
                             const uint8_t* data, uint16_t data_len);
+void tcpip_tcp_send_sock_segment_win(const Socket* s, uint32_t seq, uint32_t ack,
+                                     uint8_t flags, const uint8_t* data,
+                                     uint16_t data_len, uint16_t window);
+void tcpip_tcp_send_sock_rst(const Socket* s, uint32_t seq);
 void tcpip_tcp_send_rst(uint32_t src_ip, uint32_t dst_ip,
                         uint16_t src_port, uint16_t dst_port,
                         uint32_t seq);
@@ -440,6 +552,8 @@ void tcpip_tcp_retransmit_una(Socket* s);
 uint32_t tcpip_socket_ready_mask(const Socket* s);
 void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t* data, uint32_t len);
+void tcpip_tcp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        const uint8_t* data, uint32_t len);
 void tcpip_tcp_flush_acks(void);
 
 // ipc.c

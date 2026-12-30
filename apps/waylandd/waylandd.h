@@ -32,6 +32,7 @@
 
 typedef struct WaylanddCompositor WaylanddCompositor;
 typedef struct WaylanddSurface WaylanddSurface;
+typedef struct WaylanddSubsurface WaylanddSubsurface;
 typedef struct WaylanddXdgSurface WaylanddXdgSurface;
 typedef struct WaylanddToplevel WaylanddToplevel;
 
@@ -66,9 +67,43 @@ struct WaylanddSurface {
     struct wl_list frame_callbacks;
     struct wl_list pending_frame_callbacks;
 
+    struct wl_resource* cached_buffer;
+    struct wl_listener cached_buffer_destroy_listener;
+    int has_cached_buffer;
+    WaylanddRect cached_damage;
+    int has_cached_damage;
+    struct wl_list cached_frame_callbacks;
+    int has_cached_state;
+
     WaylanddXdgSurface* xdg_surface;
+    WaylanddSubsurface* subsurface;
+    struct wl_list subsurfaces_below;
+    struct wl_list subsurfaces_above;
+    struct wl_list pending_subsurfaces_below;
+    struct wl_list pending_subsurfaces_above;
+    int subsurfaces_order_dirty;
+    int is_cursor;
+
     int width;
     int height;
+};
+
+struct WaylanddSubsurface {
+    WaylanddCompositor* comp;
+    WaylanddSurface* surface;
+    WaylanddSurface* parent;
+    struct wl_resource* resource;
+    struct wl_list current_link;
+    struct wl_list pending_link;
+    int32_t x;
+    int32_t y;
+    int32_t pending_x;
+    int32_t pending_y;
+    int has_pending_pos;
+    int sync;
+    int current_mapped;
+    int current_above;
+    int pending_above;
 };
 
 struct WaylanddXdgSurface {
@@ -126,6 +161,11 @@ typedef struct {
     WaylanddSurface* ptr_focus;
     int32_t ptr_x;
     int32_t ptr_y;
+
+    WaylanddSurface* cursor_surface;
+    int32_t cursor_hotspot_x;
+    int32_t cursor_hotspot_y;
+    int cursor_hidden;
 
     WaylanddGrabKind grab_kind;
     WaylanddToplevel* grab_toplevel;
@@ -209,6 +249,8 @@ void waylandd_backend_cleanup(WaylanddCompositor* comp);
 int waylandd_compositor_init(WaylanddCompositor* comp);
 void waylandd_damage_rect(WaylanddCompositor* comp, int32_t x, int32_t y,
                           int32_t w, int32_t h);
+void waylandd_damage_rect64(WaylanddCompositor* comp, int64_t x, int64_t y,
+                            int64_t w, int64_t h);
 void waylandd_damage_full(WaylanddCompositor* comp);
 void waylandd_damage_toplevel(WaylanddCompositor* comp,
                               const WaylanddToplevel* tl);
@@ -231,6 +273,10 @@ WaylanddToplevel* waylandd_toplevel_frame_at(WaylanddCompositor* comp,
 
 int waylandd_seat_init(WaylanddCompositor* comp);
 void waylandd_seat_set_kbd_focus(WaylanddSeat* seat, WaylanddSurface* surface);
+void waylandd_seat_damage_cursor_at(WaylanddSeat* seat,
+                                    int32_t px, int32_t py);
+void waylandd_seat_damage_cursor(WaylanddSeat* seat);
+void waylandd_seat_reset_cursor(WaylanddSeat* seat);
 void waylandd_seat_cancel_grab(WaylanddSeat* seat, WaylanddToplevel* tl);
 void waylandd_seat_start_move(WaylanddSeat* seat, WaylanddToplevel* tl);
 void waylandd_seat_start_resize(WaylanddSeat* seat, WaylanddToplevel* tl,

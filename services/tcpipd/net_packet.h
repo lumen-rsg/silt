@@ -1,16 +1,22 @@
 //
-// Length-checked Ethernet/IPv4 transport parser shared with host fuzz tests.
+// Length-checked Ethernet/IPv4/IPv6 transport parser shared with host tests.
 //
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define NET_ETH_TYPE_IPV4 0x0800U
-#define NET_ETH_TYPE_ARP  0x0806U
-#define NET_IP_PROTO_ICMP 1U
-#define NET_IP_PROTO_TCP  6U
-#define NET_IP_PROTO_UDP  17U
+#define NET_ETH_TYPE_IPV4   0x0800U
+#define NET_ETH_TYPE_ARP    0x0806U
+#define NET_ETH_TYPE_IPV6   0x86DDU
+#define NET_IP_PROTO_ICMP   1U
+#define NET_IP_PROTO_TCP    6U
+#define NET_IP_PROTO_UDP    17U
+#define NET_IP_PROTO_ICMPV6 58U
+
+#define NET_NDP_OPT_SRC_LLADDR 1U
+#define NET_NDP_OPT_TGT_LLADDR 2U
+#define NET_NDP_OPT_PREFIX_INFO 3U
 
 typedef struct {
     uint16_t ethertype;
@@ -30,3 +36,22 @@ int net_packet_parse(const void* frame, size_t size, NetPacketView* view);
 
 // Parse a bounded DHCP option stream after the fixed 240-byte BOOTP prefix.
 int net_dhcp_message_type(const void* packet, size_t size, uint8_t* message_type);
+
+// Pure IPv6/ICMPv6/NDP helpers shared with host unit tests.
+uint16_t net_ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
+                                 uint8_t next_hdr, const void* payload,
+                                 size_t payload_len);
+void net_ipv6_make_link_local(const uint8_t mac[6], uint8_t out[16]);
+void net_ipv6_make_solicited_node_mcast(const uint8_t target[16], uint8_t out[16]);
+void net_ipv6_multicast_mac(const uint8_t dst_ip6[16], uint8_t mac_out[6]);
+int net_ipv6_is_unspec(const uint8_t addr[16]);
+int net_ipv6_is_loopback(const uint8_t addr[16]);
+int net_ipv6_is_multicast(const uint8_t addr[16]);
+int net_ipv6_is_link_local(const uint8_t addr[16]);
+int net_ipv6_is_v4mapped(const uint8_t addr[16], uint32_t* ipv4_out);
+void net_ipv6_from_v4mapped(uint32_t ipv4, uint8_t out[16]);
+int net_ndp_find_lladdr_option(const void* opts, size_t opts_len,
+                               uint8_t opt_type, uint8_t mac_out[6]);
+int net_ndp_parse_ra_prefix(const void* opts, size_t opts_len,
+                            uint8_t prefix_out[16], uint8_t* prefix_len_out,
+                            uint32_t* valid_lifetime_out);

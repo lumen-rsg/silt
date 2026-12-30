@@ -74,7 +74,7 @@ static char* alloc_pages(size_t bytes, size_t* mapped_out) {
     if (rounded < bytes) return NULL;
     void* p = sys_mmap(
         NULL, rounded, (VmProt)(VM_PROT_READ | VM_PROT_WRITE),
-        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0);
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK, 0, 0);
     if (p == NEVA_MAP_FAILED) return NULL;
     *mapped_out = rounded;
     return (char*)p;

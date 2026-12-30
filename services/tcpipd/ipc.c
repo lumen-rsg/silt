@@ -129,14 +129,43 @@ static void abort_pending_children(Socket* ls) {
         if (child->tcp_state == TCP_SYN_RECEIVED
             || child->tcp_state == TCP_ESTABLISHED
             || child->tcp_state == TCP_CLOSE_WAIT) {
-            tcpip_tcp_send_rst(child->local_ip, child->remote_ip,
-                               child->local_port, child->remote_port,
-                               child->seq_num);
+            tcpip_tcp_send_sock_rst(child, child->seq_num);
         }
         child->parent_idx = -1;
         tcpip_socket_teardown(child);
     }
     ls->pending_count = 0;
+}
+
+static int bind_priv_port_allowed(const Socket* s, uint16_t port,
+                                  uint32_t caller_tid, uint32_t* caller_uid_out) {
+    TcpipCallerInfo caller = { 0 };
+    int have_caller = (tcpip_lookup_caller(caller_tid, &caller) == 0);
+    uint32_t caller_uid = have_caller ? caller.uid : UINT32_MAX;
+    if (caller_uid_out) *caller_uid_out = caller_uid;
+    if (port == 0 || port >= 1024U) return 1;
+    if (have_caller && caller_uid == 0U) return 1;
+    if (s->type == SOCK_STREAM && port == 22U
+        && have_caller && tcpip_caller_has_port22_grant(&caller)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int bind_check_reuse(const Socket* s, const Socket* other,
+                            int exact_addr_match, uint32_t caller_uid) {
+    if (s->type == SOCK_STREAM) {
+        if (s->reuseaddr && other->tcp_state == TCP_TIME_WAIT) return 1;
+        if (s->reuseaddr && other->reuseaddr
+            && !exact_addr_match
+            && other->tcp_state != TCP_LISTEN
+            && (caller_uid == 0U || other->owner_uid == caller_uid)) {
+            return 1;
+        }
+        return 0;
+    }
+    return (s->reuseaddr && other->reuseaddr
+            && (caller_uid == 0U || other->owner_uid == caller_uid)) ? 1 : 0;
 }
 
 void tcpip_handle_request(IpcMessage* msg) {
@@ -171,6 +200,7 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->refcount = 1;
         s->generation = next_gen;
         s->type = (uint8_t)type;
+        s->family = TCPIP_AF_INET;
         s->owner_tid = msg->from_pid;
         s->owner_tgid = tgid;
         s->owner_uid = uid;
@@ -202,51 +232,39 @@ void tcpip_handle_request(IpcMessage* msg) {
 
         // Require euid == 0 to bind privileged ports < 1024 (SN-NET-01),
         // except TCP port 22 for holders of the dedicated tcpip.sshd remote.
-        TcpipCallerInfo caller = { 0 };
-        int have_caller = (tcpip_lookup_caller(msg->from_pid, &caller) == 0);
-        uint32_t caller_uid = have_caller ? caller.uid : UINT32_MAX;
-        if (port != 0 && port < 1024U) {
-            int allowed = (have_caller && caller_uid == 0U);
-            if (!allowed && s->type == SOCK_STREAM && port == 22U
-                && have_caller && tcpip_caller_has_port22_grant(&caller)) {
-                allowed = 1;
-            }
-            if (!allowed) {
-                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
-                return;
-            }
+        uint32_t caller_uid = UINT32_MAX;
+        if (!bind_priv_port_allowed(s, port, msg->from_pid, &caller_uid)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+            return;
         }
 
         if (port == 0) port = tcpip_alloc_ephemeral_port();
 
-        // Consistent SO_REUSEADDR conflict enforcement (SN-NET-01).
+        // Consistent SO_REUSEADDR conflict enforcement (SN-NET-01), including
+        // dual-stack AF_INET6 sockets listening on the same port.
         for (int i = 0; i < MAX_SOCKETS; i++) {
             if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
                 || g_sockets[i].local_port != port) {
                 continue;
             }
             const Socket* other = &g_sockets[i];
-            int ip_overlap = (other->local_ip == 0 || ip == 0 || other->local_ip == ip);
-            if (!ip_overlap) continue;
-
-            int allow_reuse = 0;
-            if (s->type == SOCK_STREAM) {
-                if (s->reuseaddr && other->tcp_state == TCP_TIME_WAIT) {
-                    allow_reuse = 1;
-                } else if (s->reuseaddr && other->reuseaddr
-                           && other->local_ip != ip
-                           && other->tcp_state != TCP_LISTEN
-                           && (caller_uid == 0U || other->owner_uid == caller_uid)) {
-                    allow_reuse = 1;
-                }
-            } else {
-                // UDP: both sockets must opt into SO_REUSEADDR and belong to same user/root.
-                if (s->reuseaddr && other->reuseaddr
-                    && (caller_uid == 0U || other->owner_uid == caller_uid)) {
-                    allow_reuse = 1;
+            int ip_overlap = 0;
+            int exact_match = 0;
+            if (other->family != TCPIP_AF_INET6) {
+                ip_overlap = (other->local_ip == 0 || ip == 0 || other->local_ip == ip);
+                exact_match = (other->local_ip == ip);
+            } else if (!other->v6only) {
+                uint32_t mapped = 0;
+                if (net_ipv6_is_unspec(other->local_ip6)) {
+                    ip_overlap = 1;
+                    exact_match = (ip == 0);
+                } else if (net_ipv6_is_v4mapped(other->local_ip6, &mapped)) {
+                    ip_overlap = (ip == 0 || mapped == ip);
+                    exact_match = (mapped == ip);
                 }
             }
-            if (!allow_reuse) {
+            if (!ip_overlap) continue;
+            if (!bind_check_reuse(s, other, exact_match, caller_uid)) {
                 sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
                 return;
             }
@@ -254,6 +272,7 @@ void tcpip_handle_request(IpcMessage* msg) {
 
         s->local_ip = ip;
         s->local_port = port;
+        net_ipv6_from_v4mapped(ip, s->local_ip6);
         sys_ipc_reply(0, 0);
         break;
     }
@@ -403,8 +422,12 @@ void tcpip_handle_request(IpcMessage* msg) {
                 return;
             }
             if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
-            int rc = tcpip_udp_send_packet(s->remote_ip, s->local_port, s->remote_port,
-                                           ipc_buf, data_len);
+            int rc = s->peer_is_v6
+                ? tcpip_udp6_send_packet(s->local_ip6, s->remote_ip6,
+                                         s->local_port, s->remote_port,
+                                         ipc_buf, data_len)
+                : tcpip_udp_send_packet(s->remote_ip, s->local_port, s->remote_port,
+                                        ipc_buf, data_len);
             if (rc < 0) {
                 sys_ipc_reply((uint64_t)(int64_t)rc, 0);
                 return;
@@ -488,10 +511,9 @@ void tcpip_handle_request(IpcMessage* msg) {
                         || (s->recv_buf_len == 0 && old_win < (TCP_WINDOW - TCP_MSS)))) {
                     s->ack_pending = 0;
                     s->ack_packets = 0;
-                    tcpip_tcp_send_segment_win(s->local_ip, s->remote_ip,
-                                               s->local_port, s->remote_port,
-                                               s->seq_num, s->ack_num, TCP_ACK,
-                                               NULL, 0, tcpip_socket_window(s));
+                    tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num,
+                                                    TCP_ACK, NULL, 0,
+                                                    tcpip_socket_window(s));
                 }
             }
             sys_ipc_reply((uint64_t)copy_len, 0);
@@ -776,8 +798,17 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
         uint32_t opt = (uint32_t)(msg->arg1 >> 32);
         uint32_t val = (uint32_t)(msg->arg1 & 0xFFFFFFFFU);
-        if (opt == TCPIP_OPT_REUSEADDR) s->reuseaddr = val ? 1 : 0;
-        else if (opt == TCPIP_OPT_NODELAY) s->nodelay = val ? 1 : 0;
+        if (opt == TCPIP_OPT_REUSEADDR) {
+            s->reuseaddr = val ? 1 : 0;
+        } else if (opt == TCPIP_OPT_NODELAY) {
+            s->nodelay = val ? 1 : 0;
+        } else if (opt == TCPIP_OPT_IPV6_V6ONLY) {
+            if (s->family != TCPIP_AF_INET6 || s->local_port != 0) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+                return;
+            }
+            s->v6only = val ? 1 : 0;
+        }
         sys_ipc_reply(0, 0);
         break;
     }
@@ -821,6 +852,439 @@ void tcpip_handle_request(IpcMessage* msg) {
         caller_identity(msg->from_pid, &tgid, NULL);
         int64_t rc = tcpip_rendezvous_unregister(tgid, msg->arg0, msg->arg1);
         sys_ipc_reply((uint64_t)rc, 0);
+        break;
+    }
+
+    case TCPIP_SOCKET6: {
+        int type = (int)msg->arg0;
+        uint32_t flags = (uint32_t)msg->arg1;
+        if (type != SOCK_STREAM && type != SOCK_DGRAM) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+            return;
+        }
+        int idx = socket_alloc();
+        if (idx < 0) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_LIMIT_REACHED, 0);
+            return;
+        }
+        uint32_t tgid = msg->from_pid;
+        uint32_t uid = UINT32_MAX;
+        caller_identity(msg->from_pid, &tgid, &uid);
+
+        uint8_t next_gen = g_slot_gen[idx] == 255U ? 1U : (uint8_t)(g_slot_gen[idx] + 1U);
+        g_slot_gen[idx] = next_gen;
+
+        Socket* s = &g_sockets[idx];
+        memset(s, 0, sizeof(*s));
+        s->active = 1;
+        s->refcount = 1;
+        s->generation = next_gen;
+        s->type = (uint8_t)type;
+        s->family = TCPIP_AF_INET6;
+        s->v6only = (flags & 1U) ? 1 : 0;
+        s->owner_tid = msg->from_pid;
+        s->owner_tgid = tgid;
+        s->owner_uid = uid;
+        s->owners[0] = tgid;
+        s->owner_count = 1;
+        s->hash_next = -1;
+        s->parent_idx = -1;
+        s->udp_head = -1;
+        s->udp_tail = -1;
+        s->ooo_head = -1;
+        s->tcp_state = (type == SOCK_STREAM) ? TCP_CLOSED : 0;
+        sys_ipc_reply((uint64_t)socket_encode_id(idx, next_gen), 0);
+        break;
+    }
+
+    case TCPIP_BIND6: {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        if (msg->buf_len != sizeof(TcpipAddr6V1)
+            || (s->type == SOCK_STREAM && s->tcp_state != TCP_CLOSED)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        TcpipAddr6V1 req;
+        memcpy(&req, ipc_buf, sizeof(req));
+        uint16_t port = req.port;
+
+        uint32_t mapped_v4 = 0;
+        int is_v4m = net_ipv6_is_v4mapped(req.addr, &mapped_v4);
+        int is_unspec = net_ipv6_is_unspec(req.addr);
+        if (is_v4m && s->v6only) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+            return;
+        }
+        if (!is_unspec && !is_v4m && !tcpip_ipv6_is_own_addr(req.addr)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+
+        uint32_t caller_uid = UINT32_MAX;
+        if (!bind_priv_port_allowed(s, port, msg->from_pid, &caller_uid)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
+            return;
+        }
+        if (port == 0) port = tcpip_alloc_ephemeral_port();
+
+        int idx = tcpip_socket_index(s);
+        for (int i = 0; i < MAX_SOCKETS; i++) {
+            if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
+                || g_sockets[i].local_port != port) {
+                continue;
+            }
+            const Socket* other = &g_sockets[i];
+            int overlap = 0;
+            int exact = 0;
+            if (other->family == TCPIP_AF_INET6) {
+                int other_unspec = net_ipv6_is_unspec(other->local_ip6);
+                overlap = (is_unspec || other_unspec
+                           || memcmp(req.addr, other->local_ip6, 16) == 0);
+                exact = (memcmp(req.addr, other->local_ip6, 16) == 0);
+            } else if (!s->v6only && (is_unspec || is_v4m)) {
+                uint32_t bind_v4 = is_v4m ? mapped_v4 : 0U;
+                overlap = (bind_v4 == 0U || other->local_ip == 0U
+                           || bind_v4 == other->local_ip);
+                exact = (bind_v4 == other->local_ip);
+            }
+            if (!overlap) continue;
+            if (!bind_check_reuse(s, other, exact, caller_uid)) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
+                return;
+            }
+        }
+
+        memcpy(s->local_ip6, req.addr, 16);
+        s->local_ip = is_v4m ? mapped_v4 : 0U;
+        s->local_port = port;
+        sys_ipc_reply(0, 0);
+        break;
+    }
+
+    case TCPIP_CONNECT6: {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        if (msg->buf_len != sizeof(TcpipAddr6V1)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        TcpipAddr6V1 req;
+        memcpy(&req, ipc_buf, sizeof(req));
+        if (s->type == SOCK_DGRAM && net_ipv6_is_unspec(req.addr) && req.port == 0) {
+            memset(s->remote_ip6, 0, 16);
+            s->remote_ip = 0;
+            s->remote_port = 0;
+            s->peer_is_v6 = 0;
+            sys_ipc_reply(0, 0);
+            return;
+        }
+        if (req.port == 0) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        if (net_ipv6_is_unspec(req.addr)) {
+            memset(req.addr, 0, 16);
+            req.addr[15] = 1U; // :: -> ::1
+        }
+
+        uint32_t mapped_v4 = 0;
+        int is_v4m = net_ipv6_is_v4mapped(req.addr, &mapped_v4);
+        if (is_v4m && s->v6only) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+            return;
+        }
+        if (is_v4m && mapped_v4 == 0U) {
+            mapped_v4 = pack_ip(127, 0, 0, 1);
+            net_ipv6_from_v4mapped(mapped_v4, req.addr);
+        }
+
+        if (s->type == SOCK_DGRAM) {
+            memcpy(s->remote_ip6, req.addr, 16);
+            s->remote_ip = is_v4m ? mapped_v4 : 0U;
+            s->remote_port = req.port;
+            s->peer_is_v6 = (uint8_t)(is_v4m ? 0 : 1);
+            if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
+            sys_ipc_reply(0, 0);
+            return;
+        }
+
+        if (s->tcp_state != TCP_CLOSED) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        memcpy(s->remote_ip6, req.addr, 16);
+        s->remote_port = req.port;
+        if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
+        s->last_error = 0;
+        s->send_buf_head = 0;
+        s->send_buf_len = 0;
+        s->recv_buf_head = 0;
+        s->recv_buf_len = 0;
+        tcpip_free_ooo_queue(s);
+        tcpip_socket_init_tcp_cc(s);
+        s->retransmit_count = 0;
+
+        uint32_t isn = 0;
+        if (is_v4m) {
+            s->peer_is_v6 = 0;
+            s->remote_ip = mapped_v4;
+            if (s->local_ip == 0) {
+                s->local_ip = is_loopback_ip(mapped_v4) ? mapped_v4 : g_ip;
+            }
+            net_ipv6_from_v4mapped(s->local_ip, s->local_ip6);
+            isn = tcpip_generate_isn(s->local_ip, s->local_port, mapped_v4, req.port);
+        } else {
+            s->peer_is_v6 = 1;
+            s->remote_ip = 0;
+            if (net_ipv6_is_unspec(s->local_ip6)) {
+                tcpip_ipv6_select_src(req.addr, s->local_ip6);
+            }
+            isn = tcpip_generate_isn6(s->local_ip6, s->local_port, req.addr, req.port);
+        }
+
+        uint64_t now = tcpip_uptime_ms();
+        s->tcp_state = TCP_SYN_SENT;
+        s->seq_num = isn + 1U;
+        s->send_una_seq = s->seq_num;
+        s->retransmit_time = now + TCP_RTO_INIT_MS;
+        s->rtt_measuring = 1;
+        s->rtt_seq = isn;
+        s->rtt_time = now;
+
+        tcpip_tcp_hash_add(s);
+        tcpip_tcp_send_sock_segment_win(s, isn, 0, TCP_SYN, NULL, 0, (uint16_t)TCP_WINDOW);
+        sys_ipc_reply(0, 0);
+        break;
+    }
+
+    case TCPIP_ACCEPT6: {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        if (s->tcp_state != TCP_LISTEN || msg->buf_len < sizeof(TcpipAddr6V1)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        int ready_pos = -1;
+        for (int i = 0; i < s->pending_count; i++) {
+            int cidx = s->pending[i];
+            if (cidx >= 0 && cidx < MAX_SOCKETS && g_sockets[cidx].active
+                && g_sockets[cidx].tcp_state != TCP_SYN_RECEIVED) {
+                ready_pos = i;
+                break;
+            }
+        }
+        if (ready_pos < 0) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK, 0);
+            return;
+        }
+        int new_idx = s->pending[ready_pos];
+        for (int i = ready_pos + 1; i < s->pending_count; i++) {
+            s->pending[i - 1] = s->pending[i];
+        }
+        s->pending_count--;
+
+        Socket* child = &g_sockets[new_idx];
+        uint32_t tgid = msg->from_pid;
+        uint32_t uid = UINT32_MAX;
+        caller_identity(msg->from_pid, &tgid, &uid);
+        child->parent_idx = -1;
+        child->owner_tid = msg->from_pid;
+        child->owner_tgid = tgid;
+        child->owner_uid = uid;
+        child->owners[0] = tgid;
+        child->owner_count = 1;
+        child->inheritable = 0;
+
+        TcpipAddr6V1 peer = { 0 };
+        if (child->peer_is_v6) {
+            memcpy(peer.addr, child->remote_ip6, 16);
+        } else {
+            net_ipv6_from_v4mapped(child->remote_ip, peer.addr);
+        }
+        peer.port = child->remote_port;
+        peer.scope_id = (child->peer_is_v6 && net_ipv6_is_link_local(peer.addr)) ? 1U : 0U;
+        memcpy(ipc_buf, &peer, sizeof(peer));
+        sys_ipc_reply((uint64_t)socket_encode_id(new_idx, child->generation), 0);
+        break;
+    }
+
+    case TCPIP_SENDTO6: {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s || s->type != SOCK_DGRAM || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        if (msg->buf_len < sizeof(TcpipAddr6V1) || msg->buf_len > TCPIP_IPC_MAX_BUF) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        TcpipAddr6V1 dst;
+        memcpy(&dst, ipc_buf, sizeof(dst));
+        if (dst.port == 0) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        uint32_t data_len = msg->buf_len - (uint32_t)sizeof(TcpipAddr6V1);
+        const uint8_t* payload = ipc_buf + sizeof(TcpipAddr6V1);
+        if (s->local_port == 0) s->local_port = tcpip_alloc_ephemeral_port();
+
+        uint32_t mapped_v4 = 0;
+        int rc;
+        if (net_ipv6_is_v4mapped(dst.addr, &mapped_v4)) {
+            if (s->v6only) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+                return;
+            }
+            rc = tcpip_udp_send_packet(mapped_v4, s->local_port, dst.port,
+                                       payload, data_len);
+        } else {
+            rc = tcpip_udp6_send_packet(s->local_ip6, dst.addr,
+                                        s->local_port, dst.port,
+                                        payload, data_len);
+        }
+        if (rc < 0) {
+            sys_ipc_reply((uint64_t)(int64_t)rc, 0);
+            return;
+        }
+        sys_ipc_reply((uint64_t)data_len, 0);
+        break;
+    }
+
+    case TCPIP_RECVFROM6: {
+        uint64_t raw_id = msg->arg1 & 0xFFFFFFFFU;
+        int peek = (int)((msg->arg1 >> 32) & 1U);
+        Socket* s = socket_resolve(raw_id, msg->from_pid);
+        if (!s || s->type != SOCK_DGRAM || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        uint32_t req_len = msg->buf_len;
+        if (req_len > TCPIP_IPC_MAX_BUF) req_len = TCPIP_IPC_MAX_BUF;
+        if (req_len < sizeof(TcpipAddr6V1)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        if (s->udp_head < 0) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_WOULD_BLOCK, 0);
+            return;
+        }
+        int slot_idx = s->udp_head;
+        UdpPacketSlot* pkt = &g_udp_pool[slot_idx];
+        uint32_t max_payload = req_len - (uint32_t)sizeof(TcpipAddr6V1);
+        uint32_t copy_len = pkt->len <= max_payload ? pkt->len : max_payload;
+        TcpipAddr6V1 hdr = { 0 };
+        memcpy(hdr.addr, pkt->src_ip6, 16);
+        hdr.port = pkt->src_port;
+        hdr.data_len = pkt->len;
+        hdr.scope_id = (pkt->is_v6 && net_ipv6_is_link_local(pkt->src_ip6)) ? 1U : 0U;
+        memcpy(ipc_buf, &hdr, sizeof(hdr));
+        if (copy_len > 0) memcpy(ipc_buf + sizeof(hdr), pkt->data, copy_len);
+        if (!peek) {
+            s->udp_head = pkt->next;
+            if (s->udp_head < 0) s->udp_tail = -1;
+            s->udp_count--;
+            pkt->used = 0;
+            pkt->next = -1;
+        }
+        sys_ipc_reply((uint64_t)copy_len, 0);
+        break;
+    }
+
+    case TCPIP_GETSOCKNAME6: {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        if (msg->buf_len < sizeof(TcpipAddr6V1)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        TcpipAddr6V1 out = { 0 };
+        memcpy(out.addr, s->local_ip6, 16);
+        out.port = s->local_port;
+        out.scope_id = net_ipv6_is_link_local(out.addr) ? 1U : 0U;
+        memcpy(ipc_buf, &out, sizeof(out));
+        sys_ipc_reply(0, 0);
+        break;
+    }
+
+    case TCPIP_GETPEERNAME6: {
+        Socket* s = socket_resolve(msg->arg1, msg->from_pid);
+        if (!s || s->family != TCPIP_AF_INET6) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        if (msg->buf_len < sizeof(TcpipAddr6V1)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        if (s->remote_port == 0) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_FOUND, 0);
+            return;
+        }
+        TcpipAddr6V1 out = { 0 };
+        if (s->peer_is_v6) {
+            memcpy(out.addr, s->remote_ip6, 16);
+        } else {
+            net_ipv6_from_v4mapped(s->remote_ip, out.addr);
+        }
+        out.port = s->remote_port;
+        out.scope_id = (s->peer_is_v6 && net_ipv6_is_link_local(out.addr)) ? 1U : 0U;
+        memcpy(ipc_buf, &out, sizeof(out));
+        sys_ipc_reply(0, 0);
+        break;
+    }
+
+    case TCPIP_GETADDR6: {
+        if (msg->buf_len < sizeof(TcpipAddr6InfoV1)) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+            return;
+        }
+        TcpipAddr6InfoV1 info = { 0 };
+        if (g_ip6_ll_valid) {
+            memcpy(info.link_local, g_ip6_ll, 16);
+            info.flags |= TCPIP_ADDR6_FLAG_LINK_LOCAL;
+        }
+        if (g_ip6_global_valid) {
+            memcpy(info.global, g_ip6_global, 16);
+            info.flags |= TCPIP_ADDR6_FLAG_GLOBAL;
+        }
+        memcpy(ipc_buf, &info, sizeof(info));
+        sys_ipc_reply(0, 0);
+        break;
+    }
+
+    case TCPIP_GETOPT: {
+        Socket* s = socket_resolve(msg->arg0, msg->from_pid);
+        if (!s) {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_BAD_HANDLE, 0);
+            return;
+        }
+        uint32_t opt = (uint32_t)msg->arg1;
+        if (opt == TCPIP_OPT_REUSEADDR) {
+            sys_ipc_reply((uint64_t)s->reuseaddr, 0);
+        } else if (opt == TCPIP_OPT_NODELAY) {
+            sys_ipc_reply((uint64_t)s->nodelay, 0);
+        } else if (opt == TCPIP_OPT_IPV6_V6ONLY) {
+            if (s->family != TCPIP_AF_INET6) {
+                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
+                return;
+            }
+            sys_ipc_reply((uint64_t)s->v6only, 0);
+        } else {
+            sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
+        }
         break;
     }
 

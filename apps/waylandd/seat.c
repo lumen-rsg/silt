@@ -175,12 +175,76 @@ static const struct wl_keyboard_interface g_keyboard_impl = {
     .release = kbd_release,
 };
 
+void waylandd_seat_damage_cursor_at(WaylanddSeat* seat,
+                                    int32_t px, int32_t py) {
+    if (!seat || !seat->comp) return;
+    WaylanddSurface* cs = seat->cursor_surface;
+    if (cs && cs->buffer_resource && cs->width > 0 && cs->height > 0) {
+        int64_t cx = (int64_t)px - (int64_t)seat->cursor_hotspot_x;
+        int64_t cy = (int64_t)py - (int64_t)seat->cursor_hotspot_y;
+        waylandd_damage_rect64(seat->comp, cx, cy,
+                               (int64_t)cs->width, (int64_t)cs->height);
+    } else if (!seat->cursor_hidden) {
+        waylandd_damage_rect(seat->comp, px, py, 16, 16);
+    }
+}
+
+void waylandd_seat_damage_cursor(WaylanddSeat* seat) {
+    if (!seat) return;
+    waylandd_seat_damage_cursor_at(seat, seat->ptr_x, seat->ptr_y);
+}
+
+void waylandd_seat_reset_cursor(WaylanddSeat* seat) {
+    if (!seat) return;
+    if (!seat->cursor_surface && !seat->cursor_hidden) return;
+    waylandd_seat_damage_cursor(seat);
+    seat->cursor_surface = NULL;
+    seat->cursor_hotspot_x = 0;
+    seat->cursor_hotspot_y = 0;
+    seat->cursor_hidden = 0;
+    waylandd_seat_damage_cursor(seat);
+}
+
 static void ptr_set_cursor(struct wl_client* client,
                            struct wl_resource* resource,
-                           uint32_t serial, struct wl_resource* surface,
+                           uint32_t serial, struct wl_resource* surface_res,
                            int32_t hotspot_x, int32_t hotspot_y) {
-    (void)client; (void)resource; (void)serial;
-    (void)surface; (void)hotspot_x; (void)hotspot_y;
+    (void)serial;
+    WaylanddSeat* seat = wl_resource_get_user_data(resource);
+    if (!seat || !seat->comp) return;
+
+    WaylanddSurface* surf = NULL;
+    if (surface_res) {
+        surf = wl_resource_get_user_data(surface_res);
+        if (!surf) return;
+        if (surf->xdg_surface != NULL || surf->subsurface != NULL) {
+            wl_resource_post_error(
+                resource, WL_POINTER_ERROR_ROLE,
+                "wl_surface already has a conflicting role");
+            return;
+        }
+    }
+
+    if (!seat->ptr_focus || !seat->ptr_focus->resource) return;
+    if (wl_resource_get_client(seat->ptr_focus->resource) != client) return;
+
+    waylandd_seat_damage_cursor(seat);
+
+    if (!surf) {
+        seat->cursor_surface = NULL;
+        seat->cursor_hotspot_x = 0;
+        seat->cursor_hotspot_y = 0;
+        seat->cursor_hidden = 1;
+        return;
+    }
+
+    surf->is_cursor = 1;
+    seat->cursor_surface = surf;
+    seat->cursor_hotspot_x = hotspot_x;
+    seat->cursor_hotspot_y = hotspot_y;
+    seat->cursor_hidden = 0;
+
+    waylandd_seat_damage_cursor(seat);
 }
 
 static void ptr_release(struct wl_client* client,
@@ -385,6 +449,7 @@ static void seat_clear_pointer_focus(WaylanddSeat* seat) {
         }
     }
     seat->ptr_focus = NULL;
+    waylandd_seat_reset_cursor(seat);
 }
 
 void waylandd_seat_start_move(WaylanddSeat* seat, WaylanddToplevel* tl) {
@@ -572,8 +637,8 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
             moved = (seat->ptr_y != old_y);
         }
         if (moved) {
-            waylandd_damage_rect(seat->comp, old_x, old_y, 8, 8);
-            waylandd_damage_rect(seat->comp, seat->ptr_x, seat->ptr_y, 8, 8);
+            waylandd_seat_damage_cursor_at(seat, old_x, old_y);
+            waylandd_seat_damage_cursor_at(seat, seat->ptr_x, seat->ptr_y);
         }
 
         if (seat->grab_kind != WAYLANDD_GRAB_NONE && seat->grab_toplevel) {
@@ -642,6 +707,7 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
                 }
             }
             seat->ptr_focus = target;
+            waylandd_seat_reset_cursor(seat);
             if (target && hit) {
                 struct wl_client* new_cl =
                     wl_resource_get_client(target->resource);

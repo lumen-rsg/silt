@@ -15,6 +15,7 @@ tcpipd_sources = [
   'net_ring',
   'link_arp',
   'ipv4',
+  'ipv6',
   'udp_dhcp',
   'tcp',
   'ipc',

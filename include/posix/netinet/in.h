@@ -24,6 +24,7 @@ typedef uint32_t in_addr_t;
 
 #define IP_TOS 1
 #define IP_TTL 2
+#define IPV6_V6ONLY 26
 #define IPV6_TCLASS 67
 #define IPPORT_RESERVED 1024
 
@@ -41,6 +42,9 @@ struct sockaddr_in {
 struct in6_addr {
     uint8_t s6_addr[16];
 };
+
+#define IN6ADDR_ANY_INIT      { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }
+#define IN6ADDR_LOOPBACK_INIT { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }
 
 struct sockaddr_in6 {
     sa_family_t sin6_family;

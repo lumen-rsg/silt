@@ -253,7 +253,6 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         return fsd_nevfs_status(rc);
     }
     if (call->method == REMOTE_FILE_RPC_SET_METADATA) {
-        if (call->caller_euid != 0U) return NEVA_STATUS_ACCESS_DENIED;
         const NevaFileMetadataV1* meta = NULL;
         if (!fsd_valid_file_metadata(call, &meta)) {
             return NEVA_STATUS_INVALID_ARGUMENT;

@@ -111,6 +111,70 @@ static int dns_resolve_ipv4(const char* node, uint32_t* ips, size_t max_ips,
     return rc;
 }
 
+static struct addrinfo* alloc_addrinfo_v4(uint32_t host_ip, uint16_t port,
+                                          int socktype, int protocol,
+                                          const char* canon) {
+    size_t canon_len = canon ? strlen(canon) + 1U : 0;
+    struct addrinfo* ai = malloc(sizeof(struct addrinfo)
+                                 + sizeof(struct sockaddr_in) + canon_len);
+    if (!ai) return NULL;
+    memset(ai, 0, sizeof(struct addrinfo) + sizeof(struct sockaddr_in) + canon_len);
+    struct sockaddr_in* sin = (struct sockaddr_in*)(ai + 1);
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port);
+    sin->sin_addr.s_addr = htonl(host_ip);
+    ai->ai_family = AF_INET;
+    ai->ai_socktype = socktype;
+    ai->ai_protocol = protocol;
+    ai->ai_addrlen = sizeof(struct sockaddr_in);
+    ai->ai_addr = (struct sockaddr*)sin;
+    if (canon_len > 0) {
+        char* cname = (char*)(sin + 1);
+        memcpy(cname, canon, canon_len);
+        ai->ai_canonname = cname;
+    }
+    return ai;
+}
+
+static struct addrinfo* alloc_addrinfo_v6(const uint8_t addr6[16], uint16_t port,
+                                          int socktype, int protocol,
+                                          const char* canon) {
+    size_t canon_len = canon ? strlen(canon) + 1U : 0;
+    struct addrinfo* ai = malloc(sizeof(struct addrinfo)
+                                 + sizeof(struct sockaddr_in6) + canon_len);
+    if (!ai) return NULL;
+    memset(ai, 0, sizeof(struct addrinfo) + sizeof(struct sockaddr_in6) + canon_len);
+    struct sockaddr_in6* sin6 = (struct sockaddr_in6*)(ai + 1);
+    sin6->sin6_family = AF_INET6;
+    sin6->sin6_port = htons(port);
+    memcpy(sin6->sin6_addr.s6_addr, addr6, 16U);
+    ai->ai_family = AF_INET6;
+    ai->ai_socktype = socktype;
+    ai->ai_protocol = protocol;
+    ai->ai_addrlen = sizeof(struct sockaddr_in6);
+    ai->ai_addr = (struct sockaddr*)sin6;
+    if (canon_len > 0) {
+        char* cname = (char*)(sin6 + 1);
+        memcpy(cname, canon, canon_len);
+        ai->ai_canonname = cname;
+    }
+    return ai;
+}
+
+static int append_addrinfo(struct addrinfo** head, struct addrinfo** tail,
+                           struct addrinfo* node) {
+    if (!node) {
+        freeaddrinfo(*head);
+        *head = NULL;
+        *tail = NULL;
+        return EAI_MEMORY;
+    }
+    if (!*head) *head = node;
+    else (*tail)->ai_next = node;
+    *tail = node;
+    return 0;
+}
+
 int getaddrinfo(const char* node, const char* service,
                 const struct addrinfo* hints, struct addrinfo** res) {
     if (!res) return EAI_FAIL;
@@ -122,7 +186,9 @@ int getaddrinfo(const char* node, const char* service,
     int protocol = hints ? hints->ai_protocol : 0;
     int flags = hints ? hints->ai_flags : 0;
 
-    if (family != AF_UNSPEC && family != AF_INET) return EAI_FAMILY;
+    if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) {
+        return EAI_FAMILY;
+    }
     if (socktype != 0 && socktype != SOCK_STREAM && socktype != SOCK_DGRAM) {
         return EAI_SOCKTYPE;
     }
@@ -135,52 +201,79 @@ int getaddrinfo(const char* node, const char* service,
     int port_rc = parse_port(service, hints, &port);
     if (port_rc != 0) return port_rc;
 
-    uint32_t ips[4];
-    size_t count = 0;
-    if (!node) {
-        ips[0] = (flags & AI_PASSIVE) ? INADDR_ANY : INADDR_LOOPBACK;
-        count = 1;
-    } else if (silt_parse_ipv4(node, &ips[0])) {
-        count = 1;
-    } else if (flags & AI_NUMERICHOST) {
-        return EAI_NONAME;
-    } else if (strcmp(node, "localhost") == 0) {
-        ips[0] = INADDR_LOOPBACK;
-        count = 1;
-    } else {
-        int dns_rc = dns_resolve_ipv4(node, ips, 4, &count);
-        if (dns_rc != 0) return dns_rc;
-    }
-
+    const char* canon = (flags & AI_CANONNAME) && node ? node : NULL;
     struct addrinfo* head = NULL;
     struct addrinfo* tail = NULL;
-    for (size_t i = 0; i < count; i++) {
-        size_t canon_len = (flags & AI_CANONNAME) && node ? strlen(node) + 1U : 0;
-        struct addrinfo* ai = malloc(sizeof(struct addrinfo)
-                                     + sizeof(struct sockaddr_in) + canon_len);
-        if (!ai) {
-            freeaddrinfo(head);
-            return EAI_MEMORY;
-        }
-        memset(ai, 0, sizeof(struct addrinfo) + sizeof(struct sockaddr_in) + canon_len);
-        struct sockaddr_in* sin = (struct sockaddr_in*)(ai + 1);
-        sin->sin_family = AF_INET;
-        sin->sin_port = htons(port);
-        sin->sin_addr.s_addr = htonl(ips[i]);
 
-        ai->ai_family = AF_INET;
-        ai->ai_socktype = socktype;
-        ai->ai_protocol = protocol;
-        ai->ai_addrlen = sizeof(struct sockaddr_in);
-        ai->ai_addr = (struct sockaddr*)sin;
-        if (canon_len > 0) {
-            char* cname = (char*)(sin + 1);
-            memcpy(cname, node, canon_len);
-            ai->ai_canonname = cname;
+    uint32_t ip4 = 0;
+    uint8_t ip6[16];
+    if (!node) {
+        if (family == AF_UNSPEC || family == AF_INET) {
+            uint32_t v4 = (flags & AI_PASSIVE) ? INADDR_ANY : INADDR_LOOPBACK;
+            int rc = append_addrinfo(
+                &head, &tail, alloc_addrinfo_v4(v4, port, socktype, protocol, NULL));
+            if (rc != 0) return rc;
         }
-        if (!head) head = ai;
-        else tail->ai_next = ai;
-        tail = ai;
+        if (family == AF_UNSPEC || family == AF_INET6) {
+            memset(ip6, 0, sizeof(ip6));
+            if (!(flags & AI_PASSIVE)) ip6[15] = 1;
+            int rc = append_addrinfo(
+                &head, &tail, alloc_addrinfo_v6(ip6, port, socktype, protocol, NULL));
+            if (rc != 0) return rc;
+        }
+        *res = head;
+        return 0;
+    }
+
+    if (silt_parse_ipv4(node, &ip4)) {
+        if (family == AF_INET6) return EAI_NONAME;
+        int rc = append_addrinfo(
+            &head, &tail, alloc_addrinfo_v4(ip4, port, socktype, protocol, canon));
+        if (rc != 0) return rc;
+        *res = head;
+        return 0;
+    }
+    if (silt_parse_ipv6(node, ip6)) {
+        if (family == AF_INET) return EAI_NONAME;
+        int rc = append_addrinfo(
+            &head, &tail, alloc_addrinfo_v6(ip6, port, socktype, protocol, canon));
+        if (rc != 0) return rc;
+        *res = head;
+        return 0;
+    }
+    if (flags & AI_NUMERICHOST) return EAI_NONAME;
+
+    if (strcmp(node, "localhost") == 0) {
+        if (family == AF_UNSPEC || family == AF_INET) {
+            int rc = append_addrinfo(
+                &head, &tail,
+                alloc_addrinfo_v4(INADDR_LOOPBACK, port, socktype, protocol, canon));
+            if (rc != 0) return rc;
+            canon = NULL;
+        }
+        if (family == AF_UNSPEC || family == AF_INET6) {
+            memset(ip6, 0, sizeof(ip6));
+            ip6[15] = 1;
+            int rc = append_addrinfo(
+                &head, &tail,
+                alloc_addrinfo_v6(ip6, port, socktype, protocol, canon));
+            if (rc != 0) return rc;
+        }
+        *res = head;
+        return 0;
+    }
+
+    if (family == AF_INET6) return EAI_NONAME;
+    uint32_t ips[4];
+    size_t count = 0;
+    int dns_rc = dns_resolve_ipv4(node, ips, 4, &count);
+    if (dns_rc != 0) return dns_rc;
+    for (size_t i = 0; i < count; i++) {
+        int rc = append_addrinfo(
+            &head, &tail,
+            alloc_addrinfo_v4(ips[i], port, socktype, protocol,
+                              i == 0 ? canon : NULL));
+        if (rc != 0) return rc;
     }
     *res = head;
     return 0;
@@ -214,17 +307,31 @@ int getnameinfo(const struct sockaddr* addr, socklen_t addrlen,
                 char* host, socklen_t hostlen,
                 char* serv, socklen_t servlen, int flags) {
     (void)flags;
-    if (!addr || addrlen < sizeof(struct sockaddr_in)) return EAI_FAMILY;
-    const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
-    if (sin->sin_family != AF_INET) return EAI_FAMILY;
-
-    if (host && hostlen > 0) {
-        if (!silt_format_ipv4(ntohl(sin->sin_addr.s_addr), host, hostlen)) {
-            return EAI_MEMORY;
+    if (!addr || addrlen < sizeof(sa_family_t)) return EAI_FAMILY;
+    uint16_t port = 0;
+    if (addr->sa_family == AF_INET) {
+        if (addrlen < sizeof(struct sockaddr_in)) return EAI_FAMILY;
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
+        if (host && hostlen > 0) {
+            if (!silt_format_ipv4(ntohl(sin->sin_addr.s_addr), host, hostlen)) {
+                return EAI_MEMORY;
+            }
         }
+        port = ntohs(sin->sin_port);
+    } else if (addr->sa_family == AF_INET6) {
+        if (addrlen < sizeof(struct sockaddr_in6)) return EAI_FAMILY;
+        const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)addr;
+        if (host && hostlen > 0) {
+            if (!silt_format_ipv6(sin6->sin6_addr.s6_addr, host, hostlen)) {
+                return EAI_MEMORY;
+            }
+        }
+        port = ntohs(sin6->sin6_port);
+    } else {
+        return EAI_FAMILY;
     }
+
     if (serv && servlen > 0) {
-        uint16_t port = ntohs(sin->sin_port);
         char rev[8];
         size_t digits = 0;
         do {

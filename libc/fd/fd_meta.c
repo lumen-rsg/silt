@@ -486,16 +486,205 @@ int fchown(int descriptor, uid_t owner, gid_t group) {
     return -1;
 }
 
+#define SILT_LIBC_FILE_RPC_LOCK        9U
+#define SILT_LIBC_FILE_LOCK_MAGIC      0x314B4C46U
+#define SILT_LIBC_FILE_LOCK_SHARED     1U
+#define SILT_LIBC_FILE_LOCK_EXCLUSIVE  2U
+#define SILT_LIBC_FILE_LOCK_UNLOCK     3U
+#define SILT_LIBC_FILE_LOCK_GETLK      4U
+#define SILT_LIBC_FILE_LOCK_NONBLOCK   (1U << 0)
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t op;
+    uint32_t flags;
+    uint64_t start;
+    uint64_t length;
+    uint32_t holder_pid;
+    uint32_t holder_op;
+} SiltLibcFileLockReqV1;
+
+_Static_assert(sizeof(SiltLibcFileLockReqV1) == 40,
+               "SiltLibcFileLockReqV1 layout");
+
+int silt_fd_remote_lock(uint32_t handle, uint32_t op, uint32_t flags,
+                        uint64_t start, uint64_t length, uint32_t want_op,
+                        uint32_t* holder_pid_out, uint32_t* holder_op_out) {
+    if (!handle) return (int)NEVA_STATUS_NOT_SUPPORTED;
+    SiltLibcFileLockReqV1 req = {
+        .magic = SILT_LIBC_FILE_LOCK_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = (uint16_t)sizeof(req),
+        .op = op,
+        .flags = flags,
+        .start = start,
+        .length = length,
+        .holder_pid = 0,
+        .holder_op = want_op,
+    };
+    NevaServiceResult res = sys_service_call(
+        handle, SILT_LIBC_FILE_RPC_LOCK, (uint64_t)(uintptr_t)&req,
+        0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
+    if (holder_pid_out) *holder_pid_out = req.holder_pid;
+    if (holder_op_out) *holder_op_out = req.holder_op;
+    return (int)res.status;
+}
+
+static int silt_fd_other_local_lock_exists(const SiltOpenDescription* desc) {
+    for (int i = 0; i < SILT_DESCRIPTION_MAX; i++) {
+        const SiltOpenDescription* other = &g_silt_descriptions[i];
+        if (other == desc || other->kind == SILT_DESCRIPTION_FREE
+            || other->flock_mode == 0) {
+            continue;
+        }
+        if (desc->path[0] && other->path[0]
+            && strcmp(desc->path, other->path) == 0) {
+            return 1;
+        }
+        if (other->kind == desc->kind && other->handle == desc->handle) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void silt_fd_release_file_lock(SiltOpenDescription* desc) {
+    if (!desc || desc->flock_mode == 0) return;
+    desc->flock_mode = 0;
+    if (desc->kind == SILT_DESCRIPTION_FILE && desc->handle
+        && !silt_fd_other_local_lock_exists(desc)) {
+        (void)silt_fd_remote_lock(
+            desc->handle, SILT_LIBC_FILE_LOCK_UNLOCK, 0,
+            0, 0, 0, NULL, NULL);
+    }
+}
+
+int silt_fd_fcntl_lock(int descriptor, SiltOpenDescription* desc,
+                       int command, void* flock_ptr) {
+    (void)descriptor;
+    struct flock* fl = (struct flock*)flock_ptr;
+    if (!fl) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (fl->l_type != F_RDLCK && fl->l_type != F_WRLCK
+        && fl->l_type != F_UNLCK) {
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t base = 0;
+    if (fl->l_whence == SEEK_SET) {
+        base = 0;
+    } else if (fl->l_whence == SEEK_CUR) {
+        base = (int64_t)desc->offset;
+    } else if (fl->l_whence == SEEK_END) {
+        if (desc->kind == SILT_DESCRIPTION_FILE && desc->handle) {
+            NevaRemoteFileInfoV1 info = { 0 };
+            if (silt_fd_query_file(desc->handle, &info) < 0) return -1;
+            base = (int64_t)info.byte_size;
+        }
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t raw_start = base + (int64_t)fl->l_start;
+    uint64_t start = 0;
+    uint64_t length = 0;
+    if (fl->l_len == 0) {
+        if (raw_start < 0) { errno = EINVAL; return -1; }
+        start = (uint64_t)raw_start;
+        length = 0;
+    } else if (fl->l_len > 0) {
+        if (raw_start < 0) { errno = EINVAL; return -1; }
+        start = (uint64_t)raw_start;
+        length = (uint64_t)fl->l_len;
+    } else {
+        int64_t adj = raw_start + (int64_t)fl->l_len;
+        if (adj < 0 || raw_start <= 0) { errno = EINVAL; return -1; }
+        start = (uint64_t)adj;
+        length = (uint64_t)(-fl->l_len);
+    }
+
+    if (command == F_GETLK) {
+        if (fl->l_type == F_UNLCK) { errno = EINVAL; return -1; }
+        if (desc->kind == SILT_DESCRIPTION_FILE && desc->handle) {
+            uint32_t holder_pid = 0, holder_op = 0;
+            uint32_t want = (fl->l_type == F_WRLCK)
+                ? SILT_LIBC_FILE_LOCK_EXCLUSIVE : SILT_LIBC_FILE_LOCK_SHARED;
+            int st = silt_fd_remote_lock(
+                desc->handle, SILT_LIBC_FILE_LOCK_GETLK, 0,
+                start, length, want, &holder_pid, &holder_op);
+            if (st == NEVA_STATUS_OK && holder_pid != 0
+                && (holder_op == SILT_LIBC_FILE_LOCK_SHARED
+                    || holder_op == SILT_LIBC_FILE_LOCK_EXCLUSIVE)) {
+                fl->l_type = (holder_op == SILT_LIBC_FILE_LOCK_EXCLUSIVE)
+                    ? F_WRLCK : F_RDLCK;
+                fl->l_whence = SEEK_SET;
+                fl->l_start = (off_t)start;
+                fl->l_len = (off_t)length;
+                fl->l_pid = (pid_t)holder_pid;
+                return 0;
+            }
+        }
+        fl->l_type = F_UNLCK;
+        return 0;
+    }
+
+    int acc = desc->status_flags & O_ACCMODE;
+    if (fl->l_type == F_RDLCK && acc == O_WRONLY) { errno = EBADF; return -1; }
+    if (fl->l_type == F_WRLCK && acc == O_RDONLY) { errno = EBADF; return -1; }
+    int blocking = (command == F_SETLKW);
+    if (fl->l_type == F_UNLCK) {
+        desc->flock_mode = 0;
+        if (desc->kind == SILT_DESCRIPTION_FILE && desc->handle) {
+            (void)silt_fd_remote_lock(
+                desc->handle, SILT_LIBC_FILE_LOCK_UNLOCK, 0,
+                start, length, 0, NULL, NULL);
+        }
+        return 0;
+    }
+
+    uint32_t rop = (fl->l_type == F_WRLCK)
+        ? SILT_LIBC_FILE_LOCK_EXCLUSIVE : SILT_LIBC_FILE_LOCK_SHARED;
+    uint32_t rflags = blocking ? 0U : SILT_LIBC_FILE_LOCK_NONBLOCK;
+    if (desc->kind == SILT_DESCRIPTION_FILE && desc->handle) {
+        uint64_t epoch = sys_signal_epoch();
+        for (;;) {
+            int st = silt_fd_remote_lock(
+                desc->handle, rop, rflags, start, length, 0, NULL, NULL);
+            if (st == NEVA_STATUS_OK || st == NEVA_STATUS_NOT_SUPPORTED
+                || st == NEVA_STATUS_ACCESS_DENIED) {
+                break;
+            }
+            if (st == NEVA_STATUS_WOULD_BLOCK || st == NEVA_STATUS_BUSY) {
+                if (!blocking) { errno = EAGAIN; return -1; }
+                if (sys_signal_epoch() != epoch) { errno = EINTR; return -1; }
+                sys_sleep(5);
+                if (sys_signal_epoch() != epoch) { errno = EINTR; return -1; }
+                continue;
+            }
+            errno = (st == NEVA_STATUS_LIMIT_REACHED)
+                ? ENOLCK : silt_fd_status_errno((NevaStatus)st);
+            return -1;
+        }
+    }
+    desc->flock_mode = (fl->l_type == F_WRLCK) ? LOCK_EX : LOCK_SH;
+    return 0;
+}
+
 int flock(int fd, int operation) {
     SiltOpenDescription* desc = silt_fd_get(fd);
     if (!desc) return -1;
+    int nonblock = (operation & LOCK_NB) != 0;
     int op = operation & ~LOCK_NB;
     if (op != LOCK_SH && op != LOCK_EX && op != LOCK_UN) {
         errno = EINVAL;
         return -1;
     }
     if (op == LOCK_UN) {
-        desc->flock_mode = 0;
+        silt_fd_release_file_lock(desc);
         return 0;
     }
     // Enforce advisory mutual exclusion across open descriptions in this
@@ -519,6 +708,31 @@ int flock(int fd, int operation) {
         if (!same) continue;
         if (op == LOCK_EX || other->flock_mode == LOCK_EX) {
             errno = EWOULDBLOCK;
+            return -1;
+        }
+    }
+    // Enforce cross-process advisory lock via fsd/vfsd FILE_RPC_LOCK.
+    if (desc->kind == SILT_DESCRIPTION_FILE && desc->handle) {
+        uint32_t rop = (op == LOCK_EX)
+            ? SILT_LIBC_FILE_LOCK_EXCLUSIVE : SILT_LIBC_FILE_LOCK_SHARED;
+        uint32_t rflags = nonblock ? SILT_LIBC_FILE_LOCK_NONBLOCK : 0U;
+        uint64_t epoch = sys_signal_epoch();
+        for (;;) {
+            int st = silt_fd_remote_lock(
+                desc->handle, rop, rflags, 0, 0, 0, NULL, NULL);
+            if (st == NEVA_STATUS_OK || st == NEVA_STATUS_NOT_SUPPORTED
+                || st == NEVA_STATUS_ACCESS_DENIED) {
+                break;
+            }
+            if (st == NEVA_STATUS_WOULD_BLOCK || st == NEVA_STATUS_BUSY) {
+                if (nonblock) { errno = EWOULDBLOCK; return -1; }
+                if (sys_signal_epoch() != epoch) { errno = EINTR; return -1; }
+                sys_sleep(5);
+                if (sys_signal_epoch() != epoch) { errno = EINTR; return -1; }
+                continue;
+            }
+            errno = (st == NEVA_STATUS_LIMIT_REACHED)
+                ? ENOLCK : silt_fd_status_errno((NevaStatus)st);
             return -1;
         }
     }

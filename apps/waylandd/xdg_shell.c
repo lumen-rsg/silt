@@ -443,9 +443,11 @@ static void wm_base_get_xdg_surface(struct wl_client* client,
                                "invalid wl_surface");
         return;
     }
-    if (surface->xdg_surface != NULL) {
+    if (surface->xdg_surface != NULL
+        || surface->subsurface != NULL
+        || surface->is_cursor) {
         wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE,
-                               "wl_surface already has an xdg_surface");
+                               "wl_surface already has a role");
         return;
     }
     struct wl_resource* xs_res = wl_resource_create(

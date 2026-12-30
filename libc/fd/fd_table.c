@@ -125,6 +125,9 @@ void silt_fd_release_description(int index) {
         description->references--;
         return;
     }
+    if (description->kind == SILT_DESCRIPTION_FILE && description->flock_mode) {
+        silt_fd_release_file_lock(description);
+    }
     if (description->kind == SILT_DESCRIPTION_SOCKET && description->handle) {
         silt_socket_close_id((int)(description->handle - 1U));
     } else if (description->kind == SILT_DESCRIPTION_UNIX_LISTEN) {
@@ -260,6 +263,9 @@ int fcntl(int descriptor, int command, ...) {
             description->references++;
             silt_fd_sync_cloexec(index);
         }
+    } else if (command == F_GETLK || command == F_SETLK || command == F_SETLKW) {
+        void* fl = va_arg(arguments, void*);
+        result = silt_fd_fcntl_lock(descriptor, description, command, fl);
     } else errno = EINVAL;
     va_end(arguments);
     return result;
@@ -419,19 +425,26 @@ int silt_descriptors_exec_restore(const SiltExecInfoV3* info) {
     return 0;
 }
 
-int silt_descriptor_alloc_socket(int sock_id, int status_flags, int fd_flags) {
+int silt_descriptor_alloc_socket_ex(int sock_id, uint32_t sock_flags,
+                                    int status_flags, int fd_flags) {
     silt_fd_initialize();
     if (sock_id < 0 || silt_fd_capacity(1) < 0) return -1;
     int description = silt_fd_description_alloc(
-        SILT_DESCRIPTION_SOCKET, (uint32_t)sock_id + 1U, 0, status_flags, NULL);
+        SILT_DESCRIPTION_SOCKET, (uint32_t)sock_id + 1U, sock_flags,
+        status_flags, NULL);
     if (description < 0) return -1;
     int descriptor = silt_fd_alloc_from(description, 0, fd_flags);
     if (descriptor < 0) silt_fd_release_description(description);
     return descriptor;
 }
 
-int silt_descriptor_get_socket(int descriptor, int* sock_id_out,
-                               int* status_flags_out) {
+int silt_descriptor_alloc_socket(int sock_id, int status_flags, int fd_flags) {
+    return silt_descriptor_alloc_socket_ex(sock_id, 0U, status_flags, fd_flags);
+}
+
+int silt_descriptor_get_socket_ex(int descriptor, int* sock_id_out,
+                                  int* status_flags_out,
+                                  uint32_t* sock_flags_out) {
     SiltOpenDescription* description = silt_fd_get(descriptor);
     if (!description) return -1;
     if (description->kind != SILT_DESCRIPTION_SOCKET || description->handle == 0) {
@@ -440,7 +453,14 @@ int silt_descriptor_get_socket(int descriptor, int* sock_id_out,
     }
     if (sock_id_out) *sock_id_out = (int)(description->handle - 1U);
     if (status_flags_out) *status_flags_out = description->status_flags;
+    if (sock_flags_out) *sock_flags_out = description->rights;
     return 0;
+}
+
+int silt_descriptor_get_socket(int descriptor, int* sock_id_out,
+                               int* status_flags_out) {
+    return silt_descriptor_get_socket_ex(
+        descriptor, sock_id_out, status_flags_out, NULL);
 }
 
 void silt_descriptors_after_fork_parent(void) {

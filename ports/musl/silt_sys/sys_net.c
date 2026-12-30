@@ -7,10 +7,38 @@
 #include <sys/un.h>
 
 #define TCPIP_IPC_CHUNK 4000U
+#define SILT_SOCK_FLAG_IPV6    1U
 #define SILT_SCM_RIGHTS_MAX    28U
 #define SILT_UNIX_BIND_MAX     64U
 #define SILT_SCM_TAG_TWO_ITEMS (1ULL << 63)
 #define SILT_SCM_TAG_CONT_KIND 0x7FULL
+
+#ifndef TCPIP_SOCKET6
+#define TCPIP_SOCKET6       26
+#define TCPIP_BIND6         27
+#define TCPIP_CONNECT6      28
+#define TCPIP_ACCEPT6       29
+#define TCPIP_SENDTO6       30
+#define TCPIP_RECVFROM6     31
+#define TCPIP_GETSOCKNAME6  32
+#define TCPIP_GETPEERNAME6  33
+#define TCPIP_GETADDR6      34
+#define TCPIP_GETOPT        35
+#define TCPIP_OPT_IPV6_V6ONLY 3U
+#endif
+
+#ifndef IPV6_V6ONLY
+#define IPV6_V6ONLY 26
+#endif
+
+typedef struct {
+    uint8_t  addr[16];
+    uint16_t port;
+    uint16_t data_len;
+    uint32_t scope_id;
+} TcpipAddr6V1;
+
+_Static_assert(sizeof(TcpipAddr6V1) == 24, "TcpipAddr6V1 layout");
 
 typedef struct {
     int active;
@@ -261,17 +289,24 @@ long silt_sys_socket(int domain, int type, int protocol) {
         if (fd < 0) { silt_sys_desc_release(d); return fd; }
         return fd;
     }
-    if (domain != AF_INET) return -EAFNOSUPPORT;
+    if (domain != AF_INET && domain != AF_INET6) return -EAFNOSUPPORT;
     if (base != SOCK_STREAM && base != SOCK_DGRAM) return -EPROTONOSUPPORT;
+    if (protocol != 0
+        && !((base == SOCK_STREAM && protocol == IPPROTO_TCP)
+             || (base == SOCK_DGRAM && protocol == IPPROTO_UDP))) {
+        return -EPROTONOSUPPORT;
+    }
     uint32_t ep = tcpip_endpoint();
     if (!ep) return -EAFNOSUPPORT;
     if (silt_sys_fd_capacity(1) < 0) return -EMFILE;
 
+    int is_v6 = (domain == AF_INET6);
     int64_t sid = (int64_t)sys_ipc_call(
-        ep, TCPIP_SOCKET, (uint64_t)base, 0, 0);
+        ep, is_v6 ? TCPIP_SOCKET6 : TCPIP_SOCKET, (uint64_t)base, 0, 0);
     if (sid < 0) return tcpip_errno(sid);
     int d = silt_sys_desc_alloc(
-        SILT_SYS_SOCKET, (uint32_t)sid, 0, O_RDWR | nonblock, NULL);
+        SILT_SYS_SOCKET, (uint32_t)sid, is_v6 ? SILT_SOCK_FLAG_IPV6 : 0U,
+        O_RDWR | nonblock, NULL);
     if (d < 0) { silt_sys_socket_close_id((int)sid); return d; }
     int fd = silt_sys_fd_alloc_from(d, 0, fd_flags);
     if (fd < 0) { silt_sys_desc_release(d); return fd; }
@@ -380,11 +415,26 @@ long silt_sys_bind(int fd, const struct sockaddr* addr, socklen_t addrlen) {
         return 0;
     }
     if (d->kind != SILT_SYS_SOCKET) return -ENOTSOCK;
-    if (!addr || addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
-    const struct sockaddr_in* in = (const struct sockaddr_in*)addr;
-    if (in->sin_family != AF_INET) return -EAFNOSUPPORT;
+    if (!addr) return -EFAULT;
     uint32_t ep = tcpip_endpoint();
     if (!ep) return -EACCES;
+    if ((d->rights & SILT_SOCK_FLAG_IPV6) != 0) {
+        if (addrlen < sizeof(struct sockaddr_in6)) return -EINVAL;
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)addr;
+        if (in6->sin6_family != AF_INET6) return -EAFNOSUPPORT;
+        TcpipAddr6V1 a6 = {
+            .port = ntohs(in6->sin6_port),
+            .data_len = 0,
+            .scope_id = in6->sin6_scope_id,
+        };
+        memcpy(a6.addr, in6->sin6_addr.s6_addr, sizeof(a6.addr));
+        int64_t rc = (int64_t)sys_ipc_call_buf(
+            ep, TCPIP_BIND6, &a6, sizeof(a6), (uint64_t)d->handle, 0);
+        return tcpip_errno(rc);
+    }
+    if (addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
+    const struct sockaddr_in* in = (const struct sockaddr_in*)addr;
+    if (in->sin_family != AF_INET) return -EAFNOSUPPORT;
     uint64_t packed = ((uint64_t)ntohl(in->sin_addr.s_addr) << 32)
         | (uint64_t)ntohs(in->sin_port);
     int64_t rc = (int64_t)sys_ipc_call(
@@ -430,6 +480,19 @@ static void fill_sockaddr_in(struct sockaddr* addr, socklen_t* addrlen,
     socklen_t copy = *addrlen < sizeof(in) ? *addrlen : (socklen_t)sizeof(in);
     if (copy > 0) memcpy(addr, &in, copy);
     *addrlen = sizeof(in);
+}
+
+static void fill_sockaddr_in6(struct sockaddr* addr, socklen_t* addrlen,
+                              const TcpipAddr6V1* a6) {
+    struct sockaddr_in6 in6;
+    memset(&in6, 0, sizeof(in6));
+    in6.sin6_family = AF_INET6;
+    in6.sin6_port = htons(a6->port);
+    memcpy(in6.sin6_addr.s6_addr, a6->addr, sizeof(in6.sin6_addr.s6_addr));
+    in6.sin6_scope_id = a6->scope_id;
+    socklen_t copy = *addrlen < sizeof(in6) ? *addrlen : (socklen_t)sizeof(in6);
+    if (copy > 0) memcpy(addr, &in6, copy);
+    *addrlen = sizeof(in6);
 }
 
 long silt_sys_accept4(int fd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
@@ -503,26 +566,36 @@ long silt_sys_accept4(int fd, struct sockaddr* addr, socklen_t* addrlen, int fla
     if (d->kind != SILT_SYS_SOCKET) return -ENOTSOCK;
     uint32_t ep = tcpip_endpoint();
     if (!ep) return -EACCES;
+    int is_v6 = (d->rights & SILT_SOCK_FLAG_IPV6) != 0;
     uint32_t ev = NEVA_INVALID_HANDLE;
     uint64_t epoch = sys_signal_epoch();
     for (;;) {
-        int64_t rc = (int64_t)sys_ipc_call(
-            ep, TCPIP_ACCEPT, (uint64_t)d->handle, 0, 0);
+        TcpipAddr6V1 peer6 = { 0 };
+        int64_t rc = is_v6
+            ? (int64_t)sys_ipc_call_buf(
+                ep, TCPIP_ACCEPT6, &peer6, sizeof(peer6), (uint64_t)d->handle, 0)
+            : (int64_t)sys_ipc_call(
+                ep, TCPIP_ACCEPT, (uint64_t)d->handle, 0, 0);
         if (rc >= 0) {
             if (ev) (void)sys_handle_close(ev);
             int nd = silt_sys_desc_alloc(
-                SILT_SYS_SOCKET, (uint32_t)rc, 0,
+                SILT_SYS_SOCKET, (uint32_t)rc,
+                is_v6 ? SILT_SOCK_FLAG_IPV6 : 0U,
                 O_RDWR | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0), NULL);
             if (nd < 0) { silt_sys_socket_close_id((int)rc); return nd; }
             int nfd = silt_sys_fd_alloc_from(nd, 0, (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0);
             if (nfd < 0) { silt_sys_desc_release(nd); return nfd; }
             if (addr && addrlen) {
-                int64_t peer = (int64_t)sys_ipc_call(
-                    ep, TCPIP_GETPEERNAME, (uint64_t)rc, 0, 0);
-                if (!tcpip_packed_is_error(peer)) {
-                    fill_sockaddr_in(addr, addrlen,
-                                     (uint32_t)((uint64_t)peer >> 32),
-                                     (uint16_t)((uint64_t)peer & 0xFFFFU));
+                if (is_v6) {
+                    fill_sockaddr_in6(addr, addrlen, &peer6);
+                } else {
+                    int64_t peer = (int64_t)sys_ipc_call(
+                        ep, TCPIP_GETPEERNAME, (uint64_t)rc, 0, 0);
+                    if (!tcpip_packed_is_error(peer)) {
+                        fill_sockaddr_in(addr, addrlen,
+                                         (uint32_t)((uint64_t)peer >> 32),
+                                         (uint16_t)((uint64_t)peer & 0xFFFFU));
+                    }
                 }
             }
             return nfd;
@@ -593,15 +666,31 @@ long silt_sys_connect(int fd, const struct sockaddr* addr, socklen_t addrlen) {
         return 0;
     }
     if (d->kind != SILT_SYS_SOCKET) return -ENOTSOCK;
-    if (!addr || addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
-    const struct sockaddr_in* in = (const struct sockaddr_in*)addr;
-    if (in->sin_family != AF_INET) return -EAFNOSUPPORT;
+    if (!addr) return -EFAULT;
     uint32_t ep = tcpip_endpoint();
     if (!ep) return -EACCES;
-    uint64_t packed = ((uint64_t)ntohl(in->sin_addr.s_addr) << 32)
-        | (uint64_t)ntohs(in->sin_port);
-    int64_t rc = (int64_t)sys_ipc_call(
-        ep, TCPIP_CONNECT, (uint64_t)d->handle, packed, 0);
+    int64_t rc;
+    if ((d->rights & SILT_SOCK_FLAG_IPV6) != 0) {
+        if (addrlen < sizeof(struct sockaddr_in6)) return -EINVAL;
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)addr;
+        if (in6->sin6_family != AF_INET6) return -EAFNOSUPPORT;
+        TcpipAddr6V1 a6 = {
+            .port = ntohs(in6->sin6_port),
+            .data_len = 0,
+            .scope_id = in6->sin6_scope_id,
+        };
+        memcpy(a6.addr, in6->sin6_addr.s6_addr, sizeof(a6.addr));
+        rc = (int64_t)sys_ipc_call_buf(
+            ep, TCPIP_CONNECT6, &a6, sizeof(a6), (uint64_t)d->handle, 0);
+    } else {
+        if (addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
+        const struct sockaddr_in* in = (const struct sockaddr_in*)addr;
+        if (in->sin_family != AF_INET) return -EAFNOSUPPORT;
+        uint64_t packed = ((uint64_t)ntohl(in->sin_addr.s_addr) << 32)
+            | (uint64_t)ntohs(in->sin_port);
+        rc = (int64_t)sys_ipc_call(
+            ep, TCPIP_CONNECT, (uint64_t)d->handle, packed, 0);
+    }
     if (rc < 0) return tcpip_errno(rc);
 
     int64_t state = (int64_t)sys_ipc_call(ep, TCPIP_GETSTATE, (uint64_t)d->handle, 0, 0);
@@ -666,6 +755,16 @@ static long sock_name_query(int fd, struct sockaddr* addr, socklen_t* addrlen,
     if (d->kind != SILT_SYS_SOCKET) return -ENOTSOCK;
     uint32_t ep = tcpip_endpoint();
     if (!ep) return -EACCES;
+    if ((d->rights & SILT_SOCK_FLAG_IPV6) != 0) {
+        uint32_t method6 = (method == TCPIP_GETPEERNAME)
+            ? TCPIP_GETPEERNAME6 : TCPIP_GETSOCKNAME6;
+        TcpipAddr6V1 a6 = { 0 };
+        int64_t rc = (int64_t)sys_ipc_call_buf(
+            ep, method6, &a6, sizeof(a6), (uint64_t)d->handle, 0);
+        if (rc < 0) return tcpip_errno(rc);
+        fill_sockaddr_in6(addr, addrlen, &a6);
+        return 0;
+    }
     int64_t rc = (int64_t)sys_ipc_call(ep, method, (uint64_t)d->handle, 0, 0);
     if (tcpip_packed_is_error(rc)) return tcpip_errno(rc);
     fill_sockaddr_in(addr, addrlen,
@@ -693,6 +792,22 @@ long silt_sys_setsockopt(int fd, int level, int optname, const void* optval,
     if (level == IPPROTO_TCP
         && (optname == TCP_FASTOPEN || optname == TCP_FASTOPEN_CONNECT)) {
         return -ENOPROTOOPT;
+    }
+    if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY) {
+        if (d->kind != SILT_SYS_SOCKET
+            || (d->rights & SILT_SOCK_FLAG_IPV6) == 0) {
+            return -ENOPROTOOPT;
+        }
+        if (!optval || optlen < sizeof(int)) return -EINVAL;
+        uint32_t ep = tcpip_endpoint();
+        if (!ep) return -EACCES;
+        int val = 0;
+        memcpy(&val, optval, sizeof(val));
+        uint64_t packed = ((uint64_t)TCPIP_OPT_IPV6_V6ONLY << 32)
+            | (val ? 1ULL : 0ULL);
+        int64_t rc = (int64_t)sys_ipc_call(
+            ep, TCPIP_SETOPT, (uint64_t)d->handle, packed, 0);
+        return tcpip_errno(rc);
     }
     if (d->kind == SILT_SYS_SOCKET && optval && optlen >= sizeof(int)) {
         uint32_t ep = tcpip_endpoint();
@@ -763,6 +878,22 @@ long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
         *optlen = sizeof(err_val);
         return 0;
     }
+    if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY) {
+        if (d->kind != SILT_SYS_SOCKET
+            || (d->rights & SILT_SOCK_FLAG_IPV6) == 0) {
+            return -ENOPROTOOPT;
+        }
+        if (!optval || !optlen || *optlen < sizeof(int)) return -EINVAL;
+        uint32_t ep = tcpip_endpoint();
+        if (!ep) return -EACCES;
+        int64_t rc = (int64_t)sys_ipc_call(
+            ep, TCPIP_GETOPT, (uint64_t)d->handle, TCPIP_OPT_IPV6_V6ONLY, 0);
+        if (rc < 0) return tcpip_errno(rc);
+        int val = rc ? 1 : 0;
+        memcpy(optval, &val, sizeof(val));
+        *optlen = sizeof(val);
+        return 0;
+    }
     if (level == IPPROTO_IP && optname == IP_OPTIONS) {
         if (!optlen) return -EFAULT;
         *optlen = 0;
@@ -789,7 +920,12 @@ long silt_sys_getsockopt(int fd, int level, int optname, void* optval,
                 } else if (optname == SO_SNDBUF || optname == SO_RCVBUF) {
                     val = (int)NEVA_BYTE_STREAM_CAPACITY;
                 } else if (optname == SO_DOMAIN) {
-                    val = (d->kind == SILT_SYS_SOCKET) ? AF_INET : AF_UNIX;
+                    if (d->kind == SILT_SYS_SOCKET) {
+                        val = (d->rights & SILT_SOCK_FLAG_IPV6)
+                            ? AF_INET6 : AF_INET;
+                    } else {
+                        val = AF_UNIX;
+                    }
                 } else if (optname == SO_ACCEPTCONN) {
                     val = (d->kind == SILT_SYS_UNIX_LISTEN) ? 1 : 0;
                 }
@@ -818,6 +954,26 @@ long silt_sys_sendto(int fd, const void* buf, size_t len, int flags,
     int sock_id = (int)d->handle;
 
     if (addr) {
+        if ((d->rights & SILT_SOCK_FLAG_IPV6) != 0) {
+            if (addrlen < sizeof(struct sockaddr_in6)) return -EINVAL;
+            const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)addr;
+            if (in6->sin6_family != AF_INET6) return -EAFNOSUPPORT;
+            if (len > TCPIP_IPC_CHUNK) return -EMSGSIZE;
+            uint8_t tmp[sizeof(TcpipAddr6V1) + TCPIP_IPC_CHUNK];
+            TcpipAddr6V1 a6 = {
+                .port = ntohs(in6->sin6_port),
+                .data_len = 0,
+                .scope_id = in6->sin6_scope_id,
+            };
+            memcpy(a6.addr, in6->sin6_addr.s6_addr, sizeof(a6.addr));
+            memcpy(tmp, &a6, sizeof(a6));
+            if (len > 0) memcpy(tmp + sizeof(a6), buf, len);
+            int64_t rc = (int64_t)sys_ipc_call_buf(
+                ep, TCPIP_SENDTO6, tmp, (uint32_t)(sizeof(a6) + len),
+                (uint64_t)(uint32_t)sock_id, 0);
+            if (rc < 0) return tcpip_errno(rc);
+            return (long)rc;
+        }
         if (addrlen < sizeof(struct sockaddr_in)) return -EINVAL;
         const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
         if (sin->sin_family != AF_INET) return -EAFNOSUPPORT;
@@ -888,6 +1044,38 @@ long silt_sys_recvfrom(int fd, void* buf, size_t len, int flags,
                   | ((flags & MSG_PEEK) ? (1ULL << 16) : 0ULL);
 
     if (addr) {
+        if ((d->rights & SILT_SOCK_FLAG_IPV6) != 0) {
+            uint8_t tmp[sizeof(TcpipAddr6V1) + TCPIP_IPC_CHUNK];
+            uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
+            uint32_t req_len = (uint32_t)sizeof(TcpipAddr6V1) + max_pay;
+            uint64_t arg1_v6 = (uint64_t)(uint32_t)sock_id
+                | ((flags & MSG_PEEK) ? (1ULL << 32) : 0ULL);
+            uint32_t ev = silt_sys_socket_dup_wait_event();
+            uint64_t epoch = sys_signal_epoch();
+            for (;;) {
+                int64_t rc = (int64_t)sys_ipc_call_buf(
+                    ep, TCPIP_RECVFROM6, tmp, req_len, arg1_v6, 0);
+                if (rc >= 0) {
+                    if (ev) (void)sys_handle_close(ev);
+                    TcpipAddr6V1 hdr;
+                    memcpy(&hdr, tmp, sizeof(hdr));
+                    uint32_t copy = (uint32_t)rc;
+                    if (copy > len) copy = (uint32_t)len;
+                    if (copy > 0) memcpy(buf, tmp + sizeof(hdr), copy);
+                    if (addrlen) fill_sockaddr_in6(addr, addrlen, &hdr);
+                    return (long)copy;
+                }
+                if (rc == NEVA_STATUS_WOULD_BLOCK && !nonblock) {
+                    if (tcpip_wait_event(&ev, silt_sys_now_ns() + 500000000ULL, epoch) < 0) {
+                        if (ev) (void)sys_handle_close(ev);
+                        return -EINTR;
+                    }
+                    continue;
+                }
+                if (ev) (void)sys_handle_close(ev);
+                return tcpip_errno(rc);
+            }
+        }
         uint8_t tmp[sizeof(NevaTcpipUdpHeaderV1) + TCPIP_IPC_CHUNK];
         uint32_t max_pay = len > TCPIP_IPC_CHUNK ? TCPIP_IPC_CHUNK : (uint32_t)len;
         uint32_t req_len = (uint32_t)sizeof(NevaTcpipUdpHeaderV1) + max_pay;
