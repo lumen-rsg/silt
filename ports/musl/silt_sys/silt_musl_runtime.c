@@ -20,25 +20,41 @@ extern int _dl_tls_layout(size_t* above_tp_out, size_t* align_out,
 extern int _dl_tls_get_module(size_t index, void** image_out,
                               size_t* filesz_out, size_t* memsz_out,
                               size_t* align_out, size_t* offset_out);
+extern void _dl_tls_destroy_thread(uintptr_t tp);
 extern void _dl_run_init_arrays(void);
 extern void __init_libc(char** envp, char* pn);
 
 static uintptr_t g_static_dtv[65] = { 1, 0 };
 static struct tls_module g_silt_tls_mods[64];
 static uintptr_t g_silt_main_tp = 0;
+static size_t g_silt_tls_synced_cnt = (size_t)-1;
+static size_t g_silt_tls_synced_above_tp = 0;
+static size_t g_silt_tls_synced_align = 0;
 static pthread_rwlock_t g_silt_ptc_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t g_silt_tls_sync_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int silt_sys_is_multithreaded(void) {
+    return libc.threads_minus_1 != 0;
+}
 
 static void silt_sync_tls_layout(void) {
     size_t above_tp = GAP_ABOVE_TP;
     size_t tls_align = 16U;
     size_t mod_cnt = 0U;
-    if (_dl_tls_layout(&above_tp, &tls_align, &mod_cnt) == 0 && mod_cnt > 0U) {
-        if (mod_cnt > 64U) mod_cnt = 64U;
+    int has_layout = (_dl_tls_layout(&above_tp, &tls_align, &mod_cnt) == 0);
+    size_t eff_cnt = (has_layout && mod_cnt > 0U)
+        ? (mod_cnt > 64U ? 64U : mod_cnt) : 0U;
+    if (tls_align < 16U) tls_align = 16U;
+    if (__atomic_load_n(&g_silt_tls_synced_cnt, __ATOMIC_ACQUIRE) == eff_cnt
+        && g_silt_tls_synced_above_tp == above_tp
+        && g_silt_tls_synced_align == tls_align) {
+        return;
+    }
+    if (eff_cnt > 0U) {
         struct tls_module* head = NULL;
         struct tls_module* tail = NULL;
         size_t loaded = 0U;
-        for (size_t i = 0; i < mod_cnt; i++) {
+        for (size_t i = 0; i < eff_cnt; i++) {
             void* image = NULL;
             size_t filesz = 0, memsz = 0, align = 16, offset = 0;
             if (_dl_tls_get_module(i, &image, &filesz, &memsz, &align, &offset) != 0) {
@@ -73,11 +89,13 @@ static void silt_sync_tls_layout(void) {
         g_static_dtv[1] = tp + GAP_ABOVE_TP;
     }
 
-    if (tls_align < 16U) tls_align = 16U;
     size_t raw_need = sizeof(struct pthread) + above_tp + tls_align
         + (libc.tls_cnt + 1U) * sizeof(uintptr_t);
     libc.tls_align = tls_align;
     libc.tls_size = (raw_need + 15U) & ~(size_t)15U;
+    g_silt_tls_synced_above_tp = above_tp;
+    g_silt_tls_synced_align = tls_align;
+    __atomic_store_n(&g_silt_tls_synced_cnt, eff_cnt, __ATOMIC_RELEASE);
 }
 
 // Override musl's weak __init_tls so we preserve ld-silt.so.1's tpidr_el0 and
@@ -125,9 +143,21 @@ hidden void __inhibit_ptc(void) {
 
 hidden void __acquire_ptc(void) {
     pthread_rwlock_rdlock(&g_silt_ptc_rwlock);
-    pthread_mutex_lock(&g_silt_tls_sync_lock);
-    silt_sync_tls_layout();
-    pthread_mutex_unlock(&g_silt_tls_sync_lock);
+    size_t above_tp = GAP_ABOVE_TP;
+    size_t tls_align = 16U;
+    size_t mod_cnt = 0U;
+    int has_layout = (_dl_tls_layout(&above_tp, &tls_align, &mod_cnt) == 0);
+    size_t eff_cnt = (has_layout && mod_cnt > 0U)
+        ? (mod_cnt > 64U ? 64U : mod_cnt) : 0U;
+    if (tls_align < 16U) tls_align = 16U;
+    if (__builtin_expect(
+            __atomic_load_n(&g_silt_tls_synced_cnt, __ATOMIC_ACQUIRE) != eff_cnt
+            || g_silt_tls_synced_above_tp != above_tp
+            || g_silt_tls_synced_align != tls_align, 0)) {
+        pthread_mutex_lock(&g_silt_tls_sync_lock);
+        silt_sync_tls_layout();
+        pthread_mutex_unlock(&g_silt_tls_sync_lock);
+    }
 }
 
 hidden void __release_ptc(void) {
@@ -142,6 +172,7 @@ typedef struct {
 static void __attribute__((noreturn)) silt_thread_start(void* p) {
     const SiltThreadStart st = *(const SiltThreadStart*)p;
     int rc = st.func(st.arg);
+    _dl_tls_destroy_thread(0);
     sys_thread_exit(rc, 0, 0);
 }
 
@@ -189,6 +220,7 @@ hidden int __clone(int (*func)(void*), void* stack, int flags, void* arg, ...) {
 }
 
 hidden void __attribute__((noreturn)) __unmapself(void* base, size_t size) {
+    _dl_tls_destroy_thread(0);
     sys_thread_exit(0, (uintptr_t)base, size);
 }
 
@@ -279,6 +311,7 @@ typedef struct {
 
 static pthread_mutex_t g_emutls_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_emutls_once = PTHREAD_ONCE_INIT;
+static int g_emutls_ready = 0;
 static pthread_key_t g_emutls_key;
 static size_t g_emutls_next_offset = 0;
 
@@ -294,11 +327,14 @@ static void emutls_destroy(void* ptr) {
 
 static void emutls_init_key(void) {
     (void)pthread_key_create(&g_emutls_key, emutls_destroy);
+    __atomic_store_n(&g_emutls_ready, 1, __ATOMIC_RELEASE);
 }
 
 __attribute__((visibility("default")))
 void* __emutls_get_address(SiltEmutlsObject* obj) {
-    (void)pthread_once(&g_emutls_once, emutls_init_key);
+    if (__builtin_expect(!__atomic_load_n(&g_emutls_ready, __ATOMIC_ACQUIRE), 0)) {
+        (void)pthread_once(&g_emutls_once, emutls_init_key);
+    }
 
     size_t offset = __atomic_load_n(&obj->loc.offset, __ATOMIC_ACQUIRE);
     if (offset == 0) {

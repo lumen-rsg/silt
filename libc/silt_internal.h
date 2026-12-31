@@ -10,6 +10,10 @@
 
 #define SILT_SHEBANG_BYTES 128U
 
+// Time helpers (libc/time.c)
+uint64_t silt_monotonic_ns(void);
+int silt_sleep_until_ns(uint64_t deadline_ns, uint64_t epoch);
+
 // Caller blocks signals while temporary file/SHM capabilities are acquired.
 uint32_t silt_resolve_executable(const char* path, char header[SILT_SHEBANG_BYTES]);
 uint32_t silt_group_acquire_guarded(SiltCleanup* cleanup, int process_group);
@@ -45,6 +49,7 @@ int silt_descriptor_get_socket_ex(int descriptor, int* sock_id_out,
                                   int* status_flags_out,
                                   uint32_t* sock_flags_out);
 void silt_descriptors_after_fork_parent(void);
+void silt_socket_after_fork_child(void);
 void silt_socket_addref_id(int sock_id);
 void silt_socket_close_id(int sock_id);
 int silt_socket_poll_ready(int sock_id, short events, short* revents_out,

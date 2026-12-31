@@ -26,7 +26,7 @@ void vi_editor_load_file(void) {
         vi_fatal("requires a regular text file");
     }
 
-    char chunk[4096];
+    static char chunk[65536];
     size_t total = 0;
     // A final LF terminates the last line; it must not grow on each :w.
     int pending_newline = 0;
@@ -40,25 +40,31 @@ void vi_editor_load_file(void) {
             vi_fatal("file exceeds maximum supported size");
         }
         total += (size_t)count;
-        for (ssize_t i = 0; i < count; i++) {
-            char c = chunk[i];
-            if (c == '\n') {
+        ssize_t i = 0;
+        while (i < count) {
+            if (chunk[i] == '\n') {
                 if (pending_newline) {
                     vi_buffer_insert_line(g_buf.count);
                 }
                 pending_newline = 1;
-            } else {
-                if (pending_newline) {
-                    vi_buffer_insert_line(g_buf.count);
-                    pending_newline = 0;
-                }
-                if ((unsigned char)c < 32 || (unsigned char)c > 126) {
+                i++;
+                continue;
+            }
+            if (pending_newline) {
+                vi_buffer_insert_line(g_buf.count);
+                pending_newline = 0;
+            }
+            ssize_t start = i;
+            while (i < count && chunk[i] != '\n') {
+                unsigned char uc = (unsigned char)chunk[i];
+                if (uc < 32U || uc > 126U) {
                     close(fd);
                     vi_fatal("only printable ASCII text is supported");
                 }
-                Line* line = &g_buf.lines[g_buf.count - 1];
-                vi_line_insert_char(line, line->len, c);
+                i++;
             }
+            vi_line_append_bytes(&g_buf.lines[g_buf.count - 1],
+                                 chunk + start, (int)(i - start));
         }
     }
     close(fd);
@@ -71,7 +77,7 @@ void vi_editor_save(void) {
     int fd = open(g_filename, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return;
 
-    char write_buf[4096];
+    static char write_buf[65536];
     size_t used = 0;
     for (int i = 0; i < g_buf.count; i++) {
         Line* line = &g_buf.lines[i];

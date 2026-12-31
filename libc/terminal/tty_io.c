@@ -26,12 +26,6 @@ NevaStatus silt_terminal_wait(uint32_t tty, uint64_t epoch) {
     return silt_terminal_wait_until(tty, epoch, NEVA_DEADLINE_INFINITE);
 }
 
-static uint64_t terminal_now_ns(void) {
-    NevaStartupHandleV1 system;
-    if (neva_startup_find("system", &system) != NEVA_STATUS_OK) return 0;
-    return sys_rpc(system.handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
-}
-
 static int terminal_is_foreground(uint32_t tty) {
     NevaServiceResult result = sys_service_call(tty, PTY_SLAVE_RPC_GET_FOREGROUND,
         0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
@@ -52,17 +46,31 @@ int silt_tty_read(uint32_t tty, void* buffer, size_t size, int flags) {
     uint32_t minimum = (uint8_t)timing.value;
     uint64_t timeout = (uint8_t)(timing.value >> 8) * 100000000ULL;
     uint64_t deadline = !canonical && !minimum && timeout
-        ? terminal_now_ns() + timeout : NEVA_DEADLINE_INFINITE;
+        ? silt_monotonic_ns() + timeout : NEVA_DEADLINE_INFINITE;
     SiltCleanup cleanup;
     uint32_t group = silt_group_acquire_guarded(&cleanup, 0);
     while (count < size) {
+        size_t chunk = size - count;
+        if (chunk > NEVA_SERVICE_PAYLOAD_MAX) chunk = NEVA_SERVICE_PAYLOAD_MAX;
+        uint32_t xfer = group ? sys_handle_dup(
+            group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL
+                | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER) : 0;
+        // Bulk PTY_SLAVE_RPC_READ (SILT-C18): payload_length > 0 fills bytes+count directly.
         NevaServiceResult result = sys_service_call(tty, PTY_SLAVE_RPC_READ,
-            1, 0, group, 0, NEVA_DEADLINE_INFINITE);
+            (uint64_t)(uintptr_t)(bytes + count), 1, xfer, (uint32_t)chunk,
+            NEVA_DEADLINE_INFINITE);
+        if (xfer) (void)sys_handle_close(xfer);
         if ((int64_t)result.value > 0) {
-            bytes[count++] = NEVA_TTY_BYTE_DECODE(result.value);
-            if (canonical && (result.value & NEVA_TTY_READ_RECORD_END)) break;
-            if (!canonical && !(flags & O_NONBLOCK) && minimum && count >= minimum) break;
-            if (!canonical && minimum && timeout) deadline = terminal_now_ns() + timeout;
+            int record_end = (result.value & NEVA_TTY_READ_RECORD_END) != 0;
+            size_t got = (size_t)(result.value & ~(uint64_t)NEVA_TTY_READ_RECORD_END);
+            if (got > chunk) got = chunk;
+            count += got;
+            if (canonical && (record_end || got < chunk)) break;
+            if (!canonical) {
+                if (minimum == 0) break;
+                if (!(flags & O_NONBLOCK) && count >= minimum) break;
+                if (timeout) deadline = silt_monotonic_ns() + timeout;
+            }
             continue;
         }
         if (result.status == NEVA_STATUS_OK) break;
@@ -113,21 +121,26 @@ int silt_tty_write(uint32_t tty, const void* buffer, size_t size, int flags) {
     const uint8_t* bytes = buffer;
     size_t count = 0;
     uint64_t epoch = sys_signal_epoch();
-    // Bound each chunk to half of NEVA_TTY_IO_MAX so ONLCR (\n -> \r\n)
-    // expansion never exceeds NEVA_TTY_OUTPUT_CAPACITY (512 bytes).
-    const size_t max_chunk = NEVA_TTY_IO_MAX / 2U;
+    // Start with 2 KiB chunks; fall back to NEVA_TTY_IO_MAX / 2 if server
+    // rejects large writes. PTY_SLAVE_RPC_WRITE never writes back to payload.
+    size_t max_chunk = 2048U;
     SiltCleanup cleanup;
     uint32_t group = silt_group_acquire_guarded(&cleanup, 0);
     while (count < size) {
         uint32_t length = size - count > max_chunk
             ? (uint32_t)max_chunk : (uint32_t)(size - count);
-        // Service payloads are bidirectional. A const/RO source must not be
-        // used as the reply destination after ttyd has already emitted bytes.
-        uint8_t payload[NEVA_TTY_IO_MAX];
-        memcpy(payload, bytes + count, length);
+        uint32_t xfer = group ? sys_handle_dup(
+            group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL
+                | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER) : 0;
         NevaServiceResult result = sys_service_call(tty, PTY_SLAVE_RPC_WRITE,
-            (uint64_t)(uintptr_t)payload, 0, group, length, NEVA_DEADLINE_INFINITE);
+            (uint64_t)(uintptr_t)(bytes + count), 0, xfer, length, NEVA_DEADLINE_INFINITE);
+        if (xfer) (void)sys_handle_close(xfer);
         if (result.status == NEVA_STATUS_OK) { count += length; continue; }
+        if (result.status == NEVA_STATUS_INVALID_ARGUMENT
+            && max_chunk > NEVA_TTY_IO_MAX / 2U) {
+            max_chunk = NEVA_TTY_IO_MAX / 2U;
+            continue;
+        }
         // ttyd consumed no bytes when it stopped a background writer. Retry
         // after fg resumes it; interruption of the Event wait stays EINTR.
         if (result.status == NEVA_STATUS_INTERRUPTED && sys_signal_epoch() == epoch) {
@@ -269,19 +282,16 @@ int silt_pty_io(uint32_t master, void* buffer, size_t size, int flags, int writi
     size_t count = 0;
     uint64_t epoch = sys_signal_epoch();
     while (count < size) {
-        uint8_t payload[NEVA_SERVICE_PAYLOAD_MAX];
-        uint32_t max_len = writing ? NEVA_TTY_IO_MAX : (uint32_t)sizeof(payload);
+        uint32_t max_len = writing ? NEVA_TTY_IO_MAX : NEVA_SERVICE_PAYLOAD_MAX;
         uint32_t length = size - count > max_len ? max_len : (uint32_t)(size - count);
-        if (writing) memcpy(payload, bytes + count, length);
         NevaServiceResult result = sys_service_call(master,
             writing ? PTY_MASTER_RPC_WRITE_INPUT : PTY_MASTER_RPC_READ_OUTPUT,
-            (uint64_t)(uintptr_t)payload, 0, 0, length, NEVA_DEADLINE_INFINITE);
+            (uint64_t)(uintptr_t)(bytes + count), 0, 0, length, NEVA_DEADLINE_INFINITE);
         if (writing && (int64_t)result.value > 0 && result.value <= length) {
             count += (size_t)result.value; continue;
         }
         if (!writing && (int64_t)result.value > 0 && result.value <= length) {
             size_t got = (size_t)result.value;
-            memcpy(bytes + count, payload, got);
             count += got;
             if (got < length) return (int)count;
             continue;

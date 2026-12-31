@@ -1,5 +1,7 @@
 #include "silt-text.h"
 
+SiltCoreutilsIoBuf silt_coreutils_iobuf;
+
 void* xcalloc(size_t count, size_t size) {
     size_t total;
     if (ckd_mul(&total, count, size)) xalloc_die();

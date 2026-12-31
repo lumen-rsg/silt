@@ -175,29 +175,37 @@ static LdsoThreadDtv* find_or_create_thread_dtv(LdsoState* state, uintptr_t tp) 
     return dtv;
 }
 
-static int ensure_dtv_capacity(LdsoThreadDtv* dtv, uint64_t modid) {
-    if ((size_t)modid < dtv->cap) return 0;
-    size_t new_cap = dtv->cap ? dtv->cap : LDSO_DTV_INITIAL_SLOTS;
+static int ensure_fast_dtv(LdsoThreadDtv* dtv, uint64_t modid) {
+    LdsoFastDtv* cur = dtv->fast;
+    if (cur && (size_t)modid < cur->cap) return 0;
+    size_t new_cap = cur ? cur->cap : LDSO_DTV_INITIAL_SLOTS;
     while (new_cap <= (size_t)modid) {
         if (__builtin_mul_overflow(new_cap, 2U, &new_cap)) return -1;
     }
+    size_t entries_bytes = 0;
     size_t need_bytes = 0;
-    if (__builtin_mul_overflow(new_cap, sizeof(LdsoDtvEntry), &need_bytes)) {
+    if (__builtin_mul_overflow(new_cap, sizeof(LdsoDtvEntry), &entries_bytes)
+        || __builtin_add_overflow(sizeof(LdsoFastDtv), entries_bytes, &need_bytes)) {
         return -1;
     }
     size_t new_map_size = 0;
-    LdsoDtvEntry* new_entries =
-        (LdsoDtvEntry*)tls_alloc_pages(need_bytes, &new_map_size);
-    if (!new_entries) return -1;
-    if (dtv->entries && dtv->cap > 0U) {
-        ld_memcpy(new_entries, dtv->entries, dtv->cap * sizeof(LdsoDtvEntry));
+    LdsoFastDtv* nf = (LdsoFastDtv*)tls_alloc_pages(need_bytes, &new_map_size);
+    if (!nf) return -1;
+    nf->magic = LDSO_FAST_DTV_MAGIC;
+    nf->state_gen = 0U;
+    nf->tp = dtv->tp;
+    nf->cap = (new_map_size - sizeof(LdsoFastDtv)) / sizeof(LdsoDtvEntry);
+    nf->map_size = new_map_size;
+    if (cur && cur->cap > 0U) {
+        ld_memcpy(nf->entries, cur->entries, cur->cap * sizeof(LdsoDtvEntry));
     }
-    if (dtv->entries) {
-        tls_free_pages(dtv->entries, dtv->map_size);
+    dtv->fast = nf;
+    if (dtv->tp && (dtv->tp & (sizeof(uintptr_t) - 1U)) == 0U) {
+        __atomic_store_n((LdsoFastDtv**)dtv->tp, nf, __ATOMIC_RELEASE);
     }
-    dtv->entries = new_entries;
-    dtv->cap = new_map_size / sizeof(LdsoDtvEntry);
-    dtv->map_size = new_map_size;
+    if (cur) {
+        tls_free_pages(cur, cur->map_size);
+    }
     return 0;
 }
 
@@ -228,6 +236,10 @@ int ldso_tls_init(LdsoState* state) {
         obj->tls_no_static_offset = 0;
         obj->tls_modid = ++state->tls_next_modid;
         obj->tls_generation = ++state->tls_generation;
+        if (obj->tls_modid <= LDSO_MAX_OBJECTS) {
+            state->tls_static_offsets[obj->tls_modid] = aligned;
+            state->tls_modid_to_obj[obj->tls_modid] = obj;
+        }
         cursor = next_cursor;
     }
 
@@ -255,7 +267,8 @@ int ldso_tls_init(LdsoState* state) {
     state->tls_bootstrap_used_above_tp = cursor;
     state->tls_used_above_tp = cursor;
     state->tls_cap_above_tp = mapped_size - LDSO_TLS_HEADROOM;
-    state->tls_static_modid_max = state->tls_next_modid;
+    __atomic_store_n(&state->tls_static_modid_max, state->tls_next_modid,
+                     __ATOMIC_RELEASE);
 
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
@@ -297,7 +310,12 @@ int ldso_tls_assign_object(LdsoState* state, LdsoObject* obj) {
 
     obj->tls_is_dynamic = 1;
     obj->tls_modid = modid;
-    obj->tls_generation = ++state->tls_generation;
+    uint64_t next_gen = state->tls_generation + 1U;
+    obj->tls_generation = next_gen;
+    if (modid <= LDSO_MAX_OBJECTS) {
+        state->tls_modid_to_obj[modid] = obj;
+    }
+    __atomic_store_n(&state->tls_generation, next_gen, __ATOMIC_RELEASE);
 
     // Opportunistically place small dlopen() TLS objects in the main thread's
     // static surplus as well so TLSDESC/initial-exec relocations work when they
@@ -326,15 +344,22 @@ void ldso_tls_invalidate_object(LdsoState* state, LdsoObject* obj) {
     ldso_lock_acquire(&state->lock);
     uint64_t modid = obj->tls_modid;
     uint64_t gen = obj->tls_generation;
-    state->tls_generation++;
+    if (modid <= LDSO_MAX_OBJECTS && state->tls_modid_to_obj[modid] == obj) {
+        state->tls_modid_to_obj[modid] = NULL;
+    }
+    __atomic_store_n(&state->tls_generation, state->tls_generation + 1U,
+                     __ATOMIC_RELEASE);
 
     if (obj->tls_is_dynamic && state->tls_dtvs) {
         for (size_t i = 0; i < state->tls_dtv_count; i++) {
-            LdsoThreadDtv* dtv = &state->tls_dtvs[i];
-            if ((size_t)modid < dtv->cap) {
-                LdsoDtvEntry* e = &dtv->entries[modid];
+            LdsoFastDtv* fast = state->tls_dtvs[i].fast;
+            if (!fast) continue;
+            __atomic_store_n(&fast->state_gen, 0U, __ATOMIC_RELEASE);
+            if ((size_t)modid < fast->cap) {
+                LdsoDtvEntry* e = &fast->entries[modid];
                 if (e->map_base != NULL
                     && (e->generation == gen || gen == 0U)) {
+                    __atomic_store_n(&e->ptr, NULL, __ATOMIC_RELEASE);
                     tls_free_pages(e->map_base, e->map_size);
                     ld_memset(e, 0, sizeof(*e));
                 }
@@ -383,15 +408,52 @@ void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp,
     size_t offset = v[1];
     if (modid == 0U) return NULL;
 
+    // Lock-free fast path #1: bootstrap static TLS module.
+    uint64_t static_max =
+        __atomic_load_n(&state->tls_static_modid_max, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(modid <= static_max && modid <= LDSO_MAX_OBJECTS, 1)) {
+        size_t static_off = state->tls_static_offsets[modid];
+        if (__builtin_expect(static_off != 0U, 1)) {
+            return (void*)(tp + static_off + offset);
+        }
+    }
+
+    // Lock-free fast path #2: thread-local DTV stored in Variant-I TCB slot [tp].
+    if (__builtin_expect((tp & (sizeof(uintptr_t) - 1U)) == 0U, 1)) {
+        LdsoFastDtv* fast =
+            __atomic_load_n((LdsoFastDtv* const*)tp, __ATOMIC_ACQUIRE);
+        uint64_t cur_gen =
+            __atomic_load_n(&state->tls_generation, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(
+                fast != NULL && fast->magic == LDSO_FAST_DTV_MAGIC
+                && fast->tp == tp
+                && __atomic_load_n(&fast->state_gen, __ATOMIC_ACQUIRE) == cur_gen
+                && (size_t)modid < fast->cap, 1)) {
+            void* ptr =
+                __atomic_load_n(&fast->entries[modid].ptr, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(ptr != NULL, 1)) {
+                return (void*)((uintptr_t)ptr + offset);
+            }
+        }
+    }
+
     void* result = NULL;
     ldso_lock_acquire(&state->lock);
 
     const LdsoObject* target = NULL;
-    for (size_t i = 0; i < state->object_count; i++) {
-        const LdsoObject* obj = &state->objects[i];
-        if (obj->used && obj->has_tls && obj->tls_modid == modid) {
-            target = obj;
-            break;
+    if (modid <= LDSO_MAX_OBJECTS) {
+        const LdsoObject* cand = state->tls_modid_to_obj[modid];
+        if (cand && cand->used && cand->has_tls && cand->tls_modid == modid) {
+            target = cand;
+        }
+    }
+    if (!target) {
+        for (size_t i = 0; i < state->object_count; i++) {
+            const LdsoObject* obj = &state->objects[i];
+            if (obj->used && obj->has_tls && obj->tls_modid == modid) {
+                target = obj;
+                break;
+            }
         }
     }
 
@@ -400,12 +462,16 @@ void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp,
             result = (void*)(tp + target->tls_offset + offset);
         } else {
             LdsoThreadDtv* dtv = find_or_create_thread_dtv(state, tp);
-            if (dtv && ensure_dtv_capacity(dtv, modid) == 0) {
-                LdsoDtvEntry* e = &dtv->entries[modid];
+            if (dtv && ensure_fast_dtv(dtv, modid) == 0) {
+                LdsoFastDtv* fast = dtv->fast;
+                LdsoDtvEntry* e = &fast->entries[modid];
                 if (e->ptr != NULL && e->generation == target->tls_generation) {
+                    __atomic_store_n(&fast->state_gen, state->tls_generation,
+                                     __ATOMIC_RELEASE);
                     result = (void*)((uintptr_t)e->ptr + offset);
                 } else {
                     if (e->map_base != NULL) {
+                        __atomic_store_n(&e->ptr, NULL, __ATOMIC_RELEASE);
                         tls_free_pages(e->map_base, e->map_size);
                         ld_memset(e, 0, sizeof(*e));
                     }
@@ -416,10 +482,12 @@ void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp,
                         &map_base, &map_size);
                     if (block) {
                         copy_tls_image_to(block, target);
-                        e->ptr = block;
                         e->map_base = map_base;
                         e->map_size = map_size;
                         e->generation = target->tls_generation;
+                        __atomic_store_n(&e->ptr, block, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fast->state_gen, state->tls_generation,
+                                         __ATOMIC_RELEASE);
                         result = (void*)((uintptr_t)block + offset);
                     }
                 }
@@ -431,20 +499,54 @@ void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp,
     return result;
 }
 
+void ldso_tls_destroy_thread(LdsoState* state, uintptr_t tp) {
+    if (!state || !tp) return;
+    ldso_lock_acquire(&state->lock);
+    if (state->tls_dtvs) {
+        for (size_t i = 0; i < state->tls_dtv_count; i++) {
+            if (state->tls_dtvs[i].tp != tp) continue;
+            LdsoFastDtv* fast = state->tls_dtvs[i].fast;
+            if ((tp & (sizeof(uintptr_t) - 1U)) == 0U) {
+                __atomic_store_n((LdsoFastDtv**)tp, NULL, __ATOMIC_RELEASE);
+            }
+            if (fast) {
+                for (size_t m = 0; m < fast->cap; m++) {
+                    if (fast->entries[m].map_base) {
+                        tls_free_pages(fast->entries[m].map_base,
+                                       fast->entries[m].map_size);
+                    }
+                }
+                tls_free_pages(fast, fast->map_size);
+            }
+            state->tls_dtv_count--;
+            if (i < state->tls_dtv_count) {
+                state->tls_dtvs[i] = state->tls_dtvs[state->tls_dtv_count];
+            }
+            ld_memset(&state->tls_dtvs[state->tls_dtv_count], 0,
+                      sizeof(LdsoThreadDtv));
+            break;
+        }
+    }
+    ldso_lock_release(&state->lock);
+}
+
 void ldso_tls_destroy_all(LdsoState* state) {
     if (!state) return;
     ldso_lock_acquire(&state->lock);
     if (state->tls_dtvs) {
         for (size_t i = 0; i < state->tls_dtv_count; i++) {
             LdsoThreadDtv* dtv = &state->tls_dtvs[i];
-            if (dtv->entries) {
-                for (size_t m = 0; m < dtv->cap; m++) {
-                    if (dtv->entries[m].map_base) {
-                        tls_free_pages(dtv->entries[m].map_base,
-                                       dtv->entries[m].map_size);
+            if (dtv->tp && (dtv->tp & (sizeof(uintptr_t) - 1U)) == 0U) {
+                __atomic_store_n((LdsoFastDtv**)dtv->tp, NULL, __ATOMIC_RELEASE);
+            }
+            if (dtv->fast) {
+                for (size_t m = 0; m < dtv->fast->cap; m++) {
+                    if (dtv->fast->entries[m].map_base) {
+                        tls_free_pages(dtv->fast->entries[m].map_base,
+                                       dtv->fast->entries[m].map_size);
                     }
                 }
-                tls_free_pages(dtv->entries, dtv->map_size);
+                tls_free_pages(dtv->fast, dtv->fast->map_size);
             }
         }
         tls_free_pages(state->tls_dtvs, state->tls_dtv_map_size);
@@ -470,6 +572,14 @@ void* __tls_get_addr(const size_t* v) {
     uintptr_t tp = ldso_arch_get_tp();
     if (!tp) tp = state->tls_tp;
     return ldso_tls_get_addr_for_tp(state, tp, v);
+}
+
+__attribute__((visibility("default")))
+void _dl_tls_destroy_thread(uintptr_t tp) {
+    LdsoState* state = ldso_get_dlfcn_state();
+    if (!state) return;
+    if (!tp) tp = ldso_arch_get_tp();
+    ldso_tls_destroy_thread(state, tp);
 }
 
 __attribute__((visibility("default")))

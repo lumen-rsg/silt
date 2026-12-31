@@ -100,19 +100,20 @@ int main(int argc, char* argv[]) {
             g_resized = 0;
             vi_update_window_size();
             vi_clamp_cursor();
-            vi_ensure_cursor_visible();
-            vi_editor_draw_all();
+            if (!vi_ensure_cursor_visible()) vi_editor_draw_all();
         }
         vi_flush_output();
-        char c;
-        ssize_t count = read(0, &c, 1);
+        char inbuf[64];
+        ssize_t count = read(0, inbuf, sizeof(inbuf));
         if (count < 0 && errno == EINTR) continue;
-        if (count != 1) vi_fatal("terminal closed");
+        if (count <= 0) vi_fatal("terminal closed");
 
-        switch (g_mode) {
-        case MODE_NORMAL:  vi_handle_normal(c);  break;
-        case MODE_INSERT:  vi_handle_insert(c);  break;
-        case MODE_COMMAND: vi_handle_command(c); break;
+        for (ssize_t i = 0; i < count && g_running; i++) {
+            switch (g_mode) {
+            case MODE_NORMAL:  vi_handle_normal(inbuf[i]);  break;
+            case MODE_INSERT:  vi_handle_insert(inbuf[i]);  break;
+            case MODE_COMMAND: vi_handle_command(inbuf[i]); break;
+            }
         }
     }
 

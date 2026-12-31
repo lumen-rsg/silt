@@ -31,6 +31,32 @@ typedef uint64_t __attribute__((__may_alias__)) U64Alias;
 void* ld_memcpy(void* dst, const void* src, size_t n) {
     uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
+#if defined(__aarch64__)
+    if (n >= 8U) {
+        while (n >= 32U) {
+            uint64_t v0, v1, v2, v3;
+            __builtin_memcpy(&v0, s, 8U);
+            __builtin_memcpy(&v1, s + 8U, 8U);
+            __builtin_memcpy(&v2, s + 16U, 8U);
+            __builtin_memcpy(&v3, s + 24U, 8U);
+            __builtin_memcpy(d, &v0, 8U);
+            __builtin_memcpy(d + 8U, &v1, 8U);
+            __builtin_memcpy(d + 16U, &v2, 8U);
+            __builtin_memcpy(d + 24U, &v3, 8U);
+            d += 32U;
+            s += 32U;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            uint64_t v;
+            __builtin_memcpy(&v, s, 8U);
+            __builtin_memcpy(d, &v, 8U);
+            d += 8U;
+            s += 8U;
+            n -= 8U;
+        }
+    }
+#else
     if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
@@ -54,6 +80,7 @@ void* ld_memcpy(void* dst, const void* src, size_t n) {
         d = (uint8_t*)dw;
         s = (const uint8_t*)sw;
     }
+#endif
     for (size_t i = 0; i < n; i++) d[i] = s[i];
     return dst;
 }
@@ -373,6 +400,10 @@ void ldso_lock_acquire(LdsoLock* lock) {
             spins = 0;
 #ifndef LDSO_HOST_TEST
             sys_yield();
+#endif
+        } else {
+#if defined(__aarch64__) && !defined(LDSO_HOST_TEST)
+            __asm__ volatile("yield" ::: "memory");
 #endif
         }
     }

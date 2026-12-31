@@ -100,6 +100,9 @@ else
   neva_user_linker = neva_source_root / 'apps/user.ld'
   silt_arch_c_args = [
     '-march=armv8-a',
+    '-mtune=cortex-a72',
+    '-ffunction-sections',
+    '-fdata-sections',
     '-fstack-protector-strong',
   ]
   silt_link_arch_args = [
@@ -165,7 +168,7 @@ neva_service_link_args = silt_link_arch_args
 silt_app_c_args = silt_arch_c_args + [
   '-ffreestanding',
   '-nostdlib',
-  '-Os',
+  silt_headless ? '-Os' : '-O2',
   '-Wall',
   '-Wextra',
   '-Wpedantic',
@@ -183,11 +186,12 @@ silt_app_link_args = [silt_app_strip_flag, '--gc-sections'] + silt_link_arch_arg
 silt_dyn_so_link_args = [
   '-shared',
   '-nostdlib',
+  '-Wl,-Bsymbolic-functions',
   '-Wl,-z,relro',
   '-Wl,-z,now',
   '-Wl,-z,max-page-size=4096',
   '-Wl,-z,separate-code',
-  '-Wl,--hash-style=both',
+  '-Wl,--hash-style=gnu',
   '-Wl,-S',
 ]
 silt_dyn_pie_link_args = [
@@ -199,7 +203,7 @@ silt_dyn_pie_link_args = [
   '-Wl,-z,now',
   '-Wl,-z,max-page-size=4096',
   '-Wl,-z,separate-code',
-  '-Wl,--hash-style=both',
+  '-Wl,--hash-style=gnu',
   '-Wl,--gc-sections',
   '-Wl,-S',
 ]
@@ -226,9 +230,12 @@ else
   subdir('ports/musl')
   silt_musl_app_c_args = [
     '-march=armv8-a',
+    '-mtune=cortex-a72',
+    '-ffunction-sections',
+    '-fdata-sections',
     '-ffreestanding',
     '-nostdlib',
-    '-Os',
+    '-O2',
     '-Wall',
     '-Wextra',
     '-Wpedantic',

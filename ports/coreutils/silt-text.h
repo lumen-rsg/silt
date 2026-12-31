@@ -272,3 +272,14 @@ static inline ptrdiff_t x_timestyle_match(
     }
     return res;
 }
+
+typedef union {
+    char io_plus1[256 * 1024 + 1];
+    char io[256 * 1024];
+    struct {
+        char in[128 * 1024];
+        char out[128 * 1024];
+    } split;
+} SiltCoreutilsIoBuf;
+
+extern SiltCoreutilsIoBuf silt_coreutils_iobuf;

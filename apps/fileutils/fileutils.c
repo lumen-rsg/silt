@@ -89,12 +89,13 @@ static int copy(const char* source, const char* target) {
     mode_t mode = a.st_mode & 07777U;
     int out = open(target, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777U);
     if (out < 0) { close(in); return fail(target); }
-    char buffer[1024];
-    int result = 0, count;
+    static char buffer[65536];
+    int result = 0;
+    ssize_t count;
     while ((count = read(in, buffer, sizeof(buffer))) > 0) {
-        int sent = 0;
+        ssize_t sent = 0;
         while (sent < count) {
-            int n = write(out, buffer + sent, (size_t)(count - sent));
+            ssize_t n = write(out, buffer + sent, (size_t)(count - sent));
             if (n <= 0) { if (!n) errno = EIO; result = fail(target); break; }
             sent += n;
         }

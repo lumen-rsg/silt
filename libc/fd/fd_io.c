@@ -135,15 +135,9 @@ int silt_fd_open_normalized(const char* path, int flags, mode_t mode) {
         return -1;
     }
     if (kind == SILT_DESCRIPTION_DIRECTORY) {
-        NevaServiceResult writable = silt_fd_resolve_path(
-            path, NEVA_RESOLVE_FLAG_DIRECTORY,
-            HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_CREATE);
-        if (writable.status == NEVA_STATUS_OK && writable.handle) {
-            g_silt_descriptions[description].dir_writable = 1;
-            (void)sys_handle_close(writable.handle);
-        } else {
-            g_silt_descriptions[description].dir_writable = 0;
-        }
+        // Defer writable probe until fstat() actually encounters a directory
+        // without HAS_MODE (saves one NAMESPACE_RPC_RESOLVE IPC per opendir).
+        g_silt_descriptions[description].dir_writable = 2U;
     }
     int descriptor = silt_fd_alloc_from(description, 0,
         (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
@@ -196,25 +190,91 @@ static int remote_io(SiltOpenDescription* description, void* buffer,
     size_t bounded = size > (size_t)INT_MAX ? (size_t)INT_MAX : size;
 
     NevaRemoteFileInfoV1 info = { 0 };
-    if (!write_operation && description->meta_cached) {
+    int is_append = write_operation && ((description->status_flags & O_APPEND) != 0);
+    if (description->meta_cached && !is_append) {
         info.byte_size = description->cached_size;
         info.change_generation = description->cached_change_gen;
     } else {
         if (silt_fd_query_file(description->handle, &info) < 0) return -1;
-        if (!write_operation && (description->status_flags & O_ACCMODE) == O_RDONLY) {
-            description->cached_size = info.byte_size;
-            description->cached_change_gen = info.change_generation;
-            description->meta_cached = 1;
-        } else {
-            description->meta_cached = 0;
-        }
+        description->cached_size = info.byte_size;
+        description->cached_change_gen = info.change_generation;
+        description->meta_cached = 1;
     }
     if (!write_operation) {
         if (description->offset >= info.byte_size) return 0;
         uint64_t remaining = info.byte_size - description->offset;
         if (bounded > remaining) bounded = (size_t)remaining;
-    } else if (description->status_flags & O_APPEND) {
+    } else if (is_append) {
         description->offset = info.byte_size;
+    }
+
+    // Inline small-I/O fast path (<= 4040 B): carries data directly in the
+    // service call payload, avoiding SHM creation/dup/close overhead.
+    if (bounded <= SILT_FILE_IO_INLINE_MAX && !description->no_inline) {
+        _Alignas(8) uint8_t inline_buf[NEVA_SERVICE_PAYLOAD_MAX];
+        int inline_stale = 0;
+        for (;;) {
+            if (bounded == 0) return 0;
+            NevaFileIoV1* req = (NevaFileIoV1*)inline_buf;
+            *req = (NevaFileIoV1){
+                .magic = NEVA_FILE_IO_MAGIC,
+                .version = NEVA_FILESYSTEM_ABI_VERSION,
+                .size = sizeof(*req),
+                .offset = description->offset,
+                .data_region_handle = 0,
+                .data_offset = sizeof(*req),
+                .data_length = (uint32_t)bounded,
+                .flags = SILT_FILE_IO_FLAG_INLINE,
+                .expected_change_generation = info.change_generation,
+                .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+            };
+            if (write_operation) {
+                memcpy(inline_buf + sizeof(*req), buffer, bounded);
+            }
+            NevaServiceResult ires = sys_service_call(
+                description->handle,
+                write_operation ? REMOTE_FILE_RPC_WRITE_AT : REMOTE_FILE_RPC_READ_AT,
+                (uint64_t)(uintptr_t)inline_buf, 0, 0,
+                (uint32_t)(sizeof(*req) + bounded), NEVA_DEADLINE_INFINITE);
+            if (ires.status == NEVA_STATUS_OK) {
+                if (!write_operation) {
+                    memcpy(buffer, inline_buf + sizeof(*req), bounded);
+                } else {
+                    info.change_generation++;
+                }
+                description->offset += bounded;
+                if (write_operation && description->offset > info.byte_size) {
+                    info.byte_size = description->offset;
+                }
+                description->cached_size = info.byte_size;
+                description->cached_change_gen = info.change_generation;
+                description->meta_cached = 1;
+                return (int)bounded;
+            }
+            if (ires.status == NEVA_STATUS_STALE && !inline_stale) {
+                inline_stale = 1;
+                description->meta_cached = 0;
+                if (silt_fd_query_file(description->handle, &info) < 0) return -1;
+                description->cached_size = info.byte_size;
+                description->cached_change_gen = info.change_generation;
+                description->meta_cached = 1;
+                if (!write_operation) {
+                    if (description->offset >= info.byte_size) return 0;
+                    uint64_t rem = info.byte_size - description->offset;
+                    if (bounded > rem) bounded = (size_t)rem;
+                } else if (is_append) {
+                    description->offset = info.byte_size;
+                }
+                continue;
+            }
+            if (ires.status == NEVA_STATUS_NOT_SUPPORTED
+                || ires.status == NEVA_STATUS_INVALID_ARGUMENT) {
+                description->no_inline = 1;
+                break;
+            }
+            errno = silt_fd_status_errno(ires.status);
+            return -1;
+        }
     }
 
     int use_small = bounded <= SILT_FILE_IO_SMALL_BYTES;
@@ -296,16 +356,14 @@ static int remote_io(SiltOpenDescription* description, void* buffer,
             stale_retried = 1;
             description->meta_cached = 0;
             if (silt_fd_query_file(description->handle, &info) == 0) {
+                description->cached_size = info.byte_size;
+                description->cached_change_gen = info.change_generation;
+                description->meta_cached = 1;
                 if (!write_operation) {
                     if (description->offset >= info.byte_size) break;
                     uint64_t rem = info.byte_size - description->offset;
                     if (bounded - complete > rem) bounded = complete + (size_t)rem;
-                    if ((description->status_flags & O_ACCMODE) == O_RDONLY) {
-                        description->cached_size = info.byte_size;
-                        description->cached_change_gen = info.change_generation;
-                        description->meta_cached = 1;
-                    }
-                } else if (description->status_flags & O_APPEND) {
+                } else if (is_append) {
                     description->offset = info.byte_size;
                 }
                 continue;
@@ -324,6 +382,12 @@ static int remote_io(SiltOpenDescription* description, void* buffer,
             info.change_generation++;
         }
         description->offset += chunk;
+        if (write_operation && description->offset > info.byte_size) {
+            info.byte_size = description->offset;
+        }
+        description->cached_size = info.byte_size;
+        description->cached_change_gen = info.change_generation;
+        description->meta_cached = 1;
         complete += chunk;
     }
 
@@ -361,10 +425,10 @@ ssize_t read(int descriptor, void* buffer, size_t size) {
         return -1;
     }
     if (description->kind == SILT_DESCRIPTION_TTY || description->kind == SILT_DESCRIPTION_PTY_SLAVE) {
-        return silt_tty_read(description->handle, buffer, size, fcntl(descriptor, F_GETFL));
+        return silt_tty_read(description->handle, buffer, size, description->status_flags);
     }
     if (description->kind == SILT_DESCRIPTION_PTY_MASTER) {
-        return silt_pty_io(description->handle, buffer, size, fcntl(descriptor, F_GETFL), 0);
+        return silt_pty_io(description->handle, buffer, size, description->status_flags, 0);
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET) {
         return silt_socket_read_id(
@@ -414,10 +478,10 @@ ssize_t write(int descriptor, const void* buffer, size_t size) {
         return -1;
     }
     if (description->kind == SILT_DESCRIPTION_TTY || description->kind == SILT_DESCRIPTION_PTY_SLAVE) {
-        return silt_tty_write(description->handle, buffer, size, fcntl(descriptor, F_GETFL));
+        return silt_tty_write(description->handle, buffer, size, description->status_flags);
     }
     if (description->kind == SILT_DESCRIPTION_PTY_MASTER) {
-        return silt_pty_io(description->handle, (void*)buffer, size, fcntl(descriptor, F_GETFL), 1);
+        return silt_pty_io(description->handle, (void*)buffer, size, description->status_flags, 1);
     }
     if (description->kind == SILT_DESCRIPTION_SOCKET) {
         return silt_socket_write_id(

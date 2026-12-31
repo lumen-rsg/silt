@@ -5,6 +5,7 @@ pid_t fork(void) {
         NEVA_FORK_START_SUSPENDED);
     if (result.child_pid == 0) {
         silt_children_clear_in_child();
+        silt_socket_after_fork_child();
         return 0;
     }
     if (result.child_pid < 0 || !result.child_process_handle) {

@@ -359,6 +359,14 @@ static int tty_is_fg_self(uint32_t tty) {
         && (pid_t)result.value == (pid_t)silt_sys_getpgid(0);
 }
 
+static uint32_t tty_dup_own_group_transfer(void) {
+    uint32_t base = silt_sys_own_group_handle();
+    if (!base) return NEVA_INVALID_HANDLE;
+    return sys_handle_dup(
+        base, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL
+            | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER);
+}
+
 long silt_sys_tty_read(uint32_t tty, void* buf, size_t len, int status_flags) {
     if (!tty) return -ENOTTY;
     if (len == 0) return 0;
@@ -377,21 +385,39 @@ long silt_sys_tty_read(uint32_t tty, void* buf, size_t len, int status_flags) {
     uint64_t deadline = !canonical && !minimum && timeout
         ? silt_sys_now_ns() + timeout : NEVA_DEADLINE_INFINITE;
 
+    int refreshed_group = 0;
     while (done < len) {
-        SiltCleanup cleanup;
-        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+        // sys_service_call consumes transfer_handle on admission; always dup
+        // from the cached process-group handle so g_self_pgroup_handle survives.
+        uint32_t group = tty_dup_own_group_transfer();
+        size_t chunk = len - done;
+        if (chunk > NEVA_SERVICE_PAYLOAD_MAX) chunk = NEVA_SERVICE_PAYLOAD_MAX;
+        // Bulk PTY_SLAVE_RPC_READ (SILT-C18): payload_length > 0 fills out+done directly.
         NevaServiceResult res = sys_service_call(
-            tty, PTY_SLAVE_RPC_READ, 1, 0, group, 0, NEVA_DEADLINE_INFINITE);
-        silt_cleanup_end(&cleanup);
+            tty, PTY_SLAVE_RPC_READ, (uint64_t)(uintptr_t)(out + done), 1,
+            group, (uint32_t)chunk, NEVA_DEADLINE_INFINITE);
+        if (group) (void)sys_handle_close(group);
         if ((int64_t)res.value > 0) {
-            out[done++] = NEVA_TTY_BYTE_DECODE(res.value);
-            if (canonical && (res.value & NEVA_TTY_READ_RECORD_END)) break;
-            if (!canonical && !(status_flags & O_NONBLOCK) && minimum && done >= minimum) break;
-            if (!canonical && minimum && timeout) deadline = silt_sys_now_ns() + timeout;
+            refreshed_group = 0;
+            int record_end = (res.value & NEVA_TTY_READ_RECORD_END) != 0;
+            size_t got = (size_t)(res.value & ~(uint64_t)NEVA_TTY_READ_RECORD_END);
+            if (got > chunk) got = chunk;
+            done += got;
+            if (canonical && (record_end || got < chunk)) break;
+            if (!canonical) {
+                if (minimum == 0) break;
+                if (!(status_flags & O_NONBLOCK) && done >= minimum) break;
+                if (timeout) deadline = silt_sys_now_ns() + timeout;
+            }
             continue;
         }
         if (res.status == NEVA_STATUS_OK) break;
         if (res.status == NEVA_STATUS_ACCESS_DENIED) {
+            if (!refreshed_group) {
+                refreshed_group = 1;
+                silt_sys_own_group_invalidate();
+                continue;
+            }
             if (sys_signal_epoch() != epoch) {
                 return done > 0 ? (long)done : -EINTR;
             }
@@ -422,19 +448,23 @@ long silt_sys_tty_write(uint32_t tty, const void* buf, size_t len, int status_fl
     size_t sent = 0;
     uint64_t epoch = sys_signal_epoch();
     size_t max_chunk = 2048U;
+    int refreshed_group = 0;
     while (sent < len) {
         size_t chunk = len - sent;
         if (chunk > max_chunk) chunk = max_chunk;
-        uint8_t payload[2048];
-        memcpy(payload, bytes + sent, chunk);
-        SiltCleanup cleanup;
-        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
+        uint32_t group = tty_dup_own_group_transfer();
         NevaServiceResult res = sys_service_call(
-            tty, PTY_SLAVE_RPC_WRITE, (uint64_t)(uintptr_t)payload, 0, group,
-            (uint32_t)chunk, NEVA_DEADLINE_INFINITE);
-        silt_cleanup_end(&cleanup);
+            tty, PTY_SLAVE_RPC_WRITE, (uint64_t)(uintptr_t)(bytes + sent), 0,
+            group, (uint32_t)chunk, NEVA_DEADLINE_INFINITE);
+        if (group) (void)sys_handle_close(group);
         if (res.status == NEVA_STATUS_OK) {
+            refreshed_group = 0;
             sent += chunk;
+            continue;
+        }
+        if (res.status == NEVA_STATUS_ACCESS_DENIED && !refreshed_group) {
+            refreshed_group = 1;
+            silt_sys_own_group_invalidate();
             continue;
         }
         if (res.status == NEVA_STATUS_INVALID_ARGUMENT
@@ -467,13 +497,11 @@ long silt_sys_pty_io(uint32_t master, void* buf, size_t len, int status_flags,
     uint64_t epoch = sys_signal_epoch();
     while (count < len) {
         if (writing) {
-            uint8_t payload[NEVA_TTY_IO_MAX];
-            uint32_t length = (len - count > sizeof(payload))
-                ? (uint32_t)sizeof(payload) : (uint32_t)(len - count);
-            memcpy(payload, bytes + count, length);
+            uint32_t length = (len - count > NEVA_TTY_IO_MAX)
+                ? (uint32_t)NEVA_TTY_IO_MAX : (uint32_t)(len - count);
             NevaServiceResult res = sys_service_call(
                 master, PTY_MASTER_RPC_WRITE_INPUT,
-                (uint64_t)(uintptr_t)payload, 0, 0, length,
+                (uint64_t)(uintptr_t)(bytes + count), 0, 0, length,
                 NEVA_DEADLINE_INFINITE);
             if ((int64_t)res.value > 0 && res.value <= length) {
                 count += (size_t)res.value;
@@ -485,16 +513,14 @@ long silt_sys_pty_io(uint32_t master, void* buf, size_t len, int status_flags,
                 return res.status == NEVA_STATUS_INTERRUPTED ? -EINTR : -EIO;
             }
         } else {
-            uint8_t payload[NEVA_SERVICE_PAYLOAD_MAX];
-            uint32_t length = (len - count > sizeof(payload))
-                ? (uint32_t)sizeof(payload) : (uint32_t)(len - count);
+            uint32_t length = (len - count > NEVA_SERVICE_PAYLOAD_MAX)
+                ? (uint32_t)NEVA_SERVICE_PAYLOAD_MAX : (uint32_t)(len - count);
             NevaServiceResult res = sys_service_call(
                 master, PTY_MASTER_RPC_READ_OUTPUT,
-                (uint64_t)(uintptr_t)payload, 0, 0, length,
+                (uint64_t)(uintptr_t)(bytes + count), 0, 0, length,
                 NEVA_DEADLINE_INFINITE);
             if ((int64_t)res.value > 0 && res.value <= length) {
                 size_t got = (size_t)res.value;
-                memcpy(bytes + count, payload, got);
                 count += got;
                 if (got < length) break;
                 continue;
@@ -518,16 +544,18 @@ long silt_sys_pty_io(uint32_t master, void* buf, size_t len, int status_flags,
 
 static long tty_control_rpc(uint32_t tty, uint32_t method, uint32_t arg) {
     uint64_t epoch = sys_signal_epoch();
+    int refreshed_group = 0;
     for (;;) {
-        SiltCleanup cleanup;
-        uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
-        if (!group) {
-            silt_cleanup_end(&cleanup);
-            return -EPERM;
-        }
+        uint32_t group = tty_dup_own_group_transfer();
+        if (!group) return -EPERM;
         NevaStatus status = sys_service_call(
             tty, method, arg, 0, group, 0, NEVA_DEADLINE_INFINITE).status;
-        silt_cleanup_end(&cleanup);
+        (void)sys_handle_close(group);
+        if (status == NEVA_STATUS_ACCESS_DENIED && !refreshed_group) {
+            refreshed_group = 1;
+            silt_sys_own_group_invalidate();
+            continue;
+        }
         if (status == NEVA_STATUS_INTERRUPTED && sys_signal_epoch() == epoch) {
             continue;
         }

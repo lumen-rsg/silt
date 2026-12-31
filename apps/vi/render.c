@@ -164,7 +164,9 @@ static uint32_t clamped_cursor_col(void) {
 }
 
 void vi_editor_draw_all(void) {
-    emit("\033[2J\033[H");
+    // Every row [0, g_screen_rows) is explicitly positioned and cleared with
+    // \033[K, so avoid \033[2J full-screen clear flicker/double damage.
+    emit("\033[H");
     draw_title_bar();
 
     for (int i = 0; i < g_edit_rows; i++) {
@@ -185,7 +187,7 @@ void vi_editor_draw_current_line(void) {
     vi_set_cursor((uint32_t)screen_y, clamped_cursor_col());
 }
 
-void vi_ensure_cursor_visible(void) {
+int vi_ensure_cursor_visible(void) {
     int need_redraw = 0;
     if (g_cursor_row < g_scroll_top) {
         g_scroll_top = g_cursor_row;
@@ -198,6 +200,7 @@ void vi_ensure_cursor_visible(void) {
     if (need_redraw) {
         vi_editor_draw_all();
     }
+    return need_redraw;
 }
 
 void vi_clamp_cursor(void) {

@@ -7,6 +7,75 @@
 #include "process_image.h"
 #include "tty.h"
 
+// Frozen Neva Perf Wave 2 syscall ABI (#222): compatible before and after
+// neva-microkernel/ports/neva_abi.h + apps/libneva/{vm_ops,sync}.h merge.
+#ifndef SYS_MADVISE
+#define SYS_MADVISE 81
+#ifndef VM_MADV_NORMAL
+#define VM_MADV_NORMAL   0U
+#define VM_MADV_DONTNEED 4U
+#endif
+static inline NevaStatus sys_madvise(void* address, size_t length,
+                                     uint32_t advice) {
+    return (NevaStatus)(int64_t)neva_arch_syscall3(
+        SYS_MADVISE, (uint64_t)(uintptr_t)address, length, advice);
+}
+#endif
+
+#ifndef SYS_EVENT_WAIT_ANY_EX
+#define SYS_EVENT_WAIT_ANY_EX 82
+#ifndef NEVA_EVENT_INDEX_NONE
+#define NEVA_EVENT_INDEX_NONE UINT32_MAX
+#endif
+static inline NevaStatus sys_event_wait_any_ex(
+        const uint32_t* handles, uint32_t count, uint64_t deadline_ns,
+        uint32_t flags, uint64_t signal_epoch,
+        uint32_t* ready_index_out, uint64_t* ready_mask_out) {
+    NevaArchSyscallRet5 ret;
+    neva_arch_syscall_ret5(
+        SYS_EVENT_WAIT_ANY_EX, (uint64_t)(uintptr_t)handles, (uint64_t)count,
+        deadline_ns, (uint64_t)flags, signal_epoch, &ret);
+    if (ready_index_out) *ready_index_out = (uint32_t)ret.r1;
+    if (ready_mask_out) *ready_mask_out = ret.r2;
+    return (NevaStatus)(int64_t)ret.r0;
+}
+#endif
+
+#ifndef SYS_WAITSET_CREATE
+#define SYS_WAITSET_CREATE 83
+#define SYS_WAITSET_CTL    84
+#define SYS_WAITSET_WAIT   85
+#ifndef NEVA_WAITSET_MAX_ENTRIES
+#define NEVA_WAITSET_MAX_ENTRIES 128U
+#define NEVA_WAITSET_CTL_ADD     1U
+#define NEVA_WAITSET_CTL_MOD     2U
+#define NEVA_WAITSET_CTL_DEL     3U
+#endif
+typedef struct {
+    uint64_t key;
+    uint32_t flags;
+    int32_t  status;
+} NevaWaitSetReadyItem;
+static inline int64_t sys_waitset_create(uint32_t capacity, uint32_t flags) {
+    return (int64_t)neva_arch_syscall2(SYS_WAITSET_CREATE, capacity, flags);
+}
+static inline NevaStatus sys_waitset_ctl(uint32_t waitset, uint32_t op,
+                                         uint32_t event_handle, uint64_t key,
+                                         uint32_t flags) {
+    return (NevaStatus)(int64_t)neva_arch_syscall5(
+        SYS_WAITSET_CTL, waitset, op, event_handle, key, flags);
+}
+static inline int64_t sys_waitset_wait(uint32_t waitset,
+                                       NevaWaitSetReadyItem* out_items,
+                                       uint32_t max_items,
+                                       uint64_t deadline_ns, uint32_t flags,
+                                       uint64_t signal_epoch) {
+    return (int64_t)neva_arch_syscall6(
+        SYS_WAITSET_WAIT, waitset, (uint64_t)(uintptr_t)out_items,
+        max_items, deadline_ns, flags, signal_epoch);
+}
+#endif
+
 // Capture Neva's native signal numbers before undefining so musl's <signal.h>
 // defines Linux architecture signal numbers without macro redefinition warnings.
 enum {
@@ -73,20 +142,27 @@ enum {
 #define SILT_SYS_IO_BYTES 4096U
 #define SILT_SYS_SHM_MAX  128U
 
+#define SILT_FILE_IO_FLAG_INLINE (1U << 0)
+#define SILT_FILE_IO_INLINE_MAX  (NEVA_SERVICE_PAYLOAD_MAX - sizeof(NevaFileIoV1))
+
+#pragma GCC visibility push(hidden)
+
+NevaServiceResult silt_sys_service_call_retry(
+    uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+    uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline,
+    NevaServiceResult first);
+
 static inline NevaServiceResult silt_sys_service_call(
         uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
         uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline) {
-    for (uint32_t attempt = 0; attempt < 128U; attempt++) {
-        NevaServiceResult res = sys_service_call(
-            remote, method, arg0, arg1, transfer_handle,
-            payload_length, deadline);
-        if (res.status != NEVA_STATUS_LIMIT_REACHED) return res;
-        if (attempt < 16U) sys_yield();
-        else sys_sleep(1);
+    NevaServiceResult res = sys_service_call(
+        remote, method, arg0, arg1, transfer_handle, payload_length, deadline);
+    if (__builtin_expect(res.status != NEVA_STATUS_LIMIT_REACHED, 1)) {
+        return res;
     }
-    return sys_service_call(
-        remote, method, arg0, arg1, transfer_handle,
-        payload_length, deadline);
+    return silt_sys_service_call_retry(
+        remote, method, arg0, arg1, transfer_handle, payload_length,
+        deadline, res);
 }
 
 typedef enum {
@@ -135,6 +211,10 @@ typedef struct {
     uint8_t dir_eof;
     uint8_t meta_cached;
     uint8_t lock_id_valid;
+    uint8_t handle_cloexec;
+    uint8_t no_inline;
+    uint32_t wait_event;
+    uint32_t aux_wait_event;
     uint64_t dir_cookie;
     uint64_t offset;
     uint64_t aux_value;
@@ -160,11 +240,16 @@ extern int g_silt_sys_fd_ready;
 extern char g_silt_sys_cwd[NEVA_FS_PATH_MAX + 1U];
 extern char g_silt_sys_exe[NEVA_FS_PATH_MAX + 1U];
 extern mode_t g_silt_sys_umask;
+extern volatile uint32_t g_silt_open_tcp_sockets;
 
 // Startup & exec handoff
 void silt_sys_startup_init(uintptr_t exec_info_addr,
                            char*** envp_out, size_t* envc_out);
 void silt_sys_init_self_exe(const char* argv0);
+const char* silt_sys_get_self_exe(void);
+int silt_sys_is_multithreaded(void);
+int silt_sys_file_read_head(uint32_t handle, uint64_t change_gen,
+                            void* out, uint32_t len);
 int silt_sys_fd_export(SiltExecInfoV3* info);
 void silt_sys_fd_exit(void);
 void silt_sys_fd_after_fork_parent(void);
@@ -310,6 +395,9 @@ void silt_sys_unix_close_listener(SiltSysDesc* desc);
 int silt_sys_socket_poll_ready(int sock_id, short events, short* revents_out,
                                int* waitable_out);
 uint32_t silt_sys_socket_dup_wait_event(void);
+uint32_t silt_sys_socket_wait_event_cached(void);
+uint32_t silt_sys_socket_wait_event_cached_ex(int* newly_acquired_out);
+void silt_sys_net_after_fork_child(void);
 int silt_sys_unix_listen_poll_ready(SiltSysDesc* desc, short events,
                                     short* revents_out, int* waitable_out);
 
@@ -348,7 +436,10 @@ uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask);
 
 // Process & signal syscalls (sys_proc.c)
 long silt_sys_getppid(void);
+uint32_t silt_sys_own_group_handle(void);
+void silt_sys_own_group_invalidate(void);
 uint32_t silt_sys_group_acquire_guarded(SiltCleanup* cleanup, pid_t process_group);
+__attribute__((visibility("default")))
 void silt_sys_signal_unwind(uintptr_t target_sp);
 long silt_sys_clone(unsigned long flags, void* stack, int* ptid, void* tls,
                     int* ctid);
@@ -392,6 +483,8 @@ extern SiltSysLock g_silt_fd_lock;
 
 // Time, RNG, & misc syscalls (sys_time_misc.c)
 uint64_t silt_sys_now_ns(void);
+uint32_t silt_sys_cached_cpu_count(void);
+void silt_sys_time_after_fork_child(void);
 long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp);
 long silt_sys_clock_getres(clockid_t clk_id, struct timespec* res);
 long silt_sys_clock_nanosleep(clockid_t clk_id, int flags,
@@ -457,3 +550,5 @@ void silt_sys_snd_after_fork_child(void);
 int silt_sys_snd_poll_ready(SiltSysDesc* d, short events, short* revents_out,
                             int* waitable_out);
 uint32_t silt_sys_snd_dup_wait_event(void);
+
+#pragma GCC visibility pop

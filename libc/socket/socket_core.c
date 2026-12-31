@@ -2,6 +2,14 @@
 #include "../fd/fd_internal.h"
 
 static uint32_t g_tcpip_ep = NEVA_INVALID_HANDLE;
+static uint32_t g_tcpip_wait_event = NEVA_INVALID_HANDLE;
+
+void silt_socket_after_fork_child(void) {
+    if (g_tcpip_wait_event != NEVA_INVALID_HANDLE) {
+        (void)sys_handle_close(g_tcpip_wait_event);
+        g_tcpip_wait_event = NEVA_INVALID_HANDLE;
+    }
+}
 
 uint32_t silt_tcpip_endpoint(void) {
     if (g_tcpip_ep != NEVA_INVALID_HANDLE) return g_tcpip_ep;
@@ -39,16 +47,24 @@ int silt_tcpip_errno(int64_t status) {
 }
 
 uint64_t silt_socket_now_ns(void) {
-    NevaStartupHandleV1 sys;
-    if (neva_startup_find("system", &sys) != NEVA_STATUS_OK) return 0;
-    return sys_rpc(sys.handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+    return silt_monotonic_ns();
+}
+
+static uint32_t silt_tcpip_wait_event_cached(uint32_t ep) {
+    if (g_tcpip_wait_event != NEVA_INVALID_HANDLE) return g_tcpip_wait_event;
+    uint32_t ev = 0;
+    uint64_t r = sys_ipc_call_handle(ep, TCPIP_DUP_EVENT, 0, 0, 0, &ev);
+    if ((int64_t)r == 0 && ev) {
+        (void)sys_handle_set_flags(ev, HANDLE_FLAG_CLOEXEC);
+        g_tcpip_wait_event = ev;
+    }
+    return g_tcpip_wait_event;
 }
 
 int silt_tcpip_wait_state(uint32_t ep, int sock_id, uint32_t want_mask,
                           uint64_t deadline_ns, uint64_t epoch) {
-    uint32_t ev = 0;
-    uint64_t r = sys_ipc_call_handle(ep, TCPIP_DUP_EVENT, 0, 0, 0, &ev);
-    if ((int64_t)r < 0 || !ev) {
+    uint32_t ev = silt_tcpip_wait_event_cached(ep);
+    if (!ev) {
         (void)sys_sleep(1);
         if (sys_signal_epoch() != epoch) {
             errno = EINTR;
@@ -58,11 +74,11 @@ int silt_tcpip_wait_state(uint32_t ep, int sock_id, uint32_t want_mask,
     }
     uint32_t mask = (uint32_t)sys_ipc_call(ep, TCPIP_POLL, (uint64_t)sock_id, 0, 0);
     if ((mask & (want_mask | TCPIP_READY_HUP | TCPIP_READY_ERR)) != 0) {
-        (void)sys_handle_close(ev);
         return 0;
     }
-    NevaStatus st = sys_event_wait_epoch(ev, deadline_ns, epoch);
-    (void)sys_handle_close(ev);
+    // Use sys_event_wait_any_epoch(&ev, 1, ...) so shared persistent TCPIP
+    // events wake all waiting threads (#181).
+    NevaStatus st = sys_event_wait_any_epoch(&ev, 1U, deadline_ns, epoch);
     if (st == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
         errno = EINTR;
         return -1;

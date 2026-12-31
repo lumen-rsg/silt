@@ -52,6 +52,8 @@ static SiltAnonChunk g_anon_pool[ANON_POOL_MAX_CHUNKS];
 static SiltAnonRegion g_anon_regions[ANON_REGION_MAX];
 static SiltSysLock g_anon_pool_lock;
 static size_t g_silt_mapped_pages;
+static uintptr_t g_brk_floor;
+static uintptr_t g_brk_cur;
 
 #define SILT_FILE_SHM_MAX 64U
 
@@ -208,6 +210,21 @@ static void anon_region_set_prot_locked(uintptr_t uaddr, size_t aligned, int pro
 }
 
 static int find_free_run(const SiltAnonChunk* c, size_t need_pages, size_t* first_out) {
+    if (c->npages < need_pages) return 0;
+    uint64_t mask0 = c->npages >= 64U ? UINT64_MAX : ((1ULL << c->npages) - 1ULL);
+    uint64_t free0 = ~c->used_bits[0] & mask0;
+    uint64_t free1 = 0ULL;
+    if (c->npages > 64U) {
+        size_t hi = c->npages - 64U;
+        uint64_t mask1 = hi >= 64U ? UINT64_MAX : ((1ULL << hi) - 1ULL);
+        free1 = ~c->used_bits[1] & mask1;
+    }
+    if ((free0 | free1) == 0ULL) return 0;
+    if (need_pages == 1U) {
+        *first_out = free0 ? (size_t)__builtin_ctzll(free0)
+                           : (64U + (size_t)__builtin_ctzll(free1));
+        return 1;
+    }
     size_t run = 0;
     for (size_t i = 0; i < c->npages; i++) {
         if (!pool_bit_get(c->used_bits, i)) {
@@ -436,16 +453,19 @@ long silt_sys_shm_io(SiltSysDesc* d, void* buf, size_t len, int writing,
         if (frc < 0) return frc;
     }
 
-    size_t span = page_align((size_t)(offset + len));
+    // Map only the page-aligned window covering [offset, offset+len) (SILT-H15).
+    uint64_t page_off = offset & ~(uint64_t)(USER_PAGE_SIZE - 1U);
+    size_t intra = (size_t)(offset - page_off);
+    size_t span = page_align(intra + len);
     VmProt prot = writing ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
     int64_t mapped = sys_mmap_raw(
-        NULL, span, prot, VM_MAP_SHARED | VM_MAP_DONTFORK, d->handle, 0);
+        NULL, span, prot, VM_MAP_SHARED | VM_MAP_DONTFORK, d->handle, page_off);
     if (mapped < (int64_t)USER_MMAP_BASE) return -ENOMEM;
 
     if (writing) {
-        memcpy((uint8_t*)(uintptr_t)mapped + offset, buf, len);
+        memcpy((uint8_t*)(uintptr_t)mapped + intra, buf, len);
     } else {
-        memcpy(buf, (const uint8_t*)(uintptr_t)mapped + offset, len);
+        memcpy(buf, (const uint8_t*)(uintptr_t)mapped + intra, len);
     }
     (void)sys_munmap((void*)(uintptr_t)mapped, span);
     if (!offset_override) d->offset = offset + len;
@@ -914,14 +934,23 @@ long silt_sys_munmap(void* addr, size_t len) {
                 (void)sys_munmap((void*)unmap_base, unmap_len);
                 return 0;
             }
-            if (has_prot_dirty) {
+            if (has_prot_dirty || count >= 4U) {
                 uintptr_t chunk_base = c->base;
                 for (size_t p = first; p < first + count; p++) {
                     pool_bit_set(c->used_bits, p, 1);
                 }
                 silt_sys_unlock(&g_anon_pool_lock);
-                NevaStatus st = sys_mprotect(
-                    (void*)uaddr, aligned, VM_PROT_READ | VM_PROT_WRITE);
+                NevaStatus st = NEVA_STATUS_OK;
+                if (has_prot_dirty) {
+                    st = sys_mprotect(
+                        (void*)uaddr, aligned, VM_PROT_READ | VM_PROT_WRITE);
+                }
+                int discarded = 0;
+                if (st == NEVA_STATUS_OK && count >= 4U) {
+                    discarded = (sys_madvise((void*)uaddr, aligned,
+                                             VM_MADV_DONTNEED)
+                                 == NEVA_STATUS_OK);
+                }
                 silt_sys_lock(&g_anon_pool_lock);
                 c = find_anon_chunk_by_base_locked(chunk_base);
                 if (!c || st != NEVA_STATUS_OK) {
@@ -931,7 +960,7 @@ long silt_sys_munmap(void* addr, size_t len) {
                 for (size_t p = first; p < first + count; p++) {
                     pool_bit_set(c->prot_dirty_bits, p, 0);
                     pool_bit_set(c->file_backed_bits, p, 0);
-                    pool_bit_set(c->dirty_bits, p, 1);
+                    pool_bit_set(c->dirty_bits, p, discarded ? 0 : 1);
                     pool_bit_set(c->used_bits, p, 0);
                     c->page_prot[p] = (uint8_t)(PROT_READ | PROT_WRITE);
                 }
@@ -1218,6 +1247,17 @@ static void zero_anon_range(uintptr_t start, size_t bytes, int prot) {
     }
 }
 
+static void discard_anon_range(uintptr_t start, size_t bytes, int prot) {
+    if (bytes == 0) return;
+    // SILT-H09: Return resident private anonymous/heap pages directly to PMM
+    // via SYS_MADVISE(VM_MADV_DONTNEED) instead of faulting/zeroing them.
+    NevaStatus st = sys_madvise((void*)start, bytes, VM_MADV_DONTNEED);
+    if (st == NEVA_STATUS_OK) return;
+    if (st == NEVA_STATUS_NOT_SUPPORTED) {
+        zero_anon_range(start, bytes, prot);
+    }
+}
+
 long silt_sys_madvise(void* addr, size_t len, int advice) {
     uintptr_t uaddr = (uintptr_t)addr;
     if ((uaddr & (USER_PAGE_SIZE - 1U)) != 0) return -EINVAL;
@@ -1336,10 +1376,27 @@ long silt_sys_madvise(void* addr, size_t len, int advice) {
                 silt_sys_unlock(&g_anon_pool_lock);
 
                 for (size_t i = 0; i < span_count; i++) {
-                    zero_anon_range(spans[i].start, spans[i].len, spans[i].prot);
+                    discard_anon_range(spans[i].start, spans[i].len, spans[i].prot);
                 }
                 if (!truncated || max_covered <= cursor) break;
                 cursor = max_covered;
+            }
+            // Also discard brk() heap pages covered by [uaddr, uend) (mallocng).
+            silt_sys_lock(&g_anon_pool_lock);
+            uintptr_t bfloor = g_brk_floor;
+            uintptr_t bcur = g_brk_cur;
+            silt_sys_unlock(&g_anon_pool_lock);
+            if (bcur > bfloor) {
+                uintptr_t bstart = page_align(bfloor);
+                uintptr_t bend = bcur & ~(uintptr_t)(USER_PAGE_SIZE - 1U);
+                if (bend > bstart) {
+                    uintptr_t ov_start = uaddr > bstart ? uaddr : bstart;
+                    uintptr_t ov_end = uend < bend ? uend : bend;
+                    if (ov_end > ov_start) {
+                        discard_anon_range(
+                            ov_start, ov_end - ov_start, PROT_READ | PROT_WRITE);
+                    }
+                }
             }
             return 0;
         }
@@ -1370,10 +1427,31 @@ long silt_sys_madvise(void* addr, size_t len, int advice) {
 }
 
 long silt_sys_brk(uintptr_t addr) {
-    uintptr_t cur = (uintptr_t)sys_sbrk(0);
-    if (cur == (uintptr_t)-1) return -ENOMEM;
-    if (addr == 0 || addr <= cur) return (long)cur;
-    uintptr_t next = (uintptr_t)sys_sbrk((int64_t)(addr - cur));
-    if (next == (uintptr_t)-1) return (long)cur;
-    return (long)(next + (addr - cur));
+    silt_sys_lock(&g_anon_pool_lock);
+    if (__builtin_expect(g_brk_cur == 0, 0)) {
+        uintptr_t cur = (uintptr_t)sys_sbrk(0);
+        if (cur == (uintptr_t)-1) {
+            silt_sys_unlock(&g_anon_pool_lock);
+            return -ENOMEM;
+        }
+        g_brk_floor = cur;
+        g_brk_cur = cur;
+    }
+    uintptr_t cur = g_brk_cur;
+    if (addr == 0 || addr == cur || addr < g_brk_floor) {
+        silt_sys_unlock(&g_anon_pool_lock);
+        return (long)cur;
+    }
+    // Forward both growth and shrink requests to kernel sys_sbrk (SILT-H11).
+    int64_t delta = (addr > cur)
+        ? (int64_t)(addr - cur)
+        : -(int64_t)(cur - addr);
+    uintptr_t prev = (uintptr_t)sys_sbrk(delta);
+    if (prev == (uintptr_t)-1) {
+        silt_sys_unlock(&g_anon_pool_lock);
+        return (long)cur;
+    }
+    g_brk_cur = addr;
+    silt_sys_unlock(&g_anon_pool_lock);
+    return (long)addr;
 }

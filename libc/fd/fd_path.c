@@ -32,10 +32,14 @@ int silt_fd_status_errno(NevaStatus status) {
 }
 
 uint32_t silt_fd_root_handle(void) {
+    static uint32_t g_fs_root;
+    if (g_fs_root) return g_fs_root;
     NevaStartupHandleV1 record;
-    return neva_startup_find("fs.root", &record) == NEVA_STATUS_OK
-        && record.object_type == NEVA_OBJECT_TYPE_NAMESPACE_VIEW
-        ? record.handle : NEVA_INVALID_HANDLE;
+    if (neva_startup_find("fs.root", &record) == NEVA_STATUS_OK
+        && record.object_type == NEVA_OBJECT_TYPE_NAMESPACE_VIEW) {
+        g_fs_root = record.handle;
+    }
+    return g_fs_root;
 }
 
 int silt_fd_normalize_path(const char* path, char output[NEVA_FS_PATH_MAX + 1U]) {
@@ -145,6 +149,31 @@ static int executable_header(uint32_t file, char header[SILT_SHEBANG_BYTES]) {
     uint32_t count = info.byte_size < SILT_SHEBANG_BYTES ? (uint32_t)info.byte_size : SILT_SHEBANG_BYTES;
     memset(header, 0, SILT_SHEBANG_BYTES);
     if (!count) { errno = ENOEXEC; return -1; }
+    // Fast path: inline small read directly in the service call payload (no SHM setup).
+    _Alignas(8) uint8_t inline_buf[sizeof(NevaFileIoV1) + SILT_SHEBANG_BYTES];
+    NevaFileIoV1* inline_req = (NevaFileIoV1*)inline_buf;
+    *inline_req = (NevaFileIoV1){
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*inline_req),
+        .data_offset = sizeof(*inline_req),
+        .data_length = count,
+        .flags = SILT_FILE_IO_FLAG_INLINE,
+        .expected_change_generation = info.change_generation,
+        .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+    };
+    NevaServiceResult inline_res = sys_service_call(
+        file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)inline_buf,
+        0, 0, (uint32_t)(sizeof(*inline_req) + count), NEVA_DEADLINE_INFINITE);
+    if (inline_res.status == NEVA_STATUS_OK) {
+        memcpy(header, inline_buf + sizeof(*inline_req), count);
+        return 0;
+    }
+    if (inline_res.status != NEVA_STATUS_NOT_SUPPORTED
+        && inline_res.status != NEVA_STATUS_INVALID_ARGUMENT) {
+        errno = silt_fd_status_errno(inline_res.status);
+        return -1;
+    }
     uint32_t shm = sys_shm_create(SILT_IO_BYTES);
     void* mapping = shm ? sys_shm_map(shm) : (void*)-1;
     uint32_t transfer = mapping != (void*)-1 ? sys_handle_dup(shm,

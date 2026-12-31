@@ -14,8 +14,8 @@ void main(void) {
         return;
     }
 
-    // Read the buffer in chunks
-    char buf[256];
+    // Read the buffer in 4 KiB chunks (APP-05)
+    char buf[4096];
     int total = 0;
 
     for (;;) {

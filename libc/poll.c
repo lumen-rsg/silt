@@ -14,9 +14,7 @@
 #define SILT_POLL_SLICE_NS    2000000ULL
 
 static uint64_t poll_now_ns(void) {
-    NevaStartupHandleV1 system;
-    if (neva_startup_find("system", &system) != NEVA_STATUS_OK) return 0;
-    return sys_rpc(system.handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+    return silt_monotonic_ns();
 }
 
 static void close_events(uint32_t* handles, size_t count) {
@@ -138,9 +136,9 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
         }
 
         NevaStatus status = NEVA_STATUS_WOULD_BLOCK;
-        if (event_count == 1) {
-            status = sys_event_wait_epoch(events[0], effective_deadline, epoch);
-        } else if (event_count <= NEVA_EVENT_WAIT_ANY_MAX) {
+        if (event_count <= NEVA_EVENT_WAIT_ANY_MAX) {
+            // Always use sys_event_wait_any_epoch (even when event_count == 1)
+            // so shared persistent TCPIP events wake all waiters (#181).
             status = sys_event_wait_any_epoch(
                 events, (uint32_t)event_count, effective_deadline, epoch);
         } else {

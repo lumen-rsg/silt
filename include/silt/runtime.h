@@ -15,18 +15,30 @@ static inline void silt_app_print(const char* value) {
 }
 
 static inline void silt_app_println(const char* value) {
-    silt_app_print(value);
+    if (!value) {
+        silt_app_putc('\n');
+        return;
+    }
+    size_t len = strlen(value);
+    if (len < 256U) {
+        char buf[256];
+        memcpy(buf, value, len);
+        buf[len] = '\n';
+        (void)write(STDOUT_FILENO, buf, len + 1U);
+        return;
+    }
+    (void)write(STDOUT_FILENO, value, len);
     silt_app_putc('\n');
 }
 
 static inline void silt_app_print_int(uint64_t value) {
-    char digits[21];
-    size_t count = 0;
+    char buf[21];
+    size_t pos = sizeof(buf);
     do {
-        digits[count++] = (char)('0' + value % 10U);
+        buf[--pos] = (char)('0' + (value % 10U));
         value /= 10U;
-    } while (value && count < sizeof(digits));
-    while (count > 0) silt_app_putc(digits[--count]);
+    } while (value && pos > 0);
+    (void)write(STDOUT_FILENO, buf + pos, sizeof(buf) - pos);
 }
 
 #define neva_putc silt_app_putc

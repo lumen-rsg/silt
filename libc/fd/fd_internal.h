@@ -13,6 +13,8 @@
 #define SILT_DESCRIPTOR_MAX 32
 #define SILT_DESCRIPTION_MAX 32
 #define SILT_IO_BYTES 4096U
+#define SILT_FILE_IO_FLAG_INLINE (1U << 0)
+#define SILT_FILE_IO_INLINE_MAX (NEVA_SERVICE_PAYLOAD_MAX - sizeof(NevaFileIoV1))
 
 typedef enum {
     SILT_DESCRIPTION_FREE = 0,
@@ -46,6 +48,7 @@ typedef struct {
     uint8_t dir_writable;
     uint8_t flock_mode;
     uint8_t meta_cached;
+    uint8_t no_inline;
     uint64_t offset;
     uint64_t aux_value;
     uint64_t cached_size;

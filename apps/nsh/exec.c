@@ -23,42 +23,81 @@ uint32_t nsh_resolve(uint32_t root, const char* path,
     return result.status == NEVA_STATUS_OK ? result.handle : 0;
 }
 
+#define NSH_FILE_IO_FLAG_INLINE (1U << 0)
+#define NSH_FILE_IO_INLINE_MAX (NEVA_SERVICE_PAYLOAD_MAX - sizeof(NevaFileIoV1))
+
+static int nsh_read_small_file(uint32_t file, uint64_t change_gen,
+                               uint8_t* dst, uint32_t count) {
+    if (count == 0) return 0;
+    if (count <= NSH_FILE_IO_INLINE_MAX) {
+        _Alignas(8) uint8_t buf[NEVA_SERVICE_PAYLOAD_MAX];
+        NevaFileIoV1* req = (NevaFileIoV1*)buf;
+        *req = (NevaFileIoV1){
+            .magic = NEVA_FILE_IO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*req),
+            .data_offset = sizeof(*req),
+            .data_length = count,
+            .flags = NSH_FILE_IO_FLAG_INLINE,
+            .expected_change_generation = change_gen,
+            .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+        };
+        NevaServiceResult res = sys_service_call(
+            file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)buf,
+            0, 0, (uint32_t)(sizeof(*req) + count), NEVA_DEADLINE_INFINITE);
+        if (res.status == NEVA_STATUS_OK) {
+            memcpy(dst, buf + sizeof(*req), count);
+            return 0;
+        }
+        if (res.status != NEVA_STATUS_NOT_SUPPORTED
+            && res.status != NEVA_STATUS_INVALID_ARGUMENT) {
+            return -1;
+        }
+    }
+    uint32_t shm = sys_shm_create(4096);
+    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
+    uint32_t transfer = mapping != (void*)-1 ? sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
+    NevaFileIoV1 io = {
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(io),
+        .data_region_handle = transfer,
+        .data_length = count,
+        .expected_change_generation = change_gen,
+        .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+    };
+    int ok = transfer && sys_service_call(
+        file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
+        0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK;
+    if (ok) memcpy(dst, mapping, count);
+    if (transfer) (void)sys_handle_close(transfer);
+    if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
+    else if (shm) (void)sys_handle_close(shm);
+    return ok ? 0 : -1;
+}
+
 int nsh_cat(uint32_t root, const char* path) {
     uint32_t file = nsh_resolve(
         root, path, 0, HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
-    uint32_t shm = file ? sys_shm_create(4096) : 0;
-    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
+    if (!file) return -1;
     NevaRemoteFileInfoV1 info;
     uint32_t count = 0;
-    if (file && shm && mapping != (void*)-1
-        && sys_service_call(
-               file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
-               0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
-               == NEVA_STATUS_OK) {
+    static uint8_t buf[4096];
+    if (sys_service_call(
+            file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
+            0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK) {
         count = info.byte_size < 4095U ? (uint32_t)info.byte_size : 4095U;
-        NevaFileIoV1 io = {
-            .magic = NEVA_FILE_IO_MAGIC,
-            .version = NEVA_FILESYSTEM_ABI_VERSION,
-            .size = sizeof(io),
-            .data_region_handle = shm,
-            .data_length = count,
-        };
-        uint32_t transfer = sys_handle_dup(
-            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
-        if (!transfer || sys_service_call(
-                file, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
-                0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status
-                != NEVA_STATUS_OK) count = 0;
-        if (transfer) (void)sys_handle_close(transfer);
+        if (count > 0 && nsh_read_small_file(file, info.change_generation, buf, count) < 0) {
+            count = 0;
+        }
     }
+    (void)sys_handle_close(file);
     if (count) {
-        mapping[count] = '\0';
-        neva_print((char*)mapping);
-        if (mapping[count - 1U] != '\n') neva_putc('\n');
+        buf[count] = '\0';
+        neva_print((char*)buf);
+        if (buf[count - 1U] != '\n') neva_putc('\n');
     }
-    if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
-    else if (shm) (void)sys_handle_close(shm);
-    if (file) (void)sys_handle_close(file);
     return count ? 0 : -1;
 }
 
@@ -198,32 +237,14 @@ void nsh_start_session(uint32_t root, uint32_t group,
     NevaRemoteFileInfoV1 info;
     NevaServiceResult query = sys_service_call(file, REMOTE_FILE_RPC_QUERY,
         (uintptr_t)&info, 0, 0, sizeof(info), NEVA_DEADLINE_INFINITE);
-    uint32_t shm = 0, transfer = 0;
-    void* mapping = (void*)-1;
     int valid = query.status == NEVA_STATUS_OK && info.magic == NEVA_FILE_INFO_MAGIC
         && info.version == NEVA_FILESYSTEM_ABI_VERSION && info.size == sizeof(info)
         && info.uid == 0 && !(info.mode & 022U)
         && info.byte_size > 0 && info.byte_size < sizeof(command);
     if (valid) {
-        shm = sys_shm_create(4096);
-        mapping = shm ? sys_shm_map(shm) : (void*)-1;
-        transfer = mapping != (void*)-1 ? sys_handle_dup(shm,
-            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER) : 0;
-        NevaFileIoV1 request = {
-            .magic = NEVA_FILE_IO_MAGIC, .version = NEVA_FILESYSTEM_ABI_VERSION,
-            .size = sizeof(request), .data_region_handle = transfer,
-            .data_length = (uint32_t)info.byte_size,
-            .expected_change_generation = info.change_generation,
-            .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
-        };
-        valid = transfer && sys_service_call(file, REMOTE_FILE_RPC_READ_AT,
-            (uintptr_t)&request, 0, transfer, sizeof(request),
-            NEVA_DEADLINE_INFINITE).status == NEVA_STATUS_OK;
-        if (valid) memcpy(command, mapping, (size_t)info.byte_size);
+        valid = nsh_read_small_file(
+            file, info.change_generation, (uint8_t*)command, (uint32_t)info.byte_size) == 0;
     }
-    if (transfer) (void)sys_handle_close(transfer);
-    if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
-    else if (shm) (void)sys_handle_close(shm);
     (void)sys_handle_close(file);
     if (valid) {
         for (size_t i = 0; i < info.byte_size; i++) {
@@ -429,43 +450,28 @@ void nsh_launch_sshd(void) {
     uint32_t pub = nsh_resolve(
         root, "/etc/ssh/ssh_host_ed25519_key.pub", 0,
         HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ);
-    uint32_t shm = pub ? sys_shm_create(4096) : 0;
-    uint8_t* mapping = shm ? (uint8_t*)sys_shm_map(shm) : (void*)-1;
     NevaRemoteFileInfoV1 info;
     uint32_t count = 0;
-    if (pub && shm && mapping != (void*)-1
+    uint8_t pub_buf[1024];
+    if (pub
         && sys_service_call(
                pub, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&info,
                0, 0, sizeof(info), NEVA_DEADLINE_INFINITE).status
                == NEVA_STATUS_OK) {
-        count = info.byte_size < 1023U ? (uint32_t)info.byte_size : 1023U;
-        NevaFileIoV1 io = {
-            .magic = NEVA_FILE_IO_MAGIC,
-            .version = NEVA_FILESYSTEM_ABI_VERSION,
-            .size = sizeof(io),
-            .data_region_handle = shm,
-            .data_length = count,
-        };
-        uint32_t transfer = sys_handle_dup(
-            shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
-        if (!transfer || sys_service_call(
-                pub, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&io,
-                0, transfer, sizeof(io), NEVA_DEADLINE_INFINITE).status
-                != NEVA_STATUS_OK) {
+        count = info.byte_size < sizeof(pub_buf) - 1U
+            ? (uint32_t)info.byte_size : (uint32_t)(sizeof(pub_buf) - 1U);
+        if (count > 0 && nsh_read_small_file(pub, info.change_generation, pub_buf, count) < 0) {
             count = 0;
         }
-        if (transfer) (void)sys_handle_close(transfer);
     }
+    if (pub) (void)sys_handle_close(pub);
     if (count) {
-        while (count > 0 && (mapping[count - 1U] == '\n' || mapping[count - 1U] == '\r')) {
+        while (count > 0 && (pub_buf[count - 1U] == '\n' || pub_buf[count - 1U] == '\r')) {
             count--;
         }
-        mapping[count] = '\0';
-        neva_log_kv(NEVA_LOG_INFO, "SSHD_HOSTKEY: ", (const char*)mapping);
+        pub_buf[count] = '\0';
+        neva_log_kv(NEVA_LOG_INFO, "SSHD_HOSTKEY: ", (const char*)pub_buf);
     }
-    if (mapping != (void*)-1) (void)sys_shm_unmap(shm);
-    else if (shm) (void)sys_handle_close(shm);
-    if (pub) (void)sys_handle_close(pub);
 
     uint32_t sshd_vmo = nsh_open_exec_vmo(root, "/bin/sshd");
     if (!sshd_vmo) {

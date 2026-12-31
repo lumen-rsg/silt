@@ -29,11 +29,11 @@ zlib_includes = include_directories(
 
 zlib_c_args = [
   '-march=armv8-a',
+  '-mtune=cortex-a72',
   '-ffreestanding',
   '-nostdlib',
-  '-fno-builtin',
   '-fPIC',
-  '-Os',
+  '-O2',
   '-fstack-protector-strong',
   '-ffunction-sections',
   '-fdata-sections',

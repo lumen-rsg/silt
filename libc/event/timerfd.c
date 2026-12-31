@@ -19,9 +19,7 @@ typedef struct {
 static SiltTimerSlot g_timers[SILT_TIMERFD_MAX];
 
 static uint64_t timer_now_ns(void) {
-    NevaStartupHandleV1 sys;
-    if (neva_startup_find("system", &sys) != NEVA_STATUS_OK) return 0;
-    return sys_rpc(sys.handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
+    return silt_monotonic_ns();
 }
 
 static int timespec_to_ns(const struct timespec* ts, uint64_t* out) {
@@ -199,12 +197,7 @@ ssize_t silt_timerfd_read(SiltOpenDescription* desc, void* buf, size_t size) {
             errno = EAGAIN;
             return -1;
         }
-        uint64_t rem_ns = slot->next_ns - now;
-        uint64_t rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
-        if (rem_ms > 5) rem_ms = 5;
-        if (rem_ms == 0) rem_ms = 1;
-        (void)sys_sleep(rem_ms);
-        if (sys_signal_epoch() != epoch) {
+        if (silt_sleep_until_ns(slot->next_ns, epoch) < 0) {
             errno = EINTR;
             return -1;
         }

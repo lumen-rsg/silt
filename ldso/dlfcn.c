@@ -73,12 +73,19 @@ static void collect_init_order(LdsoState* state, size_t idx,
         return;
     }
     visiting[idx] = 1;
-    for (size_t n = 0; n < obj->needed_count; n++) {
-        LdsoObject* dep = ldso_find_loaded(state, obj->needed[n]);
-        if (dep) {
-            size_t dep_idx = (size_t)(dep - state->objects);
-            collect_init_order(state, dep_idx, visiting, queued,
+    if (obj->dep_count > 0U) {
+        for (size_t n = 0; n < obj->dep_count; n++) {
+            collect_init_order(state, obj->dep_indices[n], visiting, queued,
                                order, order_count);
+        }
+    } else {
+        for (size_t n = 0; n < obj->needed_count; n++) {
+            LdsoObject* dep = ldso_find_loaded(state, obj->needed[n]);
+            if (dep) {
+                size_t dep_idx = (size_t)(dep - state->objects);
+                collect_init_order(state, dep_idx, visiting, queued,
+                                   order, order_count);
+            }
         }
     }
     visiting[idx] = 0;
@@ -327,6 +334,23 @@ void* dlopen(const char* filename, int flags) {
         return existing;
     }
 
+    // Fast path: library already loaded — avoid rollback snapshot & full reloc scan.
+    {
+        LdsoObject* existing = ldso_find_loaded(state, filename);
+        if (existing) {
+            existing->ref_count++;
+            if ((flags & RTLD_GLOBAL) != 0 && !existing->global) {
+                existing->global = 1;
+                ldso_invalidate_resolve_cache(state);
+            }
+            if ((flags & RTLD_NODELETE) != 0) {
+                existing->nodelete = 1;
+            }
+            ldso_lock_release(&state->lock);
+            return existing;
+        }
+    }
+
     const LdsoObject* requester = &state->objects[0];
     for (size_t i = 0; i < state->object_count; i++) {
         if (object_contains_addr(&state->objects[i], caller_pc)) {
@@ -464,19 +488,38 @@ void* dlsym(void* handle, const char* symbol) {
     queue[tail++] = root_idx;
     while (head < tail) {
         const LdsoObject* cur = &state->objects[queue[head++]];
-        for (size_t i = 0; i < cur->needed_count; i++) {
-            LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
-            if (!dep) continue;
-            if (ldso_lookup_in_object_hashed(dep, symbol, gnu_hash,
-                                             &sysv_ready, &sysv_hash,
-                                             &addr, NULL) == 0) {
-                ldso_lock_release(&state->lock);
-                return (void*)(uintptr_t)addr;
+        if (cur->dep_count > 0U) {
+            for (size_t i = 0; i < cur->dep_count; i++) {
+                size_t dep_idx = cur->dep_indices[i];
+                if (dep_idx >= state->object_count) continue;
+                const LdsoObject* dep = &state->objects[dep_idx];
+                if (!dep->used) continue;
+                if (ldso_lookup_in_object_hashed(dep, symbol, gnu_hash,
+                                                 &sysv_ready, &sysv_hash,
+                                                 &addr, NULL) == 0) {
+                    ldso_lock_release(&state->lock);
+                    return (void*)(uintptr_t)addr;
+                }
+                if (!visited[dep_idx]) {
+                    visited[dep_idx] = 1;
+                    queue[tail++] = dep_idx;
+                }
             }
-            size_t dep_idx = (size_t)(dep - state->objects);
-            if (dep_idx < state->object_count && !visited[dep_idx]) {
-                visited[dep_idx] = 1;
-                queue[tail++] = dep_idx;
+        } else {
+            for (size_t i = 0; i < cur->needed_count; i++) {
+                LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
+                if (!dep) continue;
+                if (ldso_lookup_in_object_hashed(dep, symbol, gnu_hash,
+                                                 &sysv_ready, &sysv_hash,
+                                                 &addr, NULL) == 0) {
+                    ldso_lock_release(&state->lock);
+                    return (void*)(uintptr_t)addr;
+                }
+                size_t dep_idx = (size_t)(dep - state->objects);
+                if (dep_idx < state->object_count && !visited[dep_idx]) {
+                    visited[dep_idx] = 1;
+                    queue[tail++] = dep_idx;
+                }
             }
         }
     }

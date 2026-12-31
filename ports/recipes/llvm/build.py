@@ -212,7 +212,10 @@ int main(int argc, char **argv) {
         out[n++] = "-Wl,-z,now";
         out[n++] = "-Wl,-z,max-page-size=4096";
         out[n++] = "-Wl,-z,separate-code";
-        out[n++] = "-Wl,--hash-style=both";
+        out[n++] = "-Wl,--hash-style=gnu";
+        if (is_shared) {
+            out[n++] = "-Wl,-Bsymbolic-functions";
+        }
 
         if (!is_shared && !no_stdlib) {
             out[n++] = "-pie";

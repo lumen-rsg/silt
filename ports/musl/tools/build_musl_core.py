@@ -117,16 +117,16 @@ def collect_sources(musl: Path, arch: str) -> list[Path]:
     return selected
 
 
-def compile_one(task: tuple[list[str], Path, Path, float]) -> Path:
+def compile_one(task: tuple[list[str], Path, Path, float]) -> tuple[Path, bool]:
     cmd_base, src, obj, script_mtime = task
     obj.parent.mkdir(parents=True, exist_ok=True)
     if (obj.is_file()
             and obj.stat().st_mtime >= src.stat().st_mtime
             and obj.stat().st_mtime >= script_mtime):
-        return obj
+        return obj, False
     cmd = cmd_base + ['-c', str(src), '-o', str(obj)]
     subprocess.run(cmd, check=True)
-    return obj
+    return obj, True
 
 
 def main() -> int:
@@ -178,7 +178,7 @@ def main() -> int:
         '-Wno-visibility',
         '-Wno-deprecated-non-prototype',
         '-Qunused-arguments',
-    ] + (['-fPIC'] if args.arch == 'aarch64' else []) + list(args.extra_cflag) + [
+    ] + (['-fPIC', '-mtune=cortex-a72', '-ffunction-sections', '-fdata-sections'] if args.arch == 'aarch64' else []) + list(args.extra_cflag) + [
         '-I', str(override_dir),
         '-I', str(gen_inc_dir),
         '-I', str(musl / 'arch' / args.arch),
@@ -197,11 +197,16 @@ def main() -> int:
         tasks.append((common_flags, src, obj, script_mtime))
         objs.append(obj)
 
-    workers = min(8, max(1, os.cpu_count() or 4))
+    workers = max(1, os.cpu_count() or 4)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(compile_one, tasks))
+        results = list(pool.map(compile_one, tasks))
 
+    rebuilt = any(did_build for _, did_build in results)
     output.parent.mkdir(parents=True, exist_ok=True)
+    if not rebuilt and output.is_file():
+        out_mtime = output.stat().st_mtime
+        if out_mtime >= script_mtime and all(o.stat().st_mtime <= out_mtime for o in objs):
+            return 0
     if output.is_file():
         output.unlink()
     # Chunk ar calls if needed, though ~1800 paths easily fit in Linux argv limit.

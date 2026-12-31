@@ -12,6 +12,19 @@
 
 _Static_assert(sizeof(ino_t) == 8 && sizeof(dev_t) == 8, "Silt requires full service identities");
 
+static uint8_t probe_dir_writable(const char* normalized) {
+    if (!normalized || !normalized[0]) return 0U;
+    NevaServiceResult writable = silt_fd_resolve_path(
+        normalized, NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_CREATE);
+    if (writable.status == NEVA_STATUS_OK && writable.handle) {
+        (void)sys_handle_close(writable.handle);
+        return 1U;
+    }
+    if (writable.handle) (void)sys_handle_close(writable.handle);
+    return 0U;
+}
+
 void silt_fd_fill_file_stat(const NevaRemoteFileInfoV1* info, struct stat* status) {
     memset(status, 0, sizeof(*status));
     status->st_ino = (ino_t)info->object_id;
@@ -61,9 +74,16 @@ int fstat(int descriptor, struct stat* status) {
         }
         status->st_ino = (ino_t)info.object_id;
         status->st_dev = (dev_t)info.volume_id;
+        int writable = 0;
+        if ((info.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE) == 0) {
+            if (description->dir_writable == 2U) {
+                description->dir_writable = probe_dir_writable(description->path);
+            }
+            writable = (int)description->dir_writable;
+        }
         status->st_mode = S_IFDIR | ((info.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE)
             ? (mode_t)(info.mode & 0777U)
-            : (description->dir_writable ? 0755 : 0555));
+            : (writable ? 0755 : 0555));
         status->st_nlink = 1;
         return 0;
     }
@@ -88,6 +108,9 @@ int fstat(int descriptor, struct stat* status) {
     }
     NevaRemoteFileInfoV1 info;
     if (silt_fd_query_file(description->handle, &info) < 0) return -1;
+    description->cached_size = info.byte_size;
+    description->cached_change_gen = info.change_generation;
+    description->meta_cached = 1;
     silt_fd_fill_file_stat(&info, status);
     return 0;
 }
@@ -126,40 +149,41 @@ int stat(const char* path, struct stat* status) {
         status->st_nlink = 1;
         return 0;
     }
-    // Query directories first. Both remote interfaces use method 1 and a
-    // 64-byte query structure, so method-number dispatch alone cannot identify
-    // the capability family safely.
-    int dir_writable = 1;
+    // Resolve once and dispatch on the kernel-verified remote object type
+    // (LIBC-01), cutting regular-file stat() from 4 IPCs to 2.
     NevaServiceResult result = silt_fd_resolve_path(
-        normalized, NEVA_RESOLVE_FLAG_DIRECTORY,
-        HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_CREATE);
+        normalized, 0, HANDLE_RIGHT_METADATA_READ);
     if (result.status != NEVA_STATUS_OK || !result.handle) {
-        dir_writable = 0;
-        result = silt_fd_resolve_path(
-            normalized, NEVA_RESOLVE_FLAG_DIRECTORY, HANDLE_RIGHT_METADATA_READ);
+        if (result.handle) (void)sys_handle_close(result.handle);
+        errno = silt_fd_status_errno(result.status);
+        return -1;
     }
-    if (result.status == NEVA_STATUS_OK && result.handle) {
+    NevaRemoteObjectInfoV2 remote = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            result.handle, REMOTE_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&remote, sizeof(remote)) == NEVA_STATUS_OK
+        && remote.object_type == NEVA_OBJECT_TYPE_DIRECTORY) {
         NevaDirectoryInfoV1 info = { 0 };
         NevaServiceResult queried = sys_service_call(
             result.handle, DIRECTORY_RPC_QUERY, (uint64_t)(uintptr_t)&info,
             0, 0, sizeof(info), NEVA_DEADLINE_INFINITE);
         (void)sys_handle_close(result.handle);
-        if (queried.status == NEVA_STATUS_OK && info.magic == NEVA_DIRECTORY_INFO_MAGIC
-            && info.version == NEVA_FILESYSTEM_ABI_VERSION && info.size == sizeof(info)) {
-            memset(status, 0, sizeof(*status));
-            status->st_ino = (ino_t)info.object_id;
-            status->st_dev = (dev_t)info.volume_id;
-            status->st_mode = S_IFDIR | ((info.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE)
-                ? (mode_t)(info.mode & 0777U)
-                : (dir_writable ? 0755 : 0555));
-            status->st_nlink = 1;
-            return 0;
+        if (queried.status != NEVA_STATUS_OK || info.magic != NEVA_DIRECTORY_INFO_MAGIC
+            || info.version != NEVA_FILESYSTEM_ABI_VERSION || info.size != sizeof(info)) {
+            errno = queried.status != NEVA_STATUS_OK
+                ? silt_fd_status_errno(queried.status) : EIO;
+            return -1;
         }
-    }
-    result = silt_fd_resolve_path(normalized, 0, HANDLE_RIGHT_METADATA_READ);
-    if (result.status != NEVA_STATUS_OK || !result.handle) {
-        errno = silt_fd_status_errno(result.status);
-        return -1;
+        int dir_writable = (info.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE)
+            ? 0 : (int)probe_dir_writable(normalized);
+        memset(status, 0, sizeof(*status));
+        status->st_ino = (ino_t)info.object_id;
+        status->st_dev = (dev_t)info.volume_id;
+        status->st_mode = S_IFDIR | ((info.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE)
+            ? (mode_t)(info.mode & 0777U)
+            : (dir_writable ? 0755 : 0555));
+        status->st_nlink = 1;
+        return 0;
     }
     NevaRemoteFileInfoV1 info;
     int queried = silt_fd_query_file(result.handle, &info);

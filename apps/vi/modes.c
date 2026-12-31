@@ -11,8 +11,7 @@ void vi_handle_normal(char c) {
             vi_buffer_delete_line(g_cursor_row);
             g_dirty = 1;
             vi_clamp_cursor();
-            vi_ensure_cursor_visible();
-            vi_editor_draw_all();
+            if (!vi_ensure_cursor_visible()) vi_editor_draw_all();
             return;
         }
         if (prev == 'g' && c == 'g') {
@@ -20,8 +19,11 @@ void vi_handle_normal(char c) {
             g_cursor_col = 0;
             g_desired_col = 0;
             vi_clamp_cursor();
-            vi_ensure_cursor_visible();
-            vi_editor_draw_all();
+            if (!vi_ensure_cursor_visible()) {
+                vi_draw_status_bar();
+                vi_set_cursor((uint32_t)(1 + g_cursor_row - g_scroll_top),
+                              (uint32_t)g_cursor_col);
+            }
             return;
         }
     }
@@ -80,24 +82,25 @@ void vi_handle_normal(char c) {
         g_cursor_col = 0;
         g_mode = MODE_INSERT;
         g_dirty = 1;
-        vi_ensure_cursor_visible();
-        vi_editor_draw_all();
+        if (!vi_ensure_cursor_visible()) vi_editor_draw_all();
         return;
     case 'O':
         vi_buffer_insert_line(g_cursor_row);
         g_cursor_col = 0;
         g_mode = MODE_INSERT;
         g_dirty = 1;
-        vi_ensure_cursor_visible();
-        vi_editor_draw_all();
+        if (!vi_ensure_cursor_visible()) vi_editor_draw_all();
         return;
     case 'G':
         g_cursor_row = g_buf.count - 1;
         g_cursor_col = 0;
         g_desired_col = 0;
         vi_clamp_cursor();
-        vi_ensure_cursor_visible();
-        vi_editor_draw_all();
+        if (!vi_ensure_cursor_visible()) {
+            vi_draw_status_bar();
+            vi_set_cursor((uint32_t)(1 + g_cursor_row - g_scroll_top),
+                          (uint32_t)g_cursor_col);
+        }
         return;
     case '$':
         g_cursor_col = l->len > 0 ? l->len - 1 : 0;
@@ -122,10 +125,11 @@ void vi_handle_normal(char c) {
         return;
     }
 
-    vi_ensure_cursor_visible();
-    vi_draw_status_bar();
-    vi_set_cursor((uint32_t)(1 + g_cursor_row - g_scroll_top),
-                  (uint32_t)g_cursor_col);
+    if (!vi_ensure_cursor_visible()) {
+        vi_draw_status_bar();
+        vi_set_cursor((uint32_t)(1 + g_cursor_row - g_scroll_top),
+                      (uint32_t)g_cursor_col);
+    }
 }
 
 void vi_handle_insert(char c) {
@@ -151,8 +155,8 @@ void vi_handle_insert(char c) {
         Line* new_line = &g_buf.lines[g_cursor_row + 1];
         vi_line_ensure_cap(new_line, remaining + 1);
 
-        for (int i = 0; i < remaining; i++) {
-            new_line->data[i] = l->data[pos + i];
+        if (remaining > 0) {
+            memcpy(new_line->data, l->data + pos, (size_t)remaining);
         }
         new_line->data[remaining] = '\0';
         new_line->len = remaining;
@@ -164,12 +168,12 @@ void vi_handle_insert(char c) {
         g_cursor_col = 0;
         g_desired_col = 0;
         g_dirty = 1;
-        vi_ensure_cursor_visible();
-        vi_editor_draw_all();
+        if (!vi_ensure_cursor_visible()) vi_editor_draw_all();
         return;
     }
 
     if (c == '\b' || c == 127) {
+        int redrew = 0;
         if (g_cursor_col > 0) {
             vi_line_delete_char(l, g_cursor_col - 1);
             g_cursor_col--;
@@ -181,8 +185,8 @@ void vi_handle_insert(char c) {
             int cur_len = l->len;
 
             vi_line_ensure_cap(prev, prev_len + cur_len + 1);
-            for (int i = 0; i < cur_len; i++) {
-                prev->data[prev_len + i] = l->data[i];
+            if (cur_len > 0) {
+                memcpy(prev->data + prev_len, l->data, (size_t)cur_len);
             }
             prev->data[prev_len + cur_len] = '\0';
             prev->len = prev_len + cur_len;
@@ -193,12 +197,14 @@ void vi_handle_insert(char c) {
             g_cursor_col = prev_len;
             g_desired_col = g_cursor_col;
             g_dirty = 1;
-            vi_ensure_cursor_visible();
-            vi_editor_draw_all();
+            if (!vi_ensure_cursor_visible()) vi_editor_draw_all();
+            redrew = 1;
         }
-        vi_draw_status_bar();
-        vi_set_cursor((uint32_t)(1 + g_cursor_row - g_scroll_top),
-                      (uint32_t)g_cursor_col);
+        if (!redrew) {
+            vi_draw_status_bar();
+            vi_set_cursor((uint32_t)(1 + g_cursor_row - g_scroll_top),
+                          (uint32_t)g_cursor_col);
+        }
         return;
     }
 
@@ -271,7 +277,7 @@ void vi_handle_command(char c) {
             g_cursor_col = 0;
             g_desired_col = 0;
             vi_clamp_cursor();
-            vi_ensure_cursor_visible();
+            if (vi_ensure_cursor_visible()) return;
         }
 
         vi_draw_status_bar();

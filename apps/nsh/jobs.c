@@ -35,9 +35,13 @@ int nsh_split_arguments(char* input, char* arguments[], int capacity) {
 }
 
 uint32_t nsh_catalog(void) {
+    static uint32_t g_catalog;
+    if (g_catalog) return g_catalog;
     NevaStartupHandleV1 record;
-    return neva_startup_find("catalog", &record) == NEVA_STATUS_OK
-        ? record.handle : NEVA_INVALID_HANDLE;
+    if (neva_startup_find("catalog", &record) == NEVA_STATUS_OK) {
+        g_catalog = record.handle;
+    }
+    return g_catalog;
 }
 
 uint32_t nsh_own_group(void) {
@@ -52,7 +56,9 @@ uint32_t nsh_own_group(void) {
             && result.status != NEVA_STATUS_WOULD_BLOCK) {
             return 0;
         }
-        sys_sleep(10);
+        uint64_t delay_ms = attempt < 4U ? 1U
+            : (attempt < 8U ? 2U : (attempt < 16U ? 5U : 10U));
+        sys_sleep(delay_ms);
     }
     return 0;
 }

@@ -482,18 +482,22 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_getegid:
             return (long)neva_getegid();
 #ifdef SYS_getresuid
-        case SYS_getresuid:
+        case SYS_getresuid: {
+            uid_t euid = neva_geteuid();
             if (a1) *(uid_t*)(uintptr_t)a1 = neva_getuid();
-            if (a2) *(uid_t*)(uintptr_t)a2 = neva_geteuid();
-            if (a3) *(uid_t*)(uintptr_t)a3 = neva_geteuid();
+            if (a2) *(uid_t*)(uintptr_t)a2 = euid;
+            if (a3) *(uid_t*)(uintptr_t)a3 = euid;
             return 0;
+        }
 #endif
 #ifdef SYS_getresgid
-        case SYS_getresgid:
+        case SYS_getresgid: {
+            gid_t egid = neva_getegid();
             if (a1) *(gid_t*)(uintptr_t)a1 = neva_getgid();
-            if (a2) *(gid_t*)(uintptr_t)a2 = neva_getegid();
-            if (a3) *(gid_t*)(uintptr_t)a3 = neva_getegid();
+            if (a2) *(gid_t*)(uintptr_t)a2 = egid;
+            if (a3) *(gid_t*)(uintptr_t)a3 = egid;
             return 0;
+        }
 #endif
         case SYS_getgroups:
             return silt_sys_getgroups((int)a1, (gid_t*)(uintptr_t)a2);

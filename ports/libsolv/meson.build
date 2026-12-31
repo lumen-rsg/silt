@@ -62,11 +62,11 @@ libsolv_sources = [
 
 libsolv_c_args = [
   '-march=armv8-a',
+  '-mtune=cortex-a72',
   '-ffreestanding',
   '-nostdlib',
-  '-fno-builtin',
   '-fPIC',
-  '-Os',
+  '-O2',
   '-D_GNU_SOURCE',
   '-DLIBSOLV_INTERNAL=1',
   '-DENABLE_COMPLEX_DEPS=1',

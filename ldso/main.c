@@ -5,10 +5,10 @@
 
 static LdsoState g_ldso;
 
-__attribute__((visibility("hidden")))
+__attribute__((used, visibility("hidden")))
 uintptr_t __stack_chk_guard = 0x595E9FBD94FDA766ULL;
 
-__attribute__((noreturn, visibility("hidden")))
+__attribute__((used, noreturn, visibility("hidden")))
 void __stack_chk_fail(void) {
     ld_die(g_ldso.console ? g_ldso.console : 1U, "stack smashing detected");
 }
@@ -119,7 +119,7 @@ static uintptr_t ldso_alloc_main_stack(void) {
 static __attribute__((noinline))
 LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
                                uintptr_t ldso_base) {
-    ld_memset(&g_ldso, 0, sizeof(g_ldso));
+    // g_ldso resides in demand-zero .bss; skip eager zeroing (~651 KiB / 163 faults).
     NevaStartupHandleV1 rec;
     if (neva_startup_find("console", &rec) == NEVA_STATUS_OK) {
         g_ldso.console = rec.handle;
@@ -229,7 +229,7 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     };
 }
 
-LDSO_NO_STACK_PROTECTOR
+__attribute__((used)) LDSO_NO_STACK_PROTECTOR
 LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
                           uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn) {
     ldso_self_relocate(ldso_base, ldso_dyn);

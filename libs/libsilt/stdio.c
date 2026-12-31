@@ -47,10 +47,48 @@ typedef struct {
     size_t pos;
 } BufCtx;
 
-// Context for writing to a FILE*
+// Context for writing to a FILE* (buffered to avoid 1-IPC-per-byte writes)
 typedef struct {
-    FILE* f;
+    FILE*  f;
+    char   buf[256];
+    size_t pos;
 } FileCtx;
+
+static void console_write_bytes(const char* data, size_t len) {
+    char chunk[256];
+    size_t pos = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] == '\0') {
+            if (pos > 0) {
+                chunk[pos] = '\0';
+                neva_print(chunk);
+                pos = 0;
+            }
+            neva_putc('\0');
+            continue;
+        }
+        chunk[pos++] = data[i];
+        if (pos == sizeof(chunk) - 1U) {
+            chunk[pos] = '\0';
+            neva_print(chunk);
+            pos = 0;
+        }
+    }
+    if (pos > 0) {
+        chunk[pos] = '\0';
+        neva_print(chunk);
+    }
+}
+
+static void file_ctx_flush(FileCtx* fc) {
+    if (fc->pos == 0) return;
+    if (fc->f == stdout || fc->f == stderr) {
+        console_write_bytes(fc->buf, fc->pos);
+    } else {
+        (void)fwrite(fc->buf, 1, fc->pos, fc->f);
+    }
+    fc->pos = 0;
+}
 
 static void buf_putchar(int c, void* ctx) {
     BufCtx* b = (BufCtx*)ctx;
@@ -61,11 +99,9 @@ static void buf_putchar(int c, void* ctx) {
 
 static void file_putchar(int c, void* ctx) {
     FileCtx* fc = (FileCtx*)ctx;
-    char ch = (char)c;
-    if (fc->f == stdout || fc->f == stderr) {
-        neva_putc(ch);
-    } else {
-        fwrite(&ch, 1, 1, fc->f);
+    fc->buf[fc->pos++] = (char)c;
+    if (fc->pos == sizeof(fc->buf)) {
+        file_ctx_flush(fc);
     }
 }
 
@@ -286,8 +322,9 @@ int sprintf(char* buf, const char* fmt, ...) {
 int printf(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    FileCtx ctx = { .f = stdout };
+    FileCtx ctx = { .f = stdout, .pos = 0 };
     int r = _vformat(file_putchar, &ctx, fmt, ap);
+    file_ctx_flush(&ctx);
     va_end(ap);
     return r;
 }
@@ -295,8 +332,9 @@ int printf(const char* fmt, ...) {
 int fprintf(FILE* f, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    FileCtx ctx = { .f = f };
+    FileCtx ctx = { .f = f, .pos = 0 };
     int r = _vformat(file_putchar, &ctx, fmt, ap);
+    file_ctx_flush(&ctx);
     va_end(ap);
     return r;
 }
@@ -414,9 +452,7 @@ size_t fwrite(const void* buf, size_t size, size_t nmemb, FILE* f) {
     if (!f || !buf || size == 0 || nmemb == 0) return 0;
     if (nmemb > SIZE_MAX / size) { f->error = 1; return 0; }
     if (f == stdout || f == stderr) {
-        const char* p = (const char*)buf;
-        size_t total = size * nmemb;
-        for (size_t i = 0; i < total; i++) neva_putc(p[i]);
+        console_write_bytes((const char*)buf, size * nmemb);
         return nmemb;
     }
 

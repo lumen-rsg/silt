@@ -8,10 +8,14 @@
 #include "session_control.h"
 
 static uint32_t session_remote(void) {
+    static uint32_t g_catalog;
+    if (g_catalog) return g_catalog;
     NevaStartupHandleV1 record;
-    return neva_startup_find("catalog", &record) == NEVA_STATUS_OK
-            && record.object_type == NEVA_OBJECT_TYPE_REMOTE_OBJECT
-        ? record.handle : NEVA_INVALID_HANDLE;
+    if (neva_startup_find("catalog", &record) == NEVA_STATUS_OK
+        && record.object_type == NEVA_OBJECT_TYPE_REMOTE_OBJECT) {
+        g_catalog = record.handle;
+    }
+    return g_catalog;
 }
 
 static int session_call(uint32_t method, int first, int second) {

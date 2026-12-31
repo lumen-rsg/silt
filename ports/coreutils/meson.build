@@ -3,11 +3,15 @@ if not fs.is_file(coreutils_root / '.silt-prepared')
   error('run python3 tools/prepare_coreutils.py before configuring')
 endif
 coreutils_includes = include_directories('.', '../../vendor/coreutils-9.11/lib')
+coreutils_dedup_includes = include_directories('.', '../../vendor/coreutils-9.11/lib', '../../vendor/coreutils-9.11/src')
 coreutils_args = [
   '-march=armv8-a',
+  '-mtune=cortex-a72',
+  '-ffunction-sections',
+  '-fdata-sections',
   '-ffreestanding',
   '-nostdlib',
-  '-Os',
+  '-O2',
   '-Wall',
   '-Wextra',
   '-Werror',
@@ -26,12 +30,30 @@ coreutils_args = [
 ]
 coreutils_musl_dep = declare_dependency(sources: [musl_gen_headers])
 coreutils_commands = []
-foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'fold', 'expand', 'unexpand', 'join', 'printf', 'seq', 'sort', 'mkdir', 'rmdir', 'touch', 'sync']
+foreach name : ['echo', 'basename', 'dirname', 'cat', 'head', 'tail', 'wc', 'pwd', 'printenv', 'yes', 'sleep', 'tr', 'uniq', 'tee', 'mktemp', 'comm', 'paste', 'join', 'printf', 'seq', 'sort', 'mkdir', 'rmdir', 'touch', 'sync']
   coreutils_commands += static_library(
     'gnu-' + name,
     coreutils_root / 'src' / (name + '.c'),
     include_directories: coreutils_includes,
     c_args: coreutils_args + ['-Dmain=silt_' + name + '_main', '-Dusage=silt_' + name + '_usage'],
+    install: false,
+  )
+endforeach
+coreutils_dedup_script = files('dedup_iobuf.py')
+foreach item : [['fold', 'fold'], ['expand', 'expand'], ['unexpand', 'expand']]
+  cu_name = item[0]
+  cu_mode = item[1]
+  cu_src = custom_target(
+    'gnu-' + cu_name + '-dedup-c',
+    input: coreutils_root / 'src' / (cu_name + '.c'),
+    output: cu_name + '_dedup.c',
+    command: [python, coreutils_dedup_script, '--mode', cu_mode, '--input', '@INPUT@', '--output', '@OUTPUT@'],
+  )
+  coreutils_commands += static_library(
+    'gnu-' + cu_name,
+    cu_src,
+    include_directories: coreutils_dedup_includes,
+    c_args: coreutils_args + ['-Dmain=silt_' + cu_name + '_main', '-Dusage=silt_' + cu_name + '_usage'],
     install: false,
   )
 endforeach
@@ -42,10 +64,16 @@ coreutils_commands += static_library(
   c_args: coreutils_args + ['-Dmain=silt_env_main', '-Dusage=silt_env_usage'],
   install: false,
 )
+coreutils_cut_dedup_c = custom_target(
+  'gnu-cut-dedup-c',
+  input: coreutils_root / 'src/cut.c',
+  output: 'cut_dedup.c',
+  command: [python, coreutils_dedup_script, '--mode', 'cut', '--input', '@INPUT@', '--output', '@OUTPUT@'],
+)
 coreutils_commands += static_library(
   'gnu-cut',
-  [coreutils_root / 'src/cut.c', coreutils_root / 'src/set-fields.c'],
-  include_directories: coreutils_includes,
+  [coreutils_cut_dedup_c, coreutils_root / 'src/set-fields.c'],
+  include_directories: coreutils_dedup_includes,
   c_args: coreutils_args + ['-Dmain=silt_cut_main', '-Dusage=silt_cut_usage'],
   install: false,
 )

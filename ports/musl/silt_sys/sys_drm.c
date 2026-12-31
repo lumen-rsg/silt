@@ -3,6 +3,7 @@
 #include "display_service.h"
 #include "logical_device.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -226,7 +227,7 @@ static int g_gpu_probed;
 static int g_gpu_avail;
 static uint32_t g_gpu_handle;
 static NevaGpuInfoV1 g_gpu_info;
-static SiltDrmClient g_drm_clients[SILT_DRM_MAX_CLIENTS];
+static SiltDrmClient* g_drm_clients[SILT_DRM_MAX_CLIENTS];
 
 static const char g_sysfs_uevent[] =
     "DRIVER=virtio_gpu\n"
@@ -435,21 +436,24 @@ long silt_sys_drm_readlink(const char* norm, char* buf, size_t bufsiz) {
 }
 
 static int alloc_drm_client(void) {
+    SiltDrmClient* fresh = (SiltDrmClient*)calloc(1, sizeof(*fresh));
+    if (!fresh) return -ENOMEM;
+    fresh->in_use = 1U;
+    fresh->owner_pid = (uint32_t)sys_getpid();
     int slot = -1;
-    uint32_t pid = (uint32_t)sys_getpid();
     silt_sys_lock(&g_drm_lock);
     for (uint32_t i = 0; i < SILT_DRM_MAX_CLIENTS; i++) {
-        if (!g_drm_clients[i].in_use) {
-            g_drm_clients[i] = (SiltDrmClient){
-                .in_use = 1U,
-                .owner_pid = pid,
-            };
+        if (!g_drm_clients[i]) {
+            g_drm_clients[i] = fresh;
             slot = (int)i;
             break;
         }
     }
     silt_sys_unlock(&g_drm_lock);
-    if (slot < 0) return -EMFILE;
+    if (slot < 0) {
+        free(fresh);
+        return -EMFILE;
+    }
     return slot;
 }
 
@@ -684,8 +688,8 @@ static SiltDrmClient* get_drm_client(const SiltSysDesc* d) {
     if (!d || d->kind != SILT_SYS_DRM || d->handle >= SILT_DRM_MAX_CLIENTS) {
         return NULL;
     }
-    SiltDrmClient* c = &g_drm_clients[d->handle];
-    return c->in_use ? c : NULL;
+    SiltDrmClient* c = g_drm_clients[d->handle];
+    return (c && c->in_use) ? c : NULL;
 }
 
 static SiltDrmBo* find_bo_locked(SiltDrmClient* c, uint32_t handle) {
@@ -742,37 +746,38 @@ void silt_sys_drm_close(SiltSysDesc* d) {
         return;
     }
     silt_sys_lock(&g_drm_lock);
-    SiltDrmClient* c = &g_drm_clients[d->handle];
-    if (!c->in_use) {
+    SiltDrmClient* c = g_drm_clients[d->handle];
+    if (!c || !c->in_use) {
         silt_sys_unlock(&g_drm_lock);
         return;
     }
     int is_owner = ((uint32_t)sys_getpid() == c->owner_pid);
-    SiltDrmClient snapshot = *c;
-    memset(c, 0, sizeof(*c));
+    g_drm_clients[d->handle] = NULL;
+    c->in_use = 0U;
     silt_sys_unlock(&g_drm_lock);
 
     for (uint32_t i = 0; i < SILT_DRM_MAX_BOS; i++) {
-        if (snapshot.bos[i].in_use) {
-            release_bo_resources(&snapshot.bos[i], snapshot.ctx_id, 0);
+        if (c->bos[i].in_use) {
+            release_bo_resources(&c->bos[i], c->ctx_id, 0);
         }
     }
-    if (snapshot.cmd_map && snapshot.cmd_bytes > 0U) {
-        (void)sys_munmap(snapshot.cmd_map, snapshot.cmd_bytes);
+    if (c->cmd_map && c->cmd_bytes > 0U) {
+        (void)sys_munmap(c->cmd_map, c->cmd_bytes);
     }
-    if (snapshot.cmd_vmo) (void)sys_handle_close(snapshot.cmd_vmo);
-    if (is_owner && snapshot.ctx_id && g_gpu_handle) {
+    if (c->cmd_vmo) (void)sys_handle_close(c->cmd_vmo);
+    if (is_owner && c->ctx_id && g_gpu_handle) {
         NevaGpuCtxDestroyV1 destroy = {
             .magic = NEVA_GPU_CTX_DESTROY_MAGIC,
             .version = NEVA_DISPLAY_SERVICE_ABI_VERSION,
             .size = sizeof(destroy),
-            .ctx_id = snapshot.ctx_id,
+            .ctx_id = c->ctx_id,
         };
         (void)silt_sys_service_call(
             g_gpu_handle, GPU_DRIVER_RPC_CTX_DESTROY,
             (uint64_t)(uintptr_t)&destroy, 0, 0, sizeof(destroy),
             NEVA_DEADLINE_INFINITE);
     }
+    free(c);
 }
 
 long silt_sys_drm_mmap(SiltSysDesc* d, void* addr, size_t len, int prot,

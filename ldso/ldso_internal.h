@@ -240,6 +240,8 @@ typedef struct {
     uint16_t hidden;
 } LdsoSymVersion;
 
+#define LDSO_FAST_DTV_MAGIC 0x4C44545653494C54ULL
+
 typedef struct {
     uint64_t generation;
     void* ptr;
@@ -248,10 +250,17 @@ typedef struct {
 } LdsoDtvEntry;
 
 typedef struct {
+    uint64_t magic;
+    uint64_t state_gen;
     uintptr_t tp;
-    LdsoDtvEntry* entries;
     size_t cap;
     size_t map_size;
+    LdsoDtvEntry entries[];
+} LdsoFastDtv;
+
+typedef struct {
+    uintptr_t tp;
+    LdsoFastDtv* fast;
 } LdsoThreadDtv;
 
 typedef struct {
@@ -340,7 +349,9 @@ typedef struct {
 typedef struct {
     uint32_t generation;
     uint32_t hash;
+    uint32_t ver_hash;
     const char* name;
+    const char* ver_name;
     uint64_t addr;
     const LdsoElf64Sym* sym;
     const LdsoObject* def_obj;
@@ -369,6 +380,8 @@ typedef struct {
     uint64_t tls_next_modid;
     uint64_t tls_static_modid_max;
     uint64_t tls_generation;
+    size_t tls_static_offsets[LDSO_MAX_OBJECTS + 1U];
+    LdsoObject* tls_modid_to_obj[LDSO_MAX_OBJECTS + 1U];
     LdsoThreadDtv* tls_dtvs;
     size_t tls_dtv_count;
     size_t tls_dtv_cap;
@@ -471,6 +484,7 @@ int ldso_tls_init(LdsoState* state);
 int ldso_tls_assign_object(LdsoState* state, LdsoObject* obj);
 void ldso_tls_invalidate_object(LdsoState* state, LdsoObject* obj);
 void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp, const size_t* v);
+void ldso_tls_destroy_thread(LdsoState* state, uintptr_t tp);
 void ldso_tls_destroy_all(LdsoState* state);
 void ldso_arch_set_tp(uintptr_t tp);
 uintptr_t ldso_arch_get_tp(void);

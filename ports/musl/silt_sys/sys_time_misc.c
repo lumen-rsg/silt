@@ -33,6 +33,12 @@ static inline uint64_t read_cntpct(void) {
     return ticks;
 }
 
+static inline uint64_t read_cntpct_relaxed(void) {
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+    return ticks;
+}
+
 static uint64_t read_counter_epoch(uint64_t freq) {
     static int g_epoch_init;
     static uint64_t g_counter_epoch;
@@ -56,6 +62,7 @@ static uint64_t read_counter_epoch(uint64_t freq) {
             __atomic_store_n(&g_epoch_init, 2, __ATOMIC_RELEASE);
         } else {
             while (__atomic_load_n(&g_epoch_init, __ATOMIC_ACQUIRE) != 2) {
+                sys_yield();
             }
         }
     }
@@ -63,20 +70,27 @@ static uint64_t read_counter_epoch(uint64_t freq) {
 }
 #endif
 
-uint64_t silt_sys_now_ns(void) {
+static uint64_t now_ns_mode(int coarse) {
 #if defined(__aarch64__)
     uint64_t freq = read_cntfrq();
     if (__builtin_expect(freq != 0, 1)) {
-        uint64_t ticks = read_cntpct() - read_counter_epoch(freq);
+        uint64_t raw = coarse ? read_cntpct_relaxed() : read_cntpct();
+        uint64_t ticks = raw - read_counter_epoch(freq);
         uint64_t sec = ticks / freq;
         uint64_t rem = ticks % freq;
         return sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
     }
+#else
+    (void)coarse;
 #endif
     uint32_t sys_h = system_handle();
     if (!sys_h) return 0;
     uint64_t ms = sys_rpc(sys_h, SYSTEM_RPC_UPTIME, 0, 0);
     return ms * 1000000ULL;
+}
+
+uint64_t silt_sys_now_ns(void) {
+    return now_ns_mode(0);
 }
 
 long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp) {
@@ -87,7 +101,8 @@ long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp) {
         && clk_id != CLOCK_PROCESS_CPUTIME_ID && clk_id != CLOCK_THREAD_CPUTIME_ID) {
         return -EINVAL;
     }
-    uint64_t mono = silt_sys_now_ns();
+    int coarse = (clk_id == CLOCK_MONOTONIC_COARSE || clk_id == CLOCK_REALTIME_COARSE);
+    uint64_t mono = now_ns_mode(coarse);
     uint64_t ns = mono;
     if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
         static int g_rt_init;
@@ -116,6 +131,7 @@ long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp) {
                 __atomic_store_n(&g_rt_init, 2, __ATOMIC_RELEASE);
             } else {
                 while (__atomic_load_n(&g_rt_init, __ATOMIC_ACQUIRE) != 2) {
+                    sys_yield();
                 }
             }
         }
@@ -254,29 +270,59 @@ long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags) {
 static SiltSysLock g_hostname_lock;
 static int g_hostname_loaded;
 static char g_hostname[65] = "silt";
+static volatile uint32_t g_cached_cpu_count;
+
+void silt_sys_time_after_fork_child(void) {
+    silt_sys_lock_reset(&g_hostname_lock);
+}
+
+uint32_t silt_sys_cached_cpu_count(void) {
+    uint32_t cached = __atomic_load_n(&g_cached_cpu_count, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cached != 0U, 1)) return cached;
+    uint32_t cpus = 0U;
+    uint32_t sys_h = system_handle();
+    NevaCpuStatsV1 stats = { 0 };
+    if (sys_h != 0
+        && (int64_t)sys_rpc(sys_h, SYSTEM_RPC_CPU_STATS,
+                            (uint64_t)(uintptr_t)&stats, sizeof(stats)) == 0
+        && stats.magic == NEVA_CPU_STATS_MAGIC
+        && stats.cpu_count > 0U && stats.cpu_count <= 64U) {
+        cpus = stats.cpu_count;
+        __atomic_store_n(&g_cached_cpu_count, cpus, __ATOMIC_RELEASE);
+    }
+    return cpus;
+}
 
 static void load_hostname_from_etc(void) {
     char tmp[65];
+    size_t len = 0;
+    int valid = 0;
     long fd = silt_sys_openat(AT_FDCWD, "/etc/hostname", O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return;
-    long got = silt_sys_read((int)fd, tmp, sizeof(tmp) - 1U);
-    (void)silt_sys_close((int)fd);
-    if (got <= 0) return;
-    size_t len = (size_t)got;
-    while (len > 0U && (tmp[len - 1U] == '\n' || tmp[len - 1U] == '\r'
-                        || tmp[len - 1U] == ' ' || tmp[len - 1U] == '\t')) {
-        len--;
-    }
-    if (len == 0U || len >= sizeof(g_hostname)) return;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)tmp[i];
-        if (c < 0x21U || c > 0x7EU) return;
+    if (fd >= 0) {
+        long got = silt_sys_read((int)fd, tmp, sizeof(tmp) - 1U);
+        (void)silt_sys_close((int)fd);
+        if (got > 0) {
+            len = (size_t)got;
+            while (len > 0U && (tmp[len - 1U] == '\n' || tmp[len - 1U] == '\r'
+                                || tmp[len - 1U] == ' ' || tmp[len - 1U] == '\t')) {
+                len--;
+            }
+            if (len > 0U && len < sizeof(g_hostname)) {
+                valid = 1;
+                for (size_t i = 0; i < len; i++) {
+                    unsigned char c = (unsigned char)tmp[i];
+                    if (c < 0x21U || c > 0x7EU) { valid = 0; break; }
+                }
+            }
+        }
     }
     silt_sys_lock(&g_hostname_lock);
     if (!g_hostname_loaded) {
-        memcpy(g_hostname, tmp, len);
-        g_hostname[len] = '\0';
-        g_hostname_loaded = 1;
+        if (valid) {
+            memcpy(g_hostname, tmp, len);
+            g_hostname[len] = '\0';
+        }
+        __atomic_store_n(&g_hostname_loaded, 1, __ATOMIC_RELEASE);
     }
     silt_sys_unlock(&g_hostname_lock);
 }
@@ -312,17 +358,11 @@ long silt_sys_uname(struct utsname* buf) {
     silt_sys_unlock(&g_hostname_lock);
 
     strcpy(buf->release, "0.1.0");
-    uint32_t sys_h = system_handle();
-    NevaCpuStatsV1 stats = { 0 };
-    if (sys_h != 0
-        && (int64_t)sys_rpc(sys_h, SYSTEM_RPC_CPU_STATS,
-                            (uint64_t)(uintptr_t)&stats, sizeof(stats)) == 0
-        && stats.magic == NEVA_CPU_STATS_MAGIC
-        && stats.cpu_count > 0U && stats.cpu_count <= 64U) {
+    uint32_t cpus = silt_sys_cached_cpu_count();
+    if (cpus > 0U) {
         static const char prefix[] = "Neva-microkernel SMP ";
         memcpy(buf->version, prefix, sizeof(prefix) - 1U);
         size_t pos = sizeof(prefix) - 1U;
-        uint32_t cpus = stats.cpu_count;
         if (cpus >= 10U) buf->version[pos++] = (char)('0' + (cpus / 10U));
         buf->version[pos++] = (char)('0' + (cpus % 10U));
         buf->version[pos] = '\0';

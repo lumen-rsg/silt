@@ -38,12 +38,12 @@ int ldso_get_sym_version(const LdsoObject* obj, uint32_t sym_idx,
         uintptr_t cur = (uintptr_t)obj->verneed;
         for (size_t i = 0; i < obj->verneed_num; i++) {
             LdsoElf64Verneed vn;
-            ld_memcpy(&vn, (const void*)cur, sizeof(vn));
+            __builtin_memcpy(&vn, (const void*)cur, sizeof(vn));
             if (vn.vn_cnt > 0U && vn.vn_aux > 0U) {
                 uintptr_t aux_cur = cur + (uintptr_t)vn.vn_aux;
                 for (uint16_t j = 0; j < vn.vn_cnt; j++) {
                     LdsoElf64Vernaux vna;
-                    ld_memcpy(&vna, (const void*)aux_cur, sizeof(vna));
+                    __builtin_memcpy(&vna, (const void*)aux_cur, sizeof(vna));
                     if ((vna.vna_other & VER_NDX_MASK) == ver_idx
                         && (size_t)vna.vna_name < obj->strsz) {
                         ver_out->name = obj->strtab + vna.vna_name;
@@ -68,12 +68,12 @@ int ldso_get_sym_version(const LdsoObject* obj, uint32_t sym_idx,
         uintptr_t cur = (uintptr_t)obj->verdef;
         for (size_t i = 0; i < obj->verdef_num; i++) {
             LdsoElf64Verdef vd;
-            ld_memcpy(&vd, (const void*)cur, sizeof(vd));
+            __builtin_memcpy(&vd, (const void*)cur, sizeof(vd));
             if ((vd.vd_ndx & VER_NDX_MASK) == ver_idx
                 && vd.vd_cnt > 0U && vd.vd_aux > 0U) {
                 LdsoElf64Verdaux vda;
-                ld_memcpy(&vda, (const void*)(cur + (uintptr_t)vd.vd_aux),
-                          sizeof(vda));
+                __builtin_memcpy(&vda, (const void*)(cur + (uintptr_t)vd.vd_aux),
+                                 sizeof(vda));
                 if ((size_t)vda.vda_name < obj->strsz) {
                     ver_out->name = obj->strtab + vda.vda_name;
                     ver_out->hash = vd.vd_hash;
@@ -123,15 +123,15 @@ static int sym_version_matches(const LdsoObject* obj, uint32_t sym_idx,
     uintptr_t cur = (uintptr_t)obj->verdef;
     for (size_t i = 0; i < obj->verdef_num; i++) {
         LdsoElf64Verdef vd;
-        ld_memcpy(&vd, (const void*)cur, sizeof(vd));
+        __builtin_memcpy(&vd, (const void*)cur, sizeof(vd));
         if ((vd.vd_ndx & VER_NDX_MASK) == def_idx
             && vd.vd_cnt > 0U && vd.vd_aux > 0U) {
             if (req_ver->hash != 0U && vd.vd_hash != req_ver->hash) {
                 return 0;
             }
             LdsoElf64Verdaux vda;
-            ld_memcpy(&vda, (const void*)(cur + (uintptr_t)vd.vd_aux),
-                      sizeof(vda));
+            __builtin_memcpy(&vda, (const void*)(cur + (uintptr_t)vd.vd_aux),
+                             sizeof(vda));
             if ((size_t)vda.vda_name < obj->strsz
                 && ld_strcmp(obj->strtab + vda.vda_name, req_ver->name) == 0) {
                 return 1;
@@ -172,9 +172,12 @@ static int lookup_gnu_hash(const LdsoObject* obj, const char* name,
     const uint32_t* buckets = (const uint32_t*)(const void*)(bloom + bloom_size);
     const uint32_t* chains = buckets + nbuckets;
 
-    uint64_t word = bloom[(hash / 64U) % bloom_size];
-    uint64_t mask = (1ULL << (hash % 64U))
-        | (1ULL << ((hash >> bloom_shift) % 64U));
+    uint32_t bloom_idx = ((bloom_size & (bloom_size - 1U)) == 0U)
+        ? ((hash >> 6) & (bloom_size - 1U))
+        : ((hash >> 6) % bloom_size);
+    uint64_t word = bloom[bloom_idx];
+    uint64_t mask = (1ULL << (hash & 63U))
+        | (1ULL << ((hash >> bloom_shift) & 63U));
     if ((word & mask) != mask) return -1;
 
     uint32_t idx = buckets[hash % nbuckets];

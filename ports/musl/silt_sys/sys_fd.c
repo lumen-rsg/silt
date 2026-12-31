@@ -9,6 +9,7 @@
 
 #define SILT_SYS_FILE_IO_BYTES       65536U
 #define SILT_SYS_FILE_IO_SMALL_BYTES 4096U
+#define SILT_FILE_IO_POOL_SLOTS      4U
 
 SiltSysFd g_silt_sys_fds[SILT_SYS_FD_MAX];
 SiltSysDesc g_silt_sys_descs[SILT_SYS_DESC_MAX];
@@ -16,14 +17,20 @@ int g_silt_sys_fd_ready;
 char g_silt_sys_cwd[NEVA_FS_PATH_MAX + 1U] = "/";
 char g_silt_sys_exe[NEVA_FS_PATH_MAX + 1U];
 mode_t g_silt_sys_umask = 022;
+volatile uint32_t g_silt_open_tcp_sockets;
+static int g_silt_fd_hi = 3;
+static char g_silt_sys_argv0[NEVA_FS_PATH_MAX + 1U];
+static volatile int g_silt_sys_exe_resolved;
+
+typedef struct {
+    uint32_t handle;
+    void* map;
+    int in_use;
+} SiltFileIoShmSlot;
 
 static SiltSysLock g_file_io_shm_lock;
-static uint32_t g_file_io_shm_handle;
-static void* g_file_io_shm_map;
-static int g_file_io_shm_in_use;
-static uint32_t g_file_io_small_shm_handle;
-static void* g_file_io_small_shm_map;
-static int g_file_io_small_shm_in_use;
+static SiltFileIoShmSlot g_file_io_shm_pool[SILT_FILE_IO_POOL_SLOTS];
+static SiltFileIoShmSlot g_file_io_small_shm_pool[SILT_FILE_IO_POOL_SLOTS];
 
 // Advisory file lock table (POSIX F_SETLK/F_SETLKW/F_GETLK, OFD F_OFD_*,
 // and BSD flock()). Coordinates with fsd/vfsd FILE_RPC_LOCK (method 9) for
@@ -81,6 +88,7 @@ typedef struct {
 static SiltFileLock g_file_locks[SILT_FILE_LOCK_MAX];
 static SiltSysLock g_file_lock_mtx;
 static volatile uint32_t g_file_lock_gen;
+static volatile uint32_t g_file_lock_active_count;
 
 static void file_lock_wake_waiters(void) {
     __atomic_fetch_add(&g_file_lock_gen, 1U, __ATOMIC_RELEASE);
@@ -111,7 +119,7 @@ static NevaStatus file_lock_remote_call(uint32_t handle, uint32_t op,
         .holder_pid = 0,
         .holder_op = want_op,
     };
-    NevaServiceResult res = silt_sys_service_call(
+    NevaServiceResult res = sys_service_call(
         handle, SILT_REMOTE_FILE_RPC_LOCK, (uint64_t)(uintptr_t)&req,
         0, 0, sizeof(req), NEVA_DEADLINE_INFINITE);
     if (holder_pid_out) *holder_pid_out = req.holder_pid;
@@ -226,6 +234,7 @@ static int file_lock_apply_range_locked(SiltLockNs ns,
         if (e->end < start || e->start > end) continue;
         if (start <= e->start && end >= e->end) {
             *e = (SiltFileLock){ 0 };
+            __atomic_fetch_sub(&g_file_lock_active_count, 1U, __ATOMIC_RELEASE);
         } else if (start <= e->start) {
             e->start = end + 1ULL;
         } else if (end >= e->end) {
@@ -249,6 +258,7 @@ static int file_lock_apply_range_locked(SiltLockNs ns,
                         .type = orig_type,
                         .pid = orig_pid,
                     };
+                    __atomic_fetch_add(&g_file_lock_active_count, 1U, __ATOMIC_RELEASE);
                     break;
                 }
             }
@@ -271,6 +281,7 @@ static int file_lock_apply_range_locked(SiltLockNs ns,
                 .type = type,
                 .pid = pid,
             };
+            __atomic_fetch_add(&g_file_lock_active_count, 1U, __ATOMIC_RELEASE);
             return 0;
         }
     }
@@ -281,6 +292,10 @@ static void file_locks_release_on_close(int desc_idx, uint8_t has_id,
                                         uint64_t vol_id, uint64_t obj_id,
                                         uint32_t remote_file_handle,
                                         int last_ref) {
+    if (__builtin_expect(
+            __atomic_load_n(&g_file_lock_active_count, __ATOMIC_ACQUIRE) == 0U, 1)) {
+        return;
+    }
     uint64_t pid = (uint64_t)sys_getpid();
     uint64_t ofd_id = (uint64_t)(desc_idx + 1);
     int released = 0;
@@ -293,6 +308,7 @@ static void file_locks_release_on_close(int desc_idx, uint8_t has_id,
             && e->owner_id == pid && e->vol_id == vol_id
             && e->obj_id == obj_id) {
             *e = (SiltFileLock){ 0 };
+            __atomic_fetch_sub(&g_file_lock_active_count, 1U, __ATOMIC_RELEASE);
             released = 1;
             continue;
         }
@@ -301,6 +317,7 @@ static void file_locks_release_on_close(int desc_idx, uint8_t has_id,
                 || e->owner_kind == SILT_LOCK_OWNER_FLOCK)
             && e->owner_id == ofd_id) {
             *e = (SiltFileLock){ 0 };
+            __atomic_fetch_sub(&g_file_lock_active_count, 1U, __ATOMIC_RELEASE);
             released = 1;
         }
     }
@@ -551,6 +568,9 @@ static int desc_alloc_locked(SiltSysKind kind, uint32_t handle, uint32_t rights,
             memcpy(g_silt_sys_descs[i].path, path, len);
             g_silt_sys_descs[i].path[len] = '\0';
         }
+        if (kind == SILT_SYS_SOCKET) {
+            __atomic_fetch_add(&g_silt_open_tcp_sockets, 1U, __ATOMIC_RELAXED);
+        }
         return i;
     }
     return -ENFILE;
@@ -568,19 +588,23 @@ static void fd_sync_cloexec_locked(int desc_idx) {
         return;
     }
     int all_cloexec = 1;
-    for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+    int hi = g_silt_fd_hi < SILT_SYS_FD_MAX ? g_silt_fd_hi : SILT_SYS_FD_MAX;
+    for (int fd = 0; fd < hi; fd++) {
         if (g_silt_sys_fds[fd].desc_idx != (uint16_t)(desc_idx + 1)) continue;
         if ((g_silt_sys_fds[fd].fd_flags & FD_CLOEXEC) == 0) {
             all_cloexec = 0;
             break;
         }
     }
+    uint8_t want = all_cloexec ? 1U : 0U;
+    if (d->handle_cloexec == want) return;
     uint32_t flags = all_cloexec ? HANDLE_FLAG_CLOEXEC : 0;
     if (d->handle) (void)sys_handle_set_flags(d->handle, flags);
     if ((d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_EVENTFD)
         && d->aux_handle) {
         (void)sys_handle_set_flags(d->aux_handle, flags);
     }
+    d->handle_cloexec = want;
 }
 
 static void fd_init_locked(void) {
@@ -612,6 +636,7 @@ static int fd_alloc_from_locked(int desc_idx, int min_fd, int fd_flags) {
             .desc_idx = (uint16_t)(desc_idx + 1),
             .fd_flags = (uint8_t)fd_flags,
         };
+        if (fd >= g_silt_fd_hi) g_silt_fd_hi = fd + 1;
         return fd;
     }
     return -EMFILE;
@@ -645,11 +670,16 @@ static SiltSysDesc desc_release_locked(int desc_idx) {
     }
     closed = *d;
     *d = (SiltSysDesc){ 0 };
+    if (closed.kind == SILT_SYS_SOCKET) {
+        __atomic_fetch_sub(&g_silt_open_tcp_sockets, 1U, __ATOMIC_RELAXED);
+    }
     return closed;
 }
 
 static void desc_close_detached(SiltSysDesc* d) {
     if (!d || d->kind == SILT_SYS_FREE) return;
+    if (d->wait_event) (void)sys_handle_close(d->wait_event);
+    if (d->aux_wait_event) (void)sys_handle_close(d->aux_wait_event);
     if (d->kind == SILT_SYS_SOCKET) {
         silt_sys_socket_close_id((int)d->handle);
     } else if (d->kind == SILT_SYS_UNIX_LISTEN) {
@@ -739,6 +769,10 @@ void silt_sys_desc_release(int desc_idx) {
 }
 
 void silt_sys_fd_after_fork_parent(void) {
+    if (__builtin_expect(
+            __atomic_load_n(&g_silt_open_tcp_sockets, __ATOMIC_RELAXED) == 0U, 1)) {
+        return;
+    }
     uint32_t sock_ids[SILT_SYS_DESC_MAX];
     int count = 0;
     silt_sys_lock(&g_silt_fd_lock);
@@ -757,35 +791,39 @@ void silt_sys_fd_after_fork_child(void) {
     silt_sys_drm_after_fork_child();
     silt_sys_snd_after_fork_child();
     silt_sys_syslog_reset_locks_in_child();
+    silt_sys_net_after_fork_child();
+    silt_sys_time_after_fork_child();
     silt_sys_lock_reset(&g_file_lock_mtx);
     // POSIX fcntl record locks are not inherited across fork(); clear them.
-    for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
-        if (g_file_locks[i].in_use
-            && g_file_locks[i].owner_kind == SILT_LOCK_OWNER_POSIX) {
-            g_file_locks[i] = (SiltFileLock){ 0 };
+    if (__atomic_load_n(&g_file_lock_active_count, __ATOMIC_RELAXED) != 0U) {
+        for (uint32_t i = 0; i < SILT_FILE_LOCK_MAX; i++) {
+            if (g_file_locks[i].in_use
+                && g_file_locks[i].owner_kind == SILT_LOCK_OWNER_POSIX) {
+                g_file_locks[i] = (SiltFileLock){ 0 };
+                __atomic_fetch_sub(&g_file_lock_active_count, 1U, __ATOMIC_RELAXED);
+            }
         }
     }
     silt_sys_lock_reset(&g_file_io_shm_lock);
-    if (g_file_io_shm_handle) {
-        (void)sys_handle_close(g_file_io_shm_handle);
+    for (uint32_t i = 0; i < SILT_FILE_IO_POOL_SLOTS; i++) {
+        if (g_file_io_shm_pool[i].handle) {
+            (void)sys_handle_close(g_file_io_shm_pool[i].handle);
+        }
+        g_file_io_shm_pool[i] = (SiltFileIoShmSlot){ 0 };
+        if (g_file_io_small_shm_pool[i].handle) {
+            (void)sys_handle_close(g_file_io_small_shm_pool[i].handle);
+        }
+        g_file_io_small_shm_pool[i] = (SiltFileIoShmSlot){ 0 };
     }
-    if (g_file_io_small_shm_handle) {
-        (void)sys_handle_close(g_file_io_small_shm_handle);
-    }
-    g_file_io_shm_handle = 0;
-    g_file_io_shm_map = NULL;
-    g_file_io_shm_in_use = 0;
-    g_file_io_small_shm_handle = 0;
-    g_file_io_small_shm_map = NULL;
-    g_file_io_small_shm_in_use = 0;
 }
 
 void silt_sys_fd_exit(void) {
     for (;;) {
         SiltSysDesc closed = { 0 };
         silt_sys_lock(&g_silt_fd_lock);
+        int hi = g_silt_fd_hi < SILT_SYS_FD_MAX ? g_silt_fd_hi : SILT_SYS_FD_MAX;
         if (g_silt_sys_fd_ready) {
-            for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+            for (int fd = 0; fd < hi; fd++) {
                 if (g_silt_sys_fds[fd].desc_idx) {
                     int idx = (int)g_silt_sys_fds[fd].desc_idx - 1;
                     g_silt_sys_fds[fd] = (SiltSysFd){ 0 };
@@ -796,7 +834,7 @@ void silt_sys_fd_exit(void) {
         }
         int done = 1;
         if (g_silt_sys_fd_ready) {
-            for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
+            for (int fd = 0; fd < hi; fd++) {
                 if (g_silt_sys_fds[fd].desc_idx) {
                     done = 0;
                     break;
@@ -815,18 +853,23 @@ void silt_sys_fd_exit(void) {
         }
         if (done) break;
     }
+    uint32_t to_unmap[SILT_FILE_IO_POOL_SLOTS * 2U];
+    size_t n_unmap = 0;
     silt_sys_lock(&g_file_io_shm_lock);
-    uint32_t cached = g_file_io_shm_handle;
-    uint32_t cached_small = g_file_io_small_shm_handle;
-    g_file_io_shm_handle = 0;
-    g_file_io_shm_map = NULL;
-    g_file_io_shm_in_use = 0;
-    g_file_io_small_shm_handle = 0;
-    g_file_io_small_shm_map = NULL;
-    g_file_io_small_shm_in_use = 0;
+    for (uint32_t i = 0; i < SILT_FILE_IO_POOL_SLOTS; i++) {
+        if (g_file_io_shm_pool[i].handle) {
+            to_unmap[n_unmap++] = g_file_io_shm_pool[i].handle;
+        }
+        g_file_io_shm_pool[i] = (SiltFileIoShmSlot){ 0 };
+        if (g_file_io_small_shm_pool[i].handle) {
+            to_unmap[n_unmap++] = g_file_io_small_shm_pool[i].handle;
+        }
+        g_file_io_small_shm_pool[i] = (SiltFileIoShmSlot){ 0 };
+    }
     silt_sys_unlock(&g_file_io_shm_lock);
-    if (cached) (void)sys_shm_unmap(cached);
-    if (cached_small) (void)sys_shm_unmap(cached_small);
+    for (size_t i = 0; i < n_unmap; i++) {
+        (void)sys_shm_unmap(to_unmap[i]);
+    }
 }
 
 long silt_sys_close(int fd) {
@@ -897,6 +940,7 @@ long silt_sys_dup3(int oldfd, int newfd, int flags) {
         .desc_idx = (uint16_t)(desc + 1),
         .fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0,
     };
+    if (newfd >= g_silt_fd_hi) g_silt_fd_hi = newfd + 1;
     g_silt_sys_descs[desc].references++;
     fd_sync_cloexec_locked(desc);
     silt_sys_unlock(&g_silt_fd_lock);
@@ -1496,60 +1540,46 @@ static long proc_statm_io(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov
     return (long)n;
 }
 
-static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
-                    off_t* offset_override) {
-    if (!buf && count > 0) return -EFAULT;
-    if (count == 0) return 0;
-
-    uint64_t offset = offset_override ? (uint64_t)*offset_override : d->offset;
-    NevaRemoteFileInfoV1 info = { 0 };
-    if (!writing && d->meta_cached) {
-        info.byte_size = d->cached_size;
-        info.change_generation = d->cached_change_gen;
-    } else {
-        int info_rc = silt_sys_query_file(d->handle, &info);
-        if (info_rc < 0) return info_rc;
-        if (!writing && (d->status_flags & O_ACCMODE) == O_RDONLY) {
-            d->cached_size = info.byte_size;
-            d->cached_change_gen = info.change_generation;
-            d->meta_cached = 1;
-        } else {
-            d->meta_cached = 0;
-        }
-    }
-    if (!writing) {
-        if (offset >= info.byte_size) return 0;
-        if (count > info.byte_size - offset) count = (size_t)(info.byte_size - offset);
-    } else if (!offset_override && (d->status_flags & O_APPEND) != 0) {
-        offset = info.byte_size;
-    }
-
-    int use_small = count <= SILT_SYS_FILE_IO_SMALL_BYTES;
-    int using_cached = 0;
+static int file_io_shm_acquire(int use_small, size_t count,
+                               uint32_t* shm_out, void** map_out,
+                               size_t* bytes_out, int* slot_idx_out) {
+    size_t shm_bytes = use_small ? SILT_SYS_FILE_IO_SMALL_BYTES : SILT_SYS_FILE_IO_BYTES;
+    SiltFileIoShmSlot* pool = use_small ? g_file_io_small_shm_pool : g_file_io_shm_pool;
+    int slot_idx = -1;
     uint32_t shm = 0;
     void* mapping = (void*)-1;
-    size_t shm_bytes = use_small ? SILT_SYS_FILE_IO_SMALL_BYTES : SILT_SYS_FILE_IO_BYTES;
-    uint32_t* slot_handle = use_small ? &g_file_io_small_shm_handle : &g_file_io_shm_handle;
-    void** slot_map = use_small ? &g_file_io_small_shm_map : &g_file_io_shm_map;
-    int* slot_in_use = use_small ? &g_file_io_small_shm_in_use : &g_file_io_shm_in_use;
 
     silt_sys_lock(&g_file_io_shm_lock);
-    if (!*slot_in_use) {
-        *slot_in_use = 1;
-        using_cached = 1;
-        shm = *slot_handle;
-        mapping = *slot_map ? *slot_map : (void*)-1;
+    for (uint32_t i = 0; i < SILT_FILE_IO_POOL_SLOTS; i++) {
+        if (!pool[i].in_use && pool[i].handle && pool[i].map) {
+            pool[i].in_use = 1;
+            slot_idx = (int)i;
+            shm = pool[i].handle;
+            mapping = pool[i].map;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        for (uint32_t i = 0; i < SILT_FILE_IO_POOL_SLOTS; i++) {
+            if (!pool[i].in_use) {
+                pool[i].in_use = 1;
+                slot_idx = (int)i;
+                shm = pool[i].handle;
+                mapping = pool[i].map ? pool[i].map : (void*)-1;
+                break;
+            }
+        }
     }
     silt_sys_unlock(&g_file_io_shm_lock);
 
-    if (using_cached && (!shm || mapping == (void*)-1)) {
+    if (slot_idx >= 0 && (!shm || mapping == (void*)-1)) {
         uint32_t fresh = sys_shm_create(shm_bytes);
         void* fresh_map = fresh ? sys_shm_map(fresh) : (void*)-1;
         if (fresh && fresh_map != (void*)-1) {
             (void)sys_handle_set_flags(fresh, HANDLE_FLAG_CLOEXEC);
             silt_sys_lock(&g_file_io_shm_lock);
-            *slot_handle = fresh;
-            *slot_map = fresh_map;
+            pool[slot_idx].handle = fresh;
+            pool[slot_idx].map = fresh_map;
             silt_sys_unlock(&g_file_io_shm_lock);
             shm = fresh;
             mapping = fresh_map;
@@ -1557,15 +1587,15 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
             if (fresh_map != (void*)-1) (void)sys_shm_unmap(fresh);
             else if (fresh) (void)sys_handle_close(fresh);
             silt_sys_lock(&g_file_io_shm_lock);
-            *slot_in_use = 0;
+            pool[slot_idx].in_use = 0;
             silt_sys_unlock(&g_file_io_shm_lock);
-            using_cached = 0;
+            slot_idx = -1;
         }
     }
-    if (!using_cached) {
+    if (slot_idx < 0) {
         shm_bytes = count <= 4096U ? 4096U
             : (count >= SILT_SYS_FILE_IO_BYTES ? SILT_SYS_FILE_IO_BYTES
-                                                : ((count + 4095U) & ~4095U));
+                                               : ((count + 4095U) & ~4095U));
         shm = sys_shm_create(shm_bytes);
         mapping = shm ? sys_shm_map(shm) : (void*)-1;
         if (!shm || mapping == (void*)-1) {
@@ -1574,6 +1604,194 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
             return -ENOMEM;
         }
     }
+    *shm_out = shm;
+    *map_out = mapping;
+    *bytes_out = shm_bytes;
+    *slot_idx_out = slot_idx;
+    return 0;
+}
+
+static void file_io_shm_release(int use_small, int slot_idx, uint32_t shm) {
+    if (slot_idx >= 0) {
+        SiltFileIoShmSlot* pool = use_small ? g_file_io_small_shm_pool : g_file_io_shm_pool;
+        silt_sys_lock(&g_file_io_shm_lock);
+        pool[slot_idx].in_use = 0;
+        silt_sys_unlock(&g_file_io_shm_lock);
+    } else if (shm) {
+        (void)sys_shm_unmap(shm);
+    }
+}
+
+int silt_sys_file_read_head(uint32_t handle, uint64_t change_gen,
+                            void* out, uint32_t len) {
+    if (!handle || !out || len == 0U || len > SILT_SYS_FILE_IO_SMALL_BYTES) {
+        return -EINVAL;
+    }
+    if (len <= SILT_FILE_IO_INLINE_MAX) {
+        _Alignas(8) uint8_t ibuf[NEVA_SERVICE_PAYLOAD_MAX];
+        NevaFileIoV1 req = {
+            .magic = NEVA_FILE_IO_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(req),
+            .offset = 0,
+            .data_region_handle = 0,
+            .data_offset = (uint32_t)sizeof(req),
+            .data_length = len,
+            .flags = SILT_FILE_IO_FLAG_INLINE,
+            .expected_change_generation = change_gen,
+            .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+        };
+        memcpy(ibuf, &req, sizeof(req));
+        NevaServiceResult res = silt_sys_service_call(
+            handle, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)ibuf,
+            0, NEVA_INVALID_HANDLE, (uint32_t)(sizeof(req) + len),
+            NEVA_DEADLINE_INFINITE);
+        if (res.status == NEVA_STATUS_OK) {
+            size_t got = (res.value > 0 && res.value <= len) ? (size_t)res.value : len;
+            memcpy(out, ibuf + sizeof(req), got);
+            return (int)got;
+        }
+        if (res.status != NEVA_STATUS_NOT_SUPPORTED
+            && res.status != NEVA_STATUS_INVALID_ARGUMENT) {
+            return -silt_sys_status_errno(res.status);
+        }
+    }
+    uint32_t shm = 0;
+    void* mapping = NULL;
+    size_t shm_bytes = 0;
+    int slot_idx = -1;
+    int arc = file_io_shm_acquire(1, len, &shm, &mapping, &shm_bytes, &slot_idx);
+    if (arc < 0) return arc;
+    uint32_t transfer = sys_handle_dup(
+        shm, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+    if (!transfer) {
+        file_io_shm_release(1, slot_idx, shm);
+        return -ENOMEM;
+    }
+    NevaFileIoV1 req = {
+        .magic = NEVA_FILE_IO_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(req),
+        .offset = 0,
+        .data_region_handle = transfer,
+        .data_offset = 0,
+        .data_length = len,
+        .expected_change_generation = change_gen,
+        .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+    };
+    NevaServiceResult rd = silt_sys_service_call(
+        handle, REMOTE_FILE_RPC_READ_AT, (uint64_t)(uintptr_t)&req,
+        0, transfer, sizeof(req), NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(transfer);
+    int ret;
+    if (rd.status == NEVA_STATUS_OK) {
+        size_t got = (rd.value > 0 && rd.value <= len) ? (size_t)rd.value : len;
+        memcpy(out, mapping, got);
+        ret = (int)got;
+    } else {
+        ret = -silt_sys_status_errno(rd.status);
+    }
+    file_io_shm_release(1, slot_idx, shm);
+    return ret;
+}
+
+static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
+                    off_t* offset_override) {
+    if (!buf && count > 0) return -EFAULT;
+    if (count == 0) return 0;
+
+    uint64_t offset = offset_override ? (uint64_t)*offset_override : d->offset;
+    int is_append = writing && !offset_override && (d->status_flags & O_APPEND) != 0;
+    NevaRemoteFileInfoV1 info = { 0 };
+    if (!is_append && d->meta_cached) {
+        info.byte_size = d->cached_size;
+        info.change_generation = d->cached_change_gen;
+    } else {
+        int info_rc = silt_sys_query_file(d->handle, &info);
+        if (info_rc < 0) return info_rc;
+        d->cached_size = info.byte_size;
+        d->cached_change_gen = info.change_generation;
+        d->meta_cached = 1;
+    }
+    if (!writing) {
+        if (offset >= info.byte_size) return 0;
+        if (count > info.byte_size - offset) count = (size_t)(info.byte_size - offset);
+    } else if (is_append) {
+        offset = info.byte_size;
+    }
+
+    // Inline small-I/O fast path (avoids SHM dup/map/unmap on <=4040 B reads/writes).
+    if (count <= SILT_FILE_IO_INLINE_MAX && !d->no_inline) {
+        _Alignas(8) uint8_t ibuf[NEVA_SERVICE_PAYLOAD_MAX];
+        int stale_retried = 0;
+        for (;;) {
+            NevaFileIoV1 req = {
+                .magic = NEVA_FILE_IO_MAGIC,
+                .version = NEVA_FILESYSTEM_ABI_VERSION,
+                .size = sizeof(req),
+                .offset = offset,
+                .data_region_handle = 0,
+                .data_offset = (uint32_t)sizeof(req),
+                .data_length = (uint32_t)count,
+                .flags = SILT_FILE_IO_FLAG_INLINE,
+                .expected_change_generation = info.change_generation,
+                .absolute_deadline_ns = NEVA_DEADLINE_INFINITE,
+            };
+            memcpy(ibuf, &req, sizeof(req));
+            if (writing) memcpy(ibuf + sizeof(req), buf, count);
+            uint32_t method = writing ? REMOTE_FILE_RPC_WRITE_AT : REMOTE_FILE_RPC_READ_AT;
+            NevaServiceResult res = silt_sys_service_call(
+                d->handle, method, (uint64_t)(uintptr_t)ibuf, 0,
+                NEVA_INVALID_HANDLE, (uint32_t)(sizeof(req) + count),
+                NEVA_DEADLINE_INFINITE);
+            if (res.status == NEVA_STATUS_OK) {
+                size_t moved = (res.value > 0 && res.value <= count)
+                    ? (size_t)res.value : count;
+                if (!writing) {
+                    memcpy(buf, ibuf + sizeof(req), moved);
+                } else {
+                    info.change_generation++;
+                    d->cached_change_gen = info.change_generation;
+                    if (offset + moved > d->cached_size) d->cached_size = offset + moved;
+                    d->meta_cached = 1;
+                }
+                if (!offset_override) d->offset = offset + moved;
+                return (long)moved;
+            }
+            if (res.status == NEVA_STATUS_STALE && !stale_retried) {
+                stale_retried = 1;
+                d->meta_cached = 0;
+                if (silt_sys_query_file(d->handle, &info) == 0) {
+                    d->cached_size = info.byte_size;
+                    d->cached_change_gen = info.change_generation;
+                    d->meta_cached = 1;
+                    if (!writing) {
+                        if (offset >= info.byte_size) return 0;
+                        if (count > info.byte_size - offset) {
+                            count = (size_t)(info.byte_size - offset);
+                        }
+                    } else if (is_append) {
+                        offset = info.byte_size;
+                    }
+                    continue;
+                }
+            }
+            if (res.status == NEVA_STATUS_NOT_SUPPORTED
+                || res.status == NEVA_STATUS_INVALID_ARGUMENT) {
+                d->no_inline = 1;
+                break;
+            }
+            return -silt_sys_status_errno(res.status);
+        }
+    }
+
+    int use_small = count <= SILT_SYS_FILE_IO_SMALL_BYTES;
+    uint32_t shm = 0;
+    void* mapping = (void*)-1;
+    size_t shm_bytes = 0;
+    int slot_idx = -1;
+    int arc = file_io_shm_acquire(use_small, count, &shm, &mapping, &shm_bytes, &slot_idx);
+    if (arc < 0) return arc;
 
     size_t done = 0;
     long err = 0;
@@ -1610,16 +1828,16 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
             stale_retried = 1;
             d->meta_cached = 0;
             if (silt_sys_query_file(d->handle, &info) == 0) {
+                d->cached_size = info.byte_size;
+                d->cached_change_gen = info.change_generation;
+                d->meta_cached = 1;
                 if (!writing) {
                     if (offset + done >= info.byte_size) break;
                     if (count > info.byte_size - offset) {
                         count = (size_t)(info.byte_size - offset);
                     }
-                    if ((d->status_flags & O_ACCMODE) == O_RDONLY) {
-                        d->cached_size = info.byte_size;
-                        d->cached_change_gen = info.change_generation;
-                        d->meta_cached = 1;
-                    }
+                } else if (is_append && done == 0) {
+                    offset = info.byte_size;
                 }
                 continue;
             }
@@ -1635,21 +1853,18 @@ static long file_io(SiltSysDesc* d, void* buf, size_t count, int writing,
         done += moved;
         if (moved < chunk) break;
     }
-    if (using_cached) {
-        silt_sys_lock(&g_file_io_shm_lock);
-        *slot_in_use = 0;
-        silt_sys_unlock(&g_file_io_shm_lock);
-    } else {
-        (void)sys_shm_unmap(shm);
-    }
+    file_io_shm_release(use_small, slot_idx, shm);
     if (err < 0) return err;
+    if (writing && done > 0) {
+        d->cached_change_gen = info.change_generation;
+        if (offset + done > d->cached_size) d->cached_size = offset + done;
+        d->meta_cached = 1;
+    }
     if (!offset_override) d->offset = offset + done;
     return (long)done;
 }
 
-static long fd_read_impl(int fd, void* buf, size_t count, off_t* off_ov) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
-    if (!d) return -EBADF;
+static long fd_read_desc(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov) {
     if ((d->status_flags & O_ACCMODE) == O_WRONLY) return -EBADF;
     if (!buf && count > 0) return -EFAULT;
     if (count == 0) return 0;
@@ -1698,9 +1913,7 @@ static long fd_read_impl(int fd, void* buf, size_t count, off_t* off_ov) {
     }
 }
 
-static long fd_write_impl(int fd, const void* buf, size_t count, off_t* off_ov) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
-    if (!d) return -EBADF;
+static long fd_write_desc(SiltSysDesc* d, const void* buf, size_t count, off_t* off_ov) {
     if ((d->status_flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (!buf && count > 0) return -EFAULT;
     if (count == 0) return 0;
@@ -1738,11 +1951,13 @@ static long fd_write_impl(int fd, const void* buf, size_t count, off_t* off_ov) 
 }
 
 long silt_sys_read(int fd, void* buf, size_t count) {
-    return fd_read_impl(fd, buf, count, NULL);
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    return d ? fd_read_desc(d, buf, count, NULL) : -EBADF;
 }
 
 long silt_sys_write(int fd, const void* buf, size_t count) {
-    return fd_write_impl(fd, buf, count, NULL);
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    return d ? fd_write_desc(d, buf, count, NULL) : -EBADF;
 }
 
 long silt_sys_pread64(int fd, void* buf, size_t count, off_t offset) {
@@ -1754,7 +1969,7 @@ long silt_sys_pread64(int fd, void* buf, size_t count, off_t offset) {
         && d->kind != SILT_SYS_PROC_FILE
         && d->kind != SILT_SYS_SYSFS_FILE
         && d->kind != SILT_SYS_SND_STAT) return -ESPIPE;
-    return fd_read_impl(fd, buf, count, &offset);
+    return fd_read_desc(d, buf, count, &offset);
 }
 
 long silt_sys_pwrite64(int fd, const void* buf, size_t count, off_t offset) {
@@ -1766,16 +1981,47 @@ long silt_sys_pwrite64(int fd, const void* buf, size_t count, off_t offset) {
         && d->kind != SILT_SYS_PROC_FILE
         && d->kind != SILT_SYS_SYSFS_FILE
         && d->kind != SILT_SYS_SND_STAT) return -ESPIPE;
-    return fd_write_impl(fd, buf, count, &offset);
+    return fd_write_desc(d, buf, count, &offset);
 }
 
 long silt_sys_readv(int fd, const struct iovec* iov, int iovcnt) {
     if (iovcnt < 0) return -EINVAL;
     if (!iov && iovcnt > 0) return -EFAULT;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (iovcnt > 1) {
+        size_t total_req = 0;
+        int nonempty = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            if (iov[i].iov_len == 0) continue;
+            nonempty++;
+            if (iov[i].iov_len > SILT_SYS_FILE_IO_SMALL_BYTES - total_req) {
+                total_req = SILT_SYS_FILE_IO_SMALL_BYTES + 1U;
+                break;
+            }
+            total_req += iov[i].iov_len;
+        }
+        if (nonempty > 1 && total_req <= SILT_SYS_FILE_IO_SMALL_BYTES) {
+            uint8_t bounce[SILT_SYS_FILE_IO_SMALL_BYTES];
+            long got = fd_read_desc(d, bounce, total_req, NULL);
+            if (got <= 0) return got;
+            size_t left = (size_t)got;
+            size_t off = 0;
+            for (int i = 0; i < iovcnt && left > 0; i++) {
+                size_t l = iov[i].iov_len;
+                if (l == 0) continue;
+                size_t n = left < l ? left : l;
+                memcpy(iov[i].iov_base, bounce + off, n);
+                off += n;
+                left -= n;
+            }
+            return got;
+        }
+    }
     long total = 0;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) continue;
-        long rc = silt_sys_read(fd, iov[i].iov_base, iov[i].iov_len);
+        long rc = fd_read_desc(d, iov[i].iov_base, iov[i].iov_len, NULL);
         if (rc < 0) return total > 0 ? total : rc;
         total += rc;
         if ((size_t)rc < iov[i].iov_len) break;
@@ -1786,10 +2032,51 @@ long silt_sys_readv(int fd, const struct iovec* iov, int iovcnt) {
 long silt_sys_writev(int fd, const struct iovec* iov, int iovcnt) {
     if (iovcnt < 0) return -EINVAL;
     if (!iov && iovcnt > 0) return -EFAULT;
+    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    if (!d) return -EBADF;
+    if (iovcnt > 1) {
+        size_t total_req = 0;
+        int nonempty = 0;
+        size_t cap = (d->kind == SILT_SYS_FILE)
+            ? SILT_SYS_FILE_IO_BYTES : SILT_SYS_FILE_IO_SMALL_BYTES;
+        for (int i = 0; i < iovcnt; i++) {
+            if (iov[i].iov_len == 0) continue;
+            nonempty++;
+            if (iov[i].iov_len > cap - total_req) {
+                total_req = cap + 1U;
+                break;
+            }
+            total_req += iov[i].iov_len;
+        }
+        if (nonempty > 1 && total_req <= SILT_SYS_FILE_IO_SMALL_BYTES) {
+            uint8_t bounce[SILT_SYS_FILE_IO_SMALL_BYTES];
+            size_t off = 0;
+            for (int i = 0; i < iovcnt; i++) {
+                if (iov[i].iov_len == 0) continue;
+                memcpy(bounce + off, iov[i].iov_base, iov[i].iov_len);
+                off += iov[i].iov_len;
+            }
+            return fd_write_desc(d, bounce, off, NULL);
+        }
+        if (nonempty > 1 && d->kind == SILT_SYS_FILE && total_req <= cap) {
+            uint8_t* heap_buf = (uint8_t*)malloc(total_req);
+            if (heap_buf) {
+                size_t off = 0;
+                for (int i = 0; i < iovcnt; i++) {
+                    if (iov[i].iov_len == 0) continue;
+                    memcpy(heap_buf + off, iov[i].iov_base, iov[i].iov_len);
+                    off += iov[i].iov_len;
+                }
+                long rc = fd_write_desc(d, heap_buf, off, NULL);
+                free(heap_buf);
+                return rc;
+            }
+        }
+    }
     long total = 0;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) continue;
-        long rc = silt_sys_write(fd, iov[i].iov_base, iov[i].iov_len);
+        long rc = fd_write_desc(d, iov[i].iov_base, iov[i].iov_len, NULL);
         if (rc < 0) return total > 0 ? total : rc;
         total += rc;
         if ((size_t)rc < iov[i].iov_len) break;
@@ -2111,8 +2398,12 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
             && info->descriptor_count <= SILT_EXEC_DESCRIPTOR_MAX) {
             _Static_assert(SILT_SYS_DESC_MAX > UINT8_MAX && SILT_SYS_FD_MAX > UINT8_MAX,
                            "fd tables exceed uint8 exec limits");
-            memset(g_silt_sys_fds, 0, sizeof(g_silt_sys_fds));
-            memset(g_silt_sys_descs, 0, sizeof(g_silt_sys_descs));
+            // g_silt_sys_fds and g_silt_sys_descs are demand-zero .bss; skip
+            // eager memset so startup avoids 144 dead page faults (SILT-C03).
+            if (g_silt_sys_fd_ready) {
+                memset(g_silt_sys_fds, 0, sizeof(g_silt_sys_fds));
+                memset(g_silt_sys_descs, 0, sizeof(g_silt_sys_descs));
+            }
             for (uint16_t i = 0; i < info->description_count; i++) {
                 const SiltExecDescriptionV2* src = &info->descriptions[i];
                 if (!is_exec_inheritable_kind((SiltSysKind)src->kind)) {
@@ -2133,8 +2424,12 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
                     .aux_handle = src->aux_handle,
                     .rights = src->rights,
                     .status_flags = sf,
+                    .dir_writable = 2U,
                     .offset = src->offset,
                 };
+                if (dst->kind == SILT_SYS_SOCKET) {
+                    __atomic_fetch_add(&g_silt_open_tcp_sockets, 1U, __ATOMIC_RELAXED);
+                }
                 if (dst->kind == SILT_SYS_SHM && dst->handle != 0) {
                     NevaVmObjectInfoV1 vmo_info = { 0 };
                     if ((NevaStatus)(int64_t)sys_rpc(
@@ -2161,6 +2456,9 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
                     .desc_idx = (uint16_t)(src->description + 1U),
                     .fd_flags = src->flags,
                 };
+                if ((int)src->descriptor >= g_silt_fd_hi) {
+                    g_silt_fd_hi = (int)src->descriptor + 1;
+                }
                 g_silt_sys_descs[src->description].references++;
             }
             g_silt_sys_fd_ready = 1;
@@ -2173,12 +2471,32 @@ void silt_sys_startup_init(uintptr_t exec_info_addr,
 }
 
 void silt_sys_init_self_exe(const char* argv0) {
+    // Defer $PATH walk until /proc/self/exe is actually read (SILT-C05).
+    g_silt_sys_exe[0] = '\0';
+    g_silt_sys_argv0[0] = '\0';
+    __atomic_store_n(&g_silt_sys_exe_resolved, 0, __ATOMIC_RELAXED);
     if (!argv0 || !argv0[0]) return;
+    size_t len = strnlen(argv0, NEVA_FS_PATH_MAX);
+    memcpy(g_silt_sys_argv0, argv0, len);
+    g_silt_sys_argv0[len] = '\0';
+}
+
+const char* silt_sys_get_self_exe(void) {
+    if (__builtin_expect(
+            __atomic_load_n(&g_silt_sys_exe_resolved, __ATOMIC_ACQUIRE), 1)) {
+        return g_silt_sys_exe;
+    }
+    const char* argv0 = g_silt_sys_argv0;
+    if (!argv0[0]) {
+        __atomic_store_n(&g_silt_sys_exe_resolved, 1, __ATOMIC_RELEASE);
+        return g_silt_sys_exe;
+    }
     if (strchr(argv0, '/') != NULL) {
         if (silt_sys_resolve_at_path(AT_FDCWD, argv0, g_silt_sys_exe) < 0) {
             g_silt_sys_exe[0] = '\0';
         }
-        return;
+        __atomic_store_n(&g_silt_sys_exe_resolved, 1, __ATOMIC_RELEASE);
+        return g_silt_sys_exe;
     }
 
     size_t alen = strlen(argv0);
@@ -2198,7 +2516,8 @@ void silt_sys_init_self_exe(const char* argv0) {
                 if (silt_sys_faccessat(AT_FDCWD, cand, X_OK, 0) == 0
                     && silt_sys_resolve_at_path(AT_FDCWD, cand,
                                                 g_silt_sys_exe) == 0) {
-                    return;
+                    __atomic_store_n(&g_silt_sys_exe_resolved, 1, __ATOMIC_RELEASE);
+                    return g_silt_sys_exe;
                 }
             }
         }
@@ -2210,4 +2529,6 @@ void silt_sys_init_self_exe(const char* argv0) {
         memcpy(g_silt_sys_exe, "/bin/", 5U);
         memcpy(g_silt_sys_exe + 5U, argv0, alen + 1U);
     }
+    __atomic_store_n(&g_silt_sys_exe_resolved, 1, __ATOMIC_RELEASE);
+    return g_silt_sys_exe;
 }

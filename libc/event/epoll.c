@@ -141,12 +141,6 @@ static uint32_t poll_to_epoll(short rev) {
     return ev;
 }
 
-static uint64_t epoll_now_ns(void) {
-    NevaStartupHandleV1 sys;
-    if (neva_startup_find("system", &sys) != NEVA_STATUS_OK) return 0;
-    return sys_rpc(sys.handle, SYSTEM_RPC_UPTIME, 0, 0) * 1000000ULL;
-}
-
 static void epoll_close_events(uint32_t* handles, size_t count) {
     for (size_t i = 0; i < count; i++) {
         if (handles[i]) (void)sys_handle_close(handles[i]);
@@ -205,7 +199,7 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
     if (timeout == 0) {
         deadline = 0;
     } else if (timeout > 0) {
-        uint64_t now = epoll_now_ns();
+        uint64_t now = silt_monotonic_ns();
         uint64_t delta = (uint64_t)timeout * 1000000ULL;
         deadline = (now > UINT64_MAX - delta) ? UINT64_MAX : (now + delta);
     }
@@ -219,7 +213,7 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
         int ready = epoll_scan(inst, events, maxevents, wait_entries, &wait_count);
         if (ready > 0 || timeout == 0) return ready;
 
-        uint64_t now = epoll_now_ns();
+        uint64_t now = silt_monotonic_ns();
         if (deadline != NEVA_DEADLINE_INFINITE && now >= deadline) return 0;
         if (sys_signal_epoch() != epoch) {
             errno = EINTR;
@@ -227,20 +221,23 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
         }
 
         size_t ev_count = 0;
+        size_t non_timer_wait = 0;
         uint64_t effective_deadline = deadline;
         for (size_t i = 0; i < wait_count; i++) {
             SiltEpollEntry* ent = &inst->entries[wait_entries[i]];
             short want = epoll_to_poll(ent->events);
             uint32_t ev = silt_descriptor_dup_wait_event(ent->fd, want);
             if (ev) ev_handles[ev_count++] = ev;
+            uint64_t tdl = 0;
             if ((want & POLLIN) != 0) {
-                uint64_t tdl = silt_timerfd_next_deadline_ns(ent->fd);
+                tdl = silt_timerfd_next_deadline_ns(ent->fd);
                 if (tdl != 0 && tdl != UINT64_MAX
                     && (effective_deadline == NEVA_DEADLINE_INFINITE
                         || tdl < effective_deadline)) {
                     effective_deadline = tdl;
                 }
             }
+            if (!ev && (tdl == 0 || tdl == UINT64_MAX)) non_timer_wait++;
         }
 
         // Re-check readiness after snapshotting wait events so transitions
@@ -258,6 +255,13 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
         }
 
         if (ev_count == 0) {
+            if (non_timer_wait == 0 && effective_deadline != NEVA_DEADLINE_INFINITE) {
+                if (silt_sleep_until_ns(effective_deadline, epoch) < 0) {
+                    errno = EINTR;
+                    return -1;
+                }
+                continue;
+            }
             uint64_t rem_ms = 5;
             if (effective_deadline != NEVA_DEADLINE_INFINITE) {
                 uint64_t rem_ns = effective_deadline > now
@@ -270,10 +274,10 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
             continue;
         }
 
-        NevaStatus status = (ev_count == 1)
-            ? sys_event_wait_epoch(ev_handles[0], effective_deadline, epoch)
-            : sys_event_wait_any_epoch(
-                  ev_handles, (uint32_t)ev_count, effective_deadline, epoch);
+        // Always use sys_event_wait_any_epoch even for ev_count == 1 so
+        // persistent max=1 TCPIP_DUP_EVENT wakeups broadcast cleanly (#181).
+        NevaStatus status = sys_event_wait_any_epoch(
+            ev_handles, (uint32_t)ev_count, effective_deadline, epoch);
         epoll_close_events(ev_handles, ev_count);
 
         if (status == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
@@ -281,7 +285,7 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
             return -1;
         }
         if (status == NEVA_STATUS_TIMED_OUT && deadline != NEVA_DEADLINE_INFINITE
-            && epoll_now_ns() >= deadline) {
+            && silt_monotonic_ns() >= deadline) {
             return epoll_scan(inst, events, maxevents, wait_entries, &dummy_wait);
         }
     }

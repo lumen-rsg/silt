@@ -54,6 +54,7 @@ void vi_update_window_size(void);
 // buffer.c
 void* vi_editor_alloc(size_t size);
 void vi_line_ensure_cap(Line* l, int needed);
+void vi_line_append_bytes(Line* l, const char* data, int len);
 void vi_line_insert_char(Line* l, int pos, char c);
 void vi_line_delete_char(Line* l, int pos);
 void vi_buffer_insert_line(int at);
@@ -68,7 +69,7 @@ void vi_restore_screen(void);
 void vi_draw_status_bar(void);
 void vi_editor_draw_all(void);
 void vi_editor_draw_current_line(void);
-void vi_ensure_cursor_visible(void);
+int vi_ensure_cursor_visible(void);
 void vi_clamp_cursor(void);
 
 // file_io.c

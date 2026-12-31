@@ -1,4 +1,5 @@
 #include "libneva.h"
+#include "silt_internal.h"
 #include "system.h"
 #include "time-helpers.h"
 
@@ -9,6 +10,11 @@
 #include <sys/times.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__aarch64__)
+extern uint64_t silt_arch_cntfrq(void);
+extern uint64_t silt_arch_cntpct(void);
+#endif
 
 static uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) {
     // Compute (a * b) / c using pure 64-bit arithmetic without libgcc helpers.
@@ -43,6 +49,14 @@ static uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) {
 static uint32_t g_time_sys_handle;
 static uint64_t g_time_counter_freq;
 static int g_time_freq_probed;
+#if defined(__aarch64__)
+static uint64_t g_time_counter_epoch;
+static int g_time_epoch_probed;
+#endif
+static uint64_t g_rt_base_ns;
+static uint64_t g_rt_base_mono_ns;
+static int g_rt_probed;
+static uint32_t g_sleep_event;
 
 static uint32_t time_system_handle(void) {
     if (g_time_sys_handle) return g_time_sys_handle;
@@ -53,7 +67,39 @@ static uint32_t time_system_handle(void) {
     return g_time_sys_handle;
 }
 
-static uint64_t silt_monotonic_ns(void) {
+uint64_t silt_monotonic_ns(void) {
+#if defined(__aarch64__)
+    if (!g_time_freq_probed) {
+        uint64_t freq = silt_arch_cntfrq();
+        if (freq != 0) g_time_counter_freq = freq;
+        g_time_freq_probed = 1;
+    }
+    if (g_time_counter_freq != 0) {
+        if (!g_time_epoch_probed) {
+            uint32_t sys_h = time_system_handle();
+            uint64_t ep = 0;
+            if (sys_h != 0) {
+                ep = sys_rpc(sys_h, SYSTEM_RPC_COUNTER_EPOCH, 0, 0);
+                if (ep == (uint64_t)-1) {
+                    uint64_t raw = silt_arch_cntpct();
+                    uint64_t up_ms = sys_rpc(sys_h, SYSTEM_RPC_UPTIME, 0, 0);
+                    uint64_t up_ticks = (up_ms / 1000ULL) * g_time_counter_freq
+                        + ((up_ms % 1000ULL) * g_time_counter_freq) / 1000ULL;
+                    ep = raw - up_ticks;
+                }
+            }
+            g_time_counter_epoch = ep;
+            g_time_epoch_probed = 1;
+        }
+        uint64_t ticks = silt_arch_cntpct() - g_time_counter_epoch;
+        uint64_t sec = ticks / g_time_counter_freq;
+        uint64_t rem = ticks % g_time_counter_freq;
+        uint64_t nsec = mul_div_u64(rem, 1000000000ULL, g_time_counter_freq);
+        if (sec > UINT64_MAX / 1000000000ULL) return UINT64_MAX;
+        uint64_t base = sec * 1000000000ULL;
+        return base > UINT64_MAX - nsec ? UINT64_MAX : base + nsec;
+    }
+#endif
     uint32_t sys_h = time_system_handle();
     if (!sys_h) return 0;
     if (!g_time_freq_probed) {
@@ -78,12 +124,55 @@ static uint64_t silt_monotonic_ns(void) {
 }
 
 static uint64_t silt_realtime_ns(void) {
-    uint32_t sys_h = time_system_handle();
-    if (sys_h) {
-        uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
-        if ((int64_t)rt > 0) return rt;
+    uint64_t mono = silt_monotonic_ns();
+    if (!g_rt_probed) {
+        uint32_t sys_h = time_system_handle();
+        if (sys_h) {
+            uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
+            if ((int64_t)rt > 0) {
+                g_rt_base_ns = rt;
+                g_rt_base_mono_ns = mono;
+            }
+        }
+        g_rt_probed = 1;
     }
-    return silt_monotonic_ns();
+    if (g_rt_base_ns != 0) {
+        uint64_t delta = mono >= g_rt_base_mono_ns ? (mono - g_rt_base_mono_ns) : 0;
+        return delta > UINT64_MAX - g_rt_base_ns ? UINT64_MAX : g_rt_base_ns + delta;
+    }
+    return mono;
+}
+
+int silt_sleep_until_ns(uint64_t target, uint64_t epoch) {
+    uint64_t now = silt_monotonic_ns();
+    while (now < target) {
+        if (!g_sleep_event) {
+            int64_t ev = sys_event_create(0, 1);
+            if (ev > 0 && ev <= UINT32_MAX) {
+                (void)sys_handle_set_flags((uint32_t)ev, HANDLE_FLAG_CLOEXEC);
+                g_sleep_event = (uint32_t)ev;
+            }
+        }
+        if (g_sleep_event) {
+            NevaStatus st = sys_event_wait_epoch(g_sleep_event, target, epoch);
+            if (st == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+                return -1;
+            }
+            if (st == NEVA_STATUS_TIMED_OUT) return 0;
+            if (st == NEVA_STATUS_BAD_HANDLE) {
+                g_sleep_event = 0;
+                continue;
+            }
+        } else {
+            uint64_t remaining_ns = target - now;
+            uint64_t rem_ms = (remaining_ns + 999999ULL) / 1000000ULL;
+            if (rem_ms == 0) rem_ms = 1;
+            sys_sleep(rem_ms > 60000ULL ? 60000ULL : rem_ms);
+            if (sys_signal_epoch() != epoch) return -1;
+        }
+        now = silt_monotonic_ns();
+    }
+    return 0;
 }
 
 int clock_gettime(clockid_t clock_id, struct timespec* ts) {
@@ -118,22 +207,15 @@ int nanosleep(const struct timespec* req, struct timespec* rem) {
     uint64_t target = duration_ns > UINT64_MAX - now ? UINT64_MAX : now + duration_ns;
     uint64_t epoch = sys_signal_epoch();
 
-    while (now < target) {
-        uint64_t remaining_ns = target - now;
-        uint64_t rem_ms = (remaining_ns + 999999ULL) / 1000000ULL;
-        uint64_t slice = rem_ms > 25ULL ? 25ULL : rem_ms;
-        if (slice == 0) slice = 1;
-        sys_sleep(slice);
-        now = silt_monotonic_ns();
-        if (sys_signal_epoch() != epoch) {
-            if (rem) {
-                uint64_t left = target > now ? target - now : 0;
-                rem->tv_sec = (time_t)(left / 1000000000ULL);
-                rem->tv_nsec = (long)(left % 1000000000ULL);
-            }
-            errno = EINTR;
-            return -1;
+    if (silt_sleep_until_ns(target, epoch) < 0) {
+        if (rem) {
+            now = silt_monotonic_ns();
+            uint64_t left = target > now ? target - now : 0;
+            rem->tv_sec = (time_t)(left / 1000000000ULL);
+            rem->tv_nsec = (long)(left % 1000000000ULL);
         }
+        errno = EINTR;
+        return -1;
     }
     return 0;
 }

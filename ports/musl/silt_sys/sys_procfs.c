@@ -1166,19 +1166,21 @@ long silt_sys_proc_readlink(const char* norm, char* buf, size_t bufsiz) {
 
     char target[NEVA_FS_PATH_MAX + 1U];
     if (strcmp(pt.leaf, "self") == 0) {
-        ProcStrBuf sb = { 0 };
-        if (sb_append_u64(&sb, pt.pid) < 0) {
-            sb_free(&sb);
-            return -ENOMEM;
-        }
-        size_t len = sb.len < sizeof(target) - 1U ? sb.len : sizeof(target) - 1U;
-        memcpy(target, sb.data, len);
-        target[len] = '\0';
-        sb_free(&sb);
+        char rev[16];
+        size_t r = 0;
+        uint64_t v = pt.pid;
+        do {
+            rev[r++] = (char)('0' + (v % 10ULL));
+            v /= 10ULL;
+        } while (v != 0ULL);
+        for (size_t i = 0; i < r; i++) target[i] = rev[r - 1U - i];
+        target[r] = '\0';
     } else if (strcmp(pt.leaf, "exe") == 0) {
-        if (pt.pid == (uint32_t)sys_getpid() && g_silt_sys_exe[0] == '/') {
-            size_t len = strnlen(g_silt_sys_exe, sizeof(target) - 1U);
-            memcpy(target, g_silt_sys_exe, len);
+        const char* self_exe = (pt.pid == (uint32_t)sys_getpid())
+            ? silt_sys_get_self_exe() : NULL;
+        if (self_exe && self_exe[0] == '/') {
+            size_t len = strnlen(self_exe, sizeof(target) - 1U);
+            memcpy(target, self_exe, len);
             target[len] = '\0';
         } else {
             NevaProcInfoExV1 e = { 0 };

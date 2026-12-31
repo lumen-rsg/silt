@@ -50,14 +50,17 @@ silt_crt_sources = files(
   'arch/' + silt_arch + '/crt0.S',
 )
 silt_libc_sources = silt_libc_core_sources + silt_crt_sources
-if silt_arch == 'mips32'
+if silt_arch == 'arm64'
+  silt_libc_core_sources += files('arch/arm64/clock.S')
+  silt_libc_sources += files('arch/arm64/clock.S')
+elif silt_arch == 'mips32'
   silt_libc_sources += files('arch/mips32/softfloat.c')
 endif
 silt_libc_c_args = silt_arch_c_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fno-builtin',
-  '-Os',
+  silt_headless ? '-Os' : '-O2',
   '-Wall',
   '-Wextra',
   '-Wpedantic',

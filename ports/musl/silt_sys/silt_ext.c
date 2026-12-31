@@ -369,11 +369,42 @@ void silt_sys_signal_unwind(uintptr_t target_sp) {
 
 SiltSysLock g_silt_fd_lock;
 
+__attribute__((noinline, cold))
+NevaServiceResult silt_sys_service_call_retry(
+        uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+        uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline,
+        NevaServiceResult first) {
+    // Only yield briefly for transient kernel port-queue bursts; never burn
+    // 100+ ms sleeping on permanent resource quota errors (SILT-C11).
+    NevaServiceResult res = first;
+    for (uint32_t attempt = 0; attempt < 8U; attempt++) {
+        sys_yield();
+        res = sys_service_call(
+            remote, method, arg0, arg1, transfer_handle,
+            payload_length, deadline);
+        if (res.status != NEVA_STATUS_LIMIT_REACHED) return res;
+    }
+    return res;
+}
+
 void silt_sys_lock(SiltSysLock* lock) {
     uint32_t expected = 0U;
-    if (__atomic_compare_exchange_n(&lock->state, &expected, 1U, 0,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (__builtin_expect(__atomic_compare_exchange_n(
+            &lock->state, &expected, 1U, 0,
+            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
         return;
+    }
+    for (unsigned spin = 0; spin < 24U; spin++) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+        if (__atomic_load_n(&lock->state, __ATOMIC_RELAXED) == 0U) {
+            uint32_t zero = 0U;
+            if (__atomic_compare_exchange_n(&lock->state, &zero, 1U, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                return;
+            }
+        }
     }
     for (;;) {
         uint32_t cur = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);

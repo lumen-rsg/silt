@@ -31,6 +31,10 @@ int _dl_tls_get_module(size_t index, void** image_out, size_t* filesz_out,
     return -1;
 }
 
+void _dl_tls_destroy_thread(uintptr_t tp) {
+    (void)tp;
+}
+
 void _dl_run_init_arrays(void) {
     for (SiltInitFn* fn = __init_array_start; fn < __init_array_end; fn++) {
         if (*fn) (*fn)();

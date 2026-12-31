@@ -25,8 +25,47 @@ void ldso_self_relocate(uintptr_t base, const LdsoElf64Dyn* dyn) {
     }
 }
 
-static void write_u64(uintptr_t addr, uint64_t value) {
-    ld_memcpy((void*)addr, &value, sizeof(value));
+static inline void write_u64(uintptr_t addr, uint64_t value) {
+    __builtin_memcpy((void*)addr, &value, sizeof(value));
+}
+
+static inline void init_rw_seg_cache(const LdsoObject* obj,
+                                     uintptr_t* rw_start, uintptr_t* rw_end) {
+    *rw_start = 0;
+    *rw_end = 0;
+    for (size_t i = 0; i < obj->segment_count && i < LDSO_MAX_SEGMENTS; i++) {
+        const LdsoSegment* seg = &obj->segments[i];
+        if ((seg->prot & LDSO_SEG_PROT_W) != 0U && seg->len > 0U) {
+            uintptr_t end = 0;
+            if (!__builtin_add_overflow(seg->start, seg->len, &end)) {
+                *rw_start = seg->start;
+                *rw_end = end;
+                return;
+            }
+        }
+    }
+}
+
+static inline int reloc_range_writable(const LdsoObject* obj, uintptr_t addr,
+                                       size_t len, uintptr_t* rw_start,
+                                       uintptr_t* rw_end) {
+    uintptr_t s = *rw_start;
+    uintptr_t e = *rw_end;
+    if (__builtin_expect(addr >= s && e > s && len <= e - s && addr <= e - len, 1)) {
+        return 1;
+    }
+    for (size_t i = 0; i < obj->segment_count && i < LDSO_MAX_SEGMENTS; i++) {
+        const LdsoSegment* seg = &obj->segments[i];
+        if ((seg->prot & LDSO_SEG_PROT_W) == 0U || seg->len == 0U) continue;
+        uintptr_t seg_end = 0;
+        if (__builtin_add_overflow(seg->start, seg->len, &seg_end)) continue;
+        if (addr >= seg->start && len <= seg->len && addr <= seg_end - len) {
+            *rw_start = seg->start;
+            *rw_end = seg_end;
+            return 1;
+        }
+    }
+    return ldso_obj_range_valid(obj, addr, len, LDSO_SEG_PROT_W);
 }
 
 static int apply_rela_table(LdsoState* state, LdsoObject* obj,
@@ -36,8 +75,40 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
     if (!table || !size_bytes) return 0;
     if (ent_size < sizeof(LdsoElf64Rela)) ent_size = sizeof(LdsoElf64Rela);
     uintptr_t load_bias = obj->load_bias;
+    uintptr_t rw_start = 0;
+    uintptr_t rw_end = 0;
+    init_rw_seg_cache(obj, &rw_start, &rw_end);
 
-    for (size_t off = 0;
+    size_t off = 0;
+    if (!irelative_pass && ent_size == sizeof(LdsoElf64Rela)
+        && rw_end > rw_start && (rw_end - rw_start) >= sizeof(uint64_t)) {
+        size_t count = size_bytes / sizeof(LdsoElf64Rela);
+        size_t idx = 0;
+        for (; idx < count; idx++) {
+            const LdsoElf64Rela* r = &table[idx];
+            if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) break;
+            uintptr_t target_addr = 0;
+            if (r->r_offset > (uint64_t)UINTPTR_MAX
+                || __builtin_add_overflow(load_bias, (uintptr_t)r->r_offset,
+                                          &target_addr)) {
+                ld_set_error(state, "relocation address overflow in ", obj->soname);
+                return -1;
+            }
+            if (__builtin_expect(
+                    !(target_addr >= rw_start
+                      && target_addr <= rw_end - sizeof(uint64_t)), 0)
+                && !reloc_range_writable(obj, target_addr, sizeof(uint64_t),
+                                         &rw_start, &rw_end)) {
+                ld_set_error(state, "relocation target out of bounds in ",
+                             obj->soname);
+                return -1;
+            }
+            write_u64(target_addr, (uint64_t)load_bias + (uint64_t)r->r_addend);
+        }
+        off = idx * sizeof(LdsoElf64Rela);
+    }
+
+    for (;
          off <= size_bytes && size_bytes - off >= sizeof(LdsoElf64Rela);) {
         const LdsoElf64Rela* r =
             (const LdsoElf64Rela*)((const uint8_t*)table + off);
@@ -71,8 +142,8 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
         }
 
         if (type == R_AARCH64_RELATIVE) {
-            if (!ldso_obj_range_valid(obj, target_addr, sizeof(uint64_t),
-                                      LDSO_SEG_PROT_W)) {
+            if (!reloc_range_writable(obj, target_addr, sizeof(uint64_t),
+                                      &rw_start, &rw_end)) {
                 ld_set_error(state, "relocation target out of bounds in ",
                              obj->soname);
                 return -1;
@@ -84,8 +155,8 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
         }
 
         if (type == R_AARCH64_IRELATIVE) {
-            if (!ldso_obj_range_valid(obj, target_addr, sizeof(uint64_t),
-                                      LDSO_SEG_PROT_W)) {
+            if (!reloc_range_writable(obj, target_addr, sizeof(uint64_t),
+                                      &rw_start, &rw_end)) {
                 ld_set_error(state, "IFUNC target out of bounds in ",
                              obj->soname);
                 return -1;
@@ -108,8 +179,8 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
         size_t write_len = (type == R_AARCH64_TLSDESC)
             ? (2U * sizeof(uint64_t)) : sizeof(uint64_t);
         if (type != R_AARCH64_COPY
-            && !ldso_obj_range_valid(obj, target_addr, write_len,
-                                     LDSO_SEG_PROT_W)) {
+            && !reloc_range_writable(obj, target_addr, write_len,
+                                     &rw_start, &rw_end)) {
             ld_set_error(state, "relocation target out of bounds in ",
                          obj->soname);
             return -1;

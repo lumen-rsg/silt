@@ -63,14 +63,26 @@ static void ensure_requester_closure(LdsoState* state,
 
         while (head < tail) {
             const LdsoObject* cur = &state->objects[queue[head++]];
-            for (size_t i = 0; i < cur->needed_count; i++) {
-                LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
-                if (!dep) continue;
-                size_t dep_idx = (size_t)(dep - state->objects);
-                if (dep_idx < state->object_count
-                    && !state->closure_mask[dep_idx]) {
-                    state->closure_mask[dep_idx] = 1U;
-                    queue[tail++] = dep_idx;
+            if (cur->dep_count > 0U) {
+                for (size_t i = 0; i < cur->dep_count; i++) {
+                    size_t dep_idx = cur->dep_indices[i];
+                    if (dep_idx < state->object_count
+                        && state->objects[dep_idx].used
+                        && !state->closure_mask[dep_idx]) {
+                        state->closure_mask[dep_idx] = 1U;
+                        queue[tail++] = dep_idx;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < cur->needed_count; i++) {
+                    LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
+                    if (!dep) continue;
+                    size_t dep_idx = (size_t)(dep - state->objects);
+                    if (dep_idx < state->object_count
+                        && !state->closure_mask[dep_idx]) {
+                        state->closure_mask[dep_idx] = 1U;
+                        queue[tail++] = dep_idx;
+                    }
                 }
             }
         }
@@ -79,10 +91,16 @@ static void ensure_requester_closure(LdsoState* state,
     state->closure_generation = state->resolve_generation;
 }
 
+static inline uint32_t sym_cache_index(uint32_t gnu_hash, uint32_t ver_hash) {
+    uint32_t mixed = gnu_hash ^ (ver_hash * 0x9E3779B1U);
+    return (mixed ^ (mixed >> 11)) & (LDSO_SYM_CACHE_SETS - 1U);
+}
+
 static void sym_cache_store(LdsoState* state, uint32_t hash,
-                            const char* name, uint64_t addr,
+                            const char* name, uint32_t ver_hash,
+                            const char* ver_name, uint64_t addr,
                             const LdsoElf64Sym* sym, const LdsoObject* def_obj) {
-    LdsoSymCacheEntry* ways = state->sym_cache[hash & (LDSO_SYM_CACHE_SETS - 1U)];
+    LdsoSymCacheEntry* ways = state->sym_cache[sym_cache_index(hash, ver_hash)];
     uint32_t slot = 0U;
     if (ways[0].generation == state->resolve_generation) {
         if (ways[1].generation != state->resolve_generation) {
@@ -95,7 +113,9 @@ static void sym_cache_store(LdsoState* state, uint32_t hash,
     ways[slot] = (LdsoSymCacheEntry){
         .generation = state->resolve_generation,
         .hash = hash,
+        .ver_hash = ver_hash,
         .name = name,
+        .ver_name = ver_name,
         .addr = addr,
         .sym = sym,
         .def_obj = def_obj,
@@ -112,17 +132,24 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
     if (state->resolve_generation == 0U) state->resolve_generation = 1U;
 
     uint32_t gnu_hash = ldso_gnu_hash(name);
-    int use_global_cache = (!skip_copy_main && (!ver || !ver->name)
-                            && (!requester || requester->global));
+    const char* ver_name = (ver && ver->name) ? ver->name : NULL;
+    uint32_t ver_hash = ver_name
+        ? (ver->hash ? ver->hash : ldso_gnu_hash(ver_name)) : 0U;
+    int use_global_cache = (!skip_copy_main && (!requester || requester->global));
     if (use_global_cache) {
         LdsoSymCacheEntry* ways =
-            state->sym_cache[gnu_hash & (LDSO_SYM_CACHE_SETS - 1U)];
+            state->sym_cache[sym_cache_index(gnu_hash, ver_hash)];
         for (uint32_t w = 0U; w < LDSO_SYM_CACHE_WAYS; w++) {
             const LdsoSymCacheEntry* cached = &ways[w];
             if (cached->generation == state->resolve_generation
                 && cached->hash == gnu_hash
+                && cached->ver_hash == ver_hash
                 && cached->name
-                && (cached->name == name || ld_strcmp(cached->name, name) == 0)) {
+                && (cached->name == name || ld_strcmp(cached->name, name) == 0)
+                && ((!cached->ver_name && !ver_name)
+                    || (cached->ver_name && ver_name
+                        && (cached->ver_name == ver_name
+                            || ld_strcmp(cached->ver_name, ver_name) == 0)))) {
                 *addr_out = cached->addr;
                 if (sym_out) *sym_out = cached->sym;
                 if (def_obj_out) *def_obj_out = cached->def_obj;
@@ -136,8 +163,7 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
         }
     }
 
-    if (requester) ensure_requester_closure(state, requester);
-
+    int closure_ready = 0;
     int sysv_ready = 0;
     uint32_t sysv_hash = 0;
     int found_weak = 0;
@@ -149,9 +175,13 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
         const LdsoObject* obj = &state->objects[i];
         if (!obj->used) continue;
         if (skip_copy_main && obj->is_main) continue;
-        if (!obj->global && obj != requester
-            && (!requester || !state->closure_mask[i])) {
-            continue;
+        if (!obj->global && obj != requester) {
+            if (!requester) continue;
+            if (!closure_ready) {
+                ensure_requester_closure(state, requester);
+                closure_ready = 1;
+            }
+            if (!state->closure_mask[i]) continue;
         }
 
         uint64_t addr = 0;
@@ -173,7 +203,7 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
                 if (use_global_cache && obj->global && obj->strtab
                     && sym->st_name < obj->strsz) {
                     sym_cache_store(state, gnu_hash, obj->strtab + sym->st_name,
-                                    addr, sym, obj);
+                                    ver_hash, ver_name, addr, sym, obj);
                 }
                 return 0;
             }
@@ -187,7 +217,7 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
             && weak_obj->strtab && weak_sym
             && weak_sym->st_name < weak_obj->strsz) {
             sym_cache_store(state, gnu_hash, weak_obj->strtab + weak_sym->st_name,
-                            weak_addr, weak_sym, weak_obj);
+                            ver_hash, ver_name, weak_addr, weak_sym, weak_obj);
         }
         return 0;
     }
