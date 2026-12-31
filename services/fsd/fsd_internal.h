@@ -9,11 +9,13 @@
 #include "shm.h"
 
 #define INITD_CONTROL_READY 1U
-#define FSD_QUEUE_DEPTH 8U
+#define FSD_QUEUE_DEPTH 16U
 #define FSD_DATA_BYTES 4096U
-#define FSD_DATA_BYTES_MAX 65536U
+#define FSD_DATA_BYTES_MAX NEVA_BLOCK_DATA_REGION_MAX
 #define FSD_MAX_REQUEST_SECTORS 128U
 #define FSD_FILE_IO_BYTES 65536U
+#define FSD_FILE_IO_FLAG_INLINE (1U << 0)
+#define FSD_FILE_IO_INLINE_MAX (NEVA_SERVICE_PAYLOAD_MAX - sizeof(NevaFileIoV1))
 #define FSD_DIRECTORY_OBJECT_OFFSET 0x100ULL
 #define FSD_FILE_OBJECT_OFFSET 0x200ULL
 #define FSD_PAGER_OBJECT_OFFSET 0x300ULL
@@ -24,14 +26,19 @@
 #define FSD_OVERLAY_PAGE_COUNT 2U
 #define FSD_OVERLAY_DATA_MAX (FSD_OVERLAY_PAGE_COUNT * USER_PAGE_SIZE)
 #define FSD_PAGER_BINDING_MAX 2048U
-#define FSD_PAGER_CONTROL_MAX 256U
+#define FSD_PAGER_CONTROL_MAX 384U
 #define FSD_PAGER_OID_HASH_SIZE 4096U
 #define FSD_PAGER_NODE_HASH_SIZE 1024U
 #define FSD_ORPHAN_MAX 64U
 #define FSD_FILE_LOCK_MAX 128U
-#define FSD_FAT32_NODE_MAX 256U
+#define FSD_FAT32_NODE_MAX 512U
+#define FSD_FAT32_HASH_SIZE 1024U
+#define FSD_EXT4_GDT_CACHE_MAX 256U
 #define FSD_DELEGATED_CRED_MAGIC 0x56435244ULL
 #define FSD_BATCH_LOOKUP_MAGIC 0x56424C4BULL
+#define FSD_LOOKUP_META_MAGIC16 0x4D44ULL
+#define FSD_EPOCH_REQ_MAGIC 0x56455043ULL
+#define FSD_EPOCH_MAGIC 0x31504546U
 #define FSD_FILE_RPC_LOCK 9U
 #define FSD_FILE_LOCK_MAGIC 0x314B4C46U
 #define FSD_FILE_LOCK_SHARED 1U
@@ -63,12 +70,34 @@
     (FSD_JOURNAL_PAYLOAD_SECTOR + FSD_OVERLAY_SECTORS)
 #define FSD_JOURNAL_MAGIC 0x314A3542U // "B5J1"
 #define FSD_OVERLAY_MAGIC 0x31573542U // "B5W1"
+#define FSD_WORKER_COUNT_MAX 2U
 
 typedef enum {
     FSD_FAT32 = 1,
     FSD_EXT4 = 2,
     FSD_NEVFS = 3,
 } FsdKind;
+
+typedef struct {
+    uint32_t flag[2];
+    uint32_t turn;
+    uint32_t waiters[2];
+} FsdMutex;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t ns_epoch;
+    uint32_t dac_epoch;
+} FsdEpochPageV1;
+
+typedef struct {
+    uint8_t opcode;
+    uint8_t flags;
+    uint64_t sector;
+    uint32_t sector_count;
+    uint8_t* bytes;
+} FsdBlockBatchReq;
 
 typedef struct {
     const char* name;
@@ -114,6 +143,7 @@ typedef struct {
     uint64_t backing_generation;
     uint64_t size_bytes;
     uint64_t last_used_seq;
+    uint64_t last_fault_page;
     uint64_t dirty_generation[FSD_OVERLAY_PAGE_COUNT];
     uint32_t vmo_control;
     uint32_t pager;
@@ -121,6 +151,12 @@ typedef struct {
     uint32_t inode_generation;
     int16_t next_oid_slot;
     int16_t next_node_slot;
+    int16_t free_next;
+    int16_t lru_prev;
+    int16_t lru_next;
+    uint16_t cached_pages;
+    uint8_t fault_seq_count;
+    uint8_t has_faulted;
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
     uint8_t async_batch_delay_injected;
@@ -160,6 +196,9 @@ typedef struct {
     uint32_t dir_sector_lo;
     uint16_t dir_offset;
     uint32_t size;
+    uint32_t cur_cluster_idx;
+    uint32_t cur_cluster;
+    int16_t next_hash;
 } FsdFat32Node;
 
 typedef struct {
@@ -172,7 +211,9 @@ typedef struct {
     uint64_t data_start;
     uint32_t total_clusters;
     FsdFat32Node nodes[FSD_FAT32_NODE_MAX];
+    int16_t hash_head[FSD_FAT32_HASH_SIZE];
     uint32_t node_count;
+    uint8_t hash_ready;
 } FsdFat32State;
 
 typedef struct {
@@ -185,6 +226,9 @@ typedef struct {
     uint32_t desc_size;
     uint32_t first_data_block;
     uint32_t gdt_block;
+    uint32_t num_groups;
+    uint32_t gdt_cached_groups;
+    uint64_t group_inode_table[FSD_EXT4_GDT_CACHE_MAX];
 } FsdExt4State;
 
 typedef struct {
@@ -205,12 +249,18 @@ _Static_assert(sizeof(FsdJournalHeader) == 512,
                "FsdJournalHeader layout changed");
 
 typedef struct {
+    FsdMutex lock;
+    uintptr_t worker_stack_lo;
+    uintptr_t worker_stack_hi;
+    uint8_t threaded;
     FsdKind kind;
     uint32_t volume;
     uint32_t system;
     uint32_t queue;
     uint32_t ring_handle;
     uint32_t data_handle;
+    uint32_t epoch_shm_handle;
+    FsdEpochPageV1* epoch_page;
     uint32_t pager;
     uint32_t exec_pager;
     NevaBlockRingHeaderV1* ring;
@@ -220,9 +270,12 @@ typedef struct {
     uint64_t provider_id;
     uint64_t file_start_sector;
     uint64_t file_size;
+    uint64_t next_block_req_id;
     uint32_t volume_generation;
     uint32_t max_request_sectors;
+    uint32_t queue_depth;
     uint32_t data_bytes;
+    uint32_t data_alloc_bytes;
     uint32_t health_generation;
     uint32_t directory_generation;
     FsdNode nodes[FSD_NODE_MAX];
@@ -238,10 +291,14 @@ typedef struct {
     FsdPagerBinding pager_bindings[FSD_PAGER_BINDING_MAX];
     int16_t pager_oid_hash[FSD_PAGER_OID_HASH_SIZE];
     int16_t pager_node_hash[FSD_PAGER_NODE_HASH_SIZE];
+    int16_t pager_free_head;
+    int16_t pager_lru_head;
+    int16_t pager_lru_tail;
     uint32_t pager_control_count;
     uint8_t pager_hash_ready;
     uint64_t pager_use_seq;
     FsdPageCacheEntry page_cache[FSD_PAGE_CACHE_MAX];
+    uint32_t page_cache_count;
     uint64_t page_cache_sequence;
     uint64_t page_cache_policy_evictions;
     uint64_t page_cache_busy_victims;
@@ -255,10 +312,137 @@ typedef struct {
     uint8_t ext4_dynamic;
     FsdOrphan orphans[FSD_ORPHAN_MAX];
     uint32_t orphan_count;
+    uint32_t orphan_cursor;
+    uint64_t pager_opened_bloom[4];
     FsdFileLockEntry file_locks[FSD_FILE_LOCK_MAX];
+    uint32_t active_lock_count;
     NevfsFs nevfs;
     uint8_t nevfs_native;
+    uint8_t wb_passthrough;
 } FsdState;
+
+static inline uint32_t fsd_self_slot(const FsdState* state) {
+    uint8_t stack_probe = 0;
+    uintptr_t sp = (uintptr_t)&stack_probe;
+    return (sp >= state->worker_stack_lo && sp < state->worker_stack_hi) ? 1U : 0U;
+}
+
+// 2-thread generation-stamped Peterson mutex with sys_futex slow path.
+// Uses only load/store/fence atomics (zero outline-atomic libgcc helpers on
+// ARM64 or MIPS32, zero inline asm). Each slot owns flag[me] exclusively:
+// even=unlocked, odd=locked; bumping flag[me] g1->g2 (+2, still odd) AFTER
+// storing turn=other and waking waiters[other] closes the preemption window
+// between flag[me]=g1 and turn=other. Lock/unlock steps +4 (parity preserved
+// across 32-bit wrap).
+static inline void fsd_mutex_lock(FsdMutex* m, uint32_t me) {
+    uint32_t other = me ^ 1U;
+    uint32_t g1 = m->flag[me] + 1U;
+    __atomic_store_n(&m->flag[me], g1, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->turn, other, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t g2 = g1 + 2U;
+    __atomic_store_n(&m->flag[me], g2, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&m->waiters[other], __ATOMIC_ACQUIRE) != 0U) {
+        (void)sys_futex((uintptr_t)&m->flag[me],
+                        NEVA_FUTEX_WAKE | NEVA_FUTEX_PRIVATE,
+                        1U, 0, 0, 0);
+    }
+
+    uint32_t spins = 0U;
+    for (;;) {
+        uint32_t ov = __atomic_load_n(&m->flag[other], __ATOMIC_ACQUIRE);
+        if ((ov & 1U) == 0U
+            || __atomic_load_n(&m->turn, __ATOMIC_ACQUIRE) != other) {
+            break;
+        }
+        if (spins < 64U) {
+            neva_cpu_relax();
+            spins++;
+        } else {
+            __atomic_store_n(&m->waiters[me], 1U, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            uint32_t ov2 = __atomic_load_n(&m->flag[other], __ATOMIC_ACQUIRE);
+            if (ov2 == ov
+                && __atomic_load_n(&m->turn, __ATOMIC_ACQUIRE) == other) {
+                (void)sys_futex((uintptr_t)&m->flag[other],
+                                NEVA_FUTEX_WAIT | NEVA_FUTEX_PRIVATE,
+                                ov, NEVA_DEADLINE_INFINITE, 0, 0);
+            }
+            __atomic_store_n(&m->waiters[me], 0U, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+static inline void fsd_mutex_unlock(FsdMutex* m, uint32_t me) {
+    uint32_t other = me ^ 1U;
+    uint32_t next_gen = m->flag[me] + 1U;
+    __atomic_store_n(&m->flag[me], next_gen, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&m->waiters[other], __ATOMIC_ACQUIRE) != 0U) {
+        (void)sys_futex((uintptr_t)&m->flag[me],
+                        NEVA_FUTEX_WAKE | NEVA_FUTEX_PRIVATE,
+                        1U, 0, 0, 0);
+    }
+}
+
+static inline void fsd_lock(FsdState* state) {
+    if (state && state->threaded) {
+        fsd_mutex_lock(&state->lock, fsd_self_slot(state));
+    }
+}
+
+static inline void fsd_unlock(FsdState* state) {
+    if (state && state->threaded) {
+        fsd_mutex_unlock(&state->lock, fsd_self_slot(state));
+    }
+}
+
+// Called with fsd_lock held (single writer); release-store pairs with vfsd's
+// acquire-load on the read-only shared epoch page.
+static inline void fsd_epoch_bump_ns(FsdState* state) {
+    if (state && state->epoch_page) {
+        uint32_t next = __atomic_load_n(&state->epoch_page->ns_epoch,
+                                        __ATOMIC_RELAXED) + 1U;
+        if (next == 0U) next = 1U;
+        __atomic_store_n(&state->epoch_page->ns_epoch, next, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void fsd_epoch_bump_dac(FsdState* state) {
+    if (state && state->epoch_page) {
+        uint32_t next = __atomic_load_n(&state->epoch_page->dac_epoch,
+                                        __ATOMIC_RELAXED) + 1U;
+        if (next == 0U) next = 1U;
+        __atomic_store_n(&state->epoch_page->dac_epoch, next, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void fsd_resolve_write_meta(NevaFsResolveV1* request,
+                                          uint8_t kind, uint32_t mode,
+                                          uint16_t uid, uint16_t gid,
+                                          uint32_t change_gen, uint64_t size) {
+    uint32_t size32 = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
+    request->reserved[0] = (FSD_LOOKUP_META_MAGIC16 << 48)
+        | (((uint64_t)(kind & 0xFU)) << 44)
+        | (((uint64_t)(mode & 0xFFFU)) << 32)
+        | (((uint64_t)uid) << 16)
+        | (uint64_t)gid;
+    request->reserved[1] = (((uint64_t)change_gen) << 32) | (uint64_t)size32;
+}
+
+static inline void fsd_pager_bloom_set(FsdState* state, uint32_t ino) {
+    if (!state) return;
+    uint32_t bit = (ino * 2654435761U) >> 24;
+    state->pager_opened_bloom[bit >> 6] |= (1ULL << (bit & 63U));
+}
+
+static inline int fsd_pager_bloom_test(const FsdState* state, uint32_t ino) {
+    if (!state) return 1;
+    uint32_t bit = (ino * 2654435761U) >> 24;
+    return (state->pager_opened_bloom[bit >> 6] & (1ULL << (bit & 63U))) != 0;
+}
 
 static inline NevaStatus fsd_shm_validate(uint32_t handle, uint64_t offset,
                                           uint64_t length, int require_write) {
@@ -308,12 +492,17 @@ static inline int fsd_bytes_equal(const uint8_t* bytes, const char* text,
 int fsd_open_block_queue(FsdState* state);
 int fsd_block_transfer(FsdState* state, uint8_t opcode, uint64_t sector,
                        uint32_t sector_count, uint8_t* bytes, uint8_t flags);
+int fsd_block_submit_batch(FsdState* state, const FsdBlockBatchReq* reqs,
+                           uint32_t count);
 int fsd_block_submit(FsdState* state, uint64_t sector, uint32_t sector_count,
                      uint8_t* bytes);
 int fsd_block_write(FsdState* state, uint64_t sector, uint32_t sector_count,
                     uint8_t* bytes);
 int fsd_block_write_nofua(FsdState* state, uint64_t sector, uint32_t sector_count,
                           uint8_t* bytes);
+int fsd_block_extent_flags(FsdState* state, uint8_t opcode, uint64_t sector,
+                           uint32_t sector_count, uint8_t* bytes,
+                           uint8_t flags);
 int fsd_block_extent(FsdState* state, uint8_t opcode, uint64_t sector,
                      uint32_t sector_count, uint8_t* bytes);
 
@@ -339,6 +528,10 @@ NevaStatus fsd_ext4_serve_file(FsdState* state,
 
 // nevfs.c
 void fsd_nevfs_cache_reset(void);
+const uint8_t* fsd_bcache_get_ro(FsdState* state, uint32_t block4k);
+const uint8_t* fsd_bcache_get_sector(FsdState* state, uint64_t sector);
+int fsd_bcache_has_dirty(void);
+int fsd_nevfs_sync_unlocked(FsdState* state);
 int fsd_parse_nevfs(FsdState* state);
 int fsd_init_nevfs_nodes(FsdState* state);
 NevaStatus fsd_nevfs_status(int rc);
@@ -362,7 +555,7 @@ uint32_t fsd_mint_nevfs_inode_caps(FsdState* state, uint32_t port, uint32_t ino,
                                    const NevfsInode* inode,
                                    uint32_t requested_rights,
                                    uint64_t dir_caps);
-void fsd_reap_orphans(FsdState* state, uint32_t port);
+void fsd_reap_orphans(FsdState* state, uint32_t port, int force_all);
 
 // journal.c
 int fsd_journal_flush(FsdState* state);
@@ -427,9 +620,14 @@ NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
 
 // pager.c
 void fsd_pager_invalidate_inode(FsdState* state, uint32_t ino);
+void fsd_pager_invalidate_range(FsdState* state, uint32_t ino,
+                                uint64_t offset, uint64_t length,
+                                uint64_t new_size_bytes,
+                                uint64_t new_backing_gen);
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port);
 NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
                            const NevaServiceInvocation* call,
                            uint32_t* reply_handle);
 NevaStatus fsd_serve_page_fault(FsdState* state,
-                                const NevaServiceInvocation* call);
+                                const NevaServiceInvocation* call,
+                                uint32_t worker_id);

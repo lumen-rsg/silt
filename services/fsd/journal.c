@@ -59,26 +59,26 @@ int fsd_journal_stage(FsdState* state) {
     header.generation = state->overlay.generation;
     header.payload_checksum = state->overlay.checksum;
     header.header_checksum = journal_header_checksum(&header);
-    return fsd_block_extent(
+    return fsd_block_extent_flags(
                state, NEVA_BLOCK_OP_WRITE, FSD_JOURNAL_PAYLOAD_SECTOR,
                FSD_OVERLAY_SECTORS,
-               (uint8_t*)&state->overlay) < 0
+               (uint8_t*)&state->overlay, 0) < 0
             || fsd_journal_flush(state) < 0
-            || fsd_block_write(state, FSD_JOURNAL_HEADER_SECTOR, 1,
-                           (uint8_t*)&header) < 0
+            || fsd_block_write_nofua(state, FSD_JOURNAL_HEADER_SECTOR, 1,
+                                     (uint8_t*)&header) < 0
             || fsd_journal_flush(state) < 0
         ? -1 : 0;
 }
 
 int fsd_journal_finish(FsdState* state) {
     FsdJournalHeader clear = { 0 };
-    return fsd_block_extent(
+    return fsd_block_extent_flags(
                state, NEVA_BLOCK_OP_WRITE, FSD_JOURNAL_HOME_SECTOR,
                FSD_OVERLAY_SECTORS,
-               (uint8_t*)&state->overlay) < 0
+               (uint8_t*)&state->overlay, 0) < 0
             || fsd_journal_flush(state) < 0
-            || fsd_block_write(state, FSD_JOURNAL_HEADER_SECTOR, 1,
-                           (uint8_t*)&clear) < 0
+            || fsd_block_write_nofua(state, FSD_JOURNAL_HEADER_SECTOR, 1,
+                                     (uint8_t*)&clear) < 0
             || fsd_journal_flush(state) < 0
         ? -1 : 0;
 }
@@ -120,8 +120,9 @@ int fsd_journal_load(FsdState* state) {
 }
 
 int fsd_tree_transfer(void* context, int write, uint64_t sector, uint32_t count, void* bytes) {
-    return fsd_block_extent(context, write ? NEVA_BLOCK_OP_WRITE : NEVA_BLOCK_OP_READ,
-                         sector, count, bytes);
+    return fsd_block_extent_flags(context,
+                                  write ? NEVA_BLOCK_OP_WRITE : NEVA_BLOCK_OP_READ,
+                                  sector, count, bytes, 0);
 }
 
 int fsd_tree_flush(void* context) { return fsd_journal_flush(context); }

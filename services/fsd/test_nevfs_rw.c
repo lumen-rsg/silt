@@ -161,7 +161,12 @@ static void test_single_and_multigroup(void) {
 
     NevfsFs* fs = calloc(1, sizeof(NevfsFs));
     assert(fs != NULL);
-    NevfsIo io = { &md, mem_read, mem_write, mem_flush, NULL, NULL, NULL };
+    NevfsIo io = {
+        .ctx = &md,
+        .read_block = mem_read,
+        .write_block = mem_write,
+        .flush = mem_flush,
+    };
     assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
     assert(fs->num_groups == 2U);
     uint32_t baseline_fb = fs->free_blocks;
@@ -521,11 +526,158 @@ static void test_security_and_extensions(void) {
     free(md.disk);
 }
 
+static const uint8_t* mem_read_pin(void* ctx, uint32_t block) {
+    MemDisk* d = ctx;
+    assert(block < d->total_blocks);
+    return d->disk + (size_t)block * NEVFS_BLOCK_SIZE;
+}
+
+static int mem_read_blocks(void* ctx, uint32_t start_block, uint32_t count,
+                           uint8_t* out) {
+    MemDisk* d = ctx;
+    assert((uint64_t)start_block + count <= d->total_blocks);
+    memcpy(out, d->disk + (size_t)start_block * NEVFS_BLOCK_SIZE,
+           (size_t)count * NEVFS_BLOCK_SIZE);
+    return 0;
+}
+
+static int mem_write_batch(void* ctx, const NevfsBlockWriteRun* runs,
+                           uint32_t run_count, int fua) {
+    (void)fua;
+    MemDisk* d = ctx;
+    for (uint32_t r = 0; r < run_count; r++) {
+        assert((uint64_t)runs[r].start_block + runs[r].count <= d->total_blocks);
+        if (d->fail_at > 0 && ++d->io_step == d->fail_at) return -1;
+        memcpy(d->disk + (size_t)runs[r].start_block * NEVFS_BLOCK_SIZE,
+               runs[r].data, (size_t)runs[r].count * NEVFS_BLOCK_SIZE);
+    }
+    return 0;
+}
+
+static int mem_flush_dirty(void* ctx) {
+    (void)ctx;
+    return 0;
+}
+
+static int test_defer_always(void* ctx, uint32_t ino, uint32_t gen) {
+    uint32_t* seen = ctx;
+    *seen = ino ^ gen;
+    return 1;
+}
+
+static void test_perf_extensions(void) {
+    MemDisk md;
+    format_nevfs(&md, 8, 24);
+    NevfsIo io = {
+        .ctx = &md,
+        .read_block = mem_read,
+        .write_block = mem_write,
+        .flush = mem_flush,
+        .now_sec = test_now_sec,
+        .read_blocks = mem_read_blocks,
+        .write_blocks = NULL,
+        .read_block_pin = mem_read_pin,
+        .read_blocks_nocache = mem_read_blocks,
+        .write_batch = mem_write_batch,
+        .flush_dirty = mem_flush_dirty,
+    };
+    NevfsFs* fs = calloc(1, sizeof(*fs));
+    assert(fs != NULL);
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+
+    // 1. Coalesced nevfs_set_metadata (mode + uid + gid + mtime in 1 tx)
+    g_test_now_sec = 1796602000ULL;
+    uint32_t f_ino = 0;
+    NevfsInode f_inode;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"meta.bin", 8,
+                            NEVFS_KIND_FILE, 0600, &f_ino, &f_inode) == NEVFS_OK);
+    uint32_t cgen_before = f_inode.change_gen;
+    assert(nevfs_set_metadata(fs, f_ino, f_inode.generation, cgen_before,
+                              1, 0755, 1, 1000, 1, 2000, 1, 1800001234ULL) == NEVFS_OK);
+    assert(nevfs_validate_inode(fs, f_ino, f_inode.generation,
+                                NEVFS_KIND_FILE, &f_inode) == NEVFS_OK);
+    assert((f_inode.mode & 0777U) == 0755U);
+    assert(f_inode.uid == 1000U && f_inode.gid == 2000U);
+    assert(f_inode.mtime == 1800001234ULL);
+    assert(f_inode.change_gen == cgen_before + 1U); // single transaction!
+
+    // 2. Group-commit deferred_flush + block reuse + nevfs_sync + remount
+    fs->deferred_flush = 1U;
+    for (int i = 0; i < 32; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "gc_%02d", i);
+        uint32_t ino = 0;
+        assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)nm,
+                                (uint16_t)strlen(nm), NEVFS_KIND_FILE, 0644,
+                                &ino, NULL) == NEVFS_OK);
+        uint8_t msg[64];
+        memset(msg, (uint8_t)(0x40 + i), sizeof(msg));
+        assert(nevfs_write_at(fs, ino, 0, 0, 0, msg, sizeof(msg), NULL) == NEVFS_OK);
+    }
+    // Create, remove, and recreate a directory/file to verify group-commit
+    // stale-block protection (gc_flush_if_block_present) before data writes.
+    uint32_t tmp_dir = 0;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"tmpdir", 6,
+                            NEVFS_KIND_DIRECTORY, 0755, &tmp_dir, NULL) == NEVFS_OK);
+    assert(nevfs_dir_remove(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"tmpdir", 6,
+                            NEVFS_KIND_DIRECTORY, NULL) == NEVFS_OK);
+    uint32_t reuse_f = 0;
+    assert(nevfs_dir_create(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"reuse.dat", 9,
+                            NEVFS_KIND_FILE, 0644, &reuse_f, NULL) == NEVFS_OK);
+    uint8_t page[NEVFS_BLOCK_SIZE];
+    memset(page, 0x5AU, sizeof(page));
+    assert(nevfs_write_at(fs, reuse_f, 0, 0, 0, page, sizeof(page), NULL) == NEVFS_OK);
+
+    assert(nevfs_has_pending_dirty(fs) != 0);
+    assert(nevfs_sync(fs) == NEVFS_OK);
+    assert(!nevfs_has_pending_dirty(fs));
+
+    // Remount and verify all 32 files + reuse.dat + meta.bin persisted intact
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+    NevfsInode root_inode;
+    assert(nevfs_validate_inode(fs, NEVFS_ROOT_INO, 0,
+                                NEVFS_KIND_DIRECTORY, &root_inode) == NEVFS_OK);
+    for (int i = 0; i < 32; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "gc_%02d", i);
+        uint32_t ino = 0;
+        NevfsInode cur;
+        assert(nevfs_dir_lookup_inode(fs, NEVFS_ROOT_INO, &root_inode,
+                                      (const uint8_t*)nm, (uint16_t)strlen(nm),
+                                      &ino, &cur) == NEVFS_OK);
+        uint8_t got[64] = { 0 };
+        assert(nevfs_read_at_inode_nocache(fs, &cur, 0, got, sizeof(got)) == NEVFS_OK);
+        for (size_t k = 0; k < sizeof(got); k++) {
+            assert(got[k] == (uint8_t)(0x40 + i));
+        }
+    }
+    uint32_t r_ino = 0;
+    NevfsInode r_inode;
+    assert(nevfs_dir_lookup_inode(fs, NEVFS_ROOT_INO, &root_inode,
+                                  (const uint8_t*)"reuse.dat", 9,
+                                  &r_ino, &r_inode) == NEVFS_OK);
+    uint8_t got_page[NEVFS_BLOCK_SIZE] = { 0 };
+    assert(nevfs_read_at_inode_nocache(fs, &r_inode, 0, got_page, sizeof(got_page)) == NEVFS_OK);
+    assert(memcmp(got_page, page, sizeof(page)) == 0);
+
+    // 3. Single-pass nevfs_dir_remove_cb with deferred orphan callback
+    uint32_t seen_cb = 0, oino = 0, ogen = 0, freed = 0;
+    assert(nevfs_dir_remove_cb(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"meta.bin", 8,
+                               NEVFS_KIND_FILE, test_defer_always, &seen_cb,
+                               &oino, &ogen, &freed) == NEVFS_OK);
+    assert(seen_cb != 0 && oino == f_ino && freed == 0U);
+    assert(nevfs_reap_orphan(fs, oino, ogen) == NEVFS_OK);
+
+    free(fs);
+    free(md.disk);
+}
+
 int main(void) {
     test_single_and_multigroup();
     test_timestamps();
     test_inode_and_dentry_cache();
     test_security_and_extensions();
-    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps, cache, security PASS");
+    test_perf_extensions();
+    puts("nevfs_rw: multi-group, 4.3 MiB double-indirect, rename/link, 14-boundary journal, timestamps, cache, security, perf PASS");
     return 0;
 }

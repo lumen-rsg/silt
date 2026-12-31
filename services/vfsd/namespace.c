@@ -14,9 +14,7 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
         && call->payload_length == sizeof(NevaNamespaceInfoV1)) {
         NevaNamespaceInfoV1* info =
             (NevaNamespaceInfoV1*)(uintptr_t)call->arg0;
-        uint32_t rights = 0;
-        uint16_t mount_count = 0;
-        uint16_t grant_count = 0;
+        VfsUnitQueryMeta umeta = { 0 };
         uint64_t root_provider_id = 0;
         uint64_t root_object_id = 0;
         if (unit_view) {
@@ -25,30 +23,15 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
                 || g_manifest.units[unit].kind != INIT_UNIT_SERVICE) {
                 return NEVA_STATUS_STALE;
             }
-            if (g_manifest.units[unit].root_mode == INIT_ROOT_SYSTEM_RO) {
-                rights |= VFSD_SYSTEM_RO_RIGHTS;
-                mount_count++;
+            vfsd_unit_query_meta(unit, &umeta);
+            if (umeta.has_nevfs_root) {
                 root_provider_id = g_mounts[2].provider_id;
                 root_object_id = g_mounts[2].root_object_id;
-            }
-            for (uint16_t index = 0; index < g_manifest.fs_rule_count; index++) {
-                if (g_manifest.fs_rules[index].unit != unit) continue;
-                rights |= g_manifest.fs_rules[index].rights
-                    & VFSD_NAMESPACE_RIGHTS_MASK;
-                mount_count++;
-                grant_count++;
-                root_provider_id = g_mounts[2].provider_id;
-                root_object_id = g_mounts[2].root_object_id;
-            }
-            if (g_manifest.units[unit].private_tmp) {
-                rights |= VFSD_WRITABLE_RIGHTS;
-                mount_count++;
-                grant_count++;
             }
         }
         NevaMountHealthV1 health = { 0 };
         if (!empty && g_mounts[2].provider != 0) {
-            NevaServiceResult hres = sys_service_call(
+            NevaServiceResult hres = vfsd_service_call(
                 g_mounts[2].provider, MOUNT_PROVIDER_RPC_HEALTH,
                 (uint64_t)(uintptr_t)&health, 0, 0, sizeof(health),
                 NEVA_DEADLINE_INFINITE);
@@ -64,16 +47,16 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
             .namespace_id = call->object_id,
             .generation = 1,
             .mount_generation = 1,
-            .rights = unit_view ? rights
+            .rights = unit_view ? umeta.rights
                 : empty ? 0 : account_ro ? VFSD_ACCOUNT_RO_RIGHTS
                 : system_ro ? VFSD_SYSTEM_RO_RIGHTS
                 : HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE
                     | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA
                     | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_CREATE
                     | HANDLE_RIGHT_REMOVE | HANDLE_RIGHT_RENAME_LINK,
-            .mount_count = unit_view ? mount_count : empty ? 0
+            .mount_count = unit_view ? umeta.mount_count : empty ? 0
                 : (system_ro || account_ro) ? 1 : VFSD_MOUNT_MAX,
-            .grant_count = unit_view ? grant_count : account_ro ? 1 : 0,
+            .grant_count = unit_view ? umeta.grant_count : account_ro ? 1 : 0,
             .root_provider_id = unit_view ? root_provider_id
                 : empty ? 0 : g_mounts[2].provider_id,
             .root_object_id = unit_view ? root_object_id : empty ? 0
@@ -118,4 +101,3 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
                              call->payload_length, call->caller_euid,
                              call->caller_egid, reply_handle);
 }
-

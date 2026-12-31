@@ -22,12 +22,19 @@ static int is_dead_stream(uint32_t handle) {
     return 0;
 }
 
+static void clear_slot(int idx) {
+    if (idx < 0 || (uint32_t)idx >= TCPIP_RENDEZVOUS_MAX) return;
+    if (g_rendezvous[idx].handle) {
+        (void)sys_handle_close(g_rendezvous[idx].handle);
+    }
+    g_rendezvous[idx] = (TcpipRendezvousSlot){ 0 };
+}
+
 static void reap_dead_slots(void) {
     for (uint32_t i = 0; i < TCPIP_RENDEZVOUS_MAX; i++) {
         if (!g_rendezvous[i].active) continue;
         if (is_dead_stream(g_rendezvous[i].handle)) {
-            (void)sys_handle_close(g_rendezvous[i].handle);
-            g_rendezvous[i] = (TcpipRendezvousSlot){ 0 };
+            clear_slot((int)i);
         }
     }
 }
@@ -52,6 +59,13 @@ static uint32_t count_owner_slots(uint32_t owner_tgid) {
     return count;
 }
 
+static int find_free_slot(void) {
+    for (uint32_t i = 0; i < TCPIP_RENDEZVOUS_MAX; i++) {
+        if (!g_rendezvous[i].active) return (int)i;
+    }
+    return -1;
+}
+
 int64_t tcpip_rendezvous_register(uint32_t owner_tgid, uint64_t lo,
                                   uint64_t hi, uint32_t handle) {
     if ((lo == 0 && hi == 0) || !handle || owner_tgid == 0) {
@@ -63,38 +77,56 @@ int64_t tcpip_rendezvous_register(uint32_t owner_tgid, uint64_t lo,
         (void)sys_handle_close(handle);
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    reap_dead_slots();
-    // Reject duplicate keys (prevents cross-PID hijack/overwrite).
-    if (find_slot(lo, hi) >= 0) {
-        (void)sys_handle_close(handle);
-        return NEVA_STATUS_ALREADY_EXISTS;
+    // Check existing key first (O(1) kernel RPCs instead of scanning all listeners).
+    int existing = find_slot(lo, hi);
+    if (existing >= 0) {
+        if (is_dead_stream(g_rendezvous[existing].handle)) {
+            clear_slot(existing);
+        } else {
+            // Reject duplicate live keys (prevents cross-PID hijack/overwrite).
+            (void)sys_handle_close(handle);
+            return NEVA_STATUS_ALREADY_EXISTS;
+        }
     }
+    // Only run full table reap lazily when per-PID quota or global table is full.
+    int reaped = 0;
     if (count_owner_slots(owner_tgid) >= TCPIP_RENDEZVOUS_PER_PID_MAX) {
+        reap_dead_slots();
+        reaped = 1;
+        if (count_owner_slots(owner_tgid) >= TCPIP_RENDEZVOUS_PER_PID_MAX) {
+            (void)sys_handle_close(handle);
+            return NEVA_STATUS_LIMIT_REACHED;
+        }
+    }
+    int slot = find_free_slot();
+    if (slot < 0 && !reaped) {
+        reap_dead_slots();
+        slot = find_free_slot();
+    }
+    if (slot < 0) {
         (void)sys_handle_close(handle);
         return NEVA_STATUS_LIMIT_REACHED;
     }
-    for (uint32_t i = 0; i < TCPIP_RENDEZVOUS_MAX; i++) {
-        if (!g_rendezvous[i].active) {
-            g_rendezvous[i] = (TcpipRendezvousSlot){
-                .active = 1,
-                .owner_tgid = owner_tgid,
-                .lo = lo,
-                .hi = hi,
-                .handle = handle,
-            };
-            return NEVA_STATUS_OK;
-        }
-    }
-    (void)sys_handle_close(handle);
-    return NEVA_STATUS_LIMIT_REACHED;
+    g_rendezvous[slot] = (TcpipRendezvousSlot){
+        .active = 1,
+        .owner_tgid = owner_tgid,
+        .lo = lo,
+        .hi = hi,
+        .handle = handle,
+    };
+    return NEVA_STATUS_OK;
 }
 
 int64_t tcpip_rendezvous_lookup(uint64_t lo, uint64_t hi, uint32_t* dup_out) {
     if (!dup_out || (lo == 0 && hi == 0)) return NEVA_STATUS_INVALID_ARGUMENT;
     *dup_out = NEVA_INVALID_HANDLE;
-    reap_dead_slots();
+    // O(1) lookup: only query liveness on the matched slot (PERF-TCPIP-11).
     int idx = find_slot(lo, hi);
     if (idx < 0) return NEVA_STATUS_NOT_FOUND;
+    if (is_dead_stream(g_rendezvous[idx].handle)) {
+        clear_slot(idx);
+        return NEVA_STATUS_NOT_FOUND;
+    }
 
     // Connecting clients only write the rendezvous marker and pass handles;
     // never grant read or inspect rights on the listener stream.
@@ -114,7 +146,6 @@ int64_t tcpip_rendezvous_unregister(uint32_t caller_tgid, uint64_t lo,
     if (g_rendezvous[idx].owner_tgid != caller_tgid) {
         return NEVA_STATUS_ACCESS_DENIED;
     }
-    (void)sys_handle_close(g_rendezvous[idx].handle);
-    g_rendezvous[idx] = (TcpipRendezvousSlot){ 0 };
+    clear_slot(idx);
     return NEVA_STATUS_OK;
 }

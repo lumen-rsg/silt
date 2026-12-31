@@ -4,9 +4,8 @@ VfsMount g_mounts[VFSD_MOUNT_MAX];
 uint32_t g_activation;
 uint32_t g_system;
 uint64_t g_account_root_object_id;
-uint8_t g_manifest_bytes[VFSD_MANIFEST_BUFFER_SIZE];
+uint8_t* g_manifest_bytes;
 InitManifest g_manifest;
-VfsPrivateTmp g_private_tmp[INITD_MAX_UNITS][VFSD_TMP_SLOTS];
 
 uint64_t vfsd_now_sec(void) {
     if (!g_system) return 0;
@@ -15,6 +14,11 @@ uint64_t vfsd_now_sec(void) {
     return ns / 1000000000ULL;
 }
 
+uint64_t vfsd_uptime_ms(void) {
+    if (!g_system) return 0;
+    uint64_t ms = sys_rpc(g_system, SYSTEM_RPC_UPTIME, 0, 0);
+    return (int64_t)ms < 0 ? 0 : ms;
+}
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -32,7 +36,12 @@ static int read_manifest(void) {
         (uint64_t)(uintptr_t)"manifest.base", 13) : 0;
     if (!file) return -1;
     uint64_t size = sys_rpc(file, FILE_RPC_SIZE, 0, 0);
-    if (size == 0 || size > sizeof(g_manifest_bytes)) {
+    if (size == 0 || size > VFSD_MANIFEST_BUFFER_SIZE) {
+        (void)sys_handle_close(file);
+        return -1;
+    }
+    g_manifest_bytes = (uint8_t*)vfsd_mmap_anon((size_t)size);
+    if (!g_manifest_bytes) {
         (void)sys_handle_close(file);
         return -1;
     }
@@ -67,7 +76,7 @@ static int notify_ready(void) {
 }
 
 uint32_t vfsd_mint_object(uint32_t type, uint64_t interface_id,
-                            uint64_t object_id, uint32_t methods) {
+                          uint64_t object_id, uint32_t methods) {
     NevaRemoteMintV2 mint = {
         .magic = NEVA_REMOTE_MINT_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -82,7 +91,6 @@ uint32_t vfsd_mint_object(uint32_t type, uint64_t interface_id,
         (uint64_t)(uintptr_t)&mint, sizeof(mint));
     return handle > 0 && handle <= UINT32_MAX ? (uint32_t)handle : 0;
 }
-
 
 void main(void) {
     if (read_manifest() < 0) sys_exit(1);
@@ -141,10 +149,10 @@ void main(void) {
                            ? vfsd_serve_private_tmp_file(&call)
                            : vfsd_serve_synthetic_file(&call))
                     : NEVA_STATUS_BAD_HANDLE;
-        if (sys_service_reply(binding, call.invocation,
-                              (uint64_t)(int64_t)status, reply_handle)
-            != NEVA_STATUS_OK && reply_handle) {
-            (void)sys_handle_close(reply_handle);
-        }
+        (void)sys_service_reply(binding, call.invocation,
+                                (uint64_t)(int64_t)status, reply_handle);
+        // Successful reply transfer already consumed this token; closing the
+        // stale token is harmless and prevents leaks on dead caller / full table.
+        if (reply_handle) (void)sys_handle_close(reply_handle);
     }
 }

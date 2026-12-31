@@ -20,6 +20,13 @@
 #define VFSD_TMP_FILE_TAG_MASK 0xF000000000000000ULL
 #define VFSD_DELEGATED_CRED_MAGIC 0x56435244ULL
 #define VFSD_BATCH_LOOKUP_MAGIC 0x56424C4BULL
+#define VFSD_LOOKUP_META_MAGIC 0x4D44U
+#define VFSD_EPOCH_SHM_REQ_MAGIC 0x56455043ULL
+#define VFSD_EPOCH_PAGE_MAGIC 0x31504546U
+#define VFSD_EPOCH_PAGE_VERSION 1U
+#define VFSD_FILE_IO_FLAG_INLINE (1U << 0)
+#define VFSD_FILE_IO_INLINE_MAX \
+    (NEVA_SERVICE_PAYLOAD_MAX - (uint32_t)sizeof(NevaFileIoV1))
 #define VFSD_FILE_RPC_LOCK 9U
 #define VFSD_FILE_LOCK_MAGIC 0x314B4C46U
 #define VFSD_FILE_LOCK_SHARED 1U
@@ -27,7 +34,12 @@
 #define VFSD_FILE_LOCK_UNLOCK 3U
 #define VFSD_FILE_LOCK_GETLK 4U
 #define VFSD_FILE_LOCK_FLAG_NONBLOCK (1U << 0)
-#define VFSD_TMP_DATA_MAX 32768U
+
+#define VFSD_TMP_SLOTS 64U
+#define VFSD_TMP_PAGE_SIZE 4096U
+#define VFSD_TMP_FILE_MAX_PAGES 128U
+#define VFSD_TMP_DATA_MAX (VFSD_TMP_FILE_MAX_PAGES * VFSD_TMP_PAGE_SIZE)
+#define VFSD_TMP_IO_MAX 65536U
 
 typedef struct {
     uint32_t magic;
@@ -40,7 +52,14 @@ typedef struct {
     uint32_t holder_pid;
     uint32_t holder_op;
 } VfsdFileLockReqV1;
-#define VFSD_TMP_SLOTS 4U
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t ns_epoch;
+    uint32_t dac_epoch;
+} VfsFsdEpochPageV1;
+
 #define VFSD_SYSTEM_RO_RIGHTS \
     (HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_READ_DATA \
      | HANDLE_RIGHT_EXECUTE_MAP | HANDLE_RIGHT_METADATA_READ)
@@ -75,6 +94,17 @@ typedef struct {
     uint64_t provider_id;
     uint64_t root_object_id;
     uint32_t cached_root;
+    uint32_t epoch_shm_handle;
+    const VfsFsdEpochPageV1* epoch_page;
+    uint32_t local_ns_epoch;
+    uint32_t local_dac_epoch;
+    uint32_t last_seen_dac_epoch;
+    uint32_t root_dac_epoch;
+    uint16_t root_mode;
+    uint16_t root_uid;
+    uint16_t root_gid;
+    uint8_t root_meta_valid;
+    uint8_t read_only;
     uint8_t synthetic;
     uint8_t batch_unsupported;
 } VfsMount;
@@ -85,26 +115,21 @@ typedef struct {
 } VfsComponent;
 
 typedef struct {
-    uint8_t present;
-    uint8_t name_length;
-    uint16_t data_length;
-    uint16_t mode;
-    uint32_t generation;
-    uint32_t change_generation;
-    uint64_t mtime_sec;
-    char name[NEVA_FS_COMPONENT_MAX];
-    uint8_t data[VFSD_TMP_DATA_MAX];
-} VfsPrivateTmp;
+    uint32_t rights;
+    uint16_t mount_count;
+    uint16_t grant_count;
+    uint8_t has_nevfs_root;
+} VfsUnitQueryMeta;
 
 extern VfsMount g_mounts[VFSD_MOUNT_MAX];
 extern uint32_t g_activation;
 extern uint32_t g_system;
 extern uint64_t g_account_root_object_id;
-extern uint8_t g_manifest_bytes[VFSD_MANIFEST_BUFFER_SIZE];
+extern uint8_t* g_manifest_bytes;
 extern InitManifest g_manifest;
-extern VfsPrivateTmp g_private_tmp[INITD_MAX_UNITS][VFSD_TMP_SLOTS];
 
 uint64_t vfsd_now_sec(void);
+uint64_t vfsd_uptime_ms(void);
 
 static inline int unit_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_UNIT_VIEW_BASE
@@ -136,10 +161,35 @@ static inline int account_ro_namespace_id(uint64_t object_id) {
 
 static inline int bytes_equal(const uint8_t* bytes, const char* text,
                               size_t length) {
-    for (size_t i = 0; i < length; i++) {
-        if (bytes[i] != (uint8_t)text[i]) return 0;
+    return length == 0U || memcmp(bytes, text, length) == 0;
+}
+
+static inline uint32_t vfsd_fnv1a_32(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint32_t)data[i];
+        h *= 16777619U;
     }
-    return 1;
+    return h;
+}
+
+static inline uint64_t vfsd_fnv1a_64_step(uint64_t h, const uint8_t* data,
+                                          size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline void* vfsd_mmap_anon(size_t bytes) {
+    size_t aligned = (bytes + VFSD_TMP_PAGE_SIZE - 1U)
+        & ~(size_t)(VFSD_TMP_PAGE_SIZE - 1U);
+    if (aligned == 0U) return NULL;
+    void* ptr = sys_mmap(NULL, aligned, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+                         0, 0);
+    return ptr == NEVA_MAP_FAILED ? NULL : ptr;
 }
 
 static inline NevaStatus vfsd_shm_validate(uint32_t handle, uint64_t offset,
@@ -170,7 +220,11 @@ uint32_t vfsd_mint_object(uint32_t type, uint64_t interface_id,
                           uint64_t object_id, uint32_t methods);
 
 // resolve.c
+NevaServiceResult vfsd_service_call(
+    uint32_t remote, uint32_t method, uint64_t arg0, uint64_t arg1,
+    uint32_t transfer_handle, uint32_t payload_length, uint64_t deadline);
 void vfsd_init_rule_index(void);
+void vfsd_unit_query_meta(uint16_t unit, VfsUnitQueryMeta* out);
 int vfsd_provider_probe(VfsMount* mount);
 int vfsd_split_path(const NevaFsResolveV1* request, uint32_t payload_length,
                     VfsComponent components[VFSD_COMPONENT_MAX],
@@ -206,6 +260,11 @@ int vfsd_private_tmp_file_slot(uint64_t object_id, int* slot_out,
                                uint32_t* gen_out);
 uint32_t vfsd_private_tmp_dir_methods(uint32_t rights);
 uint32_t vfsd_private_tmp_file_methods(uint32_t rights);
+NevaStatus vfsd_private_tmp_resolve_file(uint16_t unit,
+                                         const uint8_t* name,
+                                         uint16_t name_length,
+                                         uint32_t requested_rights,
+                                         uint32_t* reply_handle);
 NevaStatus vfsd_serve_private_tmp_directory(const NevaServiceInvocation* call,
                                             uint32_t* reply_handle);
 NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call);

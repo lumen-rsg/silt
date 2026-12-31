@@ -37,7 +37,9 @@ int net_packet_parse(const void* frame, size_t size, NetPacketView* view);
 // Parse a bounded DHCP option stream after the fixed 240-byte BOOTP prefix.
 int net_dhcp_message_type(const void* packet, size_t size, uint8_t* message_type);
 
-// Pure IPv6/ICMPv6/NDP helpers shared with host unit tests.
+// Pure IPv6/ICMPv6/NDP and checksum helpers shared with host unit tests.
+uint64_t net_csum_accum_raw(const void* data, size_t len);
+uint16_t net_csum_fold(uint64_t acc);
 uint16_t net_ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
                                  uint8_t next_hdr, const void* payload,
                                  size_t payload_len);

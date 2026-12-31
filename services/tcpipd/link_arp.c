@@ -1,5 +1,7 @@
 #include "tcpipd_internal.h"
 
+static int g_arp_mru_slot = -1;
+
 static int is_valid_unicast_mac(const uint8_t mac[ETH_ADDR_LEN]) {
     // Reject multicast and broadcast MACs (bit 0 of first octet set).
     if ((mac[0] & 0x01U) != 0) return 0;
@@ -9,7 +11,7 @@ static int is_valid_unicast_mac(const uint8_t mac[ETH_ADDR_LEN]) {
 }
 
 int tcpip_eth_send(const uint8_t* dst_mac, uint16_t ethertype,
-                    const uint8_t* payload, uint32_t len) {
+                   const uint8_t* payload, uint32_t len) {
     if (!dst_mac || !payload || len > FRAME_BUF_SIZE - sizeof(EthHeader)) {
         return -1;
     }
@@ -68,6 +70,7 @@ void tcpip_arp_cache_update(uint32_t ip, const uint8_t* mac) {
         if (g_arp_cache[i].valid && g_arp_cache[i].ip == ip) {
             memcpy(g_arp_cache[i].mac, mac, ETH_ADDR_LEN);
             g_arp_cache[i].timestamp = now;
+            g_arp_mru_slot = i;
             return;
         }
     }
@@ -90,10 +93,22 @@ void tcpip_arp_cache_update(uint32_t ip, const uint8_t* mac) {
     memcpy(g_arp_cache[slot].mac, mac, ETH_ADDR_LEN);
     g_arp_cache[slot].timestamp = now;
     g_arp_cache[slot].valid = 1;
+    g_arp_mru_slot = slot;
 }
 
 static ArpEntry* arp_find_valid_entry(uint32_t ip) {
     uint64_t now = tcpip_uptime_ms();
+    if (g_arp_mru_slot >= 0 && g_arp_mru_slot < ARP_CACHE_SIZE) {
+        ArpEntry* mru = &g_arp_cache[g_arp_mru_slot];
+        if (mru->valid && mru->ip == ip) {
+            if (now >= mru->timestamp && (now - mru->timestamp) > ARP_CACHE_TTL_MS) {
+                mru->valid = 0;
+                g_arp_mru_slot = -1;
+            } else {
+                return mru;
+            }
+        }
+    }
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
         if (!g_arp_cache[i].valid) continue;
         if (now >= g_arp_cache[i].timestamp
@@ -102,6 +117,7 @@ static ArpEntry* arp_find_valid_entry(uint32_t ip) {
             continue;
         }
         if (g_arp_cache[i].ip == ip) {
+            g_arp_mru_slot = i;
             return &g_arp_cache[i];
         }
     }
@@ -122,6 +138,14 @@ const uint8_t* tcpip_arp_resolve(uint32_t ip) {
     g_arp_pending_time = tcpip_uptime_ms() + 200U;
     tcpip_arp_send_request(ip);
     return NULL;
+}
+
+void tcpip_arp_clear_pending_for(uint32_t route_ip) {
+    for (int i = 0; i < ARP_PENDING_PKTS; i++) {
+        if (g_arp_pending[i].used && g_arp_pending[i].route_ip == route_ip) {
+            g_arp_pending[i].used = 0;
+        }
+    }
 }
 
 static void arp_flush_pending(uint32_t ip, const uint8_t* mac) {

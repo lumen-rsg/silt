@@ -47,6 +47,12 @@ typedef enum {
 } NevfsStatus;
 
 typedef struct {
+    uint32_t start_block;
+    uint32_t count;
+    const uint8_t* data;
+} NevfsBlockWriteRun;
+
+typedef struct {
     void* ctx;
     int (*read_block)(void* ctx, uint32_t block, uint8_t out[NEVFS_BLOCK_SIZE]);
     int (*write_block)(void* ctx, uint32_t block,
@@ -57,6 +63,12 @@ typedef struct {
                        uint8_t* out);
     int (*write_blocks)(void* ctx, uint32_t start_block, uint32_t count,
                         const uint8_t* in);
+    const uint8_t* (*read_block_pin)(void* ctx, uint32_t block);
+    int (*read_blocks_nocache)(void* ctx, uint32_t start_block,
+                               uint32_t count, uint8_t* out);
+    int (*write_batch)(void* ctx, const NevfsBlockWriteRun* runs,
+                       uint32_t run_count, int bypass_wb);
+    int (*flush_dirty)(void* ctx);
 } NevfsIo;
 
 typedef struct {
@@ -66,6 +78,8 @@ typedef struct {
     uint16_t free_blocks;
     uint16_t free_inodes;
     uint16_t used_dirs;
+    uint16_t next_block_bit;
+    uint16_t next_inode_bit;
     uint32_t data_start;
     uint32_t blocks_in_group;
 } NevfsGroup;
@@ -116,12 +130,29 @@ typedef struct {
     uint32_t tx_count;
     uint32_t tx_blocks[NEVFS_TX_MAX_BLOCKS];
     uint8_t tx_data[NEVFS_TX_MAX_BLOCKS][NEVFS_BLOCK_SIZE];
+    uint64_t tx_dirty_groups;
     uint32_t tx_snap_free_blocks;
     uint32_t tx_snap_free_inodes;
     uint16_t tx_snap_group_fb[NEVFS_MAX_GROUPS];
     uint16_t tx_snap_group_fi[NEVFS_MAX_GROUPS];
     uint16_t tx_snap_group_dirs[NEVFS_MAX_GROUPS];
     uint64_t mount_seq;
+
+    /* Metadata group-commit batch buffer (active when deferred_flush != 0). */
+    uint32_t gc_count;
+    uint8_t gc_data_dirty;
+    uint32_t gc_blocks[NEVFS_TX_MAX_BLOCKS];
+    uint8_t gc_data[NEVFS_TX_MAX_BLOCKS][NEVFS_BLOCK_SIZE];
+    uint64_t dirty_write_seq;
+    uint64_t flushed_seq;
+
+    /* Cached indirect/double-indirect block numbers matching indirect_buf/dbl_buf. */
+    uint32_t cached_ind_blk;
+    uint32_t cached_dbl_blk;
+
+    /* Per-directory first-free-block hint table. */
+    uint32_t dir_hint_ino[64];
+    uint32_t dir_hint_blk[64];
 
     /* Persistent scratch buffers inside .bss so no 4 KiB stack arrays exist. */
     uint8_t scratch[NEVFS_BLOCK_SIZE];
@@ -131,12 +162,16 @@ typedef struct {
     uint8_t jhdr_buf[NEVFS_BLOCK_SIZE];
 } NevfsFs;
 
+typedef int (*NevfsCheckOpenCb)(void* ctx, uint32_t ino, uint32_t gen);
+
 int nevfs_mount(NevfsFs* fs, NevfsIo io, uint64_t total_sectors);
 int nevfs_read_inode(NevfsFs* fs, uint32_t ino, NevfsInode* out);
 int nevfs_validate_inode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                          int expected_kind, NevfsInode* out);
 int nevfs_read_at_inode(NevfsFs* fs, const NevfsInode* inode,
                         uint64_t offset, uint8_t* out, uint32_t len);
+int nevfs_read_at_inode_nocache(NevfsFs* fs, const NevfsInode* inode,
+                                uint64_t offset, uint8_t* out, uint32_t len);
 int nevfs_read_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                   uint64_t offset, uint8_t* out, uint32_t len);
 int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
@@ -145,6 +180,12 @@ int nevfs_write_at(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                    uint32_t* new_change_gen_out);
 int nevfs_resize(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                  uint32_t expected_change_gen, uint64_t new_size);
+int nevfs_set_metadata(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
+                       uint32_t expected_change_gen,
+                       int set_mode, uint32_t mode,
+                       int set_uid, uint32_t uid,
+                       int set_gid, uint32_t gid,
+                       int set_mtime, uint64_t mtime_sec);
 int nevfs_set_mode(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                    uint32_t expected_change_gen, uint32_t mode);
 int nevfs_set_mtime(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
@@ -152,6 +193,11 @@ int nevfs_set_mtime(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
 int nevfs_set_owner(NevfsFs* fs, uint32_t ino, uint32_t expected_gen,
                     uint32_t expected_change_gen, uint32_t uid, int set_uid,
                     uint32_t gid, int set_gid);
+int nevfs_dir_lookup_inode(NevfsFs* fs, uint32_t dir_ino,
+                           const NevfsInode* dir_inode,
+                           const uint8_t* name, uint16_t name_len,
+                           uint32_t* child_ino_out,
+                           NevfsInode* child_inode_out);
 int nevfs_dir_lookup(NevfsFs* fs, uint32_t dir_ino, uint32_t expected_dir_gen,
                      const uint8_t* name, uint16_t name_len,
                      uint32_t* child_ino_out, NevfsInode* child_inode_out);
@@ -177,6 +223,12 @@ int nevfs_dir_remove_ex(NevfsFs* fs, uint32_t parent_ino,
                         uint16_t name_len, uint16_t expected_kind,
                         int defer_destroy, uint32_t* orphan_ino_out,
                         uint32_t* orphan_gen_out, uint32_t* freed_ino_out);
+int nevfs_dir_remove_cb(NevfsFs* fs, uint32_t parent_ino,
+                        uint32_t expected_parent_gen, const uint8_t* name,
+                        uint16_t name_len, uint16_t expected_kind,
+                        NevfsCheckOpenCb check_open, void* check_ctx,
+                        uint32_t* orphan_ino_out, uint32_t* orphan_gen_out,
+                        uint32_t* freed_ino_out);
 int nevfs_reap_orphan(NevfsFs* fs, uint32_t ino, uint32_t expected_gen);
 void nevfs_set_deferred_flush(NevfsFs* fs, int enable);
 int nevfs_dir_rename(NevfsFs* fs, uint32_t src_dir_ino, uint32_t src_dir_gen,
@@ -188,4 +240,7 @@ int nevfs_dir_link(NevfsFs* fs, uint32_t src_dir_ino, uint32_t src_dir_gen,
                    const uint8_t* src_name, uint16_t src_len,
                    uint32_t dst_dir_ino, uint32_t dst_dir_gen,
                    const uint8_t* dst_name, uint16_t dst_len);
+int nevfs_flush_pending(NevfsFs* fs, int sync_disk);
+int nevfs_has_pending_dirty(const NevfsFs* fs);
+void nevfs_mark_flushed(NevfsFs* fs, uint64_t seq);
 int nevfs_sync(NevfsFs* fs);

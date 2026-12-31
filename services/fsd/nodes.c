@@ -1,8 +1,8 @@
 #include "fsd_internal.h"
 
 void fsd_set_node(FsdState* state, uint32_t index, const char* name,
-                     uint8_t parent, uint8_t kind, uint64_t sector,
-                     uint64_t size, uint32_t mode) {
+                  uint8_t parent, uint8_t kind, uint64_t sector,
+                  uint64_t size, uint32_t mode) {
     state->nodes[index] = (FsdNode){
         .name = name,
         .name_length = (uint8_t)strlen(name),
@@ -16,12 +16,10 @@ void fsd_set_node(FsdState* state, uint32_t index, const char* name,
     };
 }
 
-
 uint64_t fsd_node_object_id(const FsdState* state, uint32_t node, uint64_t offset) {
     uint64_t generation = node >= FSD_TREE_NODE_BASE ? state->nodes[node].generation : 0;
     return state->provider_id + offset + node + (generation << 16);
 }
-
 
 uint32_t fsd_method_mask(uint32_t first, uint32_t last) {
     uint32_t mask = 0;
@@ -32,8 +30,8 @@ uint32_t fsd_method_mask(uint32_t first, uint32_t last) {
 }
 
 uint32_t fsd_mint_object(uint32_t port, uint32_t type,
-                            uint64_t interface_id, uint64_t object_id,
-                            uint32_t methods) {
+                         uint64_t interface_id, uint64_t object_id,
+                         uint32_t methods) {
     NevaRemoteMintV2 mint = {
         .magic = NEVA_REMOTE_MINT_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -49,9 +47,35 @@ uint32_t fsd_mint_object(uint32_t port, uint32_t type,
     return handle > 0 && handle <= UINT32_MAX ? (uint32_t)handle : 0;
 }
 
+static uint32_t fsd_ensure_epoch_ro_handle(FsdState* state) {
+    if (!state) return 0U;
+    if (!state->epoch_page) {
+        int64_t sh = sys_shm_create(USER_PAGE_SIZE);
+        if (sh <= 0 || sh > UINT32_MAX) return 0U;
+        void* mapped = sys_shm_map((uint32_t)sh);
+        if (!mapped || mapped == (void*)-1) {
+            (void)sys_handle_close((uint32_t)sh);
+            return 0U;
+        }
+        FsdEpochPageV1* ep = (FsdEpochPageV1*)mapped;
+        __atomic_store_n(&ep->ns_epoch, 1U, __ATOMIC_RELAXED);
+        __atomic_store_n(&ep->dac_epoch, 1U, __ATOMIC_RELAXED);
+        __atomic_store_n(&ep->version, 1U, __ATOMIC_RELAXED);
+        __atomic_store_n(&ep->magic, FSD_EPOCH_MAGIC, __ATOMIC_RELEASE);
+        state->epoch_shm_handle = (uint32_t)sh;
+        state->epoch_page = ep;
+    }
+    if (!state->epoch_shm_handle || !state->epoch_page) return 0U;
+    return sys_handle_dup(
+        state->epoch_shm_handle,
+        HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
+            | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT);
+}
+
 NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
-                              const NevaServiceInvocation* call,
-                              uint32_t* reply_handle) {
+                           const NevaServiceInvocation* call,
+                           uint32_t* reply_handle) {
+    fsd_lock(state);
     state->provider_id = call->object_id;
     uint64_t root_object_id = state->provider_id + FSD_DIRECTORY_OBJECT_OFFSET;
     uint32_t root_gen = 1;
@@ -59,6 +83,7 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
         NevfsInode root_inode;
         if (nevfs_validate_inode(&state->nevfs, NEVFS_ROOT_INO, 0,
                                  NEVFS_KIND_DIRECTORY, &root_inode) != NEVFS_OK) {
+            fsd_unlock(state);
             return NEVA_STATUS_IO;
         }
         root_gen = root_inode.generation;
@@ -73,6 +98,7 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
         && call->payload_length == sizeof(NevaMountProviderInfoV1)) {
         NevaMountProviderInfoV1* info =
             (NevaMountProviderInfoV1*)(uintptr_t)call->arg0;
+        uint64_t req_reserved = info->reserved;
         *info = (NevaMountProviderInfoV1){
             .magic = NEVA_MOUNT_PROVIDER_MAGIC,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
@@ -86,6 +112,14 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
             .health_generation = state->health_generation,
         };
         info->volume_identity[0] = (uint8_t)state->kind;
+        if (req_reserved == FSD_EPOCH_REQ_MAGIC && call->caller_euid == 0U) {
+            uint32_t ro_epoch = fsd_ensure_epoch_ro_handle(state);
+            if (ro_epoch) {
+                *reply_handle = ro_epoch;
+                info->reserved = FSD_EPOCH_REQ_MAGIC;
+            }
+        }
+        fsd_unlock(state);
         return NEVA_STATUS_OK;
     }
     if (call->method == MOUNT_PROVIDER_RPC_OPEN_ROOT
@@ -95,7 +129,10 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
         if (call->arg0 != 0) {
             uint32_t req = (uint32_t)call->arg0 & ~HANDLE_RIGHT_MOUNT_ADMIN;
             methods = fsd_directory_method_mask(state, req);
-            if (!methods) return NEVA_STATUS_ACCESS_DENIED;
+            if (!methods) {
+                fsd_unlock(state);
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
             if (state->nevfs_native) {
                 uint64_t caps = fsd_dir_caps_from_rights(req) & ~FSD_DIR_CAP_ADMIN;
                 mint_id = fsd_nevfs_dir_object_id(NEVFS_ROOT_INO, root_gen, caps);
@@ -114,6 +151,7 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
         *reply_handle = fsd_mint_object(
             port, NEVA_OBJECT_TYPE_DIRECTORY, NEVA_DIRECTORY_INTERFACE_ID,
             mint_id, methods);
+        fsd_unlock(state);
         return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
     }
     if (call->method == MOUNT_PROVIDER_RPC_HEALTH
@@ -135,36 +173,48 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
             .free_inodes = (state->kind == FSD_NEVFS && state->nevfs_native)
                 ? state->nevfs.free_inodes : 0,
         };
+        fsd_unlock(state);
         return NEVA_STATUS_OK;
     }
     if (call->method == MOUNT_PROVIDER_RPC_FLUSH
         && call->payload_length == 0) {
         if (state->nevfs_native) {
-            fsd_reap_orphans(state, port);
-            return nevfs_sync(&state->nevfs) == NEVFS_OK
+            fsd_reap_orphans(state, port, 1);
+            fsd_unlock(state);
+            return fsd_nevfs_sync_unlocked(state) == NEVFS_OK
                 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
         }
+        uint32_t vol = state->volume;
+        uint32_t vol_gen = state->volume_generation;
+        fsd_unlock(state);
         NevaBlockFlushV1 flush = {
             .magic = NEVA_BLOCK_FLUSH_MAGIC,
             .version = NEVA_BLOCK_ABI_VERSION,
             .size = sizeof(flush),
-            .expected_volume_generation = state->volume_generation,
+            .expected_volume_generation = vol_gen,
         };
         return sys_service_call(
-            state->volume, BLOCK_VOLUME_RPC_FLUSH,
+            vol, BLOCK_VOLUME_RPC_FLUSH,
             (uint64_t)(uintptr_t)&flush, 0, 0, sizeof(flush),
-               NEVA_DEADLINE_INFINITE).status;
+            NEVA_DEADLINE_INFINITE).status;
     }
     if (call->method == MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT
         && call->payload_length == 0) {
-        if (state->kind != FSD_NEVFS) return NEVA_STATUS_ACCESS_DENIED;
+        if (state->kind != FSD_NEVFS) {
+            fsd_unlock(state);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
         if (state->nevfs_native) {
-            fsd_reap_orphans(state, port);
-            return nevfs_sync(&state->nevfs) == NEVFS_OK
+            fsd_reap_orphans(state, port, 1);
+            fsd_unlock(state);
+            return fsd_nevfs_sync_unlocked(state) == NEVFS_OK
                 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
         }
-        return fsd_journal_stage(state) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+        int rc = fsd_journal_stage(state);
+        fsd_unlock(state);
+        return rc == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
     }
+    fsd_unlock(state);
     return NEVA_STATUS_NOT_SUPPORTED;
 }
 
@@ -176,7 +226,7 @@ int fsd_node_is_executable(const FsdState* state, uint32_t node) {
 }
 
 uint32_t fsd_file_method_mask(const FsdState* state, uint32_t node,
-                                 uint32_t requested_rights) {
+                              uint32_t requested_rights) {
     uint32_t methods = 0;
     if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
         methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
@@ -210,7 +260,7 @@ uint32_t fsd_file_method_mask(const FsdState* state, uint32_t node,
 }
 
 uint32_t fsd_directory_method_mask(const FsdState* state,
-                                      uint32_t requested_rights) {
+                                   uint32_t requested_rights) {
     uint32_t methods = 0;
     if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
         methods |= 1U << (DIRECTORY_RPC_QUERY - 1U);
@@ -256,7 +306,7 @@ uint32_t fsd_node_identity(const FsdState* state, uint32_t node) {
 }
 
 uint32_t fsd_mint_node(FsdState* state, uint32_t port, uint32_t node,
-                          uint32_t requested_rights) {
+                       uint32_t requested_rights) {
     if (node >= FSD_NODE_MAX || !state->nodes[node].active) return 0;
     node = fsd_node_identity(state, node);
     if (state->nodes[node].kind == NEVA_FS_KIND_DIRECTORY) {
@@ -372,29 +422,59 @@ uint32_t fsd_mint_nevfs_inode(FsdState* state, uint32_t port, uint32_t ino,
         fsd_dir_caps_from_rights(requested_rights) & ~FSD_DIR_CAP_ADMIN);
 }
 
-void fsd_reap_orphans(FsdState* state, uint32_t port) {
-    if (!state || !state->nevfs_native || state->orphan_count == 0) return;
-    uint32_t keep = 0;
-    for (uint32_t i = 0; i < state->orphan_count; i++) {
-        FsdOrphan o = state->orphans[i];
-        uint64_t file_oid = fsd_nevfs_object_id(FSD_NEVFS_FILE_TAG, o.ino, o.gen);
+static int orphan_is_unreferenced(const FsdState* state, uint32_t port,
+                                  FsdOrphan o) {
+    uint64_t file_oid = fsd_nevfs_object_id(FSD_NEVFS_FILE_TAG, o.ino, o.gen);
+    int64_t file_refs = (int64_t)sys_rpc(
+        port, SERVICE_PORT_RPC_COUNT_REMOTE,
+        file_oid, NEVA_OBJECT_TYPE_REMOTE_FILE);
+    if (file_refs != 0) return 0;
+    if (fsd_pager_bloom_test(state, o.ino)) {
         uint64_t pager_oid = fsd_nevfs_object_id(FSD_NEVFS_PAGER_TAG, o.ino, o.gen);
-        int64_t file_refs = (int64_t)sys_rpc(
-            port, SERVICE_PORT_RPC_COUNT_REMOTE,
-            file_oid, NEVA_OBJECT_TYPE_REMOTE_FILE);
         int64_t pager_refs = (int64_t)sys_rpc(
             port, SERVICE_PORT_RPC_COUNT_REMOTE,
             pager_oid, NEVA_OBJECT_TYPE_PAGER_FILE);
-        if (file_refs == 0 && pager_refs == 0) {
-            if (nevfs_reap_orphan(&state->nevfs, o.ino, o.gen) == NEVFS_OK) {
+        if (pager_refs != 0) return 0;
+    }
+    return 1;
+}
+
+void fsd_reap_orphans(FsdState* state, uint32_t port, int force_all) {
+    if (!state || !state->nevfs_native || state->orphan_count == 0U) return;
+    if (!force_all) {
+        // Amortize orphan checks on normal mutations: inspect at most 2 slots
+        // round-robin and reap at most 1 dead orphan per call.
+        uint32_t max_checks = state->orphan_count < 2U ? state->orphan_count : 2U;
+        for (uint32_t c = 0U; c < max_checks && state->orphan_count > 0U; c++) {
+            if (state->orphan_cursor >= state->orphan_count) {
+                state->orphan_cursor = 0U;
+            }
+            uint32_t idx = state->orphan_cursor;
+            FsdOrphan o = state->orphans[idx];
+            if (orphan_is_unreferenced(state, port, o)
+                && nevfs_reap_orphan(&state->nevfs, o.ino, o.gen) == NEVFS_OK) {
                 fsd_pager_invalidate_inode(state, o.ino);
                 fsd_file_locks_clear_inode(state, o.ino);
-                continue;
+                state->orphans[idx] = state->orphans[--state->orphan_count];
+                return;
             }
+            state->orphan_cursor = idx + 1U;
+        }
+        return;
+    }
+    uint32_t keep = 0U;
+    for (uint32_t i = 0U; i < state->orphan_count; i++) {
+        FsdOrphan o = state->orphans[i];
+        if (orphan_is_unreferenced(state, port, o)
+            && nevfs_reap_orphan(&state->nevfs, o.ino, o.gen) == NEVFS_OK) {
+            fsd_pager_invalidate_inode(state, o.ino);
+            fsd_file_locks_clear_inode(state, o.ino);
+            continue;
         }
         state->orphans[keep++] = o;
     }
     state->orphan_count = keep;
+    state->orphan_cursor = 0U;
 }
 
 int fsd_directory_node(const FsdState* state, uint64_t object_id) {
@@ -418,7 +498,7 @@ int fsd_file_node(const FsdState* state, uint64_t object_id) {
 }
 
 int fsd_find_child(FsdState* state, uint32_t parent,
-                      const uint8_t* name, uint16_t length) {
+                   const uint8_t* name, uint16_t length) {
     for (uint32_t node = 1; node < FSD_NODE_MAX; node++) {
         if (state->nodes[node].active && state->nodes[node].parent == parent
             && state->nodes[node].name_length == length
@@ -430,4 +510,3 @@ int fsd_find_child(FsdState* state, uint32_t parent,
             && fsd_overlay_lookup(state, parent, name, length)
         ? (int)FSD_OVERLAY_NODE : -1;
 }
-

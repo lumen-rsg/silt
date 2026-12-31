@@ -167,6 +167,72 @@ int main(void) {
                        && prefix[2] == 0x0D && prefix[3] == 0xB8,
                        "valid RA prefix option rejected");
 
+    // 5. 64-bit unrolled branchless checksum verification (odd/even/unaligned/large, SILT-H29).
+    uint8_t big_buf[1463];
+    for (size_t i = 0; i < sizeof(big_buf); i++) {
+        big_buf[i] = (uint8_t)((i * 73U + 19U) & 0xFFU);
+    }
+    const size_t test_lens[] = { 1, 2, 3, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 1459, 1460 };
+    for (size_t ti = 0; ti < sizeof(test_lens) / sizeof(test_lens[0]); ti++) {
+        size_t tlen = test_lens[ti];
+        for (size_t align = 0; align < 3; align++) {
+            const uint8_t* p = big_buf + align;
+            // Reference 16-bit big-endian RFC 1071 checksum.
+            uint32_t ref = 0;
+            size_t j = 0;
+            for (; j + 1U < tlen; j += 2U) {
+                ref += ((uint32_t)p[j] << 8) | (uint32_t)p[j + 1U];
+            }
+            if (j < tlen) ref += (uint32_t)p[j] << 8;
+            while (ref >> 16) ref = (ref & 0xFFFFU) + (ref >> 16);
+            uint16_t expected_csum = (uint16_t)~ref;
+            uint16_t got_csum = net_csum_fold(net_csum_accum_raw(p, tlen));
+            failures += expect(got_csum == expected_csum,
+                               "64-bit checksum mismatch against RFC 1071 reference");
+
+            // Reference IPv6 upper-layer checksum.
+            uint32_t ref6 = 0;
+            uint8_t ptail[8] = {
+                (uint8_t)((tlen >> 24) & 0xFFU),
+                (uint8_t)((tlen >> 16) & 0xFFU),
+                (uint8_t)((tlen >> 8) & 0xFFU),
+                (uint8_t)(tlen & 0xFFU),
+                0, 0, 0, NET_IP_PROTO_TCP,
+            };
+            for (size_t k = 0; k < 16; k += 2) {
+                ref6 += ((uint32_t)ll[k] << 8) | ll[k + 1];
+                ref6 += ((uint32_t)snm[k] << 8) | snm[k + 1];
+            }
+            for (size_t k = 0; k < 8; k += 2) {
+                ref6 += ((uint32_t)ptail[k] << 8) | ptail[k + 1];
+            }
+            ref6 += ref;
+            while (ref6 >> 16) ref6 = (ref6 & 0xFFFFU) + (ref6 >> 16);
+            uint16_t expected_v6 = (uint16_t)~ref6;
+            uint16_t got_v6 = net_ipv6_upper_checksum(ll, snm, NET_IP_PROTO_TCP, p, tlen);
+            failures += expect(got_v6 == expected_v6,
+                               "64-bit IPv6 upper checksum mismatch against reference");
+        }
+    }
+
+    // Carry-wrap edge case (all 0xFF bytes + odd tail).
+    uint8_t ones[67];
+    memset(ones, 0xFF, sizeof(ones));
+    ones[66] = 0x01;
+    failures += expect(net_csum_fold(net_csum_accum_raw(ones, sizeof(ones))) == 0xFEFFU,
+                       "checksum carry-wrap odd-tail mismatch");
+
+    // 64-bit IPv6 address predicate negative/positive checks.
+    uint8_t zero16[16] = {0};
+    failures += expect(net_ipv6_is_unspec(zero16) && !net_ipv6_is_loopback(zero16),
+                       "IPv6 unspec check failed");
+    zero16[15] = 1;
+    failures += expect(!net_ipv6_is_unspec(zero16) && net_ipv6_is_loopback(zero16),
+                       "IPv6 loopback check failed");
+    zero16[7] = 1;
+    failures += expect(!net_ipv6_is_loopback(zero16),
+                       "IPv6 non-loopback falsely accepted");
+
     if (failures != 0) return 1;
     puts("test_net_packet: PASS");
     return 0;

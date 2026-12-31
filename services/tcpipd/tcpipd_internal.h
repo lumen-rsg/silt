@@ -107,8 +107,8 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define MAX_UDP_PER_SOCKET     16
 #define UDP_PAYLOAD_MAX        1500U
 #define MAX_PENDING_CONNS      16
-#define MAX_TCP_OOO_SEGS       32
-#define MAX_TCP_OOO_PER_SOCKET 8
+#define MAX_TCP_OOO_SEGS       64
+#define MAX_TCP_OOO_PER_SOCKET 24
 #define TCP_OOO_DATA_MAX       1460U
 #define ARP_CACHE_SIZE         32
 #define ARP_CACHE_TTL_MS       120000U
@@ -116,10 +116,13 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define NDP_CACHE_SIZE         32
 #define NDP_CACHE_TTL_MS       120000U
 #define NDP_PENDING_PKTS       4
-#define LO_QUEUE_CAP           16
-#define TCP_WINDOW             16384U
-#define TCP_MSS                1400U
-#define TCP_MSS_V6             1380U
+#define LO_QUEUE_CAP           64U
+#define LO_QUEUE_MASK          (LO_QUEUE_CAP - 1U)
+#define LO_QUEUE_DATA_CAP      56U
+#define TCP_WINDOW             65535U
+#define TCP_MSS                1460U
+#define TCP_MSS_V6             1440U
+#define TCP_DELAYED_ACK_MS     20U
 #define TCP_RTO_INIT_MS        500U
 #define TCP_RTO_MIN_MS         200U
 #define TCP_RTO_MAX_MS         30000U
@@ -132,6 +135,8 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define DHCP_RETRY_MS          500U
 #define DHCP_MAX_RETRIES       6
 #define TCPIP_IPC_MAX_BUF      4088U
+#define TCPIP_IPC_CLIENT_CHUNK 4000U
+#define TCPIP_PROC_CACHE_TTL_MS 50U
 
 typedef struct {
     uint8_t  dst[ETH_ADDR_LEN];
@@ -249,6 +254,18 @@ typedef struct {
     uint8_t  ooo_count;
     uint8_t  ack_pending;
     uint8_t  ack_packets;
+    uint8_t  tx_stalled;
+    uint8_t  wscale_enabled;
+    uint8_t  snd_wscale;
+    uint8_t  rcv_wscale;
+    uint8_t  sack_enabled;
+    uint8_t  in_recovery;
+    uint8_t  has_small_in_flight;
+    uint8_t  last_ipc_full_chunk;
+    uint16_t peer_mss;
+
+    uint32_t last_auth_tid;
+    uint64_t last_auth_ms;
 
     uint32_t local_ip;
     uint16_t local_port;
@@ -274,6 +291,9 @@ typedef struct {
     uint32_t snd_wnd;
     uint32_t cwnd;
     uint32_t ssthresh;
+    uint32_t recover_seq;
+    uint32_t bytes_acked;
+    uint32_t snd_small_seq;
     uint32_t srtt_ms8;
     uint32_t rttvar_ms4;
     uint32_t rto_ms;
@@ -290,11 +310,27 @@ typedef struct {
     int      ooo_head;
     uint64_t retransmit_time;
     uint64_t syn_rcvd_deadline;
+    uint64_t ack_deadline;
+    uint64_t linger_deadline;
     int      retransmit_count;
 
     int      pending[MAX_PENDING_CONNS];
     int      pending_count;
 } Socket;
+
+#define TCPIP_TX_KIND_RING     0U
+#define TCPIP_TX_KIND_LOOPBACK 1U
+#define TCPIP_TX_KIND_PENDING  2U
+
+typedef struct {
+    uint8_t* payload;
+    uint32_t ring_slot;
+    uint32_t frame_total;
+    uint32_t raw_total;
+    uint16_t aux_slot;
+    uint8_t  kind;
+    uint8_t  is_loopback;
+} TcpipTxBuf;
 
 typedef struct {
     uint32_t ip;
@@ -369,6 +405,7 @@ extern uint8_t  g_ip6_gateway[16];
 extern int      g_ip6_gateway_valid;
 extern uint64_t g_ndp_pending_time;
 extern int      g_ndp_pending_active;
+extern uint64_t g_ip6_global_expire_ms;
 
 extern uint32_t g_system_h;
 extern uint32_t g_net_h;
@@ -380,6 +417,11 @@ extern uint32_t g_my_pid;
 extern uint32_t g_state_event;
 extern uint16_t g_ip_id;
 extern uint64_t g_net_secret[2];
+extern uint64_t g_now_ms;
+
+extern uint64_t g_active_sock_mask[2];
+extern uint64_t g_ack_pending_mask[2];
+extern uint64_t g_tx_stalled_mask[2];
 
 static inline uint16_t htons(uint16_t v) {
     return (uint16_t)(((v & 0xFFU) << 8) | ((v >> 8) & 0xFFU));
@@ -439,18 +481,42 @@ static inline void tcpip_ring_read_at(const uint8_t* buf, uint32_t head,
     }
 }
 
+static inline void tcpip_mask_set(uint64_t mask[2], int idx) {
+    if (idx >= 0 && idx < MAX_SOCKETS) {
+        mask[(uint32_t)idx >> 6] |= 1ULL << ((uint32_t)idx & 63U);
+    }
+}
+
+static inline void tcpip_mask_clear(uint64_t mask[2], int idx) {
+    if (idx >= 0 && idx < MAX_SOCKETS) {
+        mask[(uint32_t)idx >> 6] &= ~(1ULL << ((uint32_t)idx & 63U));
+    }
+}
+
 // net_ring.c
+uint64_t tcpip_refresh_now_ms(void);
 uint64_t tcpip_uptime_ms(void);
 void tcpip_init_entropy(void);
 uint64_t tcpip_siphash24(const uint8_t key[16], const uint8_t* data, size_t len);
 uint32_t tcpip_random_u32(void);
 int tcpip_lookup_caller(uint32_t tid, TcpipCallerInfo* out);
+int tcpip_lookup_caller_ex(uint32_t tid, TcpipCallerInfo* out, int* from_cache_out);
+int tcpip_lookup_caller_fresh(uint32_t tid, TcpipCallerInfo* out);
+void tcpip_proc_cache_invalidate(uint32_t tid);
 int tcpip_is_descendant_of_owners(uint32_t caller_tid,
                                   const uint32_t* owners,
                                   uint8_t owner_count,
                                   uint32_t* out_tgid);
+int tcpip_is_descendant_of_owners_info(const TcpipCallerInfo* caller,
+                                       const uint32_t* owners,
+                                       uint8_t owner_count,
+                                       uint32_t* out_tgid);
+void tcpip_notify_begin_batch(void);
+void tcpip_notify_flush_batch(void);
 void tcpip_notify_state(void);
 void tcpip_notify_socket(Socket* s);
+void tcpip_notify_socket_now(Socket* s);
+void tcpip_reap_pid_event_if_unused(uint32_t tgid);
 uint32_t tcpip_dup_pid_event(uint32_t tgid);
 uint32_t tcpip_dup_socket_event(Socket* s);
 void tcpip_close_socket_event(Socket* s);
@@ -459,6 +525,10 @@ void tcpip_checksum_accum(uint32_t* sum, const uint8_t* data, uint32_t len);
 uint8_t* tcpip_net_tx_acquire(uint32_t len, uint32_t* slot_out);
 int tcpip_net_tx_commit(uint32_t slot, uint32_t len);
 int tcpip_net_flush_tx(void);
+int tcpip_net_kick_rx_recovery(void);
+int tcpip_net_rx_has_pending(void);
+int tcpip_net_rx_peek(const uint8_t** frame_out, uint32_t* len_out, int* was_full_out);
+void tcpip_net_rx_release(void);
 int tcpip_net_send(const uint8_t* frame, uint32_t len);
 int tcpip_net_recv(uint8_t* buf, uint32_t size);
 int tcpip_net_open_ring(void);
@@ -470,15 +540,19 @@ void tcpip_arp_send_request(uint32_t target_ip);
 void tcpip_arp_cache_update(uint32_t ip, const uint8_t* mac);
 const uint8_t* tcpip_arp_resolve(uint32_t ip);
 void tcpip_arp_process(const uint8_t* data, uint32_t len);
+void tcpip_arp_clear_pending_for(uint32_t route_ip);
 
 // ipv4.c
+int tcpip_ipv4_tx_begin(uint32_t src_ip, uint32_t dst_ip, uint8_t protocol,
+                        uint32_t payload_len, int is_data, TcpipTxBuf* tx);
+int tcpip_ipv4_tx_commit(TcpipTxBuf* tx);
 int tcpip_ipv4_send_from(uint32_t src_ip, uint32_t dst_ip, uint8_t protocol,
                          const uint8_t* payload, uint32_t len);
 int tcpip_ipv4_send(uint32_t dst_ip, uint8_t protocol,
                     const uint8_t* payload, uint32_t len);
 void tcpip_ipv4_deliver_payload(uint32_t src_ip, uint32_t dst_ip,
                                 uint8_t protocol, const uint8_t* payload,
-                                uint32_t len);
+                                uint32_t len, int trusted_loopback);
 void tcpip_ipv4_process(const uint8_t* data, uint32_t len);
 int tcpip_drain_loopback(void);
 
@@ -486,6 +560,10 @@ int tcpip_drain_loopback(void);
 void tcpip_ipv6_init(void);
 void tcpip_ipv6_select_src(const uint8_t dst_ip6[16], uint8_t src_out[16]);
 int tcpip_ipv6_is_own_addr(const uint8_t addr[16]);
+int tcpip_ipv6_tx_begin(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        uint8_t next_hdr, uint8_t hop_limit,
+                        uint32_t payload_len, int is_data, TcpipTxBuf* tx);
+int tcpip_ipv6_tx_commit(TcpipTxBuf* tx);
 int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
                          uint8_t next_hdr, uint8_t hop_limit,
                          const uint8_t* payload, uint32_t len);
@@ -494,12 +572,20 @@ int tcpip_drain_loopback6(void);
 void tcpip_ndp_timer_tick(uint64_t now);
 
 // udp_dhcp.c
+void tcpip_udp_pool_init(void);
+void tcpip_udp_slot_free(int slot_idx);
 int tcpip_udp_send_packet(uint32_t dst_ip, uint16_t src_port,
                           uint16_t dst_port, const uint8_t* data,
                           uint32_t len);
 int tcpip_udp6_send_packet(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
                            uint16_t src_port, uint16_t dst_port,
                            const uint8_t* data, uint32_t len);
+void tcpip_udp_process_ex(uint32_t src_ip, uint32_t dst_ip,
+                          const uint8_t* data, uint32_t len,
+                          int trusted_loopback);
+void tcpip_udp6_process_ex(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                           const uint8_t* data, uint32_t len,
+                           int trusted_loopback);
 void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t* data, uint32_t len);
 void tcpip_udp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
@@ -519,6 +605,8 @@ uint16_t tcpip_alloc_ephemeral_port(void);
 int tcpip_socket_index(const Socket* s);
 int tcpip_ensure_send_buf(Socket* s);
 int tcpip_ensure_recv_buf(Socket* s);
+void tcpip_release_send_buf(Socket* s);
+void tcpip_release_recv_buf(Socket* s);
 void tcpip_free_sock_bufs(Socket* s);
 void tcpip_free_udp_queue(Socket* s);
 void tcpip_free_ooo_queue(Socket* s);
@@ -540,6 +628,7 @@ void tcpip_tcp_send_segment(uint32_t src_ip, uint32_t dst_ip,
 void tcpip_tcp_send_sock_segment_win(const Socket* s, uint32_t seq, uint32_t ack,
                                      uint8_t flags, const uint8_t* data,
                                      uint16_t data_len, uint16_t window);
+void tcpip_tcp_send_sock_ack(Socket* s);
 void tcpip_tcp_send_sock_rst(const Socket* s, uint32_t seq);
 void tcpip_tcp_send_rst(uint32_t src_ip, uint32_t dst_ip,
                         uint16_t src_port, uint16_t dst_port,
@@ -547,14 +636,22 @@ void tcpip_tcp_send_rst(uint32_t src_ip, uint32_t dst_ip,
 void tcpip_tcp_send_rst_ack(uint32_t src_ip, uint32_t dst_ip,
                             uint16_t src_port, uint16_t dst_port,
                             uint32_t seq, uint32_t ack);
+void tcpip_tcp_transmit_ex(Socket* s, int allow_tail_flush);
 void tcpip_tcp_transmit(Socket* s);
+int tcpip_tcp_resume_stalled(void);
 void tcpip_tcp_retransmit_una(Socket* s);
 uint32_t tcpip_socket_ready_mask(const Socket* s);
+void tcpip_tcp_process_ex(uint32_t src_ip, uint32_t dst_ip,
+                          const uint8_t* data, uint32_t len,
+                          int trusted_loopback);
+void tcpip_tcp6_process_ex(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                           const uint8_t* data, uint32_t len,
+                           int trusted_loopback);
 void tcpip_tcp_process(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t* data, uint32_t len);
 void tcpip_tcp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
                         const uint8_t* data, uint32_t len);
-void tcpip_tcp_flush_acks(void);
+void tcpip_tcp_flush_acks(uint64_t now, int force_all);
 
 // ipc.c
 void tcpip_grant_port22(uint32_t caller_tid);

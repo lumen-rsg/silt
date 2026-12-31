@@ -17,17 +17,68 @@ static int ext4_decode_id(const FsdState* state, uint64_t object_id,
     return 0;
 }
 
+static int ext4_valid_component(const uint8_t* name, uint16_t length) {
+    if (!name || length == 0 || length > NEVA_FS_COMPONENT_MAX) return 0;
+    for (uint16_t i = 0; i < length; i++) {
+        if (name[i] < 0x20U || name[i] > 0x7EU
+            || name[i] == '/' || name[i] == '\\') {
+            return 0;
+        }
+    }
+    if ((length == 1U && name[0] == '.')
+        || (length == 2U && name[0] == '.' && name[1] == '.')) {
+        return 0;
+    }
+    return 1;
+}
+
+static int ext4_read_bytes_cached(FsdState* state, uint64_t byte_off,
+                                  uint8_t* dst, uint32_t len) {
+    if (len == 0U) return 0;
+    uint64_t max_bytes = state->sector_count * 512ULL;
+    if (byte_off > max_bytes || (uint64_t)len > max_bytes - byte_off) {
+        return -1;
+    }
+    uint32_t done = 0U;
+    while (done < len) {
+        uint64_t pos = byte_off + done;
+        uint32_t block4k = (uint32_t)(pos >> 12);
+        uint32_t boff = (uint32_t)(pos & 4095U);
+        uint32_t chunk = 4096U - boff;
+        if (chunk > len - done) chunk = len - done;
+        const uint8_t* blk = fsd_bcache_get_ro(state, block4k);
+        if (!blk) return -1;
+        memcpy(dst + done, blk + boff, chunk);
+        done += chunk;
+    }
+    return 0;
+}
+
 static int ext4_read_block(FsdState* state, uint64_t block_num,
                            uint8_t out[4096]) {
     const FsdExt4State* e = &state->ext4;
     if (block_num >= e->block_count) return -1;
-    uint32_t sectors_per_block = e->block_size / 512U;
-    uint64_t start_sector = block_num * sectors_per_block;
-    if (start_sector >= state->sector_count
-        || sectors_per_block > state->sector_count - start_sector) {
+    return ext4_read_bytes_cached(
+        state, block_num * (uint64_t)e->block_size, out, e->block_size);
+}
+
+static int ext4_read_group_inode_table(FsdState* state, uint32_t group,
+                                       uint64_t* itable_out) {
+    const FsdExt4State* e = &state->ext4;
+    uint64_t descriptor_byte = (uint64_t)e->gdt_block * (uint64_t)e->block_size
+        + (uint64_t)group * (uint64_t)e->desc_size;
+    uint8_t gd[64];
+    uint32_t dsz = e->desc_size > sizeof(gd) ? (uint32_t)sizeof(gd) : e->desc_size;
+    if (ext4_read_bytes_cached(state, descriptor_byte, gd, dsz) < 0) {
         return -1;
     }
-    return fsd_block_submit(state, start_sector, sectors_per_block, out);
+    uint64_t inode_table = fsd_read_le32(gd + 8U);
+    if (e->desc_size >= 64U) {
+        inode_table |= (uint64_t)fsd_read_le32(gd + 40U) << 32;
+    }
+    if (inode_table == 0 || inode_table >= e->block_count) return -1;
+    *itable_out = inode_table;
+    return 0;
 }
 
 static int ext4_read_inode(FsdState* state, uint32_t inode_number,
@@ -40,37 +91,17 @@ static int ext4_read_inode(FsdState* state, uint32_t inode_number,
     }
     uint32_t group = (inode_number - 1U) / e->inodes_per_group;
     uint32_t local = (inode_number - 1U) % e->inodes_per_group;
-    uint64_t descriptor_byte = (uint64_t)e->gdt_block * (uint64_t)e->block_size
-        + (uint64_t)group * (uint64_t)e->desc_size;
-    uint64_t descriptor_sector = descriptor_byte / 512ULL;
-    uint32_t descriptor_offset = (uint32_t)(descriptor_byte % 512ULL);
-    static uint8_t gd_sec[1024];
-    uint32_t gd_secs = (descriptor_offset + e->desc_size > 512U) ? 2U : 1U;
-    if (descriptor_sector >= state->sector_count
-        || gd_secs > state->sector_count - descriptor_sector
-        || fsd_block_submit(state, descriptor_sector, gd_secs, gd_sec) < 0) {
+    uint64_t inode_table = 0;
+    if (group < e->gdt_cached_groups) {
+        inode_table = e->group_inode_table[group];
+    } else if (ext4_read_group_inode_table(state, group, &inode_table) < 0) {
         return -1;
-    }
-    const uint8_t* gd = gd_sec + descriptor_offset;
-    uint64_t inode_table = fsd_read_le32(gd + 8U);
-    if (e->desc_size >= 64U) {
-        inode_table |= (uint64_t)fsd_read_le32(gd + 40U) << 32;
     }
     if (inode_table == 0 || inode_table >= e->block_count) return -1;
     uint64_t inode_byte = inode_table * (uint64_t)e->block_size
         + (uint64_t)local * (uint64_t)e->inode_size;
-    uint64_t inode_sector = inode_byte / 512ULL;
-    uint32_t inode_off = (uint32_t)(inode_byte % 512ULL);
-    uint32_t read_secs = (inode_off + e->inode_size > 512U) ? 2U : 1U;
-    static uint8_t raw_sec[1024];
-    if (inode_sector >= state->sector_count
-        || read_secs > state->sector_count - inode_sector
-        || fsd_block_submit(state, inode_sector, read_secs, raw_sec) < 0) {
-        return -1;
-    }
     memset(inode, 0, 512U);
-    memcpy(inode, raw_sec + inode_off, e->inode_size);
-    return 0;
+    return ext4_read_bytes_cached(state, inode_byte, inode, e->inode_size);
 }
 
 static uint64_t ext4_inode_size_bytes(const uint8_t inode[512]) {
@@ -87,14 +118,16 @@ static int ext4_extent_magic_ok(uint16_t magic) {
     return magic == EXT4_EXTENT_MAGIC_STD || magic == EXT4_EXTENT_MAGIC_NEVA;
 }
 
-static int ext4_map_block(FsdState* state, const uint8_t inode[512],
-                          uint32_t lbn, uint64_t* phys_out) {
+static int ext4_map_extent(FsdState* state, const uint8_t inode[512],
+                           uint32_t lbn, uint64_t* phys_out,
+                           uint32_t* run_blocks_out) {
     const FsdExt4State* e = &state->ext4;
     *phys_out = 0;
+    if (run_blocks_out) *run_blocks_out = 1U;
 
     uint16_t eh_magic = fsd_read_le16(inode + 40U);
     if (ext4_extent_magic_ok(eh_magic)) {
-        static uint8_t node_buf[4096];
+        uint8_t node_buf[4096];
         const uint8_t* node = inode + 40U;
         uint32_t node_cap = 60U;
         uint16_t depth = fsd_read_le16(node + 6U);
@@ -105,14 +138,15 @@ static int ext4_map_block(FsdState* state, const uint8_t inode[512],
             if (entries == 0 || 12U + (uint32_t)entries * 12U > node_cap) {
                 return -1;
             }
-            int found = -1;
-            for (uint16_t i = 0; i < entries; i++) {
-                uint32_t ei_block = fsd_read_le32(node + 12U + i * 12U);
-                if (ei_block <= lbn) found = (int)i;
-                else break;
+            uint16_t lo = 0U, hi = entries;
+            while (lo < hi) {
+                uint16_t mid = (uint16_t)(lo + ((hi - lo) >> 1));
+                uint32_t ei_block = fsd_read_le32(node + 12U + (uint32_t)mid * 12U);
+                if (ei_block <= lbn) lo = (uint16_t)(mid + 1U);
+                else hi = mid;
             }
-            if (found < 0) return 0; // sparse hole before first index
-            const uint8_t* idx = node + 12U + (uint32_t)found * 12U;
+            if (lo == 0U) return 0; // sparse hole before first index
+            const uint8_t* idx = node + 12U + (uint32_t)(lo - 1U) * 12U;
             uint64_t next_blk = (uint64_t)fsd_read_le32(idx + 4U)
                 | ((uint64_t)fsd_read_le16(idx + 8U) << 32);
             if (next_blk == 0 || next_blk >= e->block_count) return -1;
@@ -129,24 +163,47 @@ static int ext4_map_block(FsdState* state, const uint8_t inode[512],
 
         uint16_t entries = fsd_read_le16(node + 2U);
         if (12U + (uint32_t)entries * 12U > node_cap) return -1;
-        for (uint16_t i = 0; i < entries; i++) {
-            const uint8_t* ex = node + 12U + i * 12U;
-            uint32_t ee_block = fsd_read_le32(ex + 0U);
-            uint16_t ee_len_raw = fsd_read_le16(ex + 4U);
-            uint16_t ee_len = ee_len_raw & 0x7FFFU;
-            if (ee_len == 0) continue;
-            if (lbn >= ee_block && lbn < ee_block + ee_len) {
-                if ((ee_len_raw & 0x8000U) != 0) {
-                    *phys_out = 0; // unwritten extent reads as zero
-                    return 0;
-                }
-                uint64_t start = (uint64_t)fsd_read_le32(ex + 8U)
-                    | ((uint64_t)fsd_read_le16(ex + 6U) << 32);
-                uint64_t phys = start + (uint64_t)(lbn - ee_block);
-                if (start == 0 || phys >= e->block_count) return -1;
-                *phys_out = phys;
+        uint16_t lo = 0U, hi = entries;
+        while (lo < hi) {
+            uint16_t mid = (uint16_t)(lo + ((hi - lo) >> 1));
+            uint32_t ee_block = fsd_read_le32(node + 12U + (uint32_t)mid * 12U);
+            if (ee_block <= lbn) lo = (uint16_t)(mid + 1U);
+            else hi = mid;
+        }
+        if (lo == 0U) {
+            if (entries > 0U && run_blocks_out) {
+                uint32_t next_ee = fsd_read_le32(node + 12U);
+                if (next_ee > lbn) *run_blocks_out = next_ee - lbn;
+            }
+            return 0;
+        }
+        uint16_t eidx = (uint16_t)(lo - 1U);
+        const uint8_t* ex = node + 12U + (uint32_t)eidx * 12U;
+        uint32_t ee_block = fsd_read_le32(ex + 0U);
+        uint16_t ee_len_raw = fsd_read_le16(ex + 4U);
+        uint16_t ee_len = ee_len_raw & 0x7FFFU;
+        if (ee_len > 0U && lbn >= ee_block && lbn < ee_block + ee_len) {
+            uint32_t rem = (ee_block + ee_len) - lbn;
+            if ((ee_len_raw & 0x8000U) != 0) {
+                *phys_out = 0; // unwritten extent reads as zero
+                if (run_blocks_out) *run_blocks_out = rem;
                 return 0;
             }
+            uint64_t start = (uint64_t)fsd_read_le32(ex + 8U)
+                | ((uint64_t)fsd_read_le16(ex + 6U) << 32);
+            uint64_t phys = start + (uint64_t)(lbn - ee_block);
+            if (start == 0 || phys >= e->block_count) return -1;
+            if (rem > e->block_count - phys) {
+                rem = (uint32_t)(e->block_count - phys);
+            }
+            *phys_out = phys;
+            if (run_blocks_out) *run_blocks_out = rem;
+            return 0;
+        }
+        if (eidx + 1U < entries && run_blocks_out) {
+            uint32_t next_ee = fsd_read_le32(
+                node + 12U + (uint32_t)(eidx + 1U) * 12U);
+            if (next_ee > lbn) *run_blocks_out = next_ee - lbn;
         }
         return 0; // hole
     }
@@ -156,6 +213,15 @@ static int ext4_map_block(FsdState* state, const uint8_t inode[512],
         uint32_t blk = fsd_read_le32(inode + 40U + lbn * 4U);
         if (blk >= e->block_count) return -1;
         *phys_out = blk;
+        if (blk != 0U && run_blocks_out) {
+            uint32_t run = 1U;
+            while (lbn + run < 12U) {
+                uint32_t nb = fsd_read_le32(inode + 40U + (lbn + run) * 4U);
+                if (nb != blk + run || nb >= e->block_count) break;
+                run++;
+            }
+            *run_blocks_out = run;
+        }
         return 0;
     }
     uint32_t ptrs = e->block_size / 4U;
@@ -164,19 +230,29 @@ static int ext4_map_block(FsdState* state, const uint8_t inode[512],
         uint32_t ind_blk = fsd_read_le32(inode + 40U + 12U * 4U);
         if (ind_blk == 0) return 0;
         if (ind_blk >= e->block_count) return -1;
-        static uint8_t ind_buf[4096];
+        uint8_t ind_buf[4096];
         if (ext4_read_block(state, ind_blk, ind_buf) < 0) return -1;
         uint32_t blk = fsd_read_le32(ind_buf + ind_idx * 4U);
         if (blk >= e->block_count) return -1;
         *phys_out = blk;
+        if (blk != 0U && run_blocks_out) {
+            uint32_t run = 1U;
+            while (ind_idx + run < ptrs) {
+                uint32_t nb = fsd_read_le32(ind_buf + (ind_idx + run) * 4U);
+                if (nb != blk + run || nb >= e->block_count) break;
+                run++;
+            }
+            *run_blocks_out = run;
+        }
         return 0;
     }
     return -1;
 }
 
 int fsd_parse_ext4(FsdState* state) {
-    static uint8_t sb[1024];
-    if (fsd_block_submit(state, 2, 2, sb) < 0
+    fsd_nevfs_cache_reset();
+    uint8_t sb[1024];
+    if (ext4_read_bytes_cached(state, 1024ULL, sb, sizeof(sb)) < 0
         || fsd_read_le16(sb + 56) != 0xEF53U) {
         neva_println("EXT4: superblock FAIL");
         return -1;
@@ -200,7 +276,7 @@ int fsd_parse_ext4(FsdState* state) {
         ? 64U : 32U;
 
     if (inode_size < 128U || inode_size > 512U
-        || block_count == 0
+        || block_count == 0 || block_count <= first_data_block
         || (uint64_t)block_count > state->sector_count / (block_size / 512U)
         || inodes_count < 2U
         || blocks_per_group == 0 || inodes_per_group == 0) {
@@ -208,23 +284,42 @@ int fsd_parse_ext4(FsdState* state) {
         return -1;
     }
 
-    state->ext4 = (FsdExt4State){
-        .block_size = block_size,
-        .inode_size = inode_size,
-        .block_count = block_count,
-        .inodes_count = inodes_count,
-        .blocks_per_group = blocks_per_group,
-        .inodes_per_group = inodes_per_group,
-        .desc_size = desc_size,
-        .first_data_block = first_data_block,
-        .gdt_block = first_data_block + 1U,
-    };
+    uint32_t num_groups = (uint32_t)(
+        ((uint64_t)(block_count - first_data_block) + blocks_per_group - 1ULL)
+        / blocks_per_group);
+    uint32_t ino_groups = (uint32_t)(
+        ((uint64_t)inodes_count + inodes_per_group - 1ULL) / inodes_per_group);
+    if (ino_groups > num_groups) num_groups = ino_groups;
+
+    memset(&state->ext4, 0, sizeof(state->ext4));
+    state->ext4.block_size = block_size;
+    state->ext4.inode_size = inode_size;
+    state->ext4.block_count = block_count;
+    state->ext4.inodes_count = inodes_count;
+    state->ext4.blocks_per_group = blocks_per_group;
+    state->ext4.inodes_per_group = inodes_per_group;
+    state->ext4.desc_size = desc_size;
+    state->ext4.first_data_block = first_data_block;
+    state->ext4.gdt_block = first_data_block + 1U;
+    state->ext4.num_groups = num_groups;
+
+    uint32_t cache_cap = num_groups;
+    if (cache_cap > FSD_EXT4_GDT_CACHE_MAX) cache_cap = FSD_EXT4_GDT_CACHE_MAX;
+    uint32_t cached = 0U;
+    for (uint32_t g = 0U; g < cache_cap; g++) {
+        uint64_t itable = 0;
+        if (ext4_read_group_inode_table(state, g, &itable) < 0) break;
+        state->ext4.group_inode_table[g] = itable;
+        cached = g + 1U;
+    }
+    state->ext4.gdt_cached_groups = cached;
+
     state->ext4_block_size = block_size;
     state->ext4_inode_size = inode_size;
     state->ext4_block_count = block_count;
     state->ext4_inodes_per_group = inodes_per_group;
 
-    static uint8_t root_inode[512];
+    uint8_t root_inode[512];
     if (ext4_read_inode(state, 2U, root_inode) < 0
         || (fsd_read_le16(root_inode) & 0xF000U) != 0x4000U) {
         neva_println("EXT4: root inode FAIL");
@@ -244,6 +339,40 @@ uint64_t fsd_ext4_root_object_id(const FsdState* state) {
     return ext4_object_id(FSD_EXT4_DIR_TAG, 2U);
 }
 
+static int ext4_lookup_dir_entry(FsdState* state, const uint8_t dir_inode[512],
+                                 const uint8_t* target, uint16_t target_len,
+                                 uint32_t* found_ino_out) {
+    uint64_t dir_size = ext4_inode_size_bytes(dir_inode);
+    uint32_t bs = state->ext4.block_size;
+    uint64_t dir_blocks = (dir_size + bs - 1ULL) / bs;
+    uint8_t blk_buf[4096];
+    *found_ino_out = 0U;
+
+    for (uint64_t b = 0; b < dir_blocks; b++) {
+        uint64_t phys = 0;
+        if (ext4_map_extent(state, dir_inode, (uint32_t)b, &phys, NULL) < 0) {
+            return -1;
+        }
+        if (phys == 0) continue;
+        if (ext4_read_block(state, phys, blk_buf) < 0) return -1;
+        for (uint32_t off = 0; off + 8U <= bs;) {
+            uint32_t e_ino = fsd_read_le32(blk_buf + off);
+            uint16_t rec = fsd_read_le16(blk_buf + off + 4U);
+            uint8_t nlen = blk_buf[off + 6U];
+            if (rec < 8U || rec > bs - off || nlen > rec - 8U) {
+                return -1;
+            }
+            if (e_ino != 0 && nlen == target_len
+                && memcmp(blk_buf + off + 8U, target, target_len) == 0) {
+                *found_ino_out = e_ino;
+                return 0;
+            }
+            off += rec;
+        }
+    }
+    return 0;
+}
+
 NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
                                     const NevaServiceInvocation* call,
                                     uint32_t* reply_handle) {
@@ -251,7 +380,7 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
     if (ext4_decode_id(state, call->object_id, FSD_EXT4_DIR_TAG, &dir_ino) < 0) {
         return NEVA_STATUS_STALE;
     }
-    static uint8_t dir_inode[512];
+    uint8_t dir_inode[512];
     if (ext4_read_inode(state, dir_ino, dir_inode) < 0
         || (fsd_read_le16(dir_inode) & 0xF000U) != 0x4000U) {
         return NEVA_STATUS_STALE;
@@ -289,8 +418,8 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
             || request->size != sizeof(*request)
             || request->entry_capacity == 0
             || request->entry_capacity > NEVA_FS_ENUM_MAX
-            || request->data_offset > FSD_DATA_BYTES
-            || request->data_length > FSD_DATA_BYTES - request->data_offset
+            || request->data_offset > FSD_FILE_IO_BYTES
+            || request->data_length > FSD_FILE_IO_BYTES - request->data_offset
             || (uint32_t)request->entry_capacity * sizeof(NevaDirectoryEntryV1)
                    > request->data_length) {
             return NEVA_STATUS_INVALID_ARGUMENT;
@@ -313,11 +442,11 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
         uint32_t start_off = (uint32_t)(start_cookie % bs);
         uint64_t next_cookie = 0;
         int io_err = 0;
-        static uint8_t blk_buf[4096];
+        uint8_t blk_buf[4096];
 
         for (uint64_t b = start_blk; b < dir_blocks; b++) {
             uint64_t phys = 0;
-            if (ext4_map_block(state, dir_inode, (uint32_t)b, &phys) < 0) {
+            if (ext4_map_extent(state, dir_inode, (uint32_t)b, &phys, NULL) < 0) {
                 io_err = 1;
                 break;
             }
@@ -398,63 +527,100 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
     NevaFsResolveV1* request = (NevaFsResolveV1*)(uintptr_t)call->arg0;
-    if (request->reserved[1] == FSD_BATCH_LOOKUP_MAGIC) {
-        return NEVA_STATUS_NOT_SUPPORTED;
-    }
+    int batch_lookup = (call->caller_euid == 0U
+                        && request->reserved[1] == FSD_BATCH_LOOKUP_MAGIC);
+    uint16_t max_path = batch_lookup ? NEVA_FS_PATH_MAX : NEVA_FS_COMPONENT_MAX;
     if (request->magic != NEVA_RESOLVE_MAGIC
         || request->version != NEVA_FILESYSTEM_ABI_VERSION
         || request->size != sizeof(*request)
         || request->path_offset != sizeof(*request)
         || request->path_length == 0
-        || request->path_length > NEVA_FS_COMPONENT_MAX
+        || request->path_length > max_path
         || call->payload_length != sizeof(*request) + request->path_length) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    const uint8_t* target = (const uint8_t*)request + request->path_offset;
-    uint16_t target_len = request->path_length;
-    uint64_t dir_size = ext4_inode_size_bytes(dir_inode);
-    uint32_t bs = state->ext4.block_size;
-    uint64_t dir_blocks = (dir_size + bs - 1ULL) / bs;
-    uint32_t found_ino = 0;
-    static uint8_t blk_buf[4096];
 
-    for (uint64_t b = 0; b < dir_blocks && found_ino == 0; b++) {
-        uint64_t phys = 0;
-        if (ext4_map_block(state, dir_inode, (uint32_t)b, &phys) < 0) {
-            return NEVA_STATUS_IO;
-        }
-        if (phys == 0) continue;
-        if (ext4_read_block(state, phys, blk_buf) < 0) return NEVA_STATUS_IO;
-        for (uint32_t off = 0; off + 8U <= bs;) {
-            uint32_t e_ino = fsd_read_le32(blk_buf + off);
-            uint16_t rec = fsd_read_le16(blk_buf + off + 4U);
-            uint8_t nlen = blk_buf[off + 6U];
-            if (rec < 8U || rec > bs - off || nlen > rec - 8U) {
+    int world_traversable = ((fsd_read_le16(dir_inode) & 0111U) == 0111U);
+    uint32_t found_ino = 0U;
+    uint8_t child_inode[512];
+
+    if (batch_lookup) {
+        const uint8_t* path = (const uint8_t*)request + request->path_offset;
+        uint16_t cursor = 0;
+        uint32_t comp_seen = 0;
+        uint8_t cur_inode[512];
+        memcpy(cur_inode, dir_inode, sizeof(cur_inode));
+        while (cursor < request->path_length) {
+            if (comp_seen >= 16U) return NEVA_STATUS_INVALID_ARGUMENT;
+            uint16_t start = cursor;
+            while (cursor < request->path_length && path[cursor] != '/') cursor++;
+            uint16_t clen = cursor - start;
+            if (!ext4_valid_component(path + start, clen)) {
+                return NEVA_STATUS_INVALID_ARGUMENT;
+            }
+            int is_final = (cursor == request->path_length);
+            if (!is_final) cursor++;
+            if (!is_final && cursor == request->path_length) {
+                return NEVA_STATUS_INVALID_ARGUMENT;
+            }
+            if ((fsd_read_le16(cur_inode) & 0111U) != 0111U) {
+                world_traversable = 0;
+            }
+            if (ext4_lookup_dir_entry(state, cur_inode, path + start, clen,
+                                      &found_ino) < 0) {
                 return NEVA_STATUS_IO;
             }
-            if (e_ino != 0 && nlen == target_len
-                && memcmp(blk_buf + off + 8U, target, target_len) == 0) {
-                found_ino = e_ino;
-                break;
+            if (found_ino == 0U) {
+                request->reserved0 = world_traversable ? 1U : 0U;
+                return NEVA_STATUS_NOT_FOUND;
             }
-            off += rec;
+            if (ext4_read_inode(state, found_ino, child_inode) < 0) {
+                request->reserved0 = 0U;
+                return NEVA_STATUS_NOT_FOUND;
+            }
+            comp_seen++;
+            if (!is_final) {
+                if ((fsd_read_le16(child_inode) & 0xF000U) != 0x4000U) {
+                    request->reserved0 = 0U;
+                    return NEVA_STATUS_NOT_FOUND;
+                }
+                memcpy(cur_inode, child_inode, sizeof(cur_inode));
+            }
+        }
+        if (comp_seen == 0U) return NEVA_STATUS_INVALID_ARGUMENT;
+    } else {
+        const uint8_t* target = (const uint8_t*)request + request->path_offset;
+        if (ext4_lookup_dir_entry(state, dir_inode, target,
+                                  request->path_length, &found_ino) < 0) {
+            return NEVA_STATUS_IO;
+        }
+        if (found_ino == 0U) {
+            if (call->caller_euid == 0U) {
+                request->reserved0 = world_traversable ? 1U : 0U;
+            }
+            return NEVA_STATUS_NOT_FOUND;
+        }
+        if (ext4_read_inode(state, found_ino, child_inode) < 0) {
+            request->reserved0 = 0U;
+            return NEVA_STATUS_NOT_FOUND;
         }
     }
-    if (found_ino == 0) return NEVA_STATUS_NOT_FOUND;
 
-    uint8_t child_inode[512];
-    if (ext4_read_inode(state, found_ino, child_inode) < 0) {
-        return NEVA_STATUS_NOT_FOUND;
-    }
-    uint16_t fmt = fsd_read_le16(child_inode) & 0xF000U;
+    uint16_t raw_mode = fsd_read_le16(child_inode);
+    uint16_t fmt = raw_mode & 0xF000U;
     uint8_t is_dir = (fmt == 0x4000U) ? 1U : 0U;
-    if (fmt != 0x4000U && fmt != 0x8000U) return NEVA_STATUS_NOT_FOUND;
-    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0 && !is_dir) {
+    if (fmt != 0x4000U && fmt != 0x8000U) {
+        request->reserved0 = 0U;
         return NEVA_STATUS_NOT_FOUND;
     }
+    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0 && !is_dir) {
+        request->reserved0 = 0U;
+        return NEVA_STATUS_NOT_FOUND;
+    }
+    uint32_t req_rights = request->requested_rights & ~HANDLE_RIGHT_MOUNT_ADMIN;
     uint32_t methods = is_dir
-        ? fsd_directory_method_mask(state, request->requested_rights)
-        : fsd_file_method_mask(state, 1U, request->requested_rights);
+        ? fsd_directory_method_mask(state, req_rights)
+        : fsd_file_method_mask(state, 1U, req_rights);
     if (!methods) return NEVA_STATUS_ACCESS_DENIED;
     *reply_handle = fsd_mint_object(
         port,
@@ -462,7 +628,74 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
         is_dir ? NEVA_DIRECTORY_INTERFACE_ID : NEVA_FILE_INTERFACE_ID,
         ext4_object_id(is_dir ? FSD_EXT4_DIR_TAG : FSD_EXT4_FILE_TAG, found_ino),
         methods);
-    return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+    if (!*reply_handle) return NEVA_STATUS_NO_MEMORY;
+    fsd_resolve_write_meta(
+        request,
+        is_dir ? NEVA_FS_KIND_DIRECTORY : NEVA_FS_KIND_FILE,
+        raw_mode & 0777U,
+        fsd_read_le16(child_inode + 2U),
+        fsd_read_le16(child_inode + 24U),
+        1U,
+        is_dir ? 0ULL : ext4_inode_size_bytes(child_inode));
+    return NEVA_STATUS_OK;
+}
+
+static int ext4_read_file_bytes(FsdState* state, const uint8_t inode[512],
+                                uint64_t offset, uint8_t* dst, uint32_t len) {
+    uint32_t bs = state->ext4.block_size;
+    uint32_t spb = bs / 512U;
+    uint32_t max_req_secs = state->max_request_sectors ? state->max_request_sectors : 8U;
+    uint32_t data_secs = (state->data_bytes >= 512U) ? (state->data_bytes / 512U) : 8U;
+    if (data_secs < max_req_secs) max_req_secs = data_secs;
+    uint32_t max_blks = (spb > 0U && max_req_secs >= spb) ? (max_req_secs / spb) : 1U;
+
+    uint32_t done = 0U;
+    while (done < len) {
+        uint64_t pos = offset + done;
+        uint32_t lbn = (uint32_t)(pos / bs);
+        uint32_t blk_off = (uint32_t)(pos % bs);
+        uint64_t phys = 0;
+        uint32_t run_blocks = 1U;
+        if (ext4_map_extent(state, inode, lbn, &phys, &run_blocks) < 0) {
+            return -1;
+        }
+        if (phys == 0) {
+            uint64_t hole_bytes = (uint64_t)run_blocks * bs - blk_off;
+            uint32_t chunk = (hole_bytes > (uint64_t)(len - done))
+                ? (len - done) : (uint32_t)hole_bytes;
+            memset(dst + done, 0, chunk);
+            done += chunk;
+            continue;
+        }
+        if (blk_off == 0U && (len - done) >= bs && run_blocks > 1U) {
+            uint32_t want_blks = (len - done) / bs;
+            if (want_blks > run_blocks) want_blks = run_blocks;
+            if (want_blks > max_blks) want_blks = max_blks;
+            if (want_blks > 1U) {
+                uint64_t start_sec = phys * spb;
+                uint32_t secs = want_blks * spb;
+                if (start_sec >= state->sector_count
+                    || secs > state->sector_count - start_sec) {
+                    return -1;
+                }
+                if (fsd_block_extent_flags(state, NEVA_BLOCK_OP_READ,
+                                           start_sec, secs,
+                                           dst + done, 0U) < 0) {
+                    return -1;
+                }
+                done += want_blks * bs;
+                continue;
+            }
+        }
+        uint32_t chunk = bs - blk_off;
+        if (chunk > len - done) chunk = len - done;
+        if (ext4_read_bytes_cached(state, phys * (uint64_t)bs + blk_off,
+                                   dst + done, chunk) < 0) {
+            return -1;
+        }
+        done += chunk;
+    }
+    return 0;
 }
 
 NevaStatus fsd_ext4_serve_file(FsdState* state,
@@ -507,16 +740,35 @@ NevaStatus fsd_ext4_serve_file(FsdState* state,
         return NEVA_STATUS_ACCESS_DENIED;
     }
     if (call->method != REMOTE_FILE_RPC_READ_AT
-        || call->payload_length != sizeof(NevaFileIoV1)
-        || call->handle == NEVA_INVALID_HANDLE) {
+        || call->payload_length < sizeof(NevaFileIoV1)) {
         return NEVA_STATUS_NOT_SUPPORTED;
     }
     NevaFileIoV1* io = (NevaFileIoV1*)(uintptr_t)call->arg0;
     if (io->magic != NEVA_FILE_IO_MAGIC
         || io->version != NEVA_FILESYSTEM_ABI_VERSION
-        || io->size != sizeof(*io) || io->flags != 0 || io->reserved != 0
-        || io->offset > byte_size || io->data_length > byte_size - io->offset
-        || io->data_offset > FSD_FILE_IO_BYTES
+        || io->size != sizeof(*io) || io->reserved != 0
+        || io->offset > byte_size || io->data_length > byte_size - io->offset) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    if (io->flags == FSD_FILE_IO_FLAG_INLINE) {
+        if (call->handle != NEVA_INVALID_HANDLE
+            || io->data_region_handle != 0U
+            || io->data_offset != sizeof(NevaFileIoV1)
+            || io->data_length > FSD_FILE_IO_INLINE_MAX
+            || call->payload_length != sizeof(NevaFileIoV1) + io->data_length) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        int rc = ext4_read_file_bytes(
+            state, inode, io->offset,
+            (uint8_t*)io + sizeof(NevaFileIoV1), io->data_length);
+        return rc < 0 ? NEVA_STATUS_IO : NEVA_STATUS_OK;
+    }
+    if (io->flags != 0U) return NEVA_STATUS_INVALID_ARGUMENT;
+    if (call->payload_length != sizeof(NevaFileIoV1)
+        || call->handle == NEVA_INVALID_HANDLE) {
+        return NEVA_STATUS_NOT_SUPPORTED;
+    }
+    if (io->data_offset > FSD_FILE_IO_BYTES
         || io->data_length > FSD_FILE_IO_BYTES - io->data_offset) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
@@ -525,34 +777,9 @@ NevaStatus fsd_ext4_serve_file(FsdState* state,
     if (shm_status != NEVA_STATUS_OK) return shm_status;
     void* mapping = sys_shm_map(call->handle);
     if (!mapping || mapping == (void*)-1) return NEVA_STATUS_BAD_HANDLE;
-
-    uint8_t* dst = (uint8_t*)mapping + io->data_offset;
-    uint32_t bs = state->ext4.block_size;
-    uint32_t done = 0;
-    int io_err = 0;
-    static uint8_t blk_buf[4096];
-    while (done < io->data_length) {
-        uint64_t pos = io->offset + done;
-        uint32_t lbn = (uint32_t)(pos / bs);
-        uint32_t blk_off = (uint32_t)(pos % bs);
-        uint32_t chunk = bs - blk_off;
-        if (chunk > io->data_length - done) chunk = io->data_length - done;
-        uint64_t phys = 0;
-        if (ext4_map_block(state, inode, lbn, &phys) < 0) {
-            io_err = 1;
-            break;
-        }
-        if (phys == 0) {
-            memset(dst + done, 0, chunk);
-        } else {
-            if (ext4_read_block(state, phys, blk_buf) < 0) {
-                io_err = 1;
-                break;
-            }
-            memcpy(dst + done, blk_buf + blk_off, chunk);
-        }
-        done += chunk;
-    }
+    int rc = ext4_read_file_bytes(
+        state, inode, io->offset,
+        (uint8_t*)mapping + io->data_offset, io->data_length);
     if (sys_shm_unmap(call->handle) < 0) return NEVA_STATUS_BAD_STATE;
-    return io_err ? NEVA_STATUS_IO : NEVA_STATUS_OK;
+    return rc < 0 ? NEVA_STATUS_IO : NEVA_STATUS_OK;
 }

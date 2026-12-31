@@ -34,12 +34,15 @@ uint8_t  g_ip6_gateway[16];
 int      g_ip6_gateway_valid = 0;
 uint64_t g_ndp_pending_time = 0;
 int      g_ndp_pending_active = 0;
+uint64_t g_ip6_global_expire_ms = 0;
 
+static uint8_t  g_ip6_ll_snm[16];
+static uint8_t  g_ip6_global_snm[16];
 static uint8_t  g_ip6_prefix[16];
 static uint8_t  g_ip6_prefix_len = 0;
-static uint64_t g_ip6_global_expire_ms = 0;
 
 static NdpEntry      g_ndp_cache[NDP_CACHE_SIZE];
+static int           g_ndp_mru_slot = -1;
 static NdpPendingPkt g_ndp_pending[NDP_PENDING_PKTS];
 static uint8_t       g_ndp_pending_ip[16];
 static int           g_ndp_pending_count = 0;
@@ -65,8 +68,13 @@ static int is_valid_unicast_mac(const uint8_t mac[ETH_ADDR_LEN]) {
     return acc != 0;
 }
 
-static int ip6_eq(const uint8_t a[16], const uint8_t b[16]) {
-    return memcmp(a, b, 16) == 0;
+static inline int ip6_eq(const uint8_t a[16], const uint8_t b[16]) {
+    uint64_t a0, a1, b0, b1;
+    memcpy(&a0, a, 8);
+    memcpy(&a1, a + 8, 8);
+    memcpy(&b0, b, 8);
+    memcpy(&b1, b + 8, 8);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0ULL;
 }
 
 int tcpip_ipv6_is_own_addr(const uint8_t addr[16]) {
@@ -77,15 +85,8 @@ int tcpip_ipv6_is_own_addr(const uint8_t addr[16]) {
 }
 
 static int ip6_is_our_solicited_node(const uint8_t dst[16]) {
-    uint8_t snm[16];
-    if (g_ip6_ll_valid) {
-        net_ipv6_make_solicited_node_mcast(g_ip6_ll, snm);
-        if (ip6_eq(dst, snm)) return 1;
-    }
-    if (g_ip6_global_valid) {
-        net_ipv6_make_solicited_node_mcast(g_ip6_global, snm);
-        if (ip6_eq(dst, snm)) return 1;
-    }
+    if (g_ip6_ll_valid && ip6_eq(dst, g_ip6_ll_snm)) return 1;
+    if (g_ip6_global_valid && ip6_eq(dst, g_ip6_global_snm)) return 1;
     return 0;
 }
 
@@ -128,6 +129,17 @@ static void build_ipv6_header(Ipv6Header* ip6, const uint8_t src[16],
 
 static NdpEntry* ndp_find_valid(const uint8_t ip6[16]) {
     uint64_t now = tcpip_uptime_ms();
+    if (g_ndp_mru_slot >= 0 && g_ndp_mru_slot < NDP_CACHE_SIZE) {
+        NdpEntry* mru = &g_ndp_cache[g_ndp_mru_slot];
+        if (mru->valid && ip6_eq(mru->ip6, ip6)) {
+            if (now >= mru->timestamp && (now - mru->timestamp) > NDP_CACHE_TTL_MS) {
+                mru->valid = 0;
+                g_ndp_mru_slot = -1;
+            } else {
+                return mru;
+            }
+        }
+    }
     for (int i = 0; i < NDP_CACHE_SIZE; i++) {
         if (!g_ndp_cache[i].valid) continue;
         if (now >= g_ndp_cache[i].timestamp
@@ -136,6 +148,7 @@ static NdpEntry* ndp_find_valid(const uint8_t ip6[16]) {
             continue;
         }
         if (ip6_eq(g_ndp_cache[i].ip6, ip6)) {
+            g_ndp_mru_slot = i;
             return &g_ndp_cache[i];
         }
     }
@@ -153,6 +166,7 @@ static void ndp_cache_update(const uint8_t ip6[16], const uint8_t mac[ETH_ADDR_L
         if (g_ndp_cache[i].valid && ip6_eq(g_ndp_cache[i].ip6, ip6)) {
             memcpy(g_ndp_cache[i].mac, mac, ETH_ADDR_LEN);
             g_ndp_cache[i].timestamp = now;
+            g_ndp_mru_slot = i;
             return;
         }
     }
@@ -175,6 +189,7 @@ static void ndp_cache_update(const uint8_t ip6[16], const uint8_t mac[ETH_ADDR_L
     memcpy(g_ndp_cache[slot].mac, mac, ETH_ADDR_LEN);
     g_ndp_cache[slot].timestamp = now;
     g_ndp_cache[slot].valid = 1;
+    g_ndp_mru_slot = slot;
 }
 
 static void ndp_flush_pending(const uint8_t ip6[16], const uint8_t mac[ETH_ADDR_LEN]) {
@@ -276,6 +291,7 @@ void tcpip_ndp_timer_tick(uint64_t now) {
         && now >= g_ip6_global_expire_ms) {
         g_ip6_global_valid = 0;
         memset(g_ip6_global, 0, 16);
+        memset(g_ip6_global_snm, 0, 16);
         g_ip6_global_expire_ms = 0;
     }
     if (!g_net_ready || !g_ndp_pending_active) return;
@@ -300,12 +316,13 @@ void tcpip_ndp_timer_tick(uint64_t now) {
 void tcpip_ipv6_init(void) {
     if (!g_net_ready) return;
     net_ipv6_make_link_local(g_mac, g_ip6_ll);
+    net_ipv6_make_solicited_node_mcast(g_ip6_ll, g_ip6_ll_snm);
     g_ip6_ll_valid = 1;
     ndp_send_rs();
 }
 
 // ============================================================================
-// IPv6 Packet Transmission & Loopback
+// IPv6 Direct Packet Transmission & Zero-Copy Loopback
 // ============================================================================
 
 static int ip6_on_link(const uint8_t dst[16]) {
@@ -317,10 +334,10 @@ static int ip6_on_link(const uint8_t dst[16]) {
     return 0;
 }
 
-int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
-                         uint8_t next_hdr, uint8_t hop_limit,
-                         const uint8_t* payload, uint32_t len) {
-    if (!dst_ip6 || (!payload && len > 0)) return -1;
+int tcpip_ipv6_tx_begin(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        uint8_t next_hdr, uint8_t hop_limit,
+                        uint32_t payload_len, int is_data, TcpipTxBuf* tx) {
+    if (!dst_ip6 || !tx) return -1;
     uint8_t eff_src[16];
     if (src_ip6 && !net_ipv6_is_unspec(src_ip6)) {
         memcpy(eff_src, src_ip6, 16);
@@ -330,23 +347,27 @@ int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
 
     // Loopback ::1 or own address stays completely in-daemon (works headless too).
     if (tcpip_ipv6_is_own_addr(dst_ip6)) {
-        if (g_lo6_count >= LO_QUEUE_CAP
-            || len > sizeof(g_lo6_queue[0].data)) {
+        uint32_t cap = is_data ? LO_QUEUE_DATA_CAP : LO_QUEUE_CAP;
+        if (g_lo6_count >= cap || payload_len > sizeof(g_lo6_queue[0].data)) {
             return -1;
         }
-        uint32_t slot = (g_lo6_head + g_lo6_count) % LO_QUEUE_CAP;
+        uint32_t slot = (g_lo6_head + g_lo6_count) & LO_QUEUE_MASK;
         memcpy(g_lo6_queue[slot].src_ip6, eff_src, 16);
         memcpy(g_lo6_queue[slot].dst_ip6, dst_ip6, 16);
         g_lo6_queue[slot].next_hdr = next_hdr;
-        g_lo6_queue[slot].len = (uint16_t)len;
-        if (len > 0) memcpy(g_lo6_queue[slot].data, payload, len);
-        g_lo6_count++;
+        g_lo6_queue[slot].len = (uint16_t)payload_len;
+        tx->payload = g_lo6_queue[slot].data;
+        tx->aux_slot = (uint16_t)slot;
+        tx->kind = TCPIP_TX_KIND_LOOPBACK;
+        tx->is_loopback = 1;
         return 0;
     }
 
     if (!g_net_ready) return -1;
-    if (len > FRAME_BUF_SIZE - sizeof(EthHeader) - sizeof(Ipv6Header)) return -1;
-    uint32_t pkt_len = (uint32_t)sizeof(Ipv6Header) + len;
+    if (payload_len > FRAME_BUF_SIZE - sizeof(EthHeader) - sizeof(Ipv6Header)) {
+        return -1;
+    }
+    uint32_t pkt_len = (uint32_t)sizeof(Ipv6Header) + payload_len;
 
     uint8_t mcast_mac[ETH_ADDR_LEN];
     const uint8_t* dst_mac = NULL;
@@ -369,18 +390,19 @@ int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
     if (!dst_mac) {
         for (int i = 0; i < NDP_PENDING_PKTS; i++) {
             if (!g_ndp_pending[i].used) {
-                g_ndp_pending[i].used = 1;
                 memcpy(g_ndp_pending[i].next_hop, next_hop, 16);
                 g_ndp_pending[i].len = pkt_len;
                 build_ipv6_header((Ipv6Header*)g_ndp_pending[i].pkt,
-                                  eff_src, dst_ip6, next_hdr, hop_limit, len);
-                if (len > 0) {
-                    memcpy(g_ndp_pending[i].pkt + sizeof(Ipv6Header), payload, len);
-                }
-                break;
+                                  eff_src, dst_ip6, next_hdr, hop_limit,
+                                  payload_len);
+                tx->payload = g_ndp_pending[i].pkt + sizeof(Ipv6Header);
+                tx->aux_slot = (uint16_t)i;
+                tx->kind = TCPIP_TX_KIND_PENDING;
+                tx->is_loopback = 0;
+                return 0;
             }
         }
-        return 0;
+        return -1;
     }
 
     uint32_t raw_total = (uint32_t)sizeof(EthHeader) + pkt_len;
@@ -394,14 +416,42 @@ int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
     memcpy(eth->src, g_mac, ETH_ADDR_LEN);
     eth->type = htons(ETH_TYPE_IPV6);
     build_ipv6_header((Ipv6Header*)(frame + sizeof(EthHeader)),
-                      eff_src, dst_ip6, next_hdr, hop_limit, len);
-    if (len > 0) {
-        memcpy(frame + sizeof(EthHeader) + sizeof(Ipv6Header), payload, len);
-    }
+                      eff_src, dst_ip6, next_hdr, hop_limit, payload_len);
     if (total > raw_total) {
         memset(frame + raw_total, 0, total - raw_total);
     }
-    return tcpip_net_tx_commit(slot, total);
+    tx->payload = frame + sizeof(EthHeader) + sizeof(Ipv6Header);
+    tx->ring_slot = slot;
+    tx->frame_total = total;
+    tx->raw_total = raw_total;
+    tx->kind = TCPIP_TX_KIND_RING;
+    tx->is_loopback = 0;
+    return 0;
+}
+
+int tcpip_ipv6_tx_commit(TcpipTxBuf* tx) {
+    if (!tx) return -1;
+    if (tx->kind == TCPIP_TX_KIND_LOOPBACK) {
+        g_lo6_count++;
+        return 0;
+    }
+    if (tx->kind == TCPIP_TX_KIND_PENDING) {
+        g_ndp_pending[tx->aux_slot].used = 1;
+        return 0;
+    }
+    return tcpip_net_tx_commit(tx->ring_slot, tx->frame_total);
+}
+
+int tcpip_ipv6_send_from(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                         uint8_t next_hdr, uint8_t hop_limit,
+                         const uint8_t* payload, uint32_t len) {
+    if (!dst_ip6 || (!payload && len > 0)) return -1;
+    TcpipTxBuf tx;
+    if (tcpip_ipv6_tx_begin(src_ip6, dst_ip6, next_hdr, hop_limit, len, 0, &tx) < 0) {
+        return -1;
+    }
+    if (len > 0) memcpy(tx.payload, payload, len);
+    return tcpip_ipv6_tx_commit(&tx);
 }
 
 // ============================================================================
@@ -412,12 +462,14 @@ static void icmpv6_send_echo_reply(const uint8_t dst_ip6[16],
                                    const uint8_t src_ip6[16],
                                    uint16_t id_be, uint16_t seq_be,
                                    const uint8_t* data, uint32_t data_len) {
-    uint8_t buf[128];
+    uint32_t max_data = 128U - 8U;
+    if (data_len > max_data) data_len = max_data;
     uint32_t total = 8U + data_len;
-    if (total > sizeof(buf)) {
-        data_len = (uint32_t)sizeof(buf) - 8U;
-        total = sizeof(buf);
+    TcpipTxBuf tx;
+    if (tcpip_ipv6_tx_begin(src_ip6, dst_ip6, IP_PROTO_ICMPV6, 64, total, 0, &tx) < 0) {
+        return;
     }
+    uint8_t* buf = tx.payload;
     buf[0] = ICMPV6_TYPE_ECHO_REPLY;
     buf[1] = 0;
     buf[2] = 0;
@@ -431,7 +483,7 @@ static void icmpv6_send_echo_reply(const uint8_t dst_ip6[16],
                                             IP_PROTO_ICMPV6, buf, total);
     buf[2] = (uint8_t)(csum >> 8);
     buf[3] = (uint8_t)(csum & 0xFFU);
-    (void)tcpip_ipv6_send_from(src_ip6, dst_ip6, IP_PROTO_ICMPV6, 64, buf, total);
+    (void)tcpip_ipv6_tx_commit(&tx);
 }
 
 static void icmpv6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
@@ -554,6 +606,7 @@ static void icmpv6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
                 g_ip6_prefix_len = plen;
                 memcpy(g_ip6_global, prefix, 8);
                 memcpy(g_ip6_global + 8, g_ip6_ll + 8, 8);
+                net_ipv6_make_solicited_node_mcast(g_ip6_global, g_ip6_global_snm);
                 g_ip6_global_valid = 1;
                 uint64_t lt_ms = (uint64_t)valid_lt * 1000ULL;
                 if (lt_ms > 86400000ULL * 30ULL) lt_ms = 86400000ULL * 30ULL;
@@ -565,16 +618,17 @@ static void icmpv6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
 
 static void ipv6_deliver_payload(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
                                  uint8_t next_hdr, uint8_t hop_limit,
-                                 const uint8_t* payload, uint32_t payload_len) {
+                                 const uint8_t* payload, uint32_t payload_len,
+                                 int trusted_loopback) {
     switch (next_hdr) {
     case IP_PROTO_ICMPV6:
         icmpv6_process(src_ip6, dst_ip6, hop_limit, payload, payload_len);
         break;
     case IP_PROTO_UDP:
-        tcpip_udp6_process(src_ip6, dst_ip6, payload, payload_len);
+        tcpip_udp6_process_ex(src_ip6, dst_ip6, payload, payload_len, trusted_loopback);
         break;
     case IP_PROTO_TCP:
-        tcpip_tcp6_process(src_ip6, dst_ip6, payload, payload_len);
+        tcpip_tcp6_process_ex(src_ip6, dst_ip6, payload, payload_len, trusted_loopback);
         break;
     default:
         break;
@@ -600,20 +654,37 @@ void tcpip_ipv6_process(const uint8_t* data, uint32_t len) {
     if (!accepted) return;
 
     ipv6_deliver_payload(ip6->src, ip6->dst, ip6->next_hdr, ip6->hop_limit,
-                         data + sizeof(Ipv6Header), payload_len);
+                         data + sizeof(Ipv6Header), payload_len, 0);
 }
 
 int tcpip_drain_loopback6(void) {
+    if (g_lo6_count == 0) return 0;
     int processed = 0;
     uint32_t budget = g_lo6_count;
     while (budget > 0 && g_lo6_count > 0) {
-        LoopbackPkt6 pkt = g_lo6_queue[g_lo6_head];
-        g_lo6_head = (g_lo6_head + 1U) % LO_QUEUE_CAP;
-        g_lo6_count--;
+        uint32_t idx = g_lo6_head;
+        LoopbackPkt6* slot = &g_lo6_queue[idx];
         budget--;
         processed = 1;
-        ipv6_deliver_payload(pkt.src_ip6, pkt.dst_ip6, pkt.next_hdr, 64,
-                             pkt.data, pkt.len);
+        if (g_lo6_count < LO_QUEUE_CAP) {
+            ipv6_deliver_payload(slot->src_ip6, slot->dst_ip6, slot->next_hdr,
+                                 64, slot->data, slot->len, 1);
+            g_lo6_head = (g_lo6_head + 1U) & LO_QUEUE_MASK;
+            g_lo6_count--;
+        } else {
+            uint8_t src_ip6[16], dst_ip6[16];
+            memcpy(src_ip6, slot->src_ip6, 16);
+            memcpy(dst_ip6, slot->dst_ip6, 16);
+            uint8_t next_hdr = slot->next_hdr;
+            uint16_t pkt_len = slot->len;
+            uint8_t copy_buf[FRAME_BUF_SIZE - sizeof(EthHeader) - sizeof(Ipv6Header)];
+            if (pkt_len > 0) memcpy(copy_buf, slot->data, pkt_len);
+            g_lo6_head = (g_lo6_head + 1U) & LO_QUEUE_MASK;
+            g_lo6_count--;
+            ipv6_deliver_payload(src_ip6, dst_ip6, next_hdr, 64,
+                                 copy_buf, pkt_len, 1);
+        }
+        if (g_lo6_count == 0) g_lo6_head = 0;
     }
     return processed;
 }

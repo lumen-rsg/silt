@@ -1,27 +1,45 @@
 #include "tcpipd_internal.h"
 
+static int g_udp_free_head = -1;
+
+void tcpip_udp_pool_init(void) {
+    for (int i = 0; i < MAX_UDP_PACKETS; i++) {
+        g_udp_pool[i].used = 0;
+        g_udp_pool[i].next = (i + 1 < MAX_UDP_PACKETS) ? (i + 1) : -1;
+    }
+    g_udp_free_head = 0;
+}
+
+static int udp_slot_alloc(void) {
+    if (g_udp_free_head < 0) return -1;
+    int idx = g_udp_free_head;
+    g_udp_free_head = g_udp_pool[idx].next;
+    g_udp_pool[idx].used = 1;
+    g_udp_pool[idx].next = -1;
+    return idx;
+}
+
+void tcpip_udp_slot_free(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= MAX_UDP_PACKETS) return;
+    g_udp_pool[slot_idx].used = 0;
+    g_udp_pool[slot_idx].next = g_udp_free_head;
+    g_udp_free_head = slot_idx;
+}
+
 static uint16_t udp_checksum(uint32_t src_ip, uint32_t dst_ip,
                              const uint8_t* udp_hdr, uint32_t udp_len) {
-    uint32_t sum = 0;
     uint8_t pseudo[12];
     uint32_t sip = htonl(src_ip);
     uint32_t dip = htonl(dst_ip);
-    pseudo[0] = (uint8_t)(sip & 0xFFU);
-    pseudo[1] = (uint8_t)((sip >> 8) & 0xFFU);
-    pseudo[2] = (uint8_t)((sip >> 16) & 0xFFU);
-    pseudo[3] = (uint8_t)((sip >> 24) & 0xFFU);
-    pseudo[4] = (uint8_t)(dip & 0xFFU);
-    pseudo[5] = (uint8_t)((dip >> 8) & 0xFFU);
-    pseudo[6] = (uint8_t)((dip >> 16) & 0xFFU);
-    pseudo[7] = (uint8_t)((dip >> 24) & 0xFFU);
+    memcpy(pseudo + 0, &sip, 4);
+    memcpy(pseudo + 4, &dip, 4);
     pseudo[8] = 0;
     pseudo[9] = IP_PROTO_UDP;
     pseudo[10] = (uint8_t)((udp_len >> 8) & 0xFFU);
     pseudo[11] = (uint8_t)(udp_len & 0xFFU);
-    tcpip_checksum_accum(&sum, pseudo, 12);
-    tcpip_checksum_accum(&sum, udp_hdr, udp_len);
-    while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
-    return (uint16_t)~sum;
+    uint64_t acc = net_csum_accum_raw(pseudo, 12)
+                 + net_csum_accum_raw(udp_hdr, udp_len);
+    return net_csum_fold(acc);
 }
 
 int tcpip_udp_send_packet(uint32_t dst_ip, uint16_t src_port,
@@ -30,23 +48,28 @@ int tcpip_udp_send_packet(uint32_t dst_ip, uint16_t src_port,
     if (data_len > UDP_MAX_IPV4_PAYLOAD) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    uint8_t buf[sizeof(UdpHeader) + UDP_MAX_IPV4_PAYLOAD];
     uint32_t udp_len = (uint32_t)sizeof(UdpHeader) + data_len;
+    uint32_t eff_src = is_loopback_ip(dst_ip) ? dst_ip : g_ip;
+    TcpipTxBuf tx;
+    if (tcpip_ipv4_tx_begin(eff_src, dst_ip, IP_PROTO_UDP, udp_len, 0, &tx) < 0) {
+        return NEVA_STATUS_IO;
+    }
 
-    UdpHeader* udp = (UdpHeader*)buf;
+    UdpHeader* udp = (UdpHeader*)tx.payload;
     udp->src_port = htons(src_port);
     udp->dst_port = htons(dst_port);
     udp->length = htons((uint16_t)udp_len);
     udp->checksum = 0;
-    if (data_len > 0 && data) memcpy(buf + sizeof(UdpHeader), data, data_len);
+    if (data_len > 0 && data) memcpy(tx.payload + sizeof(UdpHeader), data, data_len);
 
-    uint32_t eff_src = is_loopback_ip(dst_ip) ? dst_ip : g_ip;
-    uint16_t csum = udp_checksum(eff_src, dst_ip, buf, udp_len);
-    if (csum == 0) csum = 0xFFFFU;
-    udp->checksum = htons(csum);
+    // Skip redundant checksum on trusted in-daemon loopback (SILT-H29).
+    if (!tx.is_loopback) {
+        uint16_t csum = udp_checksum(eff_src, dst_ip, tx.payload, udp_len);
+        if (csum == 0) csum = 0xFFFFU;
+        udp->checksum = htons(csum);
+    }
 
-    return tcpip_ipv4_send_from(eff_src, dst_ip, IP_PROTO_UDP, buf, udp_len) == 0
-        ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+    return tcpip_ipv4_tx_commit(&tx) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
 }
 
 int tcpip_udp6_send_packet(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
@@ -55,46 +78,56 @@ int tcpip_udp6_send_packet(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
     if (!dst_ip6 || data_len > UDP_MAX_IPV6_PAYLOAD) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
-    uint8_t buf[sizeof(UdpHeader) + UDP_MAX_IPV6_PAYLOAD];
     uint32_t udp_len = (uint32_t)sizeof(UdpHeader) + data_len;
-
-    UdpHeader* udp = (UdpHeader*)buf;
-    udp->src_port = htons(src_port);
-    udp->dst_port = htons(dst_port);
-    udp->length = htons((uint16_t)udp_len);
-    udp->checksum = 0;
-    if (data_len > 0 && data) memcpy(buf + sizeof(UdpHeader), data, data_len);
-
     uint8_t eff_src[16];
     if (src_ip6 && !net_ipv6_is_unspec(src_ip6)) {
         memcpy(eff_src, src_ip6, 16);
     } else {
         tcpip_ipv6_select_src(dst_ip6, eff_src);
     }
-    uint16_t csum = net_ipv6_upper_checksum(eff_src, dst_ip6, IP_PROTO_UDP, buf, udp_len);
-    if (csum == 0) csum = 0xFFFFU;
-    udp->checksum = htons(csum);
+    TcpipTxBuf tx;
+    if (tcpip_ipv6_tx_begin(eff_src, dst_ip6, IP_PROTO_UDP, 64, udp_len, 0, &tx) < 0) {
+        return NEVA_STATUS_IO;
+    }
 
-    return tcpip_ipv6_send_from(eff_src, dst_ip6, IP_PROTO_UDP, 64, buf, udp_len) == 0
-        ? NEVA_STATUS_OK : NEVA_STATUS_IO;
+    UdpHeader* udp = (UdpHeader*)tx.payload;
+    udp->src_port = htons(src_port);
+    udp->dst_port = htons(dst_port);
+    udp->length = htons((uint16_t)udp_len);
+    udp->checksum = 0;
+    if (data_len > 0 && data) memcpy(tx.payload + sizeof(UdpHeader), data, data_len);
+
+    if (!tx.is_loopback) {
+        uint16_t csum = net_ipv6_upper_checksum(eff_src, dst_ip6, IP_PROTO_UDP,
+                                                tx.payload, udp_len);
+        if (csum == 0) csum = 0xFFFFU;
+        udp->checksum = htons(csum);
+    }
+
+    return tcpip_ipv6_tx_commit(&tx) == 0 ? NEVA_STATUS_OK : NEVA_STATUS_IO;
 }
 
 static Socket* udp_find_socket(uint32_t dst_ip, uint16_t dst_port) {
     Socket* fallback = NULL;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        Socket* s = &g_sockets[i];
-        if (!s->active || s->type != SOCK_DGRAM || s->local_port != dst_port) {
-            continue;
-        }
-        if (s->family != TCPIP_AF_INET6) {
-            if (s->local_ip == dst_ip) return s;
-            if (s->local_ip == 0 && !fallback) fallback = s;
-        } else if (!s->v6only) {
-            uint32_t mapped = 0;
-            if (net_ipv6_is_v4mapped(s->local_ip6, &mapped) && mapped == dst_ip) {
-                return s;
+    for (int word = 0; word < 2; word++) {
+        uint64_t bits = g_active_sock_mask[word];
+        while (bits) {
+            int bit = __builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            Socket* s = &g_sockets[(word << 6) + bit];
+            if (!s->active || s->type != SOCK_DGRAM || s->local_port != dst_port) {
+                continue;
             }
-            if (net_ipv6_is_unspec(s->local_ip6) && !fallback) fallback = s;
+            if (s->family != TCPIP_AF_INET6) {
+                if (s->local_ip == dst_ip) return s;
+                if (s->local_ip == 0 && !fallback) fallback = s;
+            } else if (!s->v6only) {
+                uint32_t mapped = 0;
+                if (net_ipv6_is_v4mapped(s->local_ip6, &mapped) && mapped == dst_ip) {
+                    return s;
+                }
+                if (net_ipv6_is_unspec(s->local_ip6) && !fallback) fallback = s;
+            }
         }
     }
     return fallback;
@@ -102,14 +135,19 @@ static Socket* udp_find_socket(uint32_t dst_ip, uint16_t dst_port) {
 
 static Socket* udp_find_socket6(const uint8_t dst_ip6[16], uint16_t dst_port) {
     Socket* fallback = NULL;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        Socket* s = &g_sockets[i];
-        if (!s->active || s->type != SOCK_DGRAM || s->family != TCPIP_AF_INET6
-            || s->local_port != dst_port) {
-            continue;
+    for (int word = 0; word < 2; word++) {
+        uint64_t bits = g_active_sock_mask[word];
+        while (bits) {
+            int bit = __builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            Socket* s = &g_sockets[(word << 6) + bit];
+            if (!s->active || s->type != SOCK_DGRAM || s->family != TCPIP_AF_INET6
+                || s->local_port != dst_port) {
+                continue;
+            }
+            if (memcmp(s->local_ip6, dst_ip6, 16) == 0) return s;
+            if (net_ipv6_is_unspec(s->local_ip6) && !fallback) fallback = s;
         }
-        if (memcmp(s->local_ip6, dst_ip6, 16) == 0) return s;
-        if (net_ipv6_is_unspec(s->local_ip6) && !fallback) fallback = s;
     }
     return fallback;
 }
@@ -121,14 +159,10 @@ static void udp_enqueue_packet(Socket* s, int is_v6, uint32_t src_ip,
     // Enforce per-socket UDP queue cap so one socket cannot starve the global pool (SN-NET-07).
     if (s->udp_count >= MAX_UDP_PER_SOCKET) return;
 
-    int slot_idx = -1;
-    for (int i = 0; i < MAX_UDP_PACKETS; i++) {
-        if (!g_udp_pool[i].used) { slot_idx = i; break; }
-    }
+    int slot_idx = udp_slot_alloc();
     if (slot_idx < 0) return;
 
     UdpPacketSlot* pkt = &g_udp_pool[slot_idx];
-    pkt->used = 1;
     pkt->is_v6 = (uint8_t)(is_v6 ? 1 : 0);
     pkt->src_ip = src_ip;
     if (is_v6 && src_ip6) {
@@ -148,8 +182,9 @@ static void udp_enqueue_packet(Socket* s, int is_v6, uint32_t src_ip,
     tcpip_notify_socket(s);
 }
 
-void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
-                        const uint8_t* data, uint32_t len) {
+void tcpip_udp_process_ex(uint32_t src_ip, uint32_t dst_ip,
+                          const uint8_t* data, uint32_t len,
+                          int trusted_loopback) {
     if (!data || len < sizeof(UdpHeader)) return;
     const UdpHeader* udp = (const UdpHeader*)data;
     uint16_t src_port = ntohs(udp->src_port);
@@ -158,8 +193,9 @@ void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
 
     if (udp_len < sizeof(UdpHeader) || udp_len > len) return;
 
-    // Verify inbound non-zero UDP checksum (SN-NET-02).
-    if (udp->checksum != 0 && udp_checksum(src_ip, dst_ip, data, udp_len) != 0) {
+    // Verify inbound non-zero UDP checksum on external frames (SN-NET-02).
+    if (!trusted_loopback && udp->checksum != 0
+        && udp_checksum(src_ip, dst_ip, data, udp_len) != 0) {
         return;
     }
 
@@ -167,7 +203,8 @@ void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
     uint32_t payload_len = (uint32_t)udp_len - payload_off;
 
     // Dispatch DHCP replies (including T1/T2 renewal & rebind) after checksum validation.
-    if (src_port == 67U && dst_port == 68U && g_dhcp_state != DHCP_STATE_INIT) {
+    if (!trusted_loopback && src_port == 67U && dst_port == 68U
+        && g_dhcp_state != DHCP_STATE_INIT) {
         tcpip_dhcp_process(data + payload_off, payload_len);
         return;
     }
@@ -183,8 +220,14 @@ void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
     udp_enqueue_packet(s, 0, src_ip, NULL, src_port, data + payload_off, payload_len);
 }
 
-void tcpip_udp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
-                        const uint8_t* data, uint32_t len) {
+void tcpip_udp_process(uint32_t src_ip, uint32_t dst_ip,
+                       const uint8_t* data, uint32_t len) {
+    tcpip_udp_process_ex(src_ip, dst_ip, data, len, 0);
+}
+
+void tcpip_udp6_process_ex(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                           const uint8_t* data, uint32_t len,
+                           int trusted_loopback) {
     if (!data || len < sizeof(UdpHeader)) return;
     const UdpHeader* udp = (const UdpHeader*)data;
     uint16_t src_port = ntohs(udp->src_port);
@@ -193,9 +236,11 @@ void tcpip_udp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
 
     if (udp_len < sizeof(UdpHeader) || udp_len > len) return;
 
-    // RFC 2460 / RFC 8200: UDPv6 checksum MUST be non-zero and valid (SN-NET-02).
-    if (udp->checksum == 0
-        || net_ipv6_upper_checksum(src_ip6, dst_ip6, IP_PROTO_UDP, data, udp_len) != 0) {
+    // RFC 2460 / RFC 8200: external UDPv6 checksum MUST be non-zero and valid (SN-NET-02).
+    if (!trusted_loopback
+        && (udp->checksum == 0
+            || net_ipv6_upper_checksum(src_ip6, dst_ip6, IP_PROTO_UDP,
+                                       data, udp_len) != 0)) {
         return;
     }
 
@@ -205,6 +250,11 @@ void tcpip_udp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
 
     Socket* s = udp_find_socket6(dst_ip6, dst_port);
     udp_enqueue_packet(s, 1, 0, src_ip6, src_port, data + payload_off, payload_len);
+}
+
+void tcpip_udp6_process(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        const uint8_t* data, uint32_t len) {
+    tcpip_udp6_process_ex(src_ip6, dst_ip6, data, len, 0);
 }
 
 // ============================================================================

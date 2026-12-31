@@ -8,11 +8,17 @@ typedef struct {
 static Port22Grant g_port22_grant;
 
 static int port22_has_listener(void) {
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        if (g_sockets[i].active && g_sockets[i].type == SOCK_STREAM
-            && g_sockets[i].local_port == 22U
-            && g_sockets[i].tcp_state == TCP_LISTEN) {
-            return 1;
+    for (int word = 0; word < 2; word++) {
+        uint64_t bits = g_active_sock_mask[word];
+        while (bits) {
+            int bit = __builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            const Socket* s = &g_sockets[(word << 6) + bit];
+            if (s->active && s->type == SOCK_STREAM
+                && s->local_port == 22U
+                && s->tcp_state == TCP_LISTEN) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -20,8 +26,9 @@ static int port22_has_listener(void) {
 
 void tcpip_grant_port22(uint32_t caller_tid) {
     if (caller_tid == 0) return;
+    // Security invariant: always query fresh kernel identity for tcpip.sshd port-22 grant.
     TcpipCallerInfo info = { 0 };
-    if (tcpip_lookup_caller(caller_tid, &info) != 0 || info.tgid == 0) {
+    if (tcpip_lookup_caller_fresh(caller_tid, &info) != 0 || info.tgid == 0) {
         return;
     }
     // Never transfer or grant port-22 authority while sshd is actively listening
@@ -60,28 +67,59 @@ static void socket_add_owner(Socket* s, uint32_t tgid) {
     }
 }
 
+static int socket_owners_contain(const Socket* s, uint32_t tgid) {
+    for (uint8_t i = 0; i < s->owner_count && i < SOCKET_MAX_OWNERS; i++) {
+        if (s->owners[i] == tgid) return 1;
+    }
+    return 0;
+}
+
 static int socket_authorize(Socket* s, uint32_t caller_tid) {
     if (!s || !s->active || caller_tid == 0) return 0;
-    // Fast path: creator thread or primary owner tgid.
+    // Fast path 1: creator thread or primary owner tgid.
     if (caller_tid == s->owner_tid || caller_tid == s->owner_tgid) {
         return 1;
     }
-    for (uint8_t i = 0; i < s->owner_count && i < SOCKET_MAX_OWNERS; i++) {
-        if (s->owners[i] == caller_tid) return 1;
+    uint64_t now = tcpip_uptime_ms();
+    // Fast path 2 (SILT-C16): per-socket cached sibling TID with bounded TTL.
+    if (caller_tid == s->last_auth_tid
+        && now >= s->last_auth_ms
+        && (now - s->last_auth_ms) <= TCPIP_PROC_CACHE_TTL_MS) {
+        return 1;
     }
-    // Slow path: sibling thread in same process, or descendant after TCPIP_ADDREF.
+    if (socket_owners_contain(s, caller_tid)) return 1;
+
+    // Cached path: 64-entry TID->TGID cache in net_ring.c (0 syscalls on hit).
     TcpipCallerInfo info;
-    if (tcpip_lookup_caller(caller_tid, &info) == 0) {
-        for (uint8_t i = 0; i < s->owner_count && i < SOCKET_MAX_OWNERS; i++) {
-            if (s->owners[i] == info.tgid) return 1;
+    int from_cache = 0;
+    int found = (tcpip_lookup_caller_ex(caller_tid, &info, &from_cache) == 0);
+    if (found && socket_owners_contain(s, info.tgid)) {
+        s->last_auth_tid = caller_tid;
+        s->last_auth_ms = now;
+        return 1;
+    }
+
+    // Mismatch or miss: invalidate & refresh fresh before rejecting or checking
+    // descendant inheritance (guarantees freshness without double PROC_LIST_EX).
+    if (from_cache) {
+        tcpip_proc_cache_invalidate(caller_tid);
+        found = (tcpip_lookup_caller_fresh(caller_tid, &info) == 0);
+        if (found && socket_owners_contain(s, info.tgid)) {
+            s->last_auth_tid = caller_tid;
+            s->last_auth_ms = now;
+            return 1;
         }
-        if (s->inheritable) {
-            uint32_t child_tgid = 0;
-            if (tcpip_is_descendant_of_owners(
-                    caller_tid, s->owners, s->owner_count, &child_tgid)) {
-                socket_add_owner(s, child_tgid);
-                return 1;
-            }
+    }
+
+    if (found && s->inheritable) {
+        uint32_t child_tgid = 0;
+        // Walk parent chain using O(1) SYSTEM_RPC_PROC_INFO_SINGLE queries from fresh info.
+        if (tcpip_is_descendant_of_owners_info(
+                &info, s->owners, s->owner_count, &child_tgid)) {
+            socket_add_owner(s, child_tgid);
+            s->last_auth_tid = caller_tid;
+            s->last_auth_ms = now;
+            return 1;
         }
     }
     return 0;
@@ -99,8 +137,11 @@ static Socket* socket_resolve(uint64_t raw_id, uint32_t caller_tid) {
 }
 
 static int socket_alloc(void) {
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        if (!g_sockets[i].active) return i;
+    for (int word = 0; word < 2; word++) {
+        uint64_t free_bits = ~g_active_sock_mask[word];
+        if (free_bits != 0ULL) {
+            return (word << 6) + __builtin_ctzll(free_bits);
+        }
     }
     int victim = -1;
     uint64_t earliest = UINT64_MAX;
@@ -138,12 +179,21 @@ static void abort_pending_children(Socket* ls) {
 }
 
 static int bind_priv_port_allowed(const Socket* s, uint16_t port,
-                                  uint32_t caller_tid, uint32_t* caller_uid_out) {
+                                  uint32_t caller_tid, uint32_t* caller_uid_out,
+                                  int* have_uid_out) {
+    // Fast path for unprivileged/ephemeral binds: avoid PROC_LIST_EX unless
+    // an actual SO_REUSEADDR conflict needs caller_uid (SILT-C16).
+    if (port == 0 || port >= 1024U) {
+        if (have_uid_out) *have_uid_out = 0;
+        if (caller_uid_out) *caller_uid_out = UINT32_MAX;
+        return 1;
+    }
+    // Privileged port (< 1024): always check fresh live kernel credentials & port-22 grant (SN-NET-01).
     TcpipCallerInfo caller = { 0 };
-    int have_caller = (tcpip_lookup_caller(caller_tid, &caller) == 0);
+    int have_caller = (tcpip_lookup_caller_fresh(caller_tid, &caller) == 0);
     uint32_t caller_uid = have_caller ? caller.uid : UINT32_MAX;
     if (caller_uid_out) *caller_uid_out = caller_uid;
-    if (port == 0 || port >= 1024U) return 1;
+    if (have_uid_out) *have_uid_out = 1;
     if (have_caller && caller_uid == 0U) return 1;
     if (s->type == SOCK_STREAM && port == 22U
         && have_caller && tcpip_caller_has_port22_grant(&caller)) {
@@ -152,20 +202,38 @@ static int bind_priv_port_allowed(const Socket* s, uint16_t port,
     return 0;
 }
 
+static uint32_t bind_lazy_caller_uid(const Socket* s, uint32_t caller_tid,
+                                     uint32_t* cached_uid, int* have_uid) {
+    if (*have_uid) return *cached_uid;
+    if (caller_tid == s->owner_tid && s->owner_uid != UINT32_MAX) {
+        *cached_uid = s->owner_uid;
+    } else {
+        uint32_t uid = UINT32_MAX;
+        caller_identity(caller_tid, NULL, &uid);
+        *cached_uid = uid;
+    }
+    *have_uid = 1;
+    return *cached_uid;
+}
+
 static int bind_check_reuse(const Socket* s, const Socket* other,
-                            int exact_addr_match, uint32_t caller_uid) {
+                            int exact_addr_match, uint32_t caller_tid,
+                            uint32_t* caller_uid_io, int* have_uid_io) {
     if (s->type == SOCK_STREAM) {
         if (s->reuseaddr && other->tcp_state == TCP_TIME_WAIT) return 1;
         if (s->reuseaddr && other->reuseaddr
             && !exact_addr_match
-            && other->tcp_state != TCP_LISTEN
-            && (caller_uid == 0U || other->owner_uid == caller_uid)) {
-            return 1;
+            && other->tcp_state != TCP_LISTEN) {
+            uint32_t uid = bind_lazy_caller_uid(s, caller_tid, caller_uid_io, have_uid_io);
+            if (uid == 0U || other->owner_uid == uid) return 1;
         }
         return 0;
     }
-    return (s->reuseaddr && other->reuseaddr
-            && (caller_uid == 0U || other->owner_uid == caller_uid)) ? 1 : 0;
+    if (s->reuseaddr && other->reuseaddr) {
+        uint32_t uid = bind_lazy_caller_uid(s, caller_tid, caller_uid_io, have_uid_io);
+        if (uid == 0U || other->owner_uid == uid) return 1;
+    }
+    return 0;
 }
 
 void tcpip_handle_request(IpcMessage* msg) {
@@ -212,6 +280,7 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->udp_tail = -1;
         s->ooo_head = -1;
         s->tcp_state = (type == SOCK_STREAM) ? TCP_CLOSED : 0;
+        tcpip_mask_set(g_active_sock_mask, idx);
         sys_ipc_reply((uint64_t)socket_encode_id(idx, next_gen), 0);
         break;
     }
@@ -233,7 +302,8 @@ void tcpip_handle_request(IpcMessage* msg) {
         // Require euid == 0 to bind privileged ports < 1024 (SN-NET-01),
         // except TCP port 22 for holders of the dedicated tcpip.sshd remote.
         uint32_t caller_uid = UINT32_MAX;
-        if (!bind_priv_port_allowed(s, port, msg->from_pid, &caller_uid)) {
+        int have_uid = 0;
+        if (!bind_priv_port_allowed(s, port, msg->from_pid, &caller_uid, &have_uid)) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
             return;
         }
@@ -242,31 +312,38 @@ void tcpip_handle_request(IpcMessage* msg) {
 
         // Consistent SO_REUSEADDR conflict enforcement (SN-NET-01), including
         // dual-stack AF_INET6 sockets listening on the same port.
-        for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
-                || g_sockets[i].local_port != port) {
-                continue;
-            }
-            const Socket* other = &g_sockets[i];
-            int ip_overlap = 0;
-            int exact_match = 0;
-            if (other->family != TCPIP_AF_INET6) {
-                ip_overlap = (other->local_ip == 0 || ip == 0 || other->local_ip == ip);
-                exact_match = (other->local_ip == ip);
-            } else if (!other->v6only) {
-                uint32_t mapped = 0;
-                if (net_ipv6_is_unspec(other->local_ip6)) {
-                    ip_overlap = 1;
-                    exact_match = (ip == 0);
-                } else if (net_ipv6_is_v4mapped(other->local_ip6, &mapped)) {
-                    ip_overlap = (ip == 0 || mapped == ip);
-                    exact_match = (mapped == ip);
+        for (int word = 0; word < 2; word++) {
+            uint64_t bits = g_active_sock_mask[word];
+            while (bits) {
+                int bit = __builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                int i = (word << 6) + bit;
+                if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
+                    || g_sockets[i].local_port != port) {
+                    continue;
                 }
-            }
-            if (!ip_overlap) continue;
-            if (!bind_check_reuse(s, other, exact_match, caller_uid)) {
-                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
-                return;
+                const Socket* other = &g_sockets[i];
+                int ip_overlap = 0;
+                int exact_match = 0;
+                if (other->family != TCPIP_AF_INET6) {
+                    ip_overlap = (other->local_ip == 0 || ip == 0 || other->local_ip == ip);
+                    exact_match = (other->local_ip == ip);
+                } else if (!other->v6only) {
+                    uint32_t mapped = 0;
+                    if (net_ipv6_is_unspec(other->local_ip6)) {
+                        ip_overlap = 1;
+                        exact_match = (ip == 0);
+                    } else if (net_ipv6_is_v4mapped(other->local_ip6, &mapped)) {
+                        ip_overlap = (ip == 0 || mapped == ip);
+                        exact_match = (mapped == ip);
+                    }
+                }
+                if (!ip_overlap) continue;
+                if (!bind_check_reuse(s, other, exact_match, msg->from_pid,
+                                      &caller_uid, &have_uid)) {
+                    sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
+                    return;
+                }
             }
         }
 
@@ -337,6 +414,8 @@ void tcpip_handle_request(IpcMessage* msg) {
         child->owners[0] = tgid;
         child->owner_count = 1;
         child->inheritable = 0;
+        child->last_auth_tid = 0;
+        child->last_auth_ms = 0;
 
         sys_ipc_reply((uint64_t)socket_encode_id(new_idx, child->generation), 0);
         break;
@@ -399,8 +478,8 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->rtt_time = now;
 
         tcpip_tcp_hash_add(s);
-        tcpip_tcp_send_segment(s->local_ip, dst_ip, s->local_port, dst_port,
-                               isn, 0, TCP_SYN, NULL, 0);
+        tcpip_tcp_send_sock_segment_win(s, isn, 0, TCP_SYN, NULL, 0,
+                                        (uint16_t)TCP_WINDOW);
         sys_ipc_reply(0, 0);
         break;
     }
@@ -455,7 +534,13 @@ void tcpip_handle_request(IpcMessage* msg) {
             tcpip_ring_write(s->send_buf, s->send_buf_head, s->send_buf_len,
                              ipc_buf, accept);
             s->send_buf_len += accept;
-            tcpip_tcp_transmit(s);
+            uint32_t mss = s->peer_mss ? (uint32_t)s->peer_mss
+                : (s->peer_is_v6 ? TCP_MSS_V6 : TCP_MSS);
+            // Flush trailing partial segments for multi-segment writes and
+            // 4,000 B IPC chunk boundaries (SILT-C17).
+            int allow_tail = (accept >= mss) || s->last_ipc_full_chunk;
+            s->last_ipc_full_chunk = (data_len >= TCPIP_IPC_CLIENT_CHUNK) ? 1 : 0;
+            tcpip_tcp_transmit_ex(s, allow_tail);
         }
         sys_ipc_reply((uint64_t)accept, 0);
         break;
@@ -485,8 +570,7 @@ void tcpip_handle_request(IpcMessage* msg) {
                 s->udp_head = pkt->next;
                 if (s->udp_head < 0) s->udp_tail = -1;
                 s->udp_count--;
-                pkt->used = 0;
-                pkt->next = -1;
+                tcpip_udp_slot_free(slot_idx);
             }
             sys_ipc_reply((uint64_t)copy_len, 0);
             return;
@@ -499,9 +583,13 @@ void tcpip_handle_request(IpcMessage* msg) {
                                    ipc_buf, copy_len);
             }
             if (!peek && copy_len > 0) {
-                // O(1) circular ring consume (PERF-NET-02).
-                s->recv_buf_head = (s->recv_buf_head + copy_len) & SOCK_BUF_MASK;
+                // O(1) circular ring consume + head reset when empty (SILT-H32).
                 s->recv_buf_len -= copy_len;
+                if (s->recv_buf_len == 0) {
+                    s->recv_buf_head = 0;
+                } else {
+                    s->recv_buf_head = (s->recv_buf_head + copy_len) & SOCK_BUF_MASK;
+                }
                 uint32_t new_win = tcpip_socket_window(s);
                 if ((s->tcp_state == TCP_ESTABLISHED
                      || s->tcp_state == TCP_FIN_WAIT_1
@@ -509,11 +597,7 @@ void tcpip_handle_request(IpcMessage* msg) {
                     && ((old_win < (TCP_WINDOW / 2U) && new_win >= (TCP_WINDOW / 2U))
                         || (old_win < TCP_MSS && new_win >= TCP_MSS)
                         || (s->recv_buf_len == 0 && old_win < (TCP_WINDOW - TCP_MSS)))) {
-                    s->ack_pending = 0;
-                    s->ack_packets = 0;
-                    tcpip_tcp_send_sock_segment_win(s, s->seq_num, s->ack_num,
-                                                    TCP_ACK, NULL, 0,
-                                                    tcpip_socket_window(s));
+                    tcpip_tcp_send_sock_ack(s);
                 }
             }
             sys_ipc_reply((uint64_t)copy_len, 0);
@@ -545,9 +629,11 @@ void tcpip_handle_request(IpcMessage* msg) {
             return;
         }
         s->refcount = 0;
+        s->last_auth_tid = 0;
+        s->last_auth_ms = 0;
         tcpip_free_ooo_queue(s);
         if (s->type == SOCK_DGRAM) {
-            tcpip_notify_socket(s);
+            tcpip_notify_socket_now(s);
             tcpip_socket_teardown(s);
             sys_ipc_reply(0, 0);
             return;
@@ -555,51 +641,48 @@ void tcpip_handle_request(IpcMessage* msg) {
         if (s->tcp_state == TCP_LISTEN) {
             // Free/abort all queued pending[] child sockets on listener close (SN-NET-04).
             abort_pending_children(s);
-            tcpip_notify_socket(s);
+            tcpip_notify_socket_now(s);
             tcpip_socket_teardown(s);
             sys_ipc_reply(0, 0);
             return;
         }
-        // Release receive buffer eagerly since application closed its descriptor.
-        if (s->recv_buf) {
-            (void)sys_munmap(s->recv_buf, SOCK_BUF_CAP);
-            s->recv_buf = NULL;
-            s->recv_buf_head = 0;
-            s->recv_buf_len = 0;
-        }
+        // Release receive buffer eagerly back to slab pool (SILT-H32).
+        tcpip_release_recv_buf(s);
+        uint64_t now = tcpip_uptime_ms();
         if (s->tcp_state == TCP_ESTABLISHED) {
             if (!s->shut_wr) {
                 s->shut_wr = 1;
                 s->fin_pending = 1;
-                tcpip_tcp_transmit(s);
+                tcpip_tcp_transmit_ex(s, 1);
             }
             s->tcp_state = TCP_FIN_WAIT_1;
-            s->retransmit_time = tcpip_uptime_ms() + 3000U;
+            s->linger_deadline = now + 3000U;
+            if (s->retransmit_time == 0) {
+                s->retransmit_time = now + (s->rto_ms ? s->rto_ms : TCP_RTO_INIT_MS);
+            }
             tcpip_notify_socket(s);
         } else if (s->tcp_state == TCP_CLOSE_WAIT) {
             if (!s->shut_wr) {
                 s->shut_wr = 1;
                 s->fin_pending = 1;
-                tcpip_tcp_transmit(s);
+                tcpip_tcp_transmit_ex(s, 1);
             }
             s->tcp_state = TCP_LAST_ACK;
-            s->retransmit_time = tcpip_uptime_ms() + 3000U;
+            s->linger_deadline = now + 3000U;
+            if (s->retransmit_time == 0) {
+                s->retransmit_time = now + (s->rto_ms ? s->rto_ms : TCP_RTO_INIT_MS);
+            }
             tcpip_notify_socket(s);
         } else if (s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_FIN_WAIT_2
                    || s->tcp_state == TCP_CLOSING || s->tcp_state == TCP_LAST_ACK) {
-            s->retransmit_time = tcpip_uptime_ms() + 3000U;
+            s->linger_deadline = now + 3000U;
             tcpip_notify_socket(s);
         } else if (s->tcp_state != TCP_TIME_WAIT) {
-            tcpip_notify_socket(s);
+            tcpip_notify_socket_now(s);
             tcpip_socket_teardown(s);
         } else {
-            // TIME_WAIT with refcount == 0: free send_buf immediately, keep slot until timer.
-            if (s->send_buf) {
-                (void)sys_munmap(s->send_buf, SOCK_BUF_CAP);
-                s->send_buf = NULL;
-                s->send_buf_head = 0;
-                s->send_buf_len = 0;
-            }
+            // TIME_WAIT with refcount == 0: return send_buf to pool immediately.
+            tcpip_release_send_buf(s);
             tcpip_notify_socket(s);
         }
         sys_ipc_reply(0, 0);
@@ -664,8 +747,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             s->udp_head = pkt->next;
             if (s->udp_head < 0) s->udp_tail = -1;
             s->udp_count--;
-            pkt->used = 0;
-            pkt->next = -1;
+            tcpip_udp_slot_free(slot_idx);
         }
         sys_ipc_reply((uint64_t)copy_len, 0);
         break;
@@ -704,7 +786,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             if (s->type == SOCK_STREAM
                 && (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT)) {
                 s->fin_pending = 1;
-                tcpip_tcp_transmit(s);
+                tcpip_tcp_transmit_ex(s, 1);
                 s->tcp_state = (s->tcp_state == TCP_ESTABLISHED)
                     ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;
             }
@@ -762,8 +844,8 @@ void tcpip_handle_request(IpcMessage* msg) {
     }
 
     case TCPIP_DUP_EVENT: {
-        // Supports per-socket wait event when arg0 != 0 (encoded sock_id) and
-        // per-process wait event when arg0 == 0 (ABI-compatible with libc/musl, PERF-NET-04).
+        // Supports persistent per-socket wait event when arg0 != 0 (encoded sock_id)
+        // and persistent per-process wait event when arg0 == 0 (SILT-H31 / SILT-C16).
         uint32_t dup = 0;
         if (msg->arg0 != 0) {
             Socket* s = socket_resolve(msg->arg0, msg->from_pid);
@@ -802,6 +884,9 @@ void tcpip_handle_request(IpcMessage* msg) {
             s->reuseaddr = val ? 1 : 0;
         } else if (opt == TCPIP_OPT_NODELAY) {
             s->nodelay = val ? 1 : 0;
+            if (s->nodelay && s->type == SOCK_STREAM && s->send_buf_len > s->snd_nxt_off) {
+                tcpip_tcp_transmit_ex(s, 1);
+            }
         } else if (opt == TCPIP_OPT_IPV6_V6ONLY) {
             if (s->family != TCPIP_AF_INET6 || s->local_port != 0) {
                 sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
@@ -893,6 +978,7 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->udp_tail = -1;
         s->ooo_head = -1;
         s->tcp_state = (type == SOCK_STREAM) ? TCP_CLOSED : 0;
+        tcpip_mask_set(g_active_sock_mask, idx);
         sys_ipc_reply((uint64_t)socket_encode_id(idx, next_gen), 0);
         break;
     }
@@ -925,36 +1011,44 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
 
         uint32_t caller_uid = UINT32_MAX;
-        if (!bind_priv_port_allowed(s, port, msg->from_pid, &caller_uid)) {
+        int have_uid = 0;
+        if (!bind_priv_port_allowed(s, port, msg->from_pid, &caller_uid, &have_uid)) {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ACCESS_DENIED, 0);
             return;
         }
         if (port == 0) port = tcpip_alloc_ephemeral_port();
 
         int idx = tcpip_socket_index(s);
-        for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
-                || g_sockets[i].local_port != port) {
-                continue;
-            }
-            const Socket* other = &g_sockets[i];
-            int overlap = 0;
-            int exact = 0;
-            if (other->family == TCPIP_AF_INET6) {
-                int other_unspec = net_ipv6_is_unspec(other->local_ip6);
-                overlap = (is_unspec || other_unspec
-                           || memcmp(req.addr, other->local_ip6, 16) == 0);
-                exact = (memcmp(req.addr, other->local_ip6, 16) == 0);
-            } else if (!s->v6only && (is_unspec || is_v4m)) {
-                uint32_t bind_v4 = is_v4m ? mapped_v4 : 0U;
-                overlap = (bind_v4 == 0U || other->local_ip == 0U
-                           || bind_v4 == other->local_ip);
-                exact = (bind_v4 == other->local_ip);
-            }
-            if (!overlap) continue;
-            if (!bind_check_reuse(s, other, exact, caller_uid)) {
-                sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
-                return;
+        for (int word = 0; word < 2; word++) {
+            uint64_t bits = g_active_sock_mask[word];
+            while (bits) {
+                int bit = __builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                int i = (word << 6) + bit;
+                if (i == idx || !g_sockets[i].active || g_sockets[i].type != s->type
+                    || g_sockets[i].local_port != port) {
+                    continue;
+                }
+                const Socket* other = &g_sockets[i];
+                int overlap = 0;
+                int exact = 0;
+                if (other->family == TCPIP_AF_INET6) {
+                    int other_unspec = net_ipv6_is_unspec(other->local_ip6);
+                    overlap = (is_unspec || other_unspec
+                               || memcmp(req.addr, other->local_ip6, 16) == 0);
+                    exact = (memcmp(req.addr, other->local_ip6, 16) == 0);
+                } else if (!s->v6only && (is_unspec || is_v4m)) {
+                    uint32_t bind_v4 = is_v4m ? mapped_v4 : 0U;
+                    overlap = (bind_v4 == 0U || other->local_ip == 0U
+                               || bind_v4 == other->local_ip);
+                    exact = (bind_v4 == other->local_ip);
+                }
+                if (!overlap) continue;
+                if (!bind_check_reuse(s, other, exact, msg->from_pid,
+                                      &caller_uid, &have_uid)) {
+                    sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_ALREADY_EXISTS, 0);
+                    return;
+                }
             }
         }
 
@@ -1028,8 +1122,6 @@ void tcpip_handle_request(IpcMessage* msg) {
         s->recv_buf_head = 0;
         s->recv_buf_len = 0;
         tcpip_free_ooo_queue(s);
-        tcpip_socket_init_tcp_cc(s);
-        s->retransmit_count = 0;
 
         uint32_t isn = 0;
         if (is_v4m) {
@@ -1048,6 +1140,9 @@ void tcpip_handle_request(IpcMessage* msg) {
             }
             isn = tcpip_generate_isn6(s->local_ip6, s->local_port, req.addr, req.port);
         }
+        // Init TCP CC AFTER peer_is_v6 is set so peer_mss & IW10 use exact MSS!
+        tcpip_socket_init_tcp_cc(s);
+        s->retransmit_count = 0;
 
         uint64_t now = tcpip_uptime_ms();
         s->tcp_state = TCP_SYN_SENT;
@@ -1104,6 +1199,8 @@ void tcpip_handle_request(IpcMessage* msg) {
         child->owners[0] = tgid;
         child->owner_count = 1;
         child->inheritable = 0;
+        child->last_auth_tid = 0;
+        child->last_auth_ms = 0;
 
         TcpipAddr6V1 peer = { 0 };
         if (child->peer_is_v6) {
@@ -1193,8 +1290,7 @@ void tcpip_handle_request(IpcMessage* msg) {
             s->udp_head = pkt->next;
             if (s->udp_head < 0) s->udp_tail = -1;
             s->udp_count--;
-            pkt->used = 0;
-            pkt->next = -1;
+            tcpip_udp_slot_free(slot_idx);
         }
         sys_ipc_reply((uint64_t)copy_len, 0);
         break;

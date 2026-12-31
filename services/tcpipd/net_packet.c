@@ -132,27 +132,72 @@ int net_dhcp_message_type(const void* packet, size_t size, uint8_t* message_type
     return 0;
 }
 
-static void csum_accum(uint32_t* sum, const uint8_t* data, size_t len) {
-    uint64_t acc = *sum;
-    size_t i = 0;
-    for (; i + 1U < len; i += 2U) {
-        acc += (uint64_t)(((uint32_t)data[i] << 8) | (uint32_t)data[i + 1U]);
+uint64_t net_csum_accum_raw(const void* data_ptr, size_t len) {
+    if (!data_ptr || len == 0) return 0;
+    const uint8_t* data = (const uint8_t*)data_ptr;
+    uint64_t acc = 0;
+
+    // 4x unrolled branchless 64-bit load -> dual 32-bit accumulation.
+    // Max packet length is 65535 B (~16K 32-bit words): sum < 7.1e13 << 2^64.
+    while (len >= 32U) {
+        uint64_t w0, w1, w2, w3;
+        __builtin_memcpy(&w0, data + 0, 8);
+        __builtin_memcpy(&w1, data + 8, 8);
+        __builtin_memcpy(&w2, data + 16, 8);
+        __builtin_memcpy(&w3, data + 24, 8);
+        acc += (w0 & 0xFFFFFFFFULL) + (w0 >> 32);
+        acc += (w1 & 0xFFFFFFFFULL) + (w1 >> 32);
+        acc += (w2 & 0xFFFFFFFFULL) + (w2 >> 32);
+        acc += (w3 & 0xFFFFFFFFULL) + (w3 >> 32);
+        data += 32;
+        len -= 32;
     }
-    if (i < len) {
-        acc += (uint64_t)((uint32_t)data[i] << 8);
+    while (len >= 8U) {
+        uint64_t w;
+        __builtin_memcpy(&w, data, 8);
+        acc += (w & 0xFFFFFFFFULL) + (w >> 32);
+        data += 8;
+        len -= 8;
     }
-    while (acc >> 32) {
-        acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    if (len >= 4U) {
+        uint32_t w32;
+        __builtin_memcpy(&w32, data, 4);
+        acc += (uint64_t)w32;
+        data += 4;
+        len -= 4;
     }
-    uint32_t s = (uint32_t)acc;
-    while (s >> 16) s = (s & 0xFFFFU) + (s >> 16);
-    *sum = s;
+    if (len >= 2U) {
+        uint16_t w16;
+        __builtin_memcpy(&w16, data, 2);
+        acc += (uint64_t)w16;
+        data += 2;
+        len -= 2;
+    }
+    if (len == 1U) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        acc += (uint64_t)data[0];
+#else
+        acc += (uint64_t)data[0] << 8;
+#endif
+    }
+    return acc;
+}
+
+uint16_t net_csum_fold(uint64_t acc) {
+    acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    uint32_t s = (uint32_t)(acc & 0xFFFFFFFFULL) + (uint32_t)(acc >> 32);
+    s = (s & 0xFFFFU) + (s >> 16);
+    s = (s & 0xFFFFU) + (s >> 16);
+    uint16_t folded = (uint16_t)s;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    folded = (uint16_t)((folded << 8) | (folded >> 8));
+#endif
+    return (uint16_t)~folded;
 }
 
 uint16_t net_ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
                                  uint8_t next_hdr, const void* payload,
                                  size_t payload_len) {
-    uint32_t sum = 0;
     uint8_t pseudo_tail[8];
     uint32_t len32 = (uint32_t)payload_len;
     pseudo_tail[0] = (uint8_t)((len32 >> 24) & 0xFFU);
@@ -164,14 +209,15 @@ uint16_t net_ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
     pseudo_tail[6] = 0;
     pseudo_tail[7] = next_hdr;
 
-    csum_accum(&sum, src, 16);
-    csum_accum(&sum, dst, 16);
-    csum_accum(&sum, pseudo_tail, 8);
+    // Accumulate 40-byte pseudo-header + payload into one 64-bit accumulator
+    // and fold once at the end (SILT-H29).
+    uint64_t acc = net_csum_accum_raw(src, 16)
+                 + net_csum_accum_raw(dst, 16)
+                 + net_csum_accum_raw(pseudo_tail, 8);
     if (payload && payload_len > 0) {
-        csum_accum(&sum, (const uint8_t*)payload, payload_len);
+        acc += net_csum_accum_raw(payload, payload_len);
     }
-    while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
-    return (uint16_t)~sum;
+    return net_csum_fold(acc);
 }
 
 void net_ipv6_make_link_local(const uint8_t mac[6], uint8_t out[16]) {
@@ -209,16 +255,21 @@ void net_ipv6_multicast_mac(const uint8_t dst_ip6[16], uint8_t mac_out[6]) {
 }
 
 int net_ipv6_is_unspec(const uint8_t addr[16]) {
-    uint8_t acc = 0;
-    for (int i = 0; i < 16; i++) acc |= addr[i];
-    return acc == 0;
+    uint64_t lo, hi;
+    __builtin_memcpy(&lo, addr, 8);
+    __builtin_memcpy(&hi, addr + 8, 8);
+    return (lo | hi) == 0ULL;
 }
 
 int net_ipv6_is_loopback(const uint8_t addr[16]) {
-    for (int i = 0; i < 15; i++) {
-        if (addr[i] != 0) return 0;
-    }
-    return addr[15] == 1U;
+    uint64_t lo, hi;
+    __builtin_memcpy(&lo, addr, 8);
+    __builtin_memcpy(&hi, addr + 8, 8);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return lo == 0ULL && hi == (1ULL << 56);
+#else
+    return lo == 0ULL && hi == 1ULL;
+#endif
 }
 
 int net_ipv6_is_multicast(const uint8_t addr[16]) {
@@ -230,10 +281,15 @@ int net_ipv6_is_link_local(const uint8_t addr[16]) {
 }
 
 int net_ipv6_is_v4mapped(const uint8_t addr[16], uint32_t* ipv4_out) {
-    for (int i = 0; i < 10; i++) {
-        if (addr[i] != 0) return 0;
-    }
-    if (addr[10] != 0xFFU || addr[11] != 0xFFU) return 0;
+    uint64_t lo;
+    uint32_t mid;
+    __builtin_memcpy(&lo, addr, 8);
+    __builtin_memcpy(&mid, addr + 8, 4);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (lo != 0ULL || mid != 0xFFFF0000U) return 0;
+#else
+    if (lo != 0ULL || mid != 0x0000FFFFU) return 0;
+#endif
     if (ipv4_out) {
         *ipv4_out = read_be32(addr + 12);
     }
