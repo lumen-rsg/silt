@@ -5,11 +5,15 @@ uint32_t g_binding;
 uint32_t g_console;
 uint32_t g_system;
 uint32_t g_state_event;
+uint32_t g_peer_reader;
+uint32_t g_peer_writer;
+uint32_t g_active_pair_count;
 TtyState g_uart;
 TtyState g_pairs[NEVA_TTY_MAX_PAIRS];
 
 TtyOwnership g_uart_owner;
 TtyOwnership g_pair_owners[NEVA_TTY_MAX_PAIRS];
+uint8_t g_posix_outputs[NEVA_TTY_MAX_PAIRS][TTYD_POSIX_OUTPUT_CAPACITY];
 uint64_t g_next_terminal_id;
 uint64_t g_next_terminal_seq;
 uint64_t g_uart_epoch;
@@ -17,6 +21,7 @@ uint32_t g_startup_generation;
 static uint32_t g_control_handle;
 static uint32_t g_unit_id;
 static uint64_t g_last_watchdog_ms;
+static int64_t g_watchdog_slot = -1;
 
 static uint32_t startup_handle(const char* name, uint32_t type) {
     NevaStartupHandleV1 record;
@@ -71,14 +76,28 @@ static void maybe_send_watchdog(uint64_t now_ms) {
         || now_ms - g_last_watchdog_ms < TTYD_WATCHDOG_INTERVAL_MS) {
         return;
     }
+    if (g_watchdog_slot >= 0) {
+        NevaServiceResult prev = sys_service_wait((uint64_t)g_watchdog_slot, 0);
+        if (prev.status == NEVA_STATUS_WOULD_BLOCK) return;
+        g_watchdog_slot = -1;
+    }
     g_last_watchdog_ms = now_ms;
     uint64_t deadline = (now_ms + 2000ULL) * 1000000ULL;
-    (void)sys_service_call(
+    int64_t slot = sys_service_async_call(
         g_control_handle, INITD_CONTROL_WATCHDOG, g_unit_id,
         g_startup_generation, 0, 0, deadline);
+    if (slot >= 0) {
+        g_watchdog_slot = slot;
+    } else if (slot == NEVA_STATUS_ACCESS_DENIED) {
+        (void)sys_service_call(
+            g_control_handle, INITD_CONTROL_WATCHDOG, g_unit_id,
+            g_startup_generation, 0, 0, deadline);
+    }
 }
 
 static void drain_uart(void) {
+    uint8_t rx[NEVA_TTY_INPUT_CAPACITY];
+    uint32_t count = 0;
     // SC-SEC-09: Check signed return value so error (-1) never casts to 0xFF
     // and loops infinitely; bound per-drain batch to prevent starvation.
     for (uint32_t n = 0; n < NEVA_TTY_INPUT_CAPACITY; n++) {
@@ -86,67 +105,95 @@ static void drain_uart(void) {
         if (raw <= 0 || raw > 255) break;
         // Bytes received in the recovery gap have no authenticated owner.
         if (!g_uart.foreground_group) continue;
-        (void)ttyd_input_byte(&g_uart, (uint8_t)raw);
+        rx[count++] = (uint8_t)raw;
+    }
+    if (count > 0) {
+        // SILT-C18: Batch line-discipline echo and state signaling once per RX burst.
+        ttyd_drain_input_batch(&g_uart, rx, count);
     }
 }
 
-static void expire_master_leases(void) {
-    uint64_t now = uptime_ms();
-    for (uint32_t i = 0; i < NEVA_TTY_MAX_PAIRS; i++) {
-        TtyState* tty = &g_pairs[i];
-        if (!tty->active) continue;
-        TtyOwnership* owner = &g_pair_owners[i];
-        int64_t masters = (int64_t)sys_rpc(
-            g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
-            tty->terminal_id - 1U, NEVA_OBJECT_TYPE_PTY_MASTER);
-        int64_t slaves = (int64_t)sys_rpc(
-            g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
-            tty->terminal_id, NEVA_OBJECT_TYPE_PTY_SLAVE);
-        if (owner->posix) {
-            if (masters == 0) ttyd_hangup(tty);
-        } else {
-            if (!tty->hung_up
-                && (masters == 0
-                    || now - tty->last_heartbeat_ms > NEVA_TTY_MASTER_LEASE_MS)) {
-                ttyd_hangup(tty);
+static int leader_is_exited(TtyOwnership* owner) {
+    if (!owner->session_leader) return 0;
+    if (owner->leader_exit_event
+        && sys_event_wait(owner->leader_exit_event, 0,
+                          EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK)
+               == NEVA_STATUS_WOULD_BLOCK) {
+        return 0;
+    }
+    NevaProcessInfoV1 leader;
+    return (NevaStatus)(int64_t)sys_rpc(
+               owner->session_leader, PROCESS_RPC_QUERY,
+               (uintptr_t)&leader, sizeof(leader)) != NEVA_STATUS_OK
+        || leader.state == NEVA_PROCESS_EXITED;
+}
+
+void ttyd_check_uart_leader(void) {
+    if (leader_is_exited(&g_uart_owner)) {
+        ttyd_detach_session(&g_uart, 0);
+    }
+}
+
+void ttyd_expire_master_leases(uint64_t now) {
+    if (g_active_pair_count > 0) {
+        for (uint32_t i = 0; i < NEVA_TTY_MAX_PAIRS; i++) {
+            TtyState* tty = &g_pairs[i];
+            if (!tty->active) continue;
+            TtyOwnership* owner = &g_pair_owners[i];
+            int64_t masters = (int64_t)sys_rpc(
+                g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
+                tty->terminal_id - 1U, NEVA_OBJECT_TYPE_PTY_MASTER);
+            int64_t slaves = (int64_t)sys_rpc(
+                g_port, SERVICE_PORT_RPC_COUNT_REMOTE,
+                tty->terminal_id, NEVA_OBJECT_TYPE_PTY_SLAVE);
+            if (owner->posix) {
+                if (masters == 0) ttyd_hangup(tty);
+            } else {
+                if (!tty->hung_up
+                    && (masters == 0
+                        || now - tty->last_heartbeat_ms > NEVA_TTY_MASTER_LEASE_MS)) {
+                    ttyd_hangup(tty);
+                }
+            }
+            // SC-SEC-09: Reclaim BOTH POSIX and non-POSIX slots and close
+            // state_event once all master and slave remotes are closed.
+            if (masters == 0 && slaves == 0) {
+                if (owner->session_leader) (void)sys_handle_close(owner->session_leader);
+                if (owner->leader_exit_event) (void)sys_handle_close(owner->leader_exit_event);
+                if (tty->foreground_group) (void)sys_handle_close(tty->foreground_group);
+                if (owner->state_event) (void)sys_handle_close(owner->state_event);
+                memset(tty, 0, sizeof(*tty));
+                memset(owner, 0, sizeof(*owner));
+                if (g_active_pair_count > 0) g_active_pair_count--;
+                continue;
+            }
+            if (leader_is_exited(owner)) {
+                ttyd_detach_session(tty, 0);
             }
         }
-        // SC-SEC-09: Reclaim BOTH POSIX and non-POSIX slots and close
-        // state_event once all master and slave remotes are closed.
-        if (masters == 0 && slaves == 0) {
-            if (owner->state_event) (void)sys_handle_close(owner->state_event);
-            memset(tty, 0, sizeof(*tty));
-            memset(owner, 0, sizeof(*owner));
-            continue;
-        }
-        if (owner->session_leader) {
-            NevaProcessInfoV1 leader;
-            if ((NevaStatus)(int64_t)sys_rpc(owner->session_leader, PROCESS_RPC_QUERY,
-                    (uintptr_t)&leader, sizeof(leader)) != NEVA_STATUS_OK
-                || leader.state == NEVA_PROCESS_EXITED) ttyd_detach_session(tty, 0);
-        }
     }
-    if (g_uart_owner.session_leader) {
-        NevaProcessInfoV1 leader;
-        if ((NevaStatus)(int64_t)sys_rpc(g_uart_owner.session_leader,
-                PROCESS_RPC_QUERY, (uintptr_t)&leader, sizeof(leader))
-                != NEVA_STATUS_OK
-            || leader.state == NEVA_PROCESS_EXITED) {
-            ttyd_detach_session(&g_uart, 0);
-        }
-    }
+    ttyd_check_uart_leader();
 }
 
 void main(void) {
     g_port = startup_handle("activation", NEVA_OBJECT_TYPE_SERVICE_PORT);
     g_console = startup_handle("console", 0);
     g_system = startup_handle("system", 0);
-    int64_t read_event = sys_event_create(0, UINT64_MAX);
+    // Binary receive/UART event prevents unbounded token accumulation.
+    int64_t read_event = sys_event_create(0, 1);
     int64_t state_event = sys_event_create(0, UINT64_MAX);
     if (!g_port || !g_console || !g_system || read_event <= 0
         || read_event > UINT32_MAX || state_event <= 0
         || state_event > UINT32_MAX) {
         neva_log_err("TTYD: FAIL bootstrap");
+        sys_exit(1);
+    }
+    // SILT-H41: Dedicated lifecycle-only ByteStream peer channel for sessiond.
+    // Never written to; closing g_peer_writer on ttyd crash immediately wakes
+    // sessiond without waking it on keystrokes or stealing g_state_event tokens.
+    if (sys_byte_stream_create(&g_peer_reader, &g_peer_writer) != NEVA_STATUS_OK
+        || !g_peer_reader || !g_peer_writer) {
+        neva_log_err("TTYD: FAIL peer stream");
         sys_exit(1);
     }
     g_state_event = (uint32_t)state_event;
@@ -179,16 +226,26 @@ void main(void) {
     uint32_t burst = 0;
 
     for (;;) {
-        uint64_t deadline = (now_ms + 250U) * 1000000ULL;
+        // SILT-H37: When no PTY pairs are active, sleep until the 5 s watchdog
+        // deadline (0.2 Hz) instead of polling leases at 4 Hz (250 ms).
+        uint64_t next_wake_ms = g_control_handle
+            ? (g_last_watchdog_ms + TTYD_WATCHDOG_INTERVAL_MS)
+            : (now_ms + TTYD_WATCHDOG_INTERVAL_MS);
+        if (g_active_pair_count > 0) {
+            uint64_t lease_due = last_lease_ms + 250U;
+            if (lease_due < next_wake_ms) next_wake_ms = lease_due;
+        }
+        if (next_wake_ms <= now_ms) next_wake_ms = now_ms + 1U;
         NevaServiceInvocation call = sys_service_recv_or_wake(
-            g_binding, deadline);
+            g_binding, next_wake_ms * 1000000ULL);
         if (call.status != NEVA_STATUS_OK) {
             burst = 0;
             now_ms = uptime_ms();
             last_uart_ms = now_ms;
             drain_uart();
-            if (now_ms - last_lease_ms >= 250U) {
-                expire_master_leases();
+            if ((g_active_pair_count > 0 && now_ms - last_lease_ms >= 250U)
+                || call.status == NEVA_STATUS_TIMED_OUT) {
+                ttyd_expire_master_leases(now_ms);
                 last_lease_ms = now_ms;
             }
             maybe_send_watchdog(now_ms);
@@ -200,8 +257,8 @@ void main(void) {
                 drain_uart();
                 last_uart_ms = now_ms;
             }
-            if (now_ms - last_lease_ms >= 250U) {
-                expire_master_leases();
+            if (g_active_pair_count > 0 && now_ms - last_lease_ms >= 250U) {
+                ttyd_expire_master_leases(now_ms);
                 last_lease_ms = now_ms;
             }
             maybe_send_watchdog(now_ms);

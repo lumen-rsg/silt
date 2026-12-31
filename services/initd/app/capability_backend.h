@@ -49,11 +49,25 @@ typedef struct {
     uint32_t rescue_process;
     uint32_t rescue_domain;
     uint32_t virtual_cookie;
+    int16_t authd_unit;
+    int16_t ttyd_unit;
+    int16_t tcpipd_unit;
+    int16_t vfsd_unit;
+    int16_t fsd_fat32_unit;
+    int16_t fsd_ext4_unit;
+    int16_t fsd_nevfs_unit;
+    uint16_t cap_start[INITD_MAX_UNITS];
+    uint16_t cap_count[INITD_MAX_UNITS];
+    uint8_t cap_contiguous;
 } InitCapabilityBackend;
 
 InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                          const InitManifest* manifest);
 InitBackend initd_capability_backend(InitCapabilityBackend* context);
+void initd_capability_wait_until(InitCapabilityBackend* context,
+                                 InitSupervisor* supervisor,
+                                 uint64_t max_deadline_ms,
+                                 uint64_t fallback_ms);
 void initd_capability_wait_runtime(InitCapabilityBackend* context,
                                    InitSupervisor* supervisor,
                                    uint64_t fallback_ms);

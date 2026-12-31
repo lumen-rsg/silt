@@ -163,17 +163,21 @@ static void run_target_until_ready(const char* target_name) {
                      "initd: target transaction failed unit=", target_name);
         sys_exit(1);
     }
+    uint16_t root = g_supervisor.transaction.root_unit;
     while (1) {
         uint64_t current = initd_now_ms();
         initd_poll_runtime(current);
         if (!g_supervisor.transaction_active
-            && g_supervisor.units[g_supervisor.transaction.root_unit].state
-                   == INIT_STATE_READY) {
+            && g_supervisor.units[root].state == INIT_STATE_READY) {
             break;
         }
-        sys_sleep(1);
+        // Event-driven wait on control_event + child exit events + unit
+        // deadlines replaces the 2 ms boot poll loop (SILT-H40).
+        initd_capability_wait_runtime(&g_backend, &g_supervisor, 50U);
     }
-    initd_log_kv(INITD_LOG_OK, "initd: reached target ", target_name);
+    if (g_manifest.units[root].kind == INIT_UNIT_TARGET) {
+        initd_log_kv(INITD_LOG_OK, "initd: reached target ", target_name);
+    }
 }
 
 void main(void) {
@@ -208,7 +212,14 @@ void main(void) {
     }
 
     if (init_manifest_find_unit(&g_manifest, "sysinit.target") >= 0) {
-        run_target_until_ready("sysinit.target");
+        // Bring up vfsd.service first (which pulls nevfsfs.service) to read
+        // /etc/conf.d/default-target without stalling parallel services behind
+        // a full sysinit.target barrier (SILT-C04).
+        if (g_backend.vfsd_unit >= 0) {
+            run_target_until_ready("vfsd.service");
+        } else {
+            run_target_until_ready("sysinit.target");
+        }
         char configured[64];
         const char* target_name = "default.target";
         if (read_configured_target(configured, sizeof(configured))) {
@@ -290,7 +301,7 @@ void main(void) {
             initd_capability_execute_power_action(&g_backend, &g_supervisor);
         }
         initd_capability_poll_processes(&g_backend, &g_supervisor, current);
-        (void)init_supervisor_step(&g_supervisor, initd_now_ms());
+        (void)init_supervisor_step(&g_supervisor, current);
         if (g_backend.power_action != 0) {
             initd_capability_execute_power_action(&g_backend, &g_supervisor);
         }

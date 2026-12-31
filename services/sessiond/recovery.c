@@ -20,8 +20,10 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
 
     uint32_t leader = UINT32_MAX;
     NevaProcessInfoV1 process_info;
+    NevaProcessInfoV1 leader_process_info = { 0 };
     NevaProcessJobInfoV1 job_info;
     NevaProcessGroupInfoV1 group_info;
+    NevaProcessGroupInfoV1 leader_group_info = { 0 };
     for (uint32_t i = 0; i < enumeration.count; i++) {
         int valid = (NevaStatus)(int64_t)sys_rpc(
                 entries[i].process_handle, PROCESS_RPC_QUERY,
@@ -49,15 +51,20 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
                 == (NEVA_PROCESS_JOB_FLAG_GROUP_LEADER
                     | NEVA_PROCESS_JOB_FLAG_SESSION_LEADER)) {
             leader = i;
+            leader_process_info = process_info;
+            leader_group_info = group_info;
         }
     }
     if (leader == UINT32_MAX
-        || (int64_t)sys_rpc(
-               entries[leader].group_handle, PROCESS_GROUP_RPC_SIGNAL,
-               SIGCONT, entries[leader].process_group_generation)
-               != -1) {
+        || (g_sessiond_selftest
+            && (int64_t)sys_rpc(
+                   entries[leader].group_handle, PROCESS_GROUP_RPC_SIGNAL,
+                   SIGCONT, entries[leader].process_group_generation)
+                   != -1)) {
         return -1;
     }
+    process_info = leader_process_info;
+    group_info = leader_group_info;
     int64_t group_result = (int64_t)sys_rpc(
         job_control, JOB_CONTROL_RPC_RECOVER_GROUP,
         entries[leader].group_handle,
@@ -82,15 +89,7 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
     uint32_t binding = sessiond_bind_catalog(
         port, manager_domain, port_info.generation, watcher.wake_event);
     uint32_t catalog = binding ? sessiond_mint_catalog(port) : 0;
-    if (!binding || !catalog
-        || (NevaStatus)(int64_t)sys_rpc(
-               entries[leader].process_handle, PROCESS_RPC_QUERY,
-               (uint64_t)(uintptr_t)&process_info, sizeof(process_info))
-               != NEVA_STATUS_OK
-        || (NevaStatus)(int64_t)sys_rpc(
-               group, PROCESS_GROUP_RPC_QUERY,
-               (uint64_t)(uintptr_t)&group_info, sizeof(group_info))
-               != NEVA_STATUS_OK) {
+    if (!binding || !catalog) {
         return -1;
     }
     NevaProcessGroupInfoV1 foreground;
@@ -104,12 +103,18 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
             || foreground.job_control_id != group_info.job_control_id) continue;
         int64_t recovered = (int64_t)sys_rpc(job_control, JOB_CONTROL_RPC_RECOVER_GROUP,
             entries[i].group_handle, foreground.generation);
-        if (recovered > 0 && recovered <= UINT32_MAX) g_foreground_group = (uint32_t)recovered;
+        if (recovered > 0 && recovered <= UINT32_MAX) {
+            g_foreground_group = (uint32_t)recovered;
+            g_foreground_group_gen = foreground.generation;
+        }
         break;
     }
     if (!g_foreground_group) return -1;
-    uint32_t tty_state_event = sessiond_duplicate_tty_state_event(tty);
-    if (!tty_state_event) return -1;
+    uint32_t tty_peer_stream = 0;
+    uint32_t tty_state_event = 0;
+    if (!sessiond_open_tty_lifecycle(tty, &tty_peer_stream, &tty_state_event)) {
+        return -1;
+    }
     int64_t event_result = (int64_t)sys_rpc(
         entries[leader].process_handle, PROCESS_RPC_DUP_EXIT_EVENT, 0, 0);
     if (event_result <= 0 || event_result > UINT32_MAX) return -1;
@@ -123,7 +128,7 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
         "MANAGER_RESTART: retained generation/query-only recovery PASS");
     _Alignas(16) static uint8_t watcher_stack[8192];
     if (sessiond_watcher_start(&watcher, leader_process, exit_event,
-                               tty_state_event, watcher_stack,
+                               tty_peer_stream, tty_state_event, watcher_stack,
                                sizeof(watcher_stack)) < 0) {
         sessiond_watcher_stop(&watcher);
         (void)sys_handle_close(leader_process);
@@ -134,14 +139,15 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
         if (__atomic_load_n(&watcher.tty_needs_restore, __ATOMIC_ACQUIRE)
             || !tty_state_event) {
             int restored = sessiond_restore_tty_after_restart(
-                tty, &tty_state_event);
+                tty, &tty_peer_stream, &tty_state_event);
             if (restored < 0) {
                 sessiond_watcher_stop(&watcher);
                 (void)sys_handle_close(leader_process);
                 return -1;
             }
             if (restored > 0) {
-                sessiond_watcher_set_tty_event(&watcher, tty_state_event);
+                sessiond_watcher_set_tty_lifecycle(
+                    &watcher, tty_peer_stream, tty_state_event);
             }
         }
         uint64_t deadline = tty_state_event
@@ -163,6 +169,7 @@ int sessiond_recover_live_session(uint32_t job_control, uint32_t manager_domain,
     (void)sys_handle_close(leader_process);
     (void)sys_handle_close(exit_event);
     if (tty_state_event) (void)sys_handle_close(tty_state_event);
+    if (tty_peer_stream) (void)sys_handle_close(tty_peer_stream);
     if (!__atomic_load_n(&g_sessiond_sigterm, __ATOMIC_ACQUIRE)
         && exit_status != NEVA_STATUS_OK) return -1;
     neva_log_ok("SESSION_TEARDOWN: capability/event cleanup PASS");
@@ -294,7 +301,7 @@ void sessiond_run_sshd_service(void) {
 
     uint32_t exit_event = (uint32_t)exit_result;
     _Alignas(16) static uint8_t sshd_watcher_stack[8192];
-    if (sessiond_watcher_start(&watcher, process, exit_event, 0,
+    if (sessiond_watcher_start(&watcher, process, exit_event, 0, 0,
                                sshd_watcher_stack,
                                sizeof(sshd_watcher_stack)) < 0) {
         neva_log_err("sshd.service: FAIL exit watcher");

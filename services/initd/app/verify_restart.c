@@ -12,9 +12,11 @@ void initd_poll_runtime(uint64_t current) {
 
 int initd_wait_unit_stopped(int unit, uint64_t deadline_ms) {
     if (unit < 0) return -1;
-    while (g_backend.process[unit] && initd_now_ms() < deadline_ms) {
-        initd_poll_runtime(initd_now_ms());
-        sys_sleep(1);
+    while (g_backend.process[unit]) {
+        uint64_t current = initd_now_ms();
+        initd_poll_runtime(current);
+        if (!g_backend.process[unit] || current >= deadline_ms) break;
+        initd_capability_wait_until(&g_backend, &g_supervisor, deadline_ms, 50U);
     }
     return g_backend.process[unit] ? -1 : 0;
 }
@@ -22,7 +24,7 @@ int initd_wait_unit_stopped(int unit, uint64_t deadline_ms) {
 int initd_wait_unit_restarted(int unit, uint32_t generation,
                               uint64_t deadline_ms) {
     if (unit < 0) return -1;
-    while (initd_now_ms() < deadline_ms) {
+    while (1) {
         uint64_t current = initd_now_ms();
         initd_poll_runtime(current);
         if (g_backend.process[unit]
@@ -30,7 +32,8 @@ int initd_wait_unit_restarted(int unit, uint32_t generation,
             && g_supervisor.units[unit].generation > generation) {
             return 0;
         }
-        sys_sleep(1);
+        if (current >= deadline_ms) break;
+        initd_capability_wait_until(&g_backend, &g_supervisor, deadline_ms, 50U);
     }
     NevaProcessInfoV1 info = { 0 };
     NevaStatus query = g_backend.process[unit]
@@ -70,7 +73,6 @@ int initd_terminate_and_restart(int unit) {
 
 int initd_verify_bundle_object(void) {
     NevaBootBundleInfoV1 info;
-    NevaBootArtifactV1 artifacts[NEVA_BOOT_ARTIFACT_MAX];
     int64_t status = (int64_t)sys_rpc(
         g_backend.bundle, BOOT_BUNDLE_RPC_VERIFY,
         (uint64_t)(uintptr_t)&info, sizeof(info));
@@ -81,10 +83,15 @@ int initd_verify_bundle_object(void) {
         || info.rollback_index != 0) {
         return -1;
     }
+#if !NEVA_SILT_MINIMAL
+    NevaBootArtifactV1 artifacts[NEVA_BOOT_ARTIFACT_MAX];
     status = (int64_t)sys_rpc(
         g_backend.bundle, BOOT_BUNDLE_RPC_LIST,
         (uint64_t)(uintptr_t)artifacts, NEVA_BOOT_ARTIFACT_MAX);
     return status == (int64_t)info.artifact_count ? 0 : -1;
+#else
+    return 0;
+#endif
 }
 
 int initd_verify_activation_restart(void) {
@@ -106,10 +113,11 @@ int initd_verify_activation_restart(void) {
     }
 
     uint64_t deadline_ms = initd_now_ms() + 5000U;
-    while (g_backend.process[unit] && initd_now_ms() < deadline_ms) {
+    while (g_backend.process[unit]) {
         uint64_t current = initd_now_ms();
         initd_poll_runtime(current);
-        sys_sleep(1);
+        if (!g_backend.process[unit] || current >= deadline_ms) break;
+        initd_capability_wait_until(&g_backend, &g_supervisor, deadline_ms, 50U);
     }
     if (g_backend.process[unit]) return -4;
 
@@ -118,14 +126,15 @@ int initd_verify_activation_restart(void) {
         0, 0, 0, 0, deadline_ms * 1000000ULL);
     if (slot < 0) return -5;
 
-    while (initd_now_ms() < deadline_ms) {
+    while (1) {
         uint64_t current = initd_now_ms();
         initd_poll_runtime(current);
         if (g_supervisor.units[unit].state == INIT_STATE_READY
             && g_supervisor.units[unit].generation > 1U) {
             break;
         }
-        sys_sleep(1);
+        if (current >= deadline_ms) break;
+        initd_capability_wait_until(&g_backend, &g_supervisor, deadline_ms, 50U);
     }
     if (g_supervisor.units[unit].state != INIT_STATE_READY) return -6;
 

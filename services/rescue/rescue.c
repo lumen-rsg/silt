@@ -6,6 +6,35 @@ static uint32_t rescue_startup_handle(const char* name) {
         ? record.handle : NEVA_INVALID_HANDLE;
 }
 
+static size_t rescue_append_str(char* buf, size_t cap, size_t pos,
+                                const char* s) {
+    if (!s) return pos;
+    for (size_t i = 0; s[i] && pos + 1U < cap; i++) {
+        buf[pos++] = s[i];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+static size_t rescue_append_u64(char* buf, size_t cap, size_t pos,
+                                uint64_t val) {
+    char tmp[24];
+    size_t n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0 && pos + 1U < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
 static void rescue_print_mem(uint32_t system) {
     if (!system) {
         neva_println("mem: system capability unavailable");
@@ -17,15 +46,21 @@ static void rescue_print_mem(uint32_t system) {
         neva_println("mem: query failed");
         return;
     }
-    neva_print("heap_used=");
-    neva_print_int(info[0]);
-    neva_print(" heap_size=");
-    neva_print_int(info[1]);
-    neva_print(" pmm_free_pages=");
-    neva_print_int(info[2]);
-    neva_print(" pmm_total_pages=");
-    neva_print_int(info[3]);
-    neva_putc('\n');
+    // PERF-SILT-24: Format entire line into a stack buffer for 1 console RPC.
+    char line[160];
+    size_t pos = 0;
+    line[0] = '\0';
+    pos = rescue_append_str(line, sizeof(line), pos, "heap_used=");
+    pos = rescue_append_u64(line, sizeof(line), pos, info[0]);
+    pos = rescue_append_str(line, sizeof(line), pos, " heap_size=");
+    pos = rescue_append_u64(line, sizeof(line), pos, info[1]);
+    pos = rescue_append_str(line, sizeof(line), pos, " pmm_free_pages=");
+    pos = rescue_append_u64(line, sizeof(line), pos, info[2]);
+    pos = rescue_append_str(line, sizeof(line), pos, " pmm_total_pages=");
+    pos = rescue_append_u64(line, sizeof(line), pos, info[3]);
+    pos = rescue_append_str(line, sizeof(line), pos, "\n");
+    (void)pos;
+    neva_print(line);
 }
 
 static void rescue_print_ps(uint32_t system) {
@@ -44,16 +79,23 @@ static void rescue_print_ps(uint32_t system) {
     if (count > 32) count = 32;
     neva_println("PID\tPPID\tUID\tSTATE\tCOMM");
     for (int64_t i = 0; i < count; i++) {
-        neva_print_int(procs[i].pid);
-        neva_putc('\t');
-        neva_print_int(procs[i].parent_pid);
-        neva_putc('\t');
-        neva_print_int(procs[i].uid);
-        neva_putc('\t');
-        neva_print_int(procs[i].state);
-        neva_putc('\t');
         procs[i].comm[15] = '\0';
-        neva_println(procs[i].comm[0] ? procs[i].comm : "-");
+        char row[96];
+        size_t pos = 0;
+        row[0] = '\0';
+        pos = rescue_append_u64(row, sizeof(row), pos, procs[i].pid);
+        pos = rescue_append_str(row, sizeof(row), pos, "\t");
+        pos = rescue_append_u64(row, sizeof(row), pos, procs[i].parent_pid);
+        pos = rescue_append_str(row, sizeof(row), pos, "\t");
+        pos = rescue_append_u64(row, sizeof(row), pos, procs[i].uid);
+        pos = rescue_append_str(row, sizeof(row), pos, "\t");
+        pos = rescue_append_u64(row, sizeof(row), pos, procs[i].state);
+        pos = rescue_append_str(row, sizeof(row), pos, "\t");
+        pos = rescue_append_str(row, sizeof(row), pos,
+                                procs[i].comm[0] ? procs[i].comm : "-");
+        pos = rescue_append_str(row, sizeof(row), pos, "\n");
+        (void)pos;
+        neva_print(row);
     }
 }
 

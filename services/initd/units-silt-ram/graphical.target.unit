@@ -1,6 +1,7 @@
 [Unit]
 Name=graphical.target
 Type=target
-Requires=sysinit.target,waylandd.service,pkgd.service,sshd.service,shell.service
-After=sysinit.target,waylandd.service,pkgd.service,sshd.service,shell.service
+Requires=sysinit.target,sshd.service,shell.service
+Wants=waylandd.service,pkgd.service
+After=sysinit.target,sshd.service,shell.service
 CriticalAction=rescue

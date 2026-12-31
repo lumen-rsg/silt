@@ -68,6 +68,11 @@ typedef struct {
     InitBackend backend;
     InitTransaction transaction;
     InitUnitRuntime units[INITD_MAX_UNITS];
+    uint64_t hard_pred[INITD_MAX_UNITS];
+    uint64_t soft_pred[INITD_MAX_UNITS];
+    uint64_t binds_to_deps[INITD_MAX_UNITS];
+    uint64_t part_of_deps[INITD_MAX_UNITS];
+    uint8_t has_binding_edges;
     uint8_t transaction_active;
     uint8_t shutdown_active;
     int16_t shutdown_cursor;

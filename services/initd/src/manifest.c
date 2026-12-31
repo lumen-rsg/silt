@@ -22,20 +22,40 @@ static uint64_t read_le64(const uint8_t* bytes) {
     return low | (high << 32);
 }
 
+static uint32_t g_crc32_table[256];
+static uint8_t g_crc32_ready;
+
+static void init_crc32_table(void) {
+    if (g_crc32_ready) return;
+    for (uint32_t i = 0; i < 256U; i++) {
+        uint32_t c = i;
+        for (unsigned bit = 0; bit < 8U; bit++) {
+            uint32_t mask = (uint32_t)-(int32_t)(c & 1U);
+            c = (c >> 1) ^ (0xEDB88320U & mask);
+        }
+        g_crc32_table[i] = c;
+    }
+    g_crc32_ready = 1;
+}
+
 uint32_t init_manifest_crc32(const void* data, size_t size) {
     if (!data) return 0;
+    init_crc32_table();
 
     const uint8_t* bytes = (const uint8_t*)data;
     uint32_t crc = UINT32_MAX;
-    for (size_t i = 0; i < size; i++) {
-        uint8_t value = (i >= HEADER_CRC_OFFSET
-                         && i < HEADER_CRC_OFFSET + sizeof(uint32_t))
-            ? 0 : bytes[i];
-        crc ^= value;
-        for (unsigned bit = 0; bit < 8; bit++) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (0xEDB88320U & mask);
-        }
+    size_t i = 0;
+    size_t head_end = size < HEADER_CRC_OFFSET ? size : HEADER_CRC_OFFSET;
+    for (; i < head_end; i++) {
+        crc = (crc >> 8) ^ g_crc32_table[(crc ^ bytes[i]) & 0xFFU];
+    }
+    size_t crc_end = HEADER_CRC_OFFSET + sizeof(uint32_t);
+    if (crc_end > size) crc_end = size;
+    for (; i < crc_end; i++) {
+        crc = (crc >> 8) ^ g_crc32_table[crc & 0xFFU];
+    }
+    for (; i < size; i++) {
+        crc = (crc >> 8) ^ g_crc32_table[(crc ^ bytes[i]) & 0xFFU];
     }
     return ~crc;
 }
@@ -225,7 +245,9 @@ static InitStatus decode_units(const uint8_t* bytes, InitManifest* manifest) {
 }
 
 static InitStatus decode_edges(const uint8_t* bytes, InitManifest* manifest) {
+    _Static_assert(INITD_MAX_UNITS <= 64U, "edge bitset requires <= 64 units");
     uint8_t per_type[INITD_MAX_UNITS][INIT_EDGE_ON_FAILURE + 1] = { { 0 } };
+    uint64_t seen[INITD_MAX_UNITS][INIT_EDGE_ON_FAILURE + 1] = { { 0 } };
     for (uint16_t index = 0; index < manifest->edge_count; index++) {
         const uint8_t* record = bytes + (size_t)index * INITD_MANIFEST_EDGE_SIZE;
         InitEdge* edge = &manifest->edges[index];
@@ -242,13 +264,11 @@ static InitStatus decode_edges(const uint8_t* bytes, InitManifest* manifest) {
                 > INITD_MAX_DEPENDENCIES_PER_TYPE) {
             return INIT_STATUS_CORRUPT;
         }
-        for (uint16_t prior = 0; prior < index; prior++) {
-            const InitEdge* other = &manifest->edges[prior];
-            if (other->source == edge->source && other->target == edge->target
-                && other->type == edge->type) {
-                return INIT_STATUS_ALREADY_EXISTS;
-            }
+        uint64_t bit = 1ULL << edge->target;
+        if ((seen[edge->source][edge->type] & bit) != 0ULL) {
+            return INIT_STATUS_ALREADY_EXISTS;
         }
+        seen[edge->source][edge->type] |= bit;
     }
     return INIT_STATUS_OK;
 }

@@ -109,46 +109,112 @@ static uint32_t duplicate_member_group_admin(
         ? (uint32_t)recovered : 0;
 }
 
-uint32_t sessiond_duplicate_tty_state_event(uint32_t tty) {
+// SILT-H41: Acquire ttyd's dedicated lifecycle-only ByteStream peer channel
+// so sessiond wakes solely on ttyd crash and never on keystrokes or I/O.
+int sessiond_open_tty_lifecycle(uint32_t tty, uint32_t* peer_stream,
+                                uint32_t* tty_event) {
+    if (!peer_stream || !tty_event) return 0;
+    *peer_stream = 0;
+    *tty_event = 0;
     NevaServiceResult result = sys_service_call(
-        tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, 0, 0, 0, 0,
+        tty, PTY_SLAVE_RPC_DUP_STATE_EVENT, NEVA_TTY_EVENT_LIFECYCLE, 0, 0, 0,
         NEVA_DEADLINE_INFINITE);
-    return result.status == NEVA_STATUS_OK ? result.handle : 0;
+    if (result.status != NEVA_STATUS_OK || !result.handle) return 0;
+    int64_t change = (int64_t)sys_rpc(
+        result.handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
+    if (change > 0 && change <= UINT32_MAX) {
+        int64_t bits = (int64_t)sys_rpc(result.handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+        if (bits < 0 || ((uint64_t)bits & NEVA_BYTE_STREAM_PEER_CLOSED) != 0ULL) {
+            (void)sys_handle_close((uint32_t)change);
+            (void)sys_handle_close(result.handle);
+            return 0;
+        }
+        *peer_stream = result.handle;
+        *tty_event = (uint32_t)change;
+        return 1;
+    }
+    // Defensive fallback if talking to an older ttyd returning a raw Event.
+    *tty_event = result.handle;
+    return 1;
 }
 
-int sessiond_restore_tty_after_restart(uint32_t tty,
-                                     uint32_t* state_event) {
-    if (!state_event) return -1;
-    NevaStatus status = *state_event
-        ? sys_event_wait(*state_event, 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK)
-        : NEVA_STATUS_PEER_RESTARTED;
-    // This is a lifecycle observer, not a terminal reader. Consuming a shared
-    // readiness token here can strand input between the reader's query/wait.
-    if (status == NEVA_STATUS_OK || status == NEVA_STATUS_WOULD_BLOCK) return 0;
-    if (status != NEVA_STATUS_PEER_RESTARTED
-        && status != NEVA_STATUS_PEER_CLOSED
-        && status != NEVA_STATUS_CANCELLED) return -1;
-    if (*state_event) (void)sys_handle_close(*state_event);
-    *state_event = 0;
-    status = neva_tty_set_foreground(tty, g_foreground_group);
+static int tty_peer_is_dead(uint32_t peer_stream, uint32_t tty_event) {
+    if (peer_stream) {
+        int64_t bits = (int64_t)sys_rpc(peer_stream, BYTE_STREAM_RPC_QUERY, 0, 0);
+        return bits < 0 || ((uint64_t)bits & NEVA_BYTE_STREAM_PEER_CLOSED) != 0ULL;
+    }
+    if (!tty_event) return 1;
+    NevaStatus status = sys_event_wait(
+        tty_event, 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK);
+    return status == NEVA_STATUS_PEER_RESTARTED
+        || status == NEVA_STATUS_PEER_CLOSED
+        || status == NEVA_STATUS_CANCELLED;
+}
+
+NevaStatus sessiond_set_tty_foreground(uint32_t tty, uint32_t group,
+                                       uint32_t group_gen, uint64_t session_id) {
+    if (!tty || !group || !group_gen || !session_id) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
+    uint32_t transfer = sys_handle_dup(
+        group, HANDLE_RIGHT_RPC | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_INSPECT
+            | HANDLE_RIGHT_TRANSFER);
+    if (!transfer) return NEVA_STATUS_ACCESS_DENIED;
+    NevaTtyForegroundV1 request = {
+        .magic = NEVA_TTY_CONTROL_MAGIC,
+        .version = NEVA_TTY_ABI_VERSION,
+        .size = sizeof(request),
+        .process_group_handle = transfer,
+        .expected_group_generation = group_gen,
+        .session_id = session_id,
+    };
+    NevaServiceResult result = sys_service_call(
+        tty, PTY_SLAVE_RPC_SET_FOREGROUND,
+        (uint64_t)(uintptr_t)&request, 0, transfer, sizeof(request),
+        NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(transfer);
+    return result.status;
+}
+
+int sessiond_restore_tty_after_restart(uint32_t tty, uint32_t* peer_stream,
+                                       uint32_t* tty_event) {
+    if (!peer_stream || !tty_event) return -1;
+    if ((*peer_stream || *tty_event)
+        && !tty_peer_is_dead(*peer_stream, *tty_event)) {
+        return 0;
+    }
+    if (*tty_event) (void)sys_handle_close(*tty_event);
+    if (*peer_stream) (void)sys_handle_close(*peer_stream);
+    *tty_event = 0;
+    *peer_stream = 0;
+    NevaStatus status = neva_tty_set_foreground(tty, g_foreground_group);
     // If the old foreground exited, allow the queued shell request to return
     // ownership to its live group. Keep the UART closed until that succeeds.
     if (status == NEVA_STATUS_STALE || status == NEVA_STATUS_INVALID_ARGUMENT
         || status == NEVA_STATUS_PEER_RESTARTED) return 0;
     if (status != NEVA_STATUS_OK) return -1;
-    *state_event = sessiond_duplicate_tty_state_event(tty);
-    if (!*state_event) return -1;
+    if (!sessiond_open_tty_lifecycle(tty, peer_stream, tty_event)) return -1;
     neva_log_ok("TTY_RESTART: foreground authority restored PASS");
     return 1;
 }
 
 static NevaStatus foreground_change_access(uint32_t job_control, uint64_t session_id, uint32_t pid) {
-    NevaProcessGroupInfoV1 foreground;
-    if (g_foreground_group
-        && (NevaStatus)(int64_t)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_QUERY,
-               (uintptr_t)&foreground, sizeof(foreground)) == NEVA_STATUS_OK
-        && (NevaStatus)(int64_t)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_CONTAINS_PROCESS,
-               pid, foreground.generation) == NEVA_STATUS_OK) return NEVA_STATUS_OK;
+    if (g_foreground_group) {
+        uint32_t gen = g_foreground_group_gen;
+        if (!gen) {
+            NevaProcessGroupInfoV1 foreground;
+            if ((NevaStatus)(int64_t)sys_rpc(g_foreground_group, PROCESS_GROUP_RPC_QUERY,
+                    (uintptr_t)&foreground, sizeof(foreground)) == NEVA_STATUS_OK) {
+                gen = foreground.generation;
+                g_foreground_group_gen = gen;
+            }
+        }
+        if (gen && (NevaStatus)(int64_t)sys_rpc(
+                g_foreground_group, PROCESS_GROUP_RPC_CONTAINS_PROCESS,
+                pid, gen) == NEVA_STATUS_OK) {
+            return NEVA_STATUS_OK;
+        }
+    }
     int64_t own = (int64_t)sys_rpc(job_control, JOB_CONTROL_RPC_DUP_MEMBER_GROUP, pid, session_id);
     if (own <= 0 || own > UINT32_MAX) return NEVA_STATUS_ACCESS_DENIED;
     NevaStatus status = (NevaStatus)(int64_t)sys_rpc((uint32_t)own,
@@ -162,7 +228,10 @@ static void sessiond_watcher_thread(uint64_t arg) {
     SessionExitWatcher* watcher = (SessionExitWatcher*)(uintptr_t)arg;
     for (;;) {
         if (__atomic_load_n(&watcher->stopping, __ATOMIC_ACQUIRE)) break;
-        if (watcher->process) {
+        if (watcher->process
+            && sys_event_wait(watcher->exit_event, 0,
+                              EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK)
+                   != NEVA_STATUS_WOULD_BLOCK) {
             NevaProcessInfoV1 pinfo;
             if ((NevaStatus)(int64_t)sys_rpc(
                     watcher->process, PROCESS_RPC_QUERY,
@@ -178,6 +247,8 @@ static void sessiond_watcher_thread(uint64_t arg) {
                 break;
             }
         }
+        uint32_t peer_stream = __atomic_load_n(&watcher->tty_peer_stream,
+                                               __ATOMIC_ACQUIRE);
         uint32_t tty_ev = __atomic_load_n(&watcher->tty_event, __ATOMIC_ACQUIRE);
         uint32_t handles[4];
         uint32_t count = 0;
@@ -186,11 +257,20 @@ static void sessiond_watcher_thread(uint64_t arg) {
         handles[count++] = watcher->reload_event;
         uint64_t deadline = NEVA_DEADLINE_INFINITE;
 
-        // Event-driven TTY restart observation (PERF-03): when tty_state_event
-        // is idle (WOULD_BLOCK), include it in the wait set so ttyd crashes
-        // wake sessiond immediately with zero idle polling. When tokens are
-        // already pending (OK), avoid consuming reader tokens.
-        if (tty_ev) {
+        // SILT-H41: Dedicated ByteStream change event never signals on TTY I/O,
+        // so watcher blocks infinitely with 0 keystroke wakes and 0 Hz polling.
+        if (peer_stream && tty_ev) {
+            if (tty_peer_is_dead(peer_stream, tty_ev)) {
+                __atomic_store_n(&watcher->tty_needs_restore, 1U,
+                                 __ATOMIC_RELEASE);
+                if (watcher->wake_event) {
+                    (void)sys_event_signal(watcher->wake_event, 1);
+                }
+                (void)sys_event_wait_any(handles, count, NEVA_DEADLINE_INFINITE, 0);
+                continue;
+            }
+            handles[count++] = tty_ev;
+        } else if (tty_ev) {
             NevaStatus peek = sys_event_wait(
                 tty_ev, 0, EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK);
             if (peek == NEVA_STATUS_PEER_RESTARTED
@@ -201,7 +281,6 @@ static void sessiond_watcher_thread(uint64_t arg) {
                 if (watcher->wake_event) {
                     (void)sys_event_signal(watcher->wake_event, 1);
                 }
-                // Wait for main loop to update tty_event via reload_event.
                 (void)sys_event_wait_any(handles, count, NEVA_DEADLINE_INFINITE, 0);
                 continue;
             } else if (peek == NEVA_STATUS_WOULD_BLOCK) {
@@ -225,6 +304,7 @@ static void sessiond_watcher_thread(uint64_t arg) {
         }
     }
     __atomic_store_n(&watcher->done, 1U, __ATOMIC_RELEASE);
+    if (watcher->done_event) (void)sys_event_signal(watcher->done_event, 1);
     sys_thread_exit(0, 0, 0);
 }
 
@@ -232,23 +312,32 @@ int sessiond_watcher_init(SessionExitWatcher* watcher, uint32_t system) {
     if (!watcher) return -1;
     *watcher = (SessionExitWatcher){ 0 };
     watcher->system = system;
-    watcher->wake_event = sys_event_create(0, UINT64_MAX);
-    watcher->stop_event = sys_event_create(0, UINT64_MAX);
-    watcher->reload_event = sys_event_create(0, UINT64_MAX);
-    if (!watcher->wake_event || !watcher->stop_event
-        || !watcher->reload_event) {
-        sessiond_watcher_stop(watcher);
+    int64_t wake = sys_event_create(0, 1);
+    int64_t stop = sys_event_create(0, 1);
+    int64_t reload = sys_event_create(0, 1);
+    int64_t done = sys_event_create(0, 1);
+    if (wake <= 0 || stop <= 0 || reload <= 0 || done <= 0) {
+        if (wake > 0) (void)sys_handle_close((uint32_t)wake);
+        if (stop > 0) (void)sys_handle_close((uint32_t)stop);
+        if (reload > 0) (void)sys_handle_close((uint32_t)reload);
+        if (done > 0) (void)sys_handle_close((uint32_t)done);
         return -1;
     }
+    watcher->wake_event = (uint32_t)wake;
+    watcher->stop_event = (uint32_t)stop;
+    watcher->reload_event = (uint32_t)reload;
+    watcher->done_event = (uint32_t)done;
     return 0;
 }
 
 int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t process,
-                           uint32_t exit_event, uint32_t tty_event,
-                           uint8_t* stack, size_t stack_size) {
+                           uint32_t exit_event, uint32_t tty_peer_stream,
+                           uint32_t tty_event, uint8_t* stack,
+                           size_t stack_size) {
     if (!watcher || !exit_event || !stack || stack_size < 4096U) return -1;
     watcher->process = process;
     watcher->exit_event = exit_event;
+    __atomic_store_n(&watcher->tty_peer_stream, tty_peer_stream, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher->tty_event, tty_event, __ATOMIC_RELEASE);
     watcher->started = 1U;
     NevaThreadCreateV1 req = {
@@ -266,9 +355,11 @@ int sessiond_watcher_start(SessionExitWatcher* watcher, uint32_t process,
     return 0;
 }
 
-void sessiond_watcher_set_tty_event(SessionExitWatcher* watcher,
-                                    uint32_t tty_event) {
+void sessiond_watcher_set_tty_lifecycle(SessionExitWatcher* watcher,
+                                        uint32_t tty_peer_stream,
+                                        uint32_t tty_event) {
     if (!watcher) return;
+    __atomic_store_n(&watcher->tty_peer_stream, tty_peer_stream, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher->tty_event, tty_event, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher->tty_needs_restore, 0U, __ATOMIC_RELEASE);
     if (watcher->reload_event) {
@@ -282,9 +373,18 @@ void sessiond_watcher_stop(SessionExitWatcher* watcher) {
         __atomic_store_n(&watcher->stopping, 1U, __ATOMIC_RELEASE);
         if (watcher->stop_event) (void)sys_event_signal(watcher->stop_event, 1);
         while (!__atomic_load_n(&watcher->done, __ATOMIC_ACQUIRE)) {
-            sys_yield();
+            if (watcher->done_event) {
+                (void)sys_event_wait(watcher->done_event,
+                                     NEVA_DEADLINE_INFINITE, 0);
+            } else {
+                sys_yield();
+            }
         }
         watcher->started = 0U;
+    }
+    if (watcher->done_event) {
+        (void)sys_handle_close(watcher->done_event);
+        watcher->done_event = 0;
     }
     if (watcher->reload_event) {
         (void)sys_handle_close(watcher->reload_event);
@@ -346,11 +446,15 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
         uint32_t retained = recovered > 0 && recovered <= UINT32_MAX ? (uint32_t)recovered : 0;
         if (status == NEVA_STATUS_OK && !retained) status = NEVA_STATUS_ACCESS_DENIED;
         if (status == NEVA_STATUS_OK) {
-            status = tty ? neva_tty_set_foreground(tty, retained) : NEVA_STATUS_NOT_FOUND;
+            status = tty
+                ? sessiond_set_tty_foreground(tty, retained, target.generation,
+                                              target.session_id)
+                : NEVA_STATUS_NOT_FOUND;
         }
         if (status == NEVA_STATUS_OK) {
             if (g_foreground_group) (void)sys_handle_close(g_foreground_group);
             g_foreground_group = retained;
+            g_foreground_group_gen = target.generation;
             retained = 0;
         }
         if (retained) (void)sys_handle_close(retained);
@@ -597,7 +701,9 @@ int sessiond_serve_catalog(uint32_t binding, uint32_t catalog, uint32_t system,
         }
         (void)sys_service_reply(
             binding, call.invocation, (uint64_t)result, 0);
-        return call.method == SESSION_CONTROL_RPC_KILLPG
+        // SILT-H34: Only trigger forced manager restart qualification self-test
+        // when SILT_SESSIOND_SELFTEST is enabled (saves 102 ms per boot).
+        return g_sessiond_selftest && call.method == SESSION_CONTROL_RPC_KILLPG
             && result == NEVA_STATUS_OK;
     }
     int own = call.method == NAMED_RPC_LOOKUP

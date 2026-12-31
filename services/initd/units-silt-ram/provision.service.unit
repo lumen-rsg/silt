@@ -23,4 +23,4 @@ Require=console=bootstrap.console|write+rpc
 Root=empty
 PrivateTmp=yes
 Directory=/var,/var/lib
-ReadWrite=/etc,/home,/root,/var/lib/shell
+ReadWrite=/etc,/home,/root,/var/lib/shell,/var/lib/pkg

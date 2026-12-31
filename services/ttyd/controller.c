@@ -138,6 +138,16 @@ NevaStatus ttyd_reply_handle(const NevaServiceInvocation* call, uint32_t handle)
 }
 
 void ttyd_reply_state_event(const NevaServiceInvocation* call, TtyState* tty) {
+    // SILT-H41: Return dedicated lifecycle-only ByteStream reader to sessiond
+    // so it wakes exclusively on ttyd death without stealing input tokens.
+    if (call->method == PTY_SLAVE_RPC_DUP_STATE_EVENT
+        && call->arg0 == NEVA_TTY_EVENT_LIFECYCLE && g_peer_reader) {
+        uint32_t dup_stream = sys_handle_dup(
+            g_peer_reader,
+            HANDLE_RIGHT_RPC | HANDLE_RIGHT_READ | HANDLE_RIGHT_TRANSFER);
+        ttyd_reply_handle(call, dup_stream);
+        return;
+    }
     uint32_t ev = (tty && !tty->uart && tty_owner(tty)->state_event)
         ? tty_owner(tty)->state_event : g_state_event;
     uint32_t duplicate = sys_handle_dup(
@@ -195,15 +205,15 @@ static TtyState* controlling_terminal(const NevaProcessGroupInfoV1* group) {
 
 static void open_posix_slave(const NevaServiceInvocation* call, TtyState* tty, uint32_t open_flags) {
     NevaProcessGroupInfoV1 own;
-    NevaProcessInfoV1 identity;
     NevaStatus status = ttyd_caller_group(call, &own);
-    if (status == NEVA_STATUS_OK) status = ttyd_caller_identity(call, &identity);
+    // PERF-SILT-14: Use kernel-authenticated call->caller_euid instead of
+    // 5 redundant syscalls in ttyd_caller_identity().
     TtyOwnership* owner = tty ? tty_owner(tty) : NULL;
     if (status == NEVA_STATUS_OK && (!tty || tty->hung_up)) status = NEVA_STATUS_NOT_FOUND;
     if (status == NEVA_STATUS_OK && tty != &g_uart
         && (!owner->granted || !owner->unlocked
-            || (identity.euid != 0 && identity.euid != owner->owner_uid))) {
-        ttyd_audit_log(1, "open_slave", call->caller_pid, identity.euid,
+            || (call->caller_euid != 0U && call->caller_euid != owner->owner_uid))) {
+        ttyd_audit_log(1, "open_slave", call->caller_pid, call->caller_euid,
                        tty->terminal_id, "deny");
         status = NEVA_STATUS_ACCESS_DENIED;
     }
@@ -235,7 +245,8 @@ static void open_posix_slave(const NevaServiceInvocation* call, TtyState* tty, u
             // All preparation can fail; association publication after successful
             // handle delivery cannot. The next request sees this complete state.
             if (leader) {
-                owner->session_leader = leader; leader = 0;
+                ttyd_attach_session_leader(owner, leader);
+                leader = 0;
                 owner->job_control_id = own.job_control_id;
                 tty->session_id = own.session_id;
                 tty->foreground_group = foreground; foreground = 0;
@@ -303,6 +314,7 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
             (void)sys_service_reply(g_binding, call->invocation,
                                     (uint64_t)(int64_t)NEVA_STATUS_INVALID_ARGUMENT, 0);
         } else {
+            ttyd_check_uart_leader();
             uint64_t uart_id = (call->arg0 == NEVA_TTY_OPEN_CLIENT)
                 ? (TTY_UART_CLIENT_EPOCH_BASE | g_uart_epoch)
                 : TTY_UART_OBJECT_ID;
@@ -311,6 +323,10 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
         return;
     }
     if (call->method == TTY_CONTROLLER_RPC_CREATE_PTY) {
+        // Reclaim closed PTY slots on demand before quota/limit checks.
+        if (g_active_pair_count >= TTYD_MAX_PAIRS_PER_UID) {
+            ttyd_expire_master_leases(uptime_ms());
+        }
         NevaProcessInfoV1 identity = { 0 };
         NevaStatus status = call->arg0 == NEVA_TTY_CREATE_POSIX
             ? ttyd_caller_identity(call, &identity) : call->handle ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_OK;
@@ -373,6 +389,7 @@ void ttyd_serve_controller(const NevaServiceInvocation* call) {
                 }
                 return;
             }
+            g_active_pair_count++;
             ttyd_audit_log(0, "create_pty", call->caller_pid,
                            call->caller_euid, terminal_id, "ok");
             return;

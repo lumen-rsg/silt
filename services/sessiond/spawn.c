@@ -42,8 +42,8 @@ uint32_t sessiond_create_catalog(uint32_t factory) {
         .magic = NEVA_SERVICE_PORT_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
         .size = sizeof(create),
-        .queue_limit = 4,
-        .inflight_limit = 4,
+        .queue_limit = NEVA_SERVICE_QUEUE_MAX,
+        .inflight_limit = 16,
         .interface_id = NEVA_USER_CATALOG_INTERFACE_BASE + neva_geteuid(),
     };
     int64_t port = (int64_t)sys_rpc(
@@ -121,8 +121,9 @@ int64_t sessiond_spawn_shell(uint32_t factory, uint32_t executable,
                            uint32_t catalog, uint32_t tty, uint32_t ready,
                            uint32_t tcpip, uint32_t auth,
                            uint32_t gpu, uint32_t audio, const char* argv0) {
-    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
+    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
+    memset(spec, 0, sizeof(*spec));
     // SC-SEC-04: Never pass power capability into unprivileged user shells.
     uint16_t count = 7U + (tcpip ? 1U : 0U) + (auth ? 1U : 0U)
         + (gpu ? 1U : 0U) + (audio ? 1U : 0U);
@@ -205,8 +206,9 @@ int64_t sessiond_spawn_sshd_launcher(uint32_t factory, uint32_t executable,
                                    uint32_t catalog, uint32_t tcpip,
                                    uint32_t auth) {
     static const char argv0[] = "sshd-launch";
-    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES] = { 0 };
+    _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
+    memset(spec, 0, sizeof(*spec));
     // SC-SEC-04 & SC-SEC-06: Remote SSH sessions must not receive raw UART read,
     // host power control, GPU, or audio capabilities (console is write-only).
     uint16_t count = 6U + (console ? 1U : 0U);

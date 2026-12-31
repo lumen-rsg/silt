@@ -14,6 +14,7 @@
 #define TTYD_WATCHDOG_INTERVAL_MS 5000ULL
 #define TTYD_POSIX_OUTPUT_CAPACITY 16384U
 #define TTYD_POSIX_WRITE_MAX 4096U
+#define NEVA_TTY_EVENT_LIFECYCLE 1U
 
 typedef struct {
     uint8_t bytes[NEVA_TTY_INPUT_CAPACITY];
@@ -60,6 +61,7 @@ _Static_assert(sizeof(TtyState) == 1136 && offsetof(TtyState, flags) == 4
 typedef struct {
     uint64_t job_control_id;
     uint32_t session_leader;
+    uint32_t leader_exit_event;
     uint32_t owner_uid;
     uint32_t state_event;
     uint8_t posix;
@@ -74,7 +76,6 @@ typedef struct {
     uint8_t input_kind[NEVA_TTY_INPUT_CAPACITY];
     uint32_t posix_output_head;
     uint32_t posix_output_count;
-    uint8_t posix_output[TTYD_POSIX_OUTPUT_CAPACITY];
 } TtyOwnership;
 
 extern uint32_t g_port;
@@ -82,10 +83,14 @@ extern uint32_t g_binding;
 extern uint32_t g_console;
 extern uint32_t g_system;
 extern uint32_t g_state_event;
+extern uint32_t g_peer_reader;
+extern uint32_t g_peer_writer;
+extern uint32_t g_active_pair_count;
 extern TtyState g_uart;
 extern TtyState g_pairs[NEVA_TTY_MAX_PAIRS];
 extern TtyOwnership g_uart_owner;
 extern TtyOwnership g_pair_owners[NEVA_TTY_MAX_PAIRS];
+extern uint8_t g_posix_outputs[NEVA_TTY_MAX_PAIRS][TTYD_POSIX_OUTPUT_CAPACITY];
 extern uint64_t g_next_terminal_id;
 extern uint64_t g_next_terminal_seq;
 extern uint64_t g_uart_epoch;
@@ -100,6 +105,10 @@ static inline uint64_t ttyd_make_terminal_id(uint32_t slot, uint64_t seq) {
 
 static inline TtyOwnership* tty_owner(TtyState* tty) {
     return tty == &g_uart ? &g_uart_owner : &g_pair_owners[tty - g_pairs];
+}
+
+static inline uint8_t* tty_posix_output(TtyState* tty) {
+    return g_posix_outputs[tty - g_pairs];
 }
 
 static inline int ttyd_uses_posix_out(const TtyState* tty) {
@@ -140,8 +149,14 @@ static inline void tty_state_changed(TtyState* tty) {
 void ttyd_audit_log(int warn, const char* event, uint32_t pid, uint32_t uid,
                     uint64_t terminal_id, const char* status);
 
+// main.c
+void ttyd_expire_master_leases(uint64_t now);
+void ttyd_check_uart_leader(void);
+
 // line_discipline.c
 int ttyd_input_pop(TtyState* tty, uint8_t* byte);
+uint32_t ttyd_input_pop_bulk(TtyState* tty, uint8_t* dst, uint32_t max_count,
+                             uint8_t* record_end_out, uint8_t* eof_out);
 int ttyd_output_pop(TtyState* tty, uint8_t* byte);
 uint32_t ttyd_output_pop_bulk(TtyState* tty, uint8_t* dst, uint32_t max_count);
 NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
@@ -149,6 +164,10 @@ NevaStatus ttyd_write_output(TtyState* tty, const uint8_t* bytes,
 void ttyd_signal_foreground(TtyState* tty, uint32_t signal_number);
 NevaStatus ttyd_input_byte(TtyState* tty, uint8_t byte);
 NevaStatus ttyd_input(TtyState* tty, const uint8_t* bytes, uint32_t count);
+void ttyd_drain_input_batch(TtyState* tty, const uint8_t* bytes, uint32_t count);
+int64_t ttyd_input_posix_master(TtyState* tty, const uint8_t* bytes,
+                                uint32_t count);
+void ttyd_attach_session_leader(TtyOwnership* owner, uint32_t leader);
 void ttyd_detach_session(TtyState* tty, int signal_leader);
 void ttyd_hangup(TtyState* tty);
 void ttyd_init(TtyState* tty, uint64_t terminal_id, int uart);

@@ -90,15 +90,11 @@ int initd_provider_handle(InitCapabilityBackend* context,
         *handle = context->user_factory[capability->unit];
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "session.autologin")) {
-        if (!context->session_autologin) {
-            for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-                if (!initd_unit_executable_is(manifest, unit, "authd")) continue;
-                context->session_autologin = initd_mint_remote_v2(
-                    context->activation_port[unit],
-                    NEVA_OBJECT_TYPE_REMOTE_OBJECT, NEVA_AUTH_INTERFACE_ID,
-                    NEVA_SESSION_AUTOLOGIN_OBJECT_ID, 1U, 0);
-                break;
-            }
+        if (!context->session_autologin && context->authd_unit >= 0) {
+            context->session_autologin = initd_mint_remote_v2(
+                context->activation_port[context->authd_unit],
+                NEVA_OBJECT_TYPE_REMOTE_OBJECT, NEVA_AUTH_INTERFACE_ID,
+                NEVA_SESSION_AUTOLOGIN_OBJECT_ID, 1U, 0);
         }
         *handle = context->session_autologin;
     } else if (init_manifest_string_equals(
@@ -109,66 +105,42 @@ int initd_provider_handle(InitCapabilityBackend* context,
         *handle = context->auth_switch_remote;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "auth.service")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_executable_is(manifest, unit, "authd")) {
-                *handle = context->activation_remote[unit];
-                break;
-            }
-        }
+        *handle = context->authd_unit >= 0
+            ? context->activation_remote[context->authd_unit]
+            : NEVA_INVALID_HANDLE;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "tty.service")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_executable_is(manifest, unit, "ttyd")) {
-                *handle = context->activation_remote[unit];
-                break;
-            }
-        }
+        *handle = context->ttyd_unit >= 0
+            ? context->activation_remote[context->ttyd_unit]
+            : NEVA_INVALID_HANDLE;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "tcpip.sshd")) {
         *handle = context->tcpip_sshd_remote;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "tcpip.service")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_executable_is(manifest, unit, "tcpipd")) {
-                *handle = context->activation_remote[unit];
-                break;
-            }
-        }
+        *handle = context->tcpipd_unit >= 0
+            ? context->activation_remote[context->tcpipd_unit]
+            : NEVA_INVALID_HANDLE;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "fsd.fat32")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_name_is(manifest, unit, "fat32fs.service")) {
-                *handle = context->activation_remote[unit];
-            }
-        }
+        *handle = context->fsd_fat32_unit >= 0
+            ? context->activation_remote[context->fsd_fat32_unit]
+            : NEVA_INVALID_HANDLE;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "fsd.ext4")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_name_is(manifest, unit, "ext4fs.service")) {
-                *handle = context->activation_remote[unit];
-            }
-        }
+        *handle = context->fsd_ext4_unit >= 0
+            ? context->activation_remote[context->fsd_ext4_unit]
+            : NEVA_INVALID_HANDLE;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "fsd.nevfs")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_name_is(manifest, unit, "nevfsfs.service")) {
-                *handle = context->activation_remote[unit];
-            }
-        }
+        *handle = context->fsd_nevfs_unit >= 0
+            ? context->activation_remote[context->fsd_nevfs_unit]
+            : NEVA_INVALID_HANDLE;
     } else if (init_manifest_string_equals(
                    manifest, capability->provider, "vfsd.namespace")) {
-        *handle = NEVA_INVALID_HANDLE;
-        for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-            if (initd_unit_name_is(manifest, unit, "vfsd.service")) {
-                *handle = context->activation_remote[unit];
-            }
-        }
+        *handle = context->vfsd_unit >= 0
+            ? context->activation_remote[context->vfsd_unit]
+            : NEVA_INVALID_HANDLE;
     } else {
         return -1;
     }

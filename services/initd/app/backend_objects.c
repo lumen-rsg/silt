@@ -114,11 +114,12 @@ uint32_t initd_mint_remote_v2(uint32_t port, uint32_t object_type,
 static InitStatus prepare_control(InitCapabilityBackend* context) {
     uint64_t interface_id = INITD_CONTROL_INTERFACE;
     context->control_port = create_port(
-        context->factory, interface_id, 0, 8, 8);
+        context->factory, interface_id, 0, NEVA_SERVICE_QUEUE_MAX, 16);
     context->control_remote = mint_remote(
         context->control_port, interface_id,
         (1U << (INITD_CONTROL_READY - 1U))
-            | (1U << (INITD_CONTROL_WATCHDOG - 1U)), 0);
+            | (1U << (INITD_CONTROL_WATCHDOG - 1U)),
+        NEVA_REMOTE_FLAG_ALLOW_ASYNC);
     context->power_remote = mint_remote(
         context->control_port, interface_id,
         (1U << (INITD_CONTROL_POWEROFF - 1U))
@@ -138,7 +139,9 @@ static InitStatus prepare_control(InitCapabilityBackend* context) {
         return INIT_STATUS_BACKEND;
     }
 
-    int64_t ctrl_ev = sys_event_create(0, UINT64_MAX);
+    // Binary event (max_count = 1) prevents token accumulation when multiple
+    // control RPCs arrive between waits (SILT-H40).
+    int64_t ctrl_ev = sys_event_create(0, 1);
     if (ctrl_ev <= 0 || ctrl_ev > UINT32_MAX) return INIT_STATUS_BACKEND;
     context->control_event = (uint32_t)ctrl_ev;
 
@@ -189,56 +192,128 @@ static InitStatus acquire_logical_devices(InitCapabilityBackend* context) {
         NEVA_DEADLINE_INFINITE);
     if (l_res.status != NEVA_STATUS_OK) return INIT_STATUS_BACKEND;
 
-    for (uint16_t i = 0; i < listing.header.entry_count; i++) {
+    enum { DEV_WANT_NET = 1, DEV_WANT_BLK, DEV_WANT_DISP,
+           DEV_WANT_GPU, DEV_WANT_AUDIO, DEV_WANT_INP };
+    typedef struct {
+        uint8_t kind;
+        uint8_t sub_idx;
+        NevaDeviceManagerOpenV1 req;
+    } PendingDevOpen;
+    PendingDevOpen wanted[12];
+    uint32_t want_count = 0;
+    int has_net = 0, has_disp = 0, has_gpu = 0, has_audio = 0;
+    uint32_t blk_cnt = 0, inp_cnt = 0;
+    for (uint16_t i = 0; i < listing.header.entry_count && want_count < 12U; i++) {
         const NevaLogicalDeviceEntryV1* entry = &listing.entries[i];
-        int want_net = entry->device_class == NEVA_DEVICE_NETWORK
-            && !context->logical_net;
-        int want_blk = entry->device_class == NEVA_DEVICE_BLOCK
-            && context->logical_block_count < 4U;
-        int want_disp = entry->device_class == NEVA_DEVICE_DISPLAY
-            && !context->logical_display;
-        int want_gpu = entry->device_class == NEVA_DEVICE_GPU
-            && !context->logical_gpu;
-        int want_audio = entry->device_class == NEVA_DEVICE_AUDIO
-            && !context->logical_audio;
-        int want_inp = entry->device_class == NEVA_DEVICE_INPUT
-            && context->logical_input_count < 4U;
-        if (!want_net && !want_blk && !want_disp && !want_gpu
-            && !want_audio && !want_inp) {
+        uint8_t kind = 0;
+        uint8_t sub = 0;
+        if (entry->device_class == NEVA_DEVICE_NETWORK && !has_net) {
+            kind = DEV_WANT_NET;
+            has_net = 1;
+        } else if (entry->device_class == NEVA_DEVICE_BLOCK && blk_cnt < 4U) {
+            kind = DEV_WANT_BLK;
+            sub = (uint8_t)(blk_cnt++);
+        } else if (entry->device_class == NEVA_DEVICE_DISPLAY && !has_disp) {
+            kind = DEV_WANT_DISP;
+            has_disp = 1;
+        } else if (entry->device_class == NEVA_DEVICE_GPU && !has_gpu) {
+            kind = DEV_WANT_GPU;
+            has_gpu = 1;
+        } else if (entry->device_class == NEVA_DEVICE_AUDIO && !has_audio) {
+            kind = DEV_WANT_AUDIO;
+            has_audio = 1;
+        } else if (entry->device_class == NEVA_DEVICE_INPUT && inp_cnt < 4U) {
+            kind = DEV_WANT_INP;
+            sub = (uint8_t)(inp_cnt++);
+        } else {
             continue;
         }
-
-        NevaDeviceManagerOpenV1 open_req = {
+        wanted[want_count].kind = kind;
+        wanted[want_count].sub_idx = sub;
+        wanted[want_count].req = (NevaDeviceManagerOpenV1){
             .magic = NEVA_DEVMGR_OPEN_MAGIC,
             .version = NEVA_LOGICAL_DEVICE_ABI_VERSION,
-            .size = sizeof(open_req),
+            .size = sizeof(NevaDeviceManagerOpenV1),
             .expected_logical_id = entry->logical_id,
             .expected_generation = info.generation,
             .requested_rights = HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC
                 | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_TRANSFER,
         };
-        NevaServiceResult opened = sys_service_call(
-            context->devmgr, DEVMGR_RPC_OPEN,
-            (uint64_t)(uintptr_t)&open_req, 0, 0, sizeof(open_req),
-            NEVA_DEADLINE_INFINITE);
-        if (opened.status != NEVA_STATUS_OK || !opened.handle) {
-            return INIT_STATUS_BACKEND;
+        want_count++;
+    }
+
+    // Pipeline DEVMGR_RPC_OPEN up to 4-deep when devmgr allows async calls,
+    // falling back cleanly to synchronous calls otherwise (PERF-SILT-18).
+    int async_ok = 1;
+    uint32_t cursor = 0;
+    while (cursor < want_count) {
+        uint32_t batch = want_count - cursor;
+        if (batch > 4U) batch = 4U;
+        if (!async_ok || batch == 1U) {
+            NevaServiceResult opened = sys_service_call(
+                context->devmgr, DEVMGR_RPC_OPEN,
+                (uint64_t)(uintptr_t)&wanted[cursor].req, 0, 0,
+                sizeof(NevaDeviceManagerOpenV1), NEVA_DEADLINE_INFINITE);
+            if (opened.status != NEVA_STATUS_OK || !opened.handle) {
+                return INIT_STATUS_BACKEND;
+            }
+            PendingDevOpen* w = &wanted[cursor];
+            if (w->kind == DEV_WANT_NET) context->logical_net = opened.handle;
+            else if (w->kind == DEV_WANT_BLK) {
+                context->logical_block[w->sub_idx] = opened.handle;
+                context->logical_block_count++;
+            } else if (w->kind == DEV_WANT_DISP) context->logical_display = opened.handle;
+            else if (w->kind == DEV_WANT_GPU) context->logical_gpu = opened.handle;
+            else if (w->kind == DEV_WANT_AUDIO) context->logical_audio = opened.handle;
+            else {
+                context->logical_input[w->sub_idx] = opened.handle;
+                context->logical_input_count++;
+            }
+            cursor++;
+            continue;
         }
-        if (want_net) {
-            context->logical_net = opened.handle;
-        } else if (want_blk) {
-            context->logical_block[context->logical_block_count++] =
-                opened.handle;
-        } else if (want_disp) {
-            context->logical_display = opened.handle;
-        } else if (want_gpu) {
-            context->logical_gpu = opened.handle;
-        } else if (want_audio) {
-            context->logical_audio = opened.handle;
-        } else {
-            context->logical_input[context->logical_input_count++] =
-                opened.handle;
+        int64_t slots[4] = { -1, -1, -1, -1 };
+        uint32_t issued = 0;
+        for (; issued < batch; issued++) {
+            int64_t slot = sys_service_async_call(
+                context->devmgr, DEVMGR_RPC_OPEN,
+                (uint64_t)(uintptr_t)&wanted[cursor + issued].req, 0, 0,
+                sizeof(NevaDeviceManagerOpenV1), NEVA_DEADLINE_INFINITE);
+            if (slot < 0) {
+                if (slot == NEVA_STATUS_ACCESS_DENIED) async_ok = 0;
+                break;
+            }
+            slots[issued] = slot;
         }
+        if (issued == 0) {
+            async_ok = 0;
+            continue;
+        }
+        for (uint32_t j = 0; j < issued; j++) {
+            NevaServiceResult opened = sys_service_wait(
+                (uint64_t)slots[j], NEVA_DEADLINE_INFINITE);
+            if (opened.status != NEVA_STATUS_OK || !opened.handle) {
+                for (uint32_t k = j + 1U; k < issued; k++) {
+                    NevaServiceResult drain = sys_service_wait(
+                        (uint64_t)slots[k], NEVA_DEADLINE_INFINITE);
+                    if (drain.handle) (void)sys_handle_close(drain.handle);
+                }
+                return INIT_STATUS_BACKEND;
+            }
+            PendingDevOpen* w = &wanted[cursor + j];
+            if (w->kind == DEV_WANT_NET) context->logical_net = opened.handle;
+            else if (w->kind == DEV_WANT_BLK) {
+                context->logical_block[w->sub_idx] = opened.handle;
+                context->logical_block_count++;
+            } else if (w->kind == DEV_WANT_DISP) context->logical_display = opened.handle;
+            else if (w->kind == DEV_WANT_GPU) context->logical_gpu = opened.handle;
+            else if (w->kind == DEV_WANT_AUDIO) context->logical_audio = opened.handle;
+            else {
+                context->logical_input[w->sub_idx] = opened.handle;
+                context->logical_input_count++;
+            }
+        }
+        cursor += issued;
     }
     return INIT_STATUS_OK;
 }
@@ -247,6 +322,26 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                                          const InitManifest* manifest) {
     if (!context || !manifest) return INIT_STATUS_INVALID_ARGUMENT;
     memset(context, 0, sizeof(*context));
+    context->authd_unit = -1;
+    context->ttyd_unit = -1;
+    context->tcpipd_unit = -1;
+    context->vfsd_unit = -1;
+    context->fsd_fat32_unit = -1;
+    context->fsd_ext4_unit = -1;
+    context->fsd_nevfs_unit = -1;
+    context->cap_contiguous = 1;
+    uint16_t prev_cap_unit = UINT16_MAX;
+    for (uint16_t index = 0; index < manifest->capability_count; index++) {
+        uint16_t cu = manifest->capabilities[index].unit;
+        if (cu >= INITD_MAX_UNITS) continue;
+        if (context->cap_count[cu] == 0) {
+            context->cap_start[cu] = index;
+        } else if (cu != prev_cap_unit) {
+            context->cap_contiguous = 0;
+        }
+        context->cap_count[cu]++;
+        prev_cap_unit = cu;
+    }
     context->factory = initd_startup_handle(
         "factory", NEVA_OBJECT_TYPE_PROCESS_FACTORY);
     context->bundle = initd_startup_handle(
@@ -305,6 +400,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                         HANDLE_RIGHT_WRITE | HANDLE_RIGHT_RPC) < 0) {
         return INIT_STATUS_BACKEND;
     }
+#if !NEVA_SILT_MINIMAL
     uint32_t bootstrap_catalog = sys_ns_lookup("named");
     int64_t path_spawn = (int64_t)sys_spawn("rescue");
     int64_t console_spawn = (int64_t)sys_spawn_with_console(
@@ -318,19 +414,29 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
     }
     (void)sys_handle_close(bootstrap_catalog);
     initd_log_ok("COMPATIBILITY_REMOVAL: fixed catalog/no path spawn PASS");
+#endif
     (void)sys_handle_close(
         context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U]);
     context->catalog_remote[NEVA_NAMED_VIEW_PUBLIC - 1U] = 0;
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-        if (initd_unit_executable_is(manifest, unit, "authd")
-            || initd_unit_executable_is(manifest, unit, "tcpipd")
-            || initd_unit_executable_is(manifest, unit, "fsd")
-            || initd_unit_executable_is(manifest, unit, "vfsd")
-            || initd_unit_executable_is(manifest, unit, "ttyd")) {
-            int is_fsd = initd_unit_executable_is(manifest, unit, "fsd");
-            int is_vfsd = initd_unit_executable_is(manifest, unit, "vfsd");
-            int is_authd = initd_unit_executable_is(manifest, unit, "authd");
-            int is_ttyd = initd_unit_executable_is(manifest, unit, "ttyd");
+        int is_authd = initd_unit_executable_is(manifest, unit, "authd");
+        int is_tcpipd = initd_unit_executable_is(manifest, unit, "tcpipd");
+        int is_fsd = initd_unit_executable_is(manifest, unit, "fsd");
+        int is_vfsd = initd_unit_executable_is(manifest, unit, "vfsd");
+        int is_ttyd = initd_unit_executable_is(manifest, unit, "ttyd");
+        if (is_authd && context->authd_unit < 0) context->authd_unit = (int16_t)unit;
+        if (is_ttyd && context->ttyd_unit < 0) context->ttyd_unit = (int16_t)unit;
+        if (is_tcpipd && context->tcpipd_unit < 0) context->tcpipd_unit = (int16_t)unit;
+        if (initd_unit_name_is(manifest, unit, "vfsd.service")) {
+            context->vfsd_unit = (int16_t)unit;
+        } else if (initd_unit_name_is(manifest, unit, "fat32fs.service")) {
+            context->fsd_fat32_unit = (int16_t)unit;
+        } else if (initd_unit_name_is(manifest, unit, "ext4fs.service")) {
+            context->fsd_ext4_unit = (int16_t)unit;
+        } else if (initd_unit_name_is(manifest, unit, "nevfsfs.service")) {
+            context->fsd_nevfs_unit = (int16_t)unit;
+        }
+        if (is_authd || is_tcpipd || is_fsd || is_vfsd || is_ttyd) {
             uint64_t interface_id = is_fsd ? NEVA_MOUNT_PROVIDER_INTERFACE_ID
                 : is_vfsd ? NEVA_NAMESPACE_INTERFACE_ID
                 : is_authd ? NEVA_AUTH_INTERFACE_ID
@@ -389,7 +495,7 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
                     return INIT_STATUS_BACKEND;
                 }
             }
-            if (initd_unit_executable_is(manifest, unit, "tcpipd")) {
+            if (is_tcpipd) {
                 // SN-NET-01: Mint a dedicated port-22 bind capability
                 // (object_id=22) granted strictly to sshd.service, keeping
                 // public tcpip restricted to caller_uid == 0 for ports < 1024.
@@ -404,13 +510,8 @@ InitStatus initd_capability_backend_init(InitCapabilityBackend* context,
             }
         }
     }
-    uint32_t namespace_port = NEVA_INVALID_HANDLE;
-    for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
-        if (initd_unit_name_is(manifest, unit, "vfsd.service")) {
-            namespace_port = context->activation_port[unit];
-            break;
-        }
-    }
+    uint32_t namespace_port = context->vfsd_unit >= 0
+        ? context->activation_port[context->vfsd_unit] : NEVA_INVALID_HANDLE;
     if (!namespace_port && !NEVA_USB_SERVICE) return INIT_STATUS_BACKEND;
     for (uint16_t unit = 0; unit < manifest->unit_count; unit++) {
         const InitUnit* definition = &manifest->units[unit];

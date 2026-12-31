@@ -104,18 +104,46 @@ static void flush_fs_unit(InitCapabilityBackend* context,
 static void flush_all_filesystems(InitCapabilityBackend* context,
                                   const InitManifest* manifest,
                                   uint64_t budget_ms) {
-    int any = 0;
-    for (uint16_t u = 0; u < manifest->unit_count; u++) {
+    uint16_t fsd_units[4];
+    uint32_t fsd_count = 0;
+    for (uint16_t u = 0; u < manifest->unit_count && fsd_count < 4U; u++) {
         if (!context->fs_flushed[u]
             && context->activation_remote[u] != NEVA_INVALID_HANDLE
             && initd_unit_executable_is(manifest, u, "fsd")) {
-            flush_fs_unit(context, manifest, u, budget_ms);
-            any = 1;
+            fsd_units[fsd_count++] = u;
         }
     }
-    if (any) {
-        initd_log_ok("initd: filesystem synced");
+    if (fsd_count == 0) return;
+    if (fsd_count == 1U) {
+        flush_fs_unit(context, manifest, fsd_units[0], budget_ms);
+    } else {
+        uint64_t sync_deadline = (sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0)
+            + budget_ms) * 1000000ULL;
+        int64_t slots[4] = { -1, -1, -1, -1 };
+        for (uint32_t i = 0; i < fsd_count; i++) {
+            slots[i] = sys_service_async_call(
+                context->activation_remote[fsd_units[i]],
+                MOUNT_PROVIDER_RPC_PREPARE_UNMOUNT, 0, 0, 0, 0, sync_deadline);
+        }
+        for (uint32_t i = 0; i < fsd_count; i++) {
+            if (slots[i] >= 0) {
+                (void)sys_service_wait((uint64_t)slots[i], sync_deadline);
+            }
+            slots[i] = sys_service_async_call(
+                context->activation_remote[fsd_units[i]],
+                MOUNT_PROVIDER_RPC_FLUSH, 0, 0, 0, 0, sync_deadline);
+        }
+        for (uint32_t i = 0; i < fsd_count; i++) {
+            if (slots[i] >= 0) {
+                (void)sys_service_wait((uint64_t)slots[i], sync_deadline);
+            }
+            uint16_t u = fsd_units[i];
+            context->fs_flushed[u] = 1;
+            initd_log_kv(INITD_LOG_OK, "initd: filesystem synced unit=",
+                         init_manifest_string(manifest, manifest->units[u].name));
+        }
     }
+    initd_log_ok("initd: filesystem synced");
 }
 
 static InitStatus capability_start(void* opaque, const InitManifest* manifest,
@@ -132,6 +160,14 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
         return INIT_STATUS_OK;
     }
     if (definition->kind != INIT_UNIT_SERVICE) return INIT_STATUS_BAD_STATE;
+
+    // SILT-C04: Skip launching Weston/waylandd on headless configurations where
+    // no display or GPU device exists (eliminates 342 ms boot + 62.5 Hz burn).
+    if (initd_unit_name_is(manifest, unit, "waylandd.service")
+        && !context->logical_display && !context->logical_gpu) {
+        initd_log_info("initd: skip unit=waylandd.service (no display device)");
+        return INIT_STATUS_SKIPPED;
+    }
 
     int is_named = initd_unit_executable_is(manifest, unit, "named");
     int is_sessiond = initd_unit_executable_is(manifest, unit, "sessiond");
@@ -167,8 +203,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     }
 
     _Alignas(8) uint8_t blob[NEVA_SPAWN_SPEC_MAX_BYTES];
-    memset(blob, 0, sizeof(blob));
     NevaSpawnSpecV1* spec = (NevaSpawnSpecV1*)blob;
+    memset(spec, 0, sizeof(*spec));
     *spec = (NevaSpawnSpecV1){
         .magic = NEVA_SPAWN_SPEC_MAGIC,
         .version = NEVA_SERVICE_ABI_VERSION,
@@ -220,20 +256,12 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
             }
         }
         static const char* service_names[] = { "auth", "tcpip" };
-        static const char* executable_names[] = {
-            "authd", "tcpipd",
-        };
         static const size_t service_name_lengths[] = { 4, 5 };
+        const int16_t service_units[2] = {
+            context->authd_unit, context->tcpipd_unit,
+        };
         for (uint32_t service = 0; service < 2; service++) {
-            int service_unit = -1;
-            for (uint16_t candidate = 0;
-                 candidate < manifest->unit_count; candidate++) {
-                if (initd_unit_executable_is(
-                        manifest, candidate, executable_names[service])) {
-                    service_unit = candidate;
-                    break;
-                }
-            }
+            int service_unit = service_units[service];
             if (service_unit < 0 && NEVA_SILT_MINIMAL) continue;
             if (service_unit < 0
                 || context->activation_remote[service_unit]
@@ -352,7 +380,11 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
                NEVA_SPAWN_TRANSFER_COPY, "exec", 4) != INIT_STATUS_OK) {
         goto fail;
     }
-    for (uint16_t index = 0; index < manifest->capability_count; index++) {
+    uint16_t cap_begin = context->cap_contiguous ? context->cap_start[unit] : 0;
+    uint16_t cap_end = context->cap_contiguous
+        ? (uint16_t)(context->cap_start[unit] + context->cap_count[unit])
+        : manifest->capability_count;
+    for (uint16_t index = cap_begin; index < cap_end; index++) {
         const InitCapability* capability = &manifest->capabilities[index];
         if (capability->unit != unit) continue;
         uint32_t source = 0;
@@ -379,8 +411,8 @@ static InitStatus capability_start(void* opaque, const InitManifest* manifest,
     uint32_t final_names = spec->bindings_offset
         + binding_count * sizeof(NevaSpawnHandleV1);
     uint32_t names_length = name_cursor - temporary_names;
-    for (uint32_t index = 0; index < names_length; index++) {
-        blob[final_names + index] = blob[temporary_names + index];
+    if (names_length > 0 && final_names != temporary_names) {
+        memmove(blob + final_names, blob + temporary_names, names_length);
     }
     for (uint16_t index = 0; index < binding_count; index++) {
         NevaSpawnHandleV1 entry;
@@ -609,11 +641,17 @@ static uint64_t next_supervisor_deadline_ms(const InitSupervisor* supervisor) {
 }
 
 // Event-driven wait on control port + active unit exit events + next timer
-// deadline (PERF-02).
-void initd_capability_wait_runtime(InitCapabilityBackend* context,
-                                   InitSupervisor* supervisor,
-                                   uint64_t fallback_ms) {
+// deadline, optionally bounded by max_deadline_ms (SILT-H40).
+void initd_capability_wait_until(InitCapabilityBackend* context,
+                                 InitSupervisor* supervisor,
+                                 uint64_t max_deadline_ms,
+                                 uint64_t fallback_ms) {
     if (!context || !supervisor) return;
+    // Clear binary control_event BEFORE querying queued_calls so any arrival
+    // during or after the query re-arms the event without missed wakeups.
+    if (context->control_event) {
+        (void)sys_event_wait(context->control_event, 0, EVENT_WAIT_NONBLOCK);
+    }
     if (context->control_port) {
         NevaServicePortInfoV1 pinfo = { 0 };
         if ((NevaStatus)(int64_t)sys_rpc(
@@ -641,6 +679,7 @@ void initd_capability_wait_runtime(InitCapabilityBackend* context,
 
     uint64_t now_ms = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
     uint64_t next_ms = next_supervisor_deadline_ms(supervisor);
+    if (max_deadline_ms < next_ms) next_ms = max_deadline_ms;
     uint64_t deadline_ns = NEVA_DEADLINE_INFINITE;
     if (next_ms != UINT64_MAX) {
         if (next_ms <= now_ms) return;
@@ -653,20 +692,39 @@ void initd_capability_wait_runtime(InitCapabilityBackend* context,
         }
     }
     if (count == 0) {
-        sys_sleep((uint32_t)fallback_ms);
+        uint64_t wait_ms = fallback_ms;
+        if (next_ms != UINT64_MAX && next_ms - now_ms < wait_ms) {
+            wait_ms = next_ms - now_ms;
+        }
+        if (wait_ms > 0) sys_sleep((uint32_t)wait_ms);
         return;
     }
     (void)sys_event_wait_any(events, count, deadline_ns, 0);
 }
 
+void initd_capability_wait_runtime(InitCapabilityBackend* context,
+                                   InitSupervisor* supervisor,
+                                   uint64_t fallback_ms) {
+    initd_capability_wait_until(context, supervisor, UINT64_MAX, fallback_ms);
+}
+
 static int handle_one_control(InitCapabilityBackend* context,
                               InitSupervisor* supervisor,
-                              uint64_t now_ms, uint64_t wait_ms) {
+                              uint64_t now_ms, uint64_t deadline_ns) {
     uint32_t binding = context->control_binding;
-    uint64_t receive_now = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
-    NevaServiceInvocation invocation = sys_service_recv(
-        binding, (receive_now + wait_ms) * 1000000ULL);
+    NevaArchSyscallRet13 raw_ret;
+    for (;;) {
+        neva_arch_syscall_ret13(SYS_SERVICE_RECV, binding, deadline_ns, &raw_ret);
+        if ((NevaStatus)(int64_t)raw_ret.r[0] == NEVA_STATUS_OK
+            && raw_ret.r[1] == 0) {
+            continue;
+        }
+        break;
+    }
+    NevaServiceInvocation invocation = sys_service_decode_invocation(&raw_ret);
     if (invocation.status != NEVA_STATUS_OK) return 0;
+    uint32_t caller_tgid = neva_service_meta_caller_tgid(
+        raw_ret.r[12], invocation.caller_pid);
     if (invocation.handle) (void)sys_handle_close(invocation.handle);
     if (invocation.second_handle) {
         (void)sys_handle_close(invocation.second_handle);
@@ -792,7 +850,10 @@ static int handle_one_control(InitCapabilityBackend* context,
     if (invocation.arg0 > 0
         && invocation.arg0 <= supervisor->manifest->unit_count) {
         uint16_t unit = (uint16_t)invocation.arg0 - 1U;
-        if (context->process_pid[unit] == invocation.caller_pid) {
+        uint32_t expected_pid = context->process_pid[unit];
+        if (expected_pid != 0U
+            && (expected_pid == caller_tgid
+                || expected_pid == invocation.caller_pid)) {
             if (invocation.method == INITD_CONTROL_READY) {
                 status = init_supervisor_notify_ready(
                     supervisor, unit, (uint32_t)invocation.arg1, now_ms);
@@ -820,9 +881,15 @@ void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
                                             uint64_t now_ms,
                                             uint64_t timeout_ms) {
     if (!context || !supervisor || !context->control_binding) return;
-    for (uint32_t drained = 0; drained < 8U; drained++) {
-        uint64_t wait_ms = (drained == 0 && timeout_ms > 0) ? timeout_ms : 0U;
-        if (wait_ms == 0 && context->control_port) {
+    uint32_t drained = 0;
+    if (timeout_ms > 0) {
+        uint64_t dl = (now_ms + timeout_ms) * 1000000ULL;
+        if (!handle_one_control(context, supervisor, now_ms, dl)) return;
+        drained = 1U;
+    }
+    while (drained < 16U) {
+        uint32_t queued = 1U;
+        if (context->control_port) {
             NevaServicePortInfoV1 pinfo = { 0 };
             if ((NevaStatus)(int64_t)sys_rpc(
                     context->control_port, SERVICE_PORT_RPC_QUERY,
@@ -831,29 +898,61 @@ void initd_capability_poll_controls_timeout(InitCapabilityBackend* context,
                 || pinfo.queued_calls == 0) {
                 return;
             }
-            wait_ms = 1U;
-        } else if (wait_ms == 0) {
-            wait_ms = 1U;
+            queued = pinfo.queued_calls;
+            if (queued > 16U - drained) queued = 16U - drained;
         }
-        if (!handle_one_control(context, supervisor, now_ms, wait_ms)) {
-            return;
+        uint64_t dl = (now_ms + 1U) * 1000000ULL;
+        for (uint32_t i = 0; i < queued; i++) {
+            if (!handle_one_control(context, supervisor, now_ms, dl)) {
+                return;
+            }
+            drained++;
         }
+        if (!context->control_port) break;
     }
 }
 
 void initd_capability_poll_controls(InitCapabilityBackend* context,
                                     InitSupervisor* supervisor,
                                     uint64_t now_ms) {
-    initd_capability_poll_controls_timeout(context, supervisor, now_ms, 1U);
+    initd_capability_poll_controls_timeout(context, supervisor, now_ms, 0U);
 }
 
 void initd_capability_poll_processes(InitCapabilityBackend* context,
                                      InitSupervisor* supervisor,
                                      uint64_t now_ms) {
     if (!context || !supervisor) return;
+    // Single-syscall exit-event pre-filter skips O(U) PROCESS_RPC_QUERY
+    // storms whenever no supervised process has exited (SILT-H40).
+    uint32_t exit_events[NEVA_EVENT_WAIT_ANY_MAX];
+    uint32_t exit_count = 0;
+    int overflow = 0;
+    for (uint16_t unit = 0; unit < supervisor->manifest->unit_count; unit++) {
+        if (!context->process[unit]) continue;
+        if (!context->exit_event[unit]
+            || exit_count >= NEVA_EVENT_WAIT_ANY_MAX) {
+            overflow = 1;
+            continue;
+        }
+        exit_events[exit_count++] = context->exit_event[unit];
+    }
+    if (!overflow) {
+        if (exit_count == 0) return;
+        if (sys_event_wait_any(exit_events, exit_count, 0,
+                               EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK)
+            == NEVA_STATUS_WOULD_BLOCK) {
+            return;
+        }
+    }
     for (uint16_t unit = 0; unit < supervisor->manifest->unit_count; unit++) {
         uint32_t process = context->process[unit];
         if (!process) continue;
+        if (context->exit_event[unit]
+            && sys_event_wait(context->exit_event[unit], 0,
+                              EVENT_WAIT_NONBLOCK | EVENT_WAIT_PEEK)
+                   == NEVA_STATUS_WOULD_BLOCK) {
+            continue;
+        }
         NevaProcessInfoV1 info;
         if ((NevaStatus)(int64_t)sys_rpc(
                 process, PROCESS_RPC_QUERY, (uint64_t)(uintptr_t)&info,
@@ -933,7 +1032,8 @@ void initd_capability_execute_power_action(InitCapabilityBackend* context,
                 initd_log_warn("initd: shutdown budget expired; forcing sync");
                 break;
             }
-            initd_capability_wait_runtime(context, supervisor, 50U);
+            initd_capability_wait_until(context, supervisor, overall_deadline,
+                                        50U);
             now = sys_rpc(context->system, SYSTEM_RPC_UPTIME, 0, 0);
             initd_capability_poll_processes(context, supervisor, now);
             (void)init_supervisor_step(supervisor, now);
@@ -951,7 +1051,7 @@ void initd_capability_execute_power_action(InitCapabilityBackend* context,
     } else {
         initd_log_ok("initd: system poweroff");
     }
-    sys_sleep(50);
+    sys_sleep(10);
 
     uint32_t rpc = context->power_action == 2
         ? SYSTEM_RPC_REBOOT : SYSTEM_RPC_POWEROFF;

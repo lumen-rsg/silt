@@ -140,6 +140,15 @@ static InitStatus begin_unit(InitSupervisor* supervisor, uint16_t unit_index,
     InitStatus status = supervisor->backend.vtable->start(
         supervisor->backend.context, supervisor->manifest, unit_index,
         runtime->generation, &process_cookie);
+    if (status == INIT_STATUS_SKIPPED) {
+        runtime->state = INIT_STATE_INACTIVE;
+        runtime->result = INIT_RESULT_SUCCESS;
+        runtime->process_cookie = 0;
+        runtime->deadline_ms = 0;
+        runtime->stop_for_failure = 0;
+        runtime->state_since_ms = now_ms;
+        return INIT_STATUS_OK;
+    }
     if (status != INIT_STATUS_OK || process_cookie == 0) {
         complete_failure(supervisor, unit_index, INIT_RESULT_RESOURCE, now_ms);
         return status == INIT_STATUS_OK ? INIT_STATUS_BACKEND : status;
@@ -163,42 +172,76 @@ static InitStatus begin_unit(InitSupervisor* supervisor, uint16_t unit_index,
     return INIT_STATUS_OK;
 }
 
-static int ordering_ready(const InitSupervisor* supervisor,
-                          uint16_t unit_index, int* dependency_failed) {
-    const InitManifest* manifest = supervisor->manifest;
-    *dependency_failed = 0;
-    for (uint16_t index = 0; index < manifest->edge_count; index++) {
-        const InitEdge* edge = &manifest->edges[index];
-        uint16_t predecessor = UINT16_MAX;
-        int hard = 0;
-        if (edge->source == unit_index
-            && (edge->type == INIT_EDGE_REQUIRES
-                || edge->type == INIT_EDGE_AFTER)) {
-            predecessor = edge->target;
-            hard = edge->type == INIT_EDGE_REQUIRES;
-        } else if (edge->target == unit_index
-                   && edge->type == INIT_EDGE_BEFORE) {
-            predecessor = edge->source;
+// Precompute unit state bitmasks for O(1) ordering checks (SILT-H40).
+static void build_state_masks(const InitSupervisor* supervisor,
+                              uint64_t* active_members_out,
+                              uint64_t* failed_or_inactive_out,
+                              uint64_t* in_progress_out) {
+    uint64_t members = 0ULL;
+    uint64_t satisfied = 0ULL;
+    uint64_t failed_or_inactive = 0ULL;
+    for (uint16_t u = 0; u < supervisor->manifest->unit_count; u++) {
+        const InitUnitRuntime* rt = &supervisor->units[u];
+        if (!rt->transaction_member) continue;
+        uint64_t bit = 1ULL << u;
+        members |= bit;
+        if (rt->state == INIT_STATE_READY
+            || (rt->state == INIT_STATE_INACTIVE
+                && rt->result == INIT_RESULT_SUCCESS)) {
+            satisfied |= bit;
+        } else if (rt->state == INIT_STATE_FAILED
+                   || rt->state == INIT_STATE_INACTIVE) {
+            failed_or_inactive |= bit;
         }
-        if (predecessor == UINT16_MAX
-            || !supervisor->units[predecessor].transaction_member) {
-            continue;
-        }
+    }
+    *active_members_out = members;
+    *failed_or_inactive_out = failed_or_inactive;
+    *in_progress_out = members & ~(satisfied | failed_or_inactive);
+}
 
-        InitUnitState state = supervisor->units[predecessor].state;
-        if (state == INIT_STATE_READY
-            || (state == INIT_STATE_INACTIVE
-                && supervisor->units[predecessor].result
-                       == INIT_RESULT_SUCCESS)) {
-            continue;
-        }
-        if (state == INIT_STATE_FAILED || state == INIT_STATE_INACTIVE) {
-            if (hard) {
-                *dependency_failed = 1;
-                return 0;
-            }
-            continue;
-        }
+static void update_state_masks_unit(const InitSupervisor* supervisor,
+                                    uint16_t u,
+                                    uint64_t* active_members,
+                                    uint64_t* failed_or_inactive,
+                                    uint64_t* in_progress) {
+    const InitUnitRuntime* rt = &supervisor->units[u];
+    uint64_t bit = 1ULL << u;
+    if (!rt->transaction_member) {
+        *active_members &= ~bit;
+        *failed_or_inactive &= ~bit;
+        *in_progress &= ~bit;
+        return;
+    }
+    *active_members |= bit;
+    if (rt->state == INIT_STATE_READY
+        || (rt->state == INIT_STATE_INACTIVE
+            && rt->result == INIT_RESULT_SUCCESS)) {
+        *failed_or_inactive &= ~bit;
+        *in_progress &= ~bit;
+    } else if (rt->state == INIT_STATE_FAILED
+               || rt->state == INIT_STATE_INACTIVE) {
+        *failed_or_inactive |= bit;
+        *in_progress &= ~bit;
+    } else {
+        *failed_or_inactive &= ~bit;
+        *in_progress |= bit;
+    }
+}
+
+static int ordering_ready_fast(const InitSupervisor* supervisor,
+                               uint16_t unit_index,
+                               uint64_t active_members,
+                               uint64_t failed_or_inactive,
+                               uint64_t in_progress,
+                               int* dependency_failed) {
+    *dependency_failed = 0;
+    uint64_t hard = supervisor->hard_pred[unit_index] & active_members;
+    uint64_t soft = supervisor->soft_pred[unit_index] & active_members;
+    if (((hard | soft) & in_progress) != 0ULL) {
+        return 0;
+    }
+    if ((hard & failed_or_inactive) != 0ULL) {
+        *dependency_failed = 1;
         return 0;
     }
     return 1;
@@ -220,32 +263,41 @@ static void request_forced_stop(InitSupervisor* supervisor,
 }
 
 static void handle_binding_loss(InitSupervisor* supervisor, uint64_t now_ms) {
-    const InitManifest* manifest = supervisor->manifest;
-    for (uint16_t index = 0; index < manifest->edge_count; index++) {
-        const InitEdge* edge = &manifest->edges[index];
-        if (edge->type == INIT_EDGE_BINDS_TO) {
-            InitUnitRuntime* dependent = &supervisor->units[edge->source];
-            InitUnitState provider_state = supervisor->units[edge->target].state;
-            if ((dependent->state == INIT_STATE_READY
-                 || dependent->state == INIT_STATE_STARTING)
-                && provider_state != INIT_STATE_READY) {
-                request_forced_stop(supervisor, edge->source,
-                                    INIT_RESULT_DEPENDENCY, now_ms);
+    if (!supervisor->has_binding_edges) return;
+    for (uint16_t target_idx = 0;
+         target_idx < supervisor->manifest->unit_count; target_idx++) {
+        uint64_t bt = supervisor->binds_to_deps[target_idx];
+        uint64_t po = supervisor->part_of_deps[target_idx];
+        if (bt == 0ULL && po == 0ULL) continue;
+        const InitUnitRuntime* target = &supervisor->units[target_idx];
+        if (bt != 0ULL && target->state != INIT_STATE_READY) {
+            uint64_t mask = bt;
+            while (mask != 0ULL) {
+                uint16_t src = initd_ctz64(mask);
+                mask &= mask - 1ULL;
+                InitUnitRuntime* dependent = &supervisor->units[src];
+                if (dependent->state == INIT_STATE_READY
+                    || dependent->state == INIT_STATE_STARTING) {
+                    request_forced_stop(supervisor, src,
+                                        INIT_RESULT_DEPENDENCY, now_ms);
+                }
             }
-        } else if (edge->type == INIT_EDGE_PART_OF) {
-            // PartOf= (GAP-03): when target stops, fails, or backs off for
-            // restart, propagate a stop to the dependent unit.
-            InitUnitRuntime* dependent = &supervisor->units[edge->source];
-            const InitUnitRuntime* target = &supervisor->units[edge->target];
-            if ((dependent->state == INIT_STATE_READY
-                 || dependent->state == INIT_STATE_STARTING)
-                && target->generation > 0
-                && (target->state == INIT_STATE_STOPPING
-                    || target->state == INIT_STATE_INACTIVE
-                    || target->state == INIT_STATE_FAILED
-                    || target->state == INIT_STATE_BACKOFF)) {
-                request_forced_stop(supervisor, edge->source,
-                                    INIT_RESULT_DEPENDENCY, now_ms);
+        }
+        if (po != 0ULL && target->generation > 0
+            && (target->state == INIT_STATE_STOPPING
+                || target->state == INIT_STATE_INACTIVE
+                || target->state == INIT_STATE_FAILED
+                || target->state == INIT_STATE_BACKOFF)) {
+            uint64_t mask = po;
+            while (mask != 0ULL) {
+                uint16_t src = initd_ctz64(mask);
+                mask &= mask - 1ULL;
+                InitUnitRuntime* dependent = &supervisor->units[src];
+                if (dependent->state == INIT_STATE_READY
+                    || dependent->state == INIT_STATE_STARTING) {
+                    request_forced_stop(supervisor, src,
+                                        INIT_RESULT_DEPENDENCY, now_ms);
+                }
             }
         }
     }
@@ -267,7 +319,12 @@ InitStatus init_supervisor_init(InitSupervisor* supervisor,
     supervisor->transaction_result = INIT_STATUS_OK;
     supervisor->transaction.root_unit = 0;
     supervisor->transaction.job_count = 0;
+    supervisor->has_binding_edges = 0;
     for (uint16_t index = 0; index < INITD_MAX_UNITS; index++) {
+        supervisor->hard_pred[index] = 0ULL;
+        supervisor->soft_pred[index] = 0ULL;
+        supervisor->binds_to_deps[index] = 0ULL;
+        supervisor->part_of_deps[index] = 0ULL;
         supervisor->transaction.units[index] = 0;
         supervisor->transaction.levels[index] = 0;
         supervisor->transaction.included[index] = 0;
@@ -287,6 +344,27 @@ InitStatus init_supervisor_init(InitSupervisor* supervisor,
         runtime->transaction_member = 0;
         runtime->stop_for_failure = 0;
         runtime->restart_requested = 0;
+    }
+    _Static_assert(INITD_MAX_UNITS <= 64U, "bitmask requires <= 64 units");
+    for (uint16_t index = 0; index < manifest->edge_count; index++) {
+        const InitEdge* edge = &manifest->edges[index];
+        if (edge->source >= manifest->unit_count
+            || edge->target >= manifest->unit_count) {
+            continue;
+        }
+        if (edge->type == INIT_EDGE_REQUIRES) {
+            supervisor->hard_pred[edge->source] |= 1ULL << edge->target;
+        } else if (edge->type == INIT_EDGE_AFTER) {
+            supervisor->soft_pred[edge->source] |= 1ULL << edge->target;
+        } else if (edge->type == INIT_EDGE_BEFORE) {
+            supervisor->soft_pred[edge->target] |= 1ULL << edge->source;
+        } else if (edge->type == INIT_EDGE_BINDS_TO) {
+            supervisor->binds_to_deps[edge->target] |= 1ULL << edge->source;
+            supervisor->has_binding_edges = 1;
+        } else if (edge->type == INIT_EDGE_PART_OF) {
+            supervisor->part_of_deps[edge->target] |= 1ULL << edge->source;
+            supervisor->has_binding_edges = 1;
+        }
     }
     return INIT_STATUS_OK;
 }
@@ -371,76 +449,95 @@ InitStatus init_supervisor_step(InitSupervisor* supervisor, uint64_t now_ms) {
     }
 
     // A failed hard dependency is terminal for the dependent activation.
-    for (uint16_t job = 0;
-         !supervisor->shutdown_active
-             && job < supervisor->transaction.job_count;
-         job++) {
-        uint16_t unit = supervisor->transaction.units[job];
-        InitUnitRuntime* runtime = &supervisor->units[unit];
-        if (runtime->state != INIT_STATE_QUEUED) continue;
-        int dependency_failed = 0;
-        if (!ordering_ready(supervisor, unit, &dependency_failed)) {
-            if (dependency_failed) {
-                runtime->state = INIT_STATE_FAILED;
-                runtime->result = INIT_RESULT_DEPENDENCY;
-                runtime->state_since_ms = now_ms;
-            }
-            continue;
-        }
-        (void)begin_unit(supervisor, unit, now_ms);
-    }
-
-    // OnFailure targets do not pull into the original transaction. Once a
-    // terminal failure explicitly activates one, start it under the same
-    // deterministic manifest-index ordering.
-    for (uint16_t unit = 0;
-         !supervisor->shutdown_active && unit < supervisor->manifest->unit_count;
-         unit++) {
-        InitUnitRuntime* runtime = &supervisor->units[unit];
-        if (runtime->state != INIT_STATE_QUEUED || !runtime->desired_active) {
-            continue;
-        }
-        int listed = 0;
+    if (!supervisor->shutdown_active) {
+        uint64_t active_members = 0ULL;
+        uint64_t failed_or_inactive = 0ULL;
+        uint64_t in_progress = 0ULL;
+        build_state_masks(supervisor, &active_members,
+                          &failed_or_inactive, &in_progress);
         for (uint16_t job = 0; job < supervisor->transaction.job_count; job++) {
-            if (supervisor->transaction.units[job] == unit) listed = 1;
-        }
-        if (listed) continue;
-        int dependency_failed = 0;
-        if (ordering_ready(supervisor, unit, &dependency_failed)) {
+            uint16_t unit = supervisor->transaction.units[job];
+            InitUnitRuntime* runtime = &supervisor->units[unit];
+            if (runtime->state != INIT_STATE_QUEUED) continue;
+            int dependency_failed = 0;
+            if (!ordering_ready_fast(supervisor, unit, active_members,
+                                     failed_or_inactive, in_progress,
+                                     &dependency_failed)) {
+                if (dependency_failed) {
+                    runtime->state = INIT_STATE_FAILED;
+                    runtime->result = INIT_RESULT_DEPENDENCY;
+                    runtime->state_since_ms = now_ms;
+                    update_state_masks_unit(supervisor, unit, &active_members,
+                                            &failed_or_inactive, &in_progress);
+                }
+                continue;
+            }
             (void)begin_unit(supervisor, unit, now_ms);
+            update_state_masks_unit(supervisor, unit, &active_members,
+                                    &failed_or_inactive, &in_progress);
+        }
+
+        // OnFailure targets do not pull into the original transaction. Once a
+        // terminal failure explicitly activates one, start it under the same
+        // deterministic manifest-index ordering.
+        for (uint16_t unit = 0; unit < supervisor->manifest->unit_count; unit++) {
+            InitUnitRuntime* runtime = &supervisor->units[unit];
+            if (runtime->state != INIT_STATE_QUEUED || !runtime->desired_active
+                || supervisor->transaction.included[unit]) {
+                continue;
+            }
+            int dependency_failed = 0;
+            if (ordering_ready_fast(supervisor, unit, active_members,
+                                    failed_or_inactive, in_progress,
+                                    &dependency_failed)) {
+                (void)begin_unit(supervisor, unit, now_ms);
+                update_state_masks_unit(supervisor, unit, &active_members,
+                                        &failed_or_inactive, &in_progress);
+            }
         }
     }
 
     handle_binding_loss(supervisor, now_ms);
 
     if (supervisor->shutdown_active) {
-        while (supervisor->shutdown_cursor >= 0) {
-            uint16_t unit = supervisor->transaction.units[
-                (uint16_t)supervisor->shutdown_cursor];
+        // Level-parallel reverse-topological shutdown using transaction.levels[]
+        // (PERF-SILT-17): stop all active services sharing the highest level.
+        int32_t max_active_level = -1;
+        for (uint16_t job = 0; job < supervisor->transaction.job_count; job++) {
+            uint16_t unit = supervisor->transaction.units[job];
             InitUnitRuntime* runtime = &supervisor->units[unit];
             if (runtime->state == INIT_STATE_INACTIVE
                 || runtime->state == INIT_STATE_FAILED) {
-                supervisor->shutdown_cursor--;
                 continue;
             }
             if (runtime->state == INIT_STATE_BACKOFF
-                || runtime->state == INIT_STATE_QUEUED) {
-                runtime->state = INIT_STATE_INACTIVE;
-                runtime->result = INIT_RESULT_SUCCESS;
-                runtime->state_since_ms = now_ms;
-                supervisor->shutdown_cursor--;
-                continue;
-            }
-            const InitUnit* definition = &supervisor->manifest->units[unit];
-            if (definition->kind != INIT_UNIT_SERVICE) {
+                || runtime->state == INIT_STATE_QUEUED
+                || supervisor->manifest->units[unit].kind
+                       != INIT_UNIT_SERVICE) {
                 runtime->state = INIT_STATE_INACTIVE;
                 runtime->result = INIT_RESULT_SUCCESS;
                 runtime->process_cookie = 0;
                 runtime->state_since_ms = now_ms;
-                supervisor->shutdown_cursor--;
                 continue;
             }
-            if (runtime->state != INIT_STATE_STOPPING) {
+            int32_t lv = (int32_t)supervisor->transaction.levels[job];
+            if (lv > max_active_level) max_active_level = lv;
+        }
+        if (max_active_level >= 0) {
+            for (int32_t job = (int32_t)supervisor->transaction.job_count - 1;
+                 job >= 0; job--) {
+                if ((int32_t)supervisor->transaction.levels[job]
+                    != max_active_level) {
+                    continue;
+                }
+                uint16_t unit = supervisor->transaction.units[job];
+                InitUnitRuntime* runtime = &supervisor->units[unit];
+                if (runtime->state == INIT_STATE_INACTIVE
+                    || runtime->state == INIT_STATE_FAILED
+                    || runtime->state == INIT_STATE_STOPPING) {
+                    continue;
+                }
+                const InitUnit* definition = &supervisor->manifest->units[unit];
                 runtime->state = INIT_STATE_STOPPING;
                 runtime->result = INIT_RESULT_NONE;
                 runtime->stop_for_failure = 0;
@@ -451,9 +548,7 @@ InitStatus init_supervisor_step(InitSupervisor* supervisor, uint64_t now_ms) {
                     supervisor->backend.context, unit, runtime->generation,
                     runtime->process_cookie, 0);
             }
-            break;
-        }
-        if (supervisor->shutdown_cursor < 0) {
+        } else {
             // Also stop any active units activated outside the original
             // transaction (e.g., OnFailure= recovery units, GAP-03).
             int pending_extra = 0;
@@ -486,7 +581,6 @@ InitStatus init_supervisor_step(InitSupervisor* supervisor, uint64_t now_ms) {
                         rt->process_cookie, 0);
                 }
                 pending_extra = 1;
-                break;
             }
             if (!pending_extra) {
                 supervisor->shutdown_active = 0;

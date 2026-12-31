@@ -51,22 +51,10 @@ void ttyd_serve_master(const NevaServiceInvocation* call) {
         const uint8_t* bytes = (const uint8_t*)(uintptr_t)USER_IPCBUF_BASE;
         int64_t result = NEVA_STATUS_INVALID_ARGUMENT;
         if (call->payload_length && tty_owner(tty)->posix) {
-            uint32_t accepted = 0;
-            NevaStatus status = NEVA_STATUS_OK;
-            while (accepted < call->payload_length) {
-                // Reserve the largest possible echo for this input byte.
-                uint32_t echo = 4U;
-                uint32_t out_avail = ttyd_output_capacity(tty) - ttyd_output_count(tty);
-                if ((tty->flags & (NEVA_TTY_FLAG_ECHO | NEVA_TTY_FLAG_ECHO_NEWLINE))
-                    && echo > out_avail) {
-                    status = NEVA_STATUS_WOULD_BLOCK; break;
-                }
-                status = ttyd_input_byte(tty, bytes[accepted]);
-                if (status != NEVA_STATUS_OK) break;
-                accepted++;
-            }
-            result = accepted ? (int64_t)accepted : status;
-        } else if (call->payload_length) result = ttyd_input(tty, bytes, call->payload_length);
+            result = ttyd_input_posix_master(tty, bytes, call->payload_length);
+        } else if (call->payload_length) {
+            result = ttyd_input(tty, bytes, call->payload_length);
+        }
         (void)sys_service_reply(g_binding, call->invocation, (uint64_t)result, 0);
     } else if (call->method == PTY_MASTER_RPC_READ_OUTPUT) {
         TtyOwnership* owner = tty_owner(tty);
