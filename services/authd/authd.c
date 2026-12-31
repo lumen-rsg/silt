@@ -21,14 +21,16 @@
 #define PBKDF2_MAX_ITERATIONS 100000U
 
 #define AUTH_MAX_USERNAME 31U
+#define AUTH_MIN_PASSWORD_LEN 8U
 #define AUTH_MAX_HASH_LEN 160U
 #define AUTH_CACHE_CAPACITY 64U
-#define AUTH_LOCKOUT_SLOTS 32U
+#define AUTH_LOCKOUT_SLOTS AUTH_CACHE_CAPACITY
 #define AUTH_LOCKOUT_THRESHOLD 5U
 #define AUTH_LOCKOUT_BASE_MS 2000ULL
 #define AUTH_LOCKOUT_MAX_MS 60000ULL
 #define AUTH_LOCKOUT_RESET_MS 300000ULL
 #define AUTH_NS_PER_DAY (86400ULL * 1000000000ULL)
+#define AUTH_SHADOW_MAX_UNLIMITED 99999ULL
 
 #define AUTH_KDF_QUEUE_CAP 8U
 #define AUTH_ACTIVATION_WORKERS 2U
@@ -65,11 +67,15 @@ typedef struct {
     uint32_t hash_len;
     uint8_t locked;
     uint8_t has_lastchg;
+    uint8_t has_min;
     uint8_t has_max;
+    uint8_t has_warn;
     uint8_t has_inactive;
     uint8_t has_expire;
     uint64_t lastchg;
+    uint64_t min_days;
     uint64_t max_days;
+    uint64_t warn_days;
     uint64_t inactive_days;
     uint64_t expire_days;
 } AuthShadowEntry;
@@ -127,7 +133,13 @@ static uint64_t g_shadow_checked_ms;
 static uint32_t g_shadow_count;
 static AuthShadowEntry g_shadow_entries[AUTH_CACHE_CAPACITY];
 
+// Per-user lockout table for real accounts only (unknown usernames are
+// rate-limited separately so bogus-username floods can never evict a real
+// user's lockout or DoS legitimate accounts).
 static AuthLockoutEntry g_lockouts[AUTH_LOCKOUT_SLOTS];
+static uint32_t g_unknown_fail_count;
+static uint64_t g_unknown_last_fail_ms;
+static uint64_t g_unknown_lockout_until_ms;
 
 // Token bucket bounding unauthenticated dummy KDF flood rate (SILT-C19).
 static uint64_t g_dummy_window_start_ms;
@@ -410,9 +422,19 @@ static int parse_shadow_line(const char* line, size_t len,
                               &out->has_lastchg, &out->lastchg) < 0) {
         return -1;
     }
+    if (fidx >= 4U
+        && parse_optional_u64(fields[3], fields[3] + flens[3],
+                              &out->has_min, &out->min_days) < 0) {
+        return -1;
+    }
     if (fidx >= 5U
         && parse_optional_u64(fields[4], fields[4] + flens[4],
                               &out->has_max, &out->max_days) < 0) {
+        return -1;
+    }
+    if (fidx >= 6U
+        && parse_optional_u64(fields[5], fields[5] + flens[5],
+                              &out->has_warn, &out->warn_days) < 0) {
         return -1;
     }
     if (fidx >= 7U
@@ -656,7 +678,8 @@ static int shadow_needs_today(const AuthShadowEntry* entry) {
     if (!entry) return 0;
     if (entry->has_expire && entry->expire_days > 1ULL) return 1;
     if (entry->has_lastchg && entry->lastchg > 0ULL
-        && entry->has_max && entry->max_days > 0ULL) {
+        && ((entry->has_max && entry->max_days > 0ULL)
+            || (entry->has_min && entry->min_days > 0ULL))) {
         return 1;
     }
     return 0;
@@ -667,17 +690,26 @@ static int shadow_account_expired(const AuthShadowEntry* entry,
     if (!entry) return 1;
     if (entry->has_expire && entry->expire_days > 0ULL) {
         if (entry->expire_days == 1ULL) return 1;
-        if (today_days > 0ULL && today_days >= entry->expire_days) return 1;
+        if (today_days == 0ULL || today_days >= entry->expire_days) return 1;
     }
     return 0;
+}
+
+static int shadow_password_must_change(const AuthShadowEntry* entry) {
+    return entry && entry->has_lastchg && entry->lastchg == 0ULL;
 }
 
 static int shadow_password_expired(const AuthShadowEntry* entry,
                                    uint64_t today_days) {
     if (!entry) return 1;
-    if (today_days == 0ULL) return 0;
+    if (shadow_password_must_change(entry)) return 1;
     if (entry->has_lastchg && entry->lastchg > 0ULL
         && entry->has_max && entry->max_days > 0ULL) {
+        if (today_days == 0ULL) {
+            // Fail closed on finite password max-age policies without RTC,
+            // while preserving the 99999-day unlimited sentinel.
+            return entry->max_days < AUTH_SHADOW_MAX_UNLIMITED ? 1 : 0;
+        }
         uint64_t limit = entry->lastchg;
         if (entry->max_days > UINT64_MAX - limit) return 0;
         limit += entry->max_days;
@@ -690,13 +722,43 @@ static int shadow_password_expired(const AuthShadowEntry* entry,
     return 0;
 }
 
-// Per-user brute-force lockout & exponential backoff (SC-SEC-08).
+static int shadow_password_too_young(const AuthShadowEntry* entry,
+                                     uint64_t today_days) {
+    if (!entry) return 1;
+    if (!entry->has_lastchg || entry->lastchg == 0ULL
+        || !entry->has_min || entry->min_days == 0ULL) {
+        return 0;
+    }
+    if (today_days == 0ULL || today_days < entry->lastchg) return 1;
+    return (today_days - entry->lastchg) < entry->min_days ? 1 : 0;
+}
+
+static const AuthPasswdEntry* lookup_passwd_locked(const char* username,
+                                                   uint8_t ulen,
+                                                   uint32_t uhash);
+
+static int lockout_slot_is_expired(const AuthLockoutEntry* e, uint64_t now_ms) {
+    if (!e->valid) return 1;
+    if (now_ms < e->lockout_until_ms) return 0;
+    if (e->fail_count == 0U) return 1;
+    if (now_ms >= e->last_fail_ms
+        && now_ms - e->last_fail_ms >= AUTH_LOCKOUT_RESET_MS) {
+        return 1;
+    }
+    return 0;
+}
+
+// Per-user brute-force lockout & exponential backoff for real accounts
+// (SC-SEC-08). Unknown usernames never enter g_lockouts[]. Never evicts an
+// actively locked-out slot (now_ms < lockout_until_ms).
 static AuthLockoutEntry* lockout_find_or_alloc_locked(const char* username,
                                                       uint8_t ulen,
                                                       uint32_t uhash,
                                                       uint64_t now_ms) {
     AuthLockoutEntry* empty = NULL;
-    AuthLockoutEntry* oldest = &g_lockouts[0];
+    AuthLockoutEntry* oldest_expired = NULL;
+    AuthLockoutEntry* oldest_deleted = NULL;
+    AuthLockoutEntry* lowest_unlocked = NULL;
     for (uint32_t i = 0; i < AUTH_LOCKOUT_SLOTS; i++) {
         AuthLockoutEntry* e = &g_lockouts[i];
         if (e->valid && e->hash == uhash && e->name_len == ulen
@@ -709,10 +771,32 @@ static AuthLockoutEntry* lockout_find_or_alloc_locked(const char* username,
             }
             return e;
         }
-        if (!e->valid && !empty) empty = e;
-        if (e->valid && e->last_fail_ms < oldest->last_fail_ms) oldest = e;
+        if (!e->valid) {
+            if (!empty) empty = e;
+        } else if (lockout_slot_is_expired(e, now_ms)) {
+            if (!oldest_expired
+                || e->last_fail_ms < oldest_expired->last_fail_ms) {
+                oldest_expired = e;
+            }
+        } else if (now_ms >= e->lockout_until_ms) {
+            if (!lookup_passwd_locked(e->username, e->name_len, e->hash)) {
+                if (!oldest_deleted
+                    || e->last_fail_ms < oldest_deleted->last_fail_ms) {
+                    oldest_deleted = e;
+                }
+            } else if (!lowest_unlocked
+                       || e->fail_count < lowest_unlocked->fail_count
+                       || (e->fail_count == lowest_unlocked->fail_count
+                           && e->last_fail_ms < lowest_unlocked->last_fail_ms)) {
+                lowest_unlocked = e;
+            }
+        }
     }
-    AuthLockoutEntry* slot = empty ? empty : oldest;
+    AuthLockoutEntry* slot = empty ? empty
+        : oldest_expired ? oldest_expired
+        : oldest_deleted ? oldest_deleted
+        : lowest_unlocked;
+    if (!slot) return NULL;
     memset(slot, 0, sizeof(*slot));
     slot->valid = 1;
     slot->name_len = ulen;
@@ -738,6 +822,7 @@ static void lockout_record_failure_locked(const char* username, uint8_t ulen,
                                           uint32_t uhash, uint64_t now_ms) {
     AuthLockoutEntry* e = lockout_find_or_alloc_locked(
         username, ulen, uhash, now_ms);
+    if (!e) return;
     if (e->fail_count < UINT32_MAX) e->fail_count++;
     e->last_fail_ms = now_ms;
     if (e->fail_count >= AUTH_LOCKOUT_THRESHOLD) {
@@ -746,6 +831,29 @@ static void lockout_record_failure_locked(const char* username, uint8_t ulen,
         uint64_t delay = AUTH_LOCKOUT_BASE_MS << shift;
         if (delay > AUTH_LOCKOUT_MAX_MS) delay = AUTH_LOCKOUT_MAX_MS;
         e->lockout_until_ms = now_ms + delay;
+    }
+}
+
+// Separate exponential backoff for unknown/nonexistent usernames so bogus
+// login floods throttle themselves without ever touching valid users' slots.
+static int lockout_unknown_is_blocked_locked(uint64_t now_ms) {
+    return now_ms < g_unknown_lockout_until_ms ? 1 : 0;
+}
+
+static void lockout_record_unknown_failure_locked(uint64_t now_ms) {
+    if (now_ms >= g_unknown_last_fail_ms
+        && now_ms - g_unknown_last_fail_ms >= AUTH_LOCKOUT_RESET_MS
+        && now_ms >= g_unknown_lockout_until_ms) {
+        g_unknown_fail_count = 0;
+    }
+    if (g_unknown_fail_count < UINT32_MAX) g_unknown_fail_count++;
+    g_unknown_last_fail_ms = now_ms;
+    if (g_unknown_fail_count >= AUTH_LOCKOUT_THRESHOLD) {
+        uint32_t shift = g_unknown_fail_count - AUTH_LOCKOUT_THRESHOLD;
+        if (shift > 5U) shift = 5U;
+        uint64_t delay = AUTH_LOCKOUT_BASE_MS << shift;
+        if (delay > AUTH_LOCKOUT_MAX_MS) delay = AUTH_LOCKOUT_MAX_MS;
+        g_unknown_lockout_until_ms = now_ms + delay;
     }
 }
 
@@ -1148,7 +1256,7 @@ static void watchdog_thread(uint64_t arg) {
 }
 
 static int valid_new_password(const char* pw, size_t len) {
-    if (!pw || len == 0 || len >= 128U) return 0;
+    if (!pw || len < AUTH_MIN_PASSWORD_LEN || len >= 128U) return 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)pw[i];
         if (c < 0x20U || c == 0x7FU || c == ':') return 0;
@@ -1169,25 +1277,68 @@ static int fetch_salt_entropy(uint32_t system, uint8_t salt[16]) {
     return 0;
 }
 
-// Rewrite a single user's hash (and lastchg) in /etc/shadow using
-// expected_change_generation optimistic concurrency (GAP-02).
+static void remove_etc_temp_file(uint32_t etc_dir, const char* name,
+                                 uint16_t name_len) {
+    if (!etc_dir || !name || name_len == 0 || name_len > 32U) return;
+    NevaDirectoryInfoV1 dinfo = { 0 };
+    if (sys_service_call(
+            etc_dir, DIRECTORY_RPC_QUERY, (uint64_t)(uintptr_t)&dinfo,
+            0, 0, sizeof(dinfo), NEVA_DEADLINE_INFINITE).status
+            != NEVA_STATUS_OK) {
+        return;
+    }
+    _Alignas(8) uint8_t mut[sizeof(NevaFsMutationV1) + 32U];
+    NevaFsMutationV1* req = (NevaFsMutationV1*)mut;
+    memset(req, 0, sizeof(*req));
+    *req = (NevaFsMutationV1){
+        .magic = NEVA_MUTATION_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*req),
+        .name_offset = sizeof(*req),
+        .name_length = name_len,
+        .kind = NEVA_FS_KIND_FILE,
+        .expected_directory_generation = dinfo.directory_generation,
+    };
+    memcpy(mut + sizeof(*req), name, name_len);
+    (void)sys_service_call(
+        etc_dir, DIRECTORY_RPC_REMOVE, (uint64_t)(uintptr_t)mut,
+        0, 0, (uint32_t)(sizeof(*req) + name_len), NEVA_DEADLINE_INFINITE);
+}
+
+// Atomically rewrite a single user's hash (and lastchg) in /etc/shadow by
+// writing /etc/.shadow.tmp (0600 root:root), syncing, checking optimistic
+// change_generation on /etc/shadow, and renaming into place.
 // Caller holds g_auth_lock.
 static NevaStatus update_shadow_password_locked(uint32_t write_root,
                                                 const char* username,
                                                 const char* new_hash,
                                                 uint64_t today_days) {
+    static const char tmp_name[] = ".shadow.tmp";
+    static const char shadow_name[] = "shadow";
+    static const uint16_t tmp_len = (uint16_t)(sizeof(tmp_name) - 1U);
+    static const uint16_t shadow_len = (uint16_t)(sizeof(shadow_name) - 1U);
     static char updated_buf[AUTH_ACCOUNT_BUFFER_SIZE];
     if (!write_root || !g_io_shm || !g_io_mapping) {
         return NEVA_STATUS_ACCESS_DENIED;
     }
+
     NevaStatus status = NEVA_STATUS_OK;
+    uint32_t etc_dir = resolve_account_path(
+        write_root, "/etc", NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE
+            | HANDLE_RIGHT_RENAME_LINK | HANDLE_RIGHT_METADATA_READ,
+        &status);
+    if (!etc_dir || status != NEVA_STATUS_OK) {
+        if (etc_dir) (void)sys_handle_close(etc_dir);
+        return status == NEVA_STATUS_OK ? NEVA_STATUS_ACCESS_DENIED : status;
+    }
+
     uint32_t file = resolve_account_path(
         write_root, "/etc/shadow", 0,
-        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_WRITE_DATA
-            | HANDLE_RIGHT_METADATA_READ,
-        &status);
+        HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ, &status);
     if (!file || status != NEVA_STATUS_OK) {
         if (file) (void)sys_handle_close(file);
+        (void)sys_handle_close(etc_dir);
         return status == NEVA_STATUS_OK ? NEVA_STATUS_ACCESS_DENIED : status;
     }
 
@@ -1198,6 +1349,7 @@ static NevaStatus update_shadow_password_locked(uint32_t write_root,
         || info.magic != NEVA_FILE_INFO_MAGIC || info.byte_size == 0
         || info.byte_size >= sizeof(g_scratch_buf)) {
         (void)sys_handle_close(file);
+        (void)sys_handle_close(etc_dir);
         return NEVA_STATUS_IO;
     }
 
@@ -1235,6 +1387,7 @@ static NevaStatus update_shadow_password_locked(uint32_t write_root,
     if (status != NEVA_STATUS_OK) {
         if (off > 0) neva_secure_clear(g_scratch_buf, (size_t)off);
         (void)sys_handle_close(file);
+        (void)sys_handle_close(etc_dir);
         return status;
     }
 
@@ -1272,7 +1425,10 @@ static NevaStatus update_shadow_password_locked(uint32_t write_root,
                                             today_days);
                 } else if (c3 > c2 + 1U) {
                     size_t lclen = c3 - (c2 + 1U);
-                    if (rpos + lclen + 1U < sizeof(rebuilt)) {
+                    if (lclen == 1U && line[c2 + 1U] == '0') {
+                        rpos = audit_append_str(rebuilt, sizeof(rebuilt), rpos,
+                                                "1");
+                    } else if (rpos + lclen + 1U < sizeof(rebuilt)) {
                         memcpy(rebuilt + rpos, line + c2 + 1U, lclen);
                         rpos += lclen;
                         rebuilt[rpos] = '\0';
@@ -1313,68 +1469,165 @@ static NevaStatus update_shadow_password_locked(uint32_t write_root,
     if (overflow || !replaced) {
         if (dpos > 0) neva_secure_clear(updated_buf, dpos);
         (void)sys_handle_close(file);
+        (void)sys_handle_close(etc_dir);
         return overflow ? NEVA_STATUS_NO_MEMORY : NEVA_STATUS_NOT_FOUND;
     }
 
-    uint64_t expected_gen = info.change_generation;
-    uint64_t woff = 0;
-    uint32_t max_wchunk = 0;
+    // Create /etc/.shadow.tmp with mode 0600 root:root; remove any stale temp
+    // left behind by a prior crash and retry once.
+    uint32_t tmp_file = 0;
     NevaStatus wst = NEVA_STATUS_OK;
-    while (woff < dpos) {
-        uint32_t chunk = (uint32_t)(dpos - woff > 4096U ? 4096U : dpos - woff);
-        uint32_t transfer = sys_handle_dup(
-            g_io_shm,
-            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
-        if (!transfer) {
-            wst = NEVA_STATUS_NO_MEMORY;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        NevaDirectoryInfoV1 dinfo = { 0 };
+        wst = sys_service_call(
+            etc_dir, DIRECTORY_RPC_QUERY, (uint64_t)(uintptr_t)&dinfo,
+            0, 0, sizeof(dinfo), NEVA_DEADLINE_INFINITE).status;
+        if (wst != NEVA_STATUS_OK) break;
+
+        _Alignas(8) uint8_t mut[sizeof(NevaFsMutationV1) + sizeof(tmp_name)];
+        NevaFsMutationV1* req = (NevaFsMutationV1*)mut;
+        memset(req, 0, sizeof(*req));
+        *req = (NevaFsMutationV1){
+            .magic = NEVA_MUTATION_MAGIC,
+            .version = NEVA_FILESYSTEM_ABI_VERSION,
+            .size = sizeof(*req),
+            .name_offset = sizeof(*req),
+            .name_length = tmp_len,
+            .kind = NEVA_FS_KIND_FILE,
+            .flags = NEVA_MUTATION_FLAG_SET_OWNER,
+            .requested_rights = HANDLE_RIGHT_WRITE_DATA
+                | HANDLE_RIGHT_METADATA_READ,
+            .mode = 0600U,
+            .expected_directory_generation = dinfo.directory_generation,
+            .owner_uid = 0U,
+            .owner_gid = 0U,
+        };
+        memcpy(mut + sizeof(*req), tmp_name, tmp_len);
+        NevaServiceResult created = sys_service_call(
+            etc_dir, DIRECTORY_RPC_CREATE, (uint64_t)(uintptr_t)mut,
+            0, 0, (uint32_t)(sizeof(*req) + tmp_len), NEVA_DEADLINE_INFINITE);
+        if (created.status == NEVA_STATUS_OK && created.handle) {
+            tmp_file = created.handle;
+            wst = NEVA_STATUS_OK;
             break;
         }
-        memcpy(g_io_mapping, updated_buf + woff, chunk);
-        if (chunk > max_wchunk) max_wchunk = chunk;
-        NevaFileIoV1 wio = {
-            .magic = NEVA_FILE_IO_MAGIC,
-            .version = NEVA_FILESYSTEM_ABI_VERSION,
-            .size = sizeof(wio),
-            .offset = woff,
-            .data_region_handle = transfer,
-            .data_length = chunk,
-            .expected_change_generation = expected_gen,
-        };
-        wst = sys_service_call(
-            file, REMOTE_FILE_RPC_WRITE_AT, (uint64_t)(uintptr_t)&wio,
-            0, transfer, sizeof(wio), NEVA_DEADLINE_INFINITE).status;
-        (void)sys_handle_close(transfer);
-        if (wst != NEVA_STATUS_OK) break;
-        woff += chunk;
-        if (woff < dpos || dpos < slen) {
-            NevaRemoteFileInfoV1 cur = { 0 };
-            wst = sys_service_call(
-                file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&cur,
-                0, 0, sizeof(cur), NEVA_DEADLINE_INFINITE).status;
-            if (wst != NEVA_STATUS_OK) break;
-            expected_gen = cur.change_generation;
+        if (created.handle) (void)sys_handle_close(created.handle);
+        wst = created.status == NEVA_STATUS_OK ? NEVA_STATUS_IO : created.status;
+        if (wst == NEVA_STATUS_ALREADY_EXISTS && attempt == 0) {
+            remove_etc_temp_file(etc_dir, tmp_name, tmp_len);
+            continue;
         }
+        break;
     }
-    if (wst == NEVA_STATUS_OK && dpos < slen) {
-        NevaFileResizeV1 rsz = {
-            .magic = NEVA_FILE_RESIZE_MAGIC,
-            .version = NEVA_FILESYSTEM_ABI_VERSION,
-            .size = sizeof(rsz),
-            .byte_size = dpos,
-            .expected_change_generation = expected_gen,
-        };
+
+    int tmp_created = (tmp_file != 0);
+    uint32_t max_wchunk = 0;
+    if (wst == NEVA_STATUS_OK && tmp_file) {
+        NevaRemoteFileInfoV1 tinfo = { 0 };
         wst = sys_service_call(
-            file, REMOTE_FILE_RPC_RESIZE, (uint64_t)(uintptr_t)&rsz,
-            0, 0, sizeof(rsz), NEVA_DEADLINE_INFINITE).status;
-    }
-    if (wst == NEVA_STATUS_OK) {
-        wst = sys_service_call(
-            file, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0,
-            NEVA_DEADLINE_INFINITE).status;
+            tmp_file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&tinfo,
+            0, 0, sizeof(tinfo), NEVA_DEADLINE_INFINITE).status;
+        uint64_t expected_gen = tinfo.change_generation;
+        uint64_t woff = 0;
+        while (wst == NEVA_STATUS_OK && woff < dpos) {
+            uint32_t chunk = (uint32_t)(dpos - woff > 4096U
+                                            ? 4096U : dpos - woff);
+            uint32_t transfer = sys_handle_dup(
+                g_io_shm,
+                HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+            if (!transfer) {
+                wst = NEVA_STATUS_NO_MEMORY;
+                break;
+            }
+            memcpy(g_io_mapping, updated_buf + woff, chunk);
+            if (chunk > max_wchunk) max_wchunk = chunk;
+            NevaFileIoV1 wio = {
+                .magic = NEVA_FILE_IO_MAGIC,
+                .version = NEVA_FILESYSTEM_ABI_VERSION,
+                .size = sizeof(wio),
+                .offset = woff,
+                .data_region_handle = transfer,
+                .data_length = chunk,
+                .expected_change_generation = expected_gen,
+            };
+            wst = sys_service_call(
+                tmp_file, REMOTE_FILE_RPC_WRITE_AT, (uint64_t)(uintptr_t)&wio,
+                0, transfer, sizeof(wio), NEVA_DEADLINE_INFINITE).status;
+            (void)sys_handle_close(transfer);
+            if (wst != NEVA_STATUS_OK) break;
+            woff += chunk;
+            if (woff < dpos) {
+                NevaRemoteFileInfoV1 cur = { 0 };
+                wst = sys_service_call(
+                    tmp_file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&cur,
+                    0, 0, sizeof(cur), NEVA_DEADLINE_INFINITE).status;
+                if (wst != NEVA_STATUS_OK) break;
+                expected_gen = cur.change_generation;
+            }
+        }
+        if (wst == NEVA_STATUS_OK) {
+            wst = sys_service_call(
+                tmp_file, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0,
+                NEVA_DEADLINE_INFINITE).status;
+        }
     }
     if (max_wchunk > 0U) neva_secure_clear(g_io_mapping, max_wchunk);
     neva_secure_clear(updated_buf, dpos);
+    if (tmp_file) (void)sys_handle_close(tmp_file);
+
+    // Confirm /etc/shadow was not concurrently modified before atomic rename.
+    if (wst == NEVA_STATUS_OK) {
+        NevaRemoteFileInfoV1 cur_shadow = { 0 };
+        wst = sys_service_call(
+            file, REMOTE_FILE_RPC_QUERY, (uint64_t)(uintptr_t)&cur_shadow,
+            0, 0, sizeof(cur_shadow), NEVA_DEADLINE_INFINITE).status;
+        if (wst == NEVA_STATUS_OK
+            && cur_shadow.change_generation != info.change_generation) {
+            wst = NEVA_STATUS_STALE;
+        }
+    }
     (void)sys_handle_close(file);
+
+    if (wst == NEVA_STATUS_OK) {
+        // Release cached handle to the old /etc/shadow inode before replacing it.
+        if (g_shadow_file) {
+            (void)sys_handle_close(g_shadow_file);
+            g_shadow_file = 0;
+        }
+        NevaDirectoryInfoV1 dinfo = { 0 };
+        wst = sys_service_call(
+            etc_dir, DIRECTORY_RPC_QUERY, (uint64_t)(uintptr_t)&dinfo,
+            0, 0, sizeof(dinfo), NEVA_DEADLINE_INFINITE).status;
+        if (wst == NEVA_STATUS_OK) {
+            _Alignas(8) uint8_t rpayload[sizeof(NevaFsRenameV1)
+                                         + sizeof(tmp_name)
+                                         + sizeof(shadow_name)];
+            NevaFsRenameV1* rreq = (NevaFsRenameV1*)rpayload;
+            memset(rreq, 0, sizeof(*rreq));
+            *rreq = (NevaFsRenameV1){
+                .magic = NEVA_RENAME_MAGIC,
+                .version = NEVA_FILESYSTEM_ABI_VERSION,
+                .size = sizeof(*rreq),
+                .source_name_offset = sizeof(*rreq),
+                .source_name_length = tmp_len,
+                .target_name_offset = (uint32_t)(sizeof(*rreq) + tmp_len),
+                .target_name_length = shadow_len,
+                .source_generation = dinfo.directory_generation,
+                .target_generation = dinfo.directory_generation,
+            };
+            memcpy(rpayload + rreq->source_name_offset, tmp_name, tmp_len);
+            memcpy(rpayload + rreq->target_name_offset, shadow_name, shadow_len);
+            wst = sys_service_call(
+                etc_dir, DIRECTORY_RPC_RENAME, (uint64_t)(uintptr_t)rpayload,
+                0, 0, (uint32_t)(sizeof(*rreq) + tmp_len + shadow_len),
+                NEVA_DEADLINE_INFINITE).status;
+        }
+    }
+
+    if (wst != NEVA_STATUS_OK && tmp_created) {
+        remove_etc_temp_file(etc_dir, tmp_name, tmp_len);
+    }
+    (void)sys_handle_close(etc_dir);
     if (wst == NEVA_STATUS_OK) {
         // Immediately invalidate shadow cache so password changes take effect
         // on the very next login without waiting for TTL expiry.
@@ -1462,11 +1715,7 @@ static void serve_activation_call(const NevaServiceInvocation* call,
             AuthShadowEntry sh_copy = { 0 };
 
             auth_lock();
-            if (call->caller_euid != 0U
-                && lockout_is_blocked_locked(username, (uint8_t)ulen, uhash,
-                                             now_ms)) {
-                locked_out = 1;
-            } else {
+            {
                 int ok_p = ensure_passwd_cache_locked(g_filesystem_root, now_ms) == 0;
                 int ok_s = ensure_shadow_cache_locked(g_filesystem_root, now_ms) == 0;
                 const AuthPasswdEntry* pw = ok_p
@@ -1474,11 +1723,21 @@ static void serve_activation_call(const NevaServiceInvocation* call,
                 const AuthShadowEntry* sh = ok_s
                     ? lookup_shadow_locked(username, (uint8_t)ulen, uhash) : NULL;
                 if (pw && sh) {
-                    pw_copy = *pw;
-                    sh_copy = *sh;
-                    found = 1;
+                    if (call->caller_euid != 0U
+                        && lockout_is_blocked_locked(username, (uint8_t)ulen,
+                                                     uhash, now_ms)) {
+                        locked_out = 1;
+                    } else {
+                        pw_copy = *pw;
+                        sh_copy = *sh;
+                        found = 1;
+                    }
                 } else if (call->caller_euid != 0U) {
-                    run_dummy = dummy_kdf_rate_allows_locked(now_ms);
+                    if (lockout_unknown_is_blocked_locked(now_ms)) {
+                        locked_out = 1;
+                    } else {
+                        run_dummy = dummy_kdf_rate_allows_locked(now_ms);
+                    }
                 }
             }
             auth_unlock();
@@ -1500,8 +1759,7 @@ static void serve_activation_call(const NevaServiceInvocation* call,
                         neva_secure_clear(&job, sizeof(job));
                     }
                     auth_lock();
-                    lockout_record_failure_locked(username, (uint8_t)ulen,
-                                                  uhash, now_ms);
+                    lockout_record_unknown_failure_locked(now_ms);
                     auth_unlock();
                 }
                 auth_audit_log_ts(now_ms, 1, "change_password", call->caller_pid,
@@ -1577,6 +1835,11 @@ static void serve_activation_call(const NevaServiceInvocation* call,
                         auth_audit_log_ts(now_ms, 1, "change_password",
                                           call->caller_pid, call->caller_euid,
                                           username, "bad_old_password");
+                        reply = NEVA_STATUS_ACCESS_DENIED;
+                    } else if (shadow_password_too_young(&sh_copy, today)) {
+                        auth_audit_log_ts(now_ms, 1, "change_password",
+                                          call->caller_pid, call->caller_euid,
+                                          username, "min_age");
                         reply = NEVA_STATUS_ACCESS_DENIED;
                     } else {
                         authorized = 1;
@@ -1830,10 +2093,7 @@ static void serve_legacy_login_blocking(uint32_t kdf_done_event) {
         AuthShadowEntry sh_copy = { 0 };
 
         auth_lock();
-        if (lockout_is_blocked_locked(username, (uint8_t)username_length,
-                                      uhash, now_ms)) {
-            locked_out = 1;
-        } else {
+        {
             int ok_p = ensure_passwd_cache_locked(g_filesystem_root, now_ms) == 0;
             int ok_s = ensure_shadow_cache_locked(g_filesystem_root, now_ms) == 0;
             ok_both = ok_p && ok_s;
@@ -1843,8 +2103,24 @@ static void serve_legacy_login_blocking(uint32_t kdf_done_event) {
             const AuthShadowEntry* sh = ok_s
                 ? lookup_shadow_locked(username, (uint8_t)username_length, uhash)
                 : NULL;
-            if (pw) { pw_copy = *pw; have_pw = 1; }
-            if (sh) { sh_copy = *sh; have_sh = 1; }
+            if (pw && sh) {
+                if (lockout_is_blocked_locked(username, (uint8_t)username_length,
+                                              uhash, now_ms)) {
+                    locked_out = 1;
+                } else {
+                    pw_copy = *pw;
+                    sh_copy = *sh;
+                    have_pw = 1;
+                    have_sh = 1;
+                }
+            } else {
+                if (lockout_unknown_is_blocked_locked(now_ms)) {
+                    locked_out = 1;
+                } else {
+                    if (pw) { pw_copy = *pw; have_pw = 1; }
+                    if (sh) { sh_copy = *sh; have_sh = 1; }
+                }
+            }
         }
         auth_unlock();
 
@@ -1878,14 +2154,23 @@ static void serve_legacy_login_blocking(uint32_t kdf_done_event) {
                     neva_secure_clear(&job, sizeof(job));
                 }
                 auth_lock();
-                lockout_record_failure_locked(username, (uint8_t)username_length,
-                                              uhash, now_ms);
+                if (have_pw && have_sh) {
+                    lockout_record_failure_locked(username,
+                                                  (uint8_t)username_length,
+                                                  uhash, now_ms);
+                } else {
+                    lockout_record_unknown_failure_locked(now_ms);
+                }
                 auth_unlock();
                 auth_audit_log_ts(now_ms, 1, "login", message.from_pid,
                                   have_pw ? pw_copy.uid : 0U, username,
                                   (!have_pw || !have_sh) ? "unknown_user"
                                       : sh_copy.locked ? "account_locked"
-                                                       : "expired");
+                                      : shadow_account_expired(&sh_copy, today)
+                                            ? "expired"
+                                      : shadow_password_must_change(&sh_copy)
+                                            ? "must_change"
+                                            : "expired");
             } else {
                 AuthKdfJob job;
                 memset(&job, 0, sizeof(job));

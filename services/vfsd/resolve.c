@@ -717,7 +717,7 @@ static void vfsd_mount_sync_epochs(VfsMount* mount, int enforce_posix,
         *dac_epoch_out = cur_dac;
         return;
     }
-    if (enforce_posix
+    if (enforce_posix && !mount->read_only
         && (client_rights & (HANDLE_RIGHT_CREATE | HANDLE_RIGHT_REMOVE
                              | HANDLE_RIGHT_RENAME_LINK
                              | HANDLE_RIGHT_METADATA_WRITE)) != 0) {
@@ -1091,7 +1091,9 @@ static NevaStatus resolve_provider_path(
         uint32_t first, uint32_t count, uint32_t requested_rights,
         uint32_t resolve_flags, uint16_t caller_euid, uint16_t caller_egid,
         uint32_t* reply_handle) {
-    int enforce_posix = (mount == &g_mounts[2]);
+    int is_ext4 = (mount == &g_mounts[1]);
+    int enforce_posix = (mount == &g_mounts[2]) || is_ext4;
+    int provider_checks_dac = (mount == &g_mounts[2]);
     uint32_t client_rights = requested_rights & ~HANDLE_RIGHT_MOUNT_ADMIN;
     uint32_t snap_ns_epoch = 1U;
     uint32_t snap_dac_epoch = 1U;
@@ -1248,9 +1250,9 @@ static NevaStatus resolve_provider_path(
                         if (slot < 0) break;
                         VfsDirCacheEntry* e = &g_dir_cache[slot];
                         if (enforce_posix) {
-                            if (mount->epoch_page != NULL
-                                && (!e->has_dac
-                                    || e->dac_epoch != snap_dac_epoch)) {
+                            if (!e->has_dac
+                                || (mount->epoch_page != NULL
+                                    && e->dac_epoch != snap_dac_epoch)) {
                                 break;
                             }
                             if (caller_euid != 0U && !e->world_exec
@@ -1275,9 +1277,39 @@ static NevaStatus resolve_provider_path(
             if (!current) return open_status;
             current_cached = 1;
             ancestors_world_exec = 1U;
-            // For NevFS (enforce_posix), fsd checks dir_inode +x atomically at
-            // the entry of both batched and single-component DIRECTORY_RPC_LOOKUP,
-            // so no redundant pre-lookup DIRECTORY_RPC_QUERY IPC is needed here.
+            // For NevFS (provider_checks_dac), fsd checks dir_inode +x
+            // atomically at the entry of both batched and single-component
+            // DIRECTORY_RPC_LOOKUP. Providers without server-side delegated DAC
+            // (ext4) must verify root +x here before walking children.
+            if (enforce_posix && !provider_checks_dac) {
+                if (!mount->root_meta_valid
+                    || mount->root_dac_epoch != snap_dac_epoch) {
+                    NevaStatus rs = vfsd_refresh_root_meta(
+                        mount, snap_dac_epoch);
+                    if (rs != NEVA_STATUS_OK) {
+                        if (attempt == 0 && vfsd_is_stale_handle_status(rs)) {
+                            vfsd_invalidate_mount_cache(mount);
+                            continue;
+                        }
+                        return rs;
+                    }
+                }
+                if (!mount->root_meta_valid) {
+                    if (caller_euid != 0U) return NEVA_STATUS_ACCESS_DENIED;
+                    ancestors_world_exec = 0U;
+                } else {
+                    if (caller_euid != 0U
+                        && !vfsd_posix_access_ok(caller_euid, caller_egid,
+                                                 mount->root_uid,
+                                                 mount->root_gid,
+                                                 mount->root_mode, 1U, 1)) {
+                        return NEVA_STATUS_ACCESS_DENIED;
+                    }
+                    if ((mount->root_mode & 0111U) != 0111U) {
+                        ancestors_world_exec = 0U;
+                    }
+                }
+            }
         }
 
         // Populate g_dir_cache on hot multi-component NevFS/batched paths:
@@ -1356,7 +1388,9 @@ static NevaStatus resolve_provider_path(
         }
 
         int retry = 0;
-        if (!mount->batch_unsupported && count > start_idx) {
+        if (!mount->batch_unsupported && count > start_idx
+            && (!enforce_posix || provider_checks_dac
+                || count - start_idx == 1U || caller_euid == 0U)) {
             uint32_t batch_handle = 0U;
             VfsLookupMeta meta = { 0 };
             uint8_t neg_world_exec = 0U;
@@ -1381,15 +1415,44 @@ static NevaStatus resolve_provider_path(
                             return astatus;
                         }
                     }
-                } else if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
-                    NevaRemoteObjectInfoV2 remote;
-                    if ((NevaStatus)(int64_t)sys_rpc(
-                            batch_handle, REMOTE_OBJECT_RPC_QUERY,
-                            (uint64_t)(uintptr_t)&remote, sizeof(remote))
-                            != NEVA_STATUS_OK
-                        || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
-                        (void)sys_handle_close(batch_handle);
-                        return NEVA_STATUS_NOT_FOUND;
+                } else {
+                    uint32_t obj_type = 0U;
+                    int checked_type = 0;
+                    if (enforce_posix) {
+                        if ((client_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+                            NevaStatus astatus = vfsd_check_object_access(
+                                batch_handle, caller_euid, caller_egid,
+                                client_rights, 0, &obj_type);
+                            if (astatus != NEVA_STATUS_OK) {
+                                (void)sys_handle_close(batch_handle);
+                                return astatus;
+                            }
+                            checked_type = 1;
+                        } else if (!provider_checks_dac
+                                   && (caller_euid != 0U
+                                       || (client_rights
+                                           & HANDLE_RIGHT_EXECUTE_MAP) != 0)) {
+                            (void)sys_handle_close(batch_handle);
+                            return NEVA_STATUS_ACCESS_DENIED;
+                        }
+                    }
+                    if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
+                        if (checked_type) {
+                            if (obj_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+                                (void)sys_handle_close(batch_handle);
+                                return NEVA_STATUS_NOT_FOUND;
+                            }
+                        } else {
+                            NevaRemoteObjectInfoV2 remote;
+                            if ((NevaStatus)(int64_t)sys_rpc(
+                                    batch_handle, REMOTE_OBJECT_RPC_QUERY,
+                                    (uint64_t)(uintptr_t)&remote, sizeof(remote))
+                                    != NEVA_STATUS_OK
+                                || remote.object_type != NEVA_OBJECT_TYPE_DIRECTORY) {
+                                (void)sys_handle_close(batch_handle);
+                                return NEVA_STATUS_NOT_FOUND;
+                            }
+                        }
                     }
                 }
                 *reply_handle = batch_handle;
@@ -1503,8 +1566,7 @@ static NevaStatus resolve_provider_path(
                         (void)sys_handle_close(current);
                         return NEVA_STATUS_NOT_FOUND;
                     }
-                    if (enforce_posix
-                        && (client_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+                    if (enforce_posix) {
                         NevaStatus astatus = vfsd_check_inline_meta_access(
                             &meta, caller_euid, caller_egid, client_rights, 0);
                         if (astatus != NEVA_STATUS_OK) {
@@ -1515,16 +1577,23 @@ static NevaStatus resolve_provider_path(
                 } else {
                     uint32_t obj_type = 0U;
                     int checked_type = 0;
-                    if (enforce_posix
-                        && (client_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
-                        NevaStatus astatus = vfsd_check_object_access(
-                            current, caller_euid, caller_egid, client_rights, 0,
-                            &obj_type);
-                        if (astatus != NEVA_STATUS_OK) {
+                    if (enforce_posix) {
+                        if ((client_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+                            NevaStatus astatus = vfsd_check_object_access(
+                                current, caller_euid, caller_egid, client_rights,
+                                0, &obj_type);
+                            if (astatus != NEVA_STATUS_OK) {
+                                (void)sys_handle_close(current);
+                                return astatus;
+                            }
+                            checked_type = 1;
+                        } else if (!provider_checks_dac
+                                   && (caller_euid != 0U
+                                       || (client_rights
+                                           & HANDLE_RIGHT_EXECUTE_MAP) != 0)) {
                             (void)sys_handle_close(current);
-                            return astatus;
+                            return NEVA_STATUS_ACCESS_DENIED;
                         }
-                        checked_type = 1;
                     }
                     if ((resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0) {
                         if (checked_type) {

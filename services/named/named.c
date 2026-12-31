@@ -29,12 +29,13 @@
 typedef struct {
     uint8_t active;
     uint8_t is_static;
+    uint8_t owner_only;
+    uint8_t name_len;
     uint16_t owner_uid;
     uint32_t handle;
     uint32_t rights;
     uint32_t view_mask;
     uint32_t hash;
-    uint8_t name_len;
     char name[NEVA_NAMED_NAME_MAX + 1U];
 } NamedEntry;
 
@@ -204,6 +205,10 @@ static int matches_user_namespace(const char* name, uint16_t uid) {
     return strncmp(name, prefix, pos) == 0 && name[pos] != '\0';
 }
 
+static int is_user_namespace_name(const char* name) {
+    return name && strncmp(name, "user.", 5U) == 0 && name[5] != '\0';
+}
+
 static const NamedEntry* find_static_entry(const char* name, uint8_t name_len,
                                            uint32_t hash) {
     uint32_t mask = NAMED_STATIC_BUCKETS - 1U;
@@ -364,7 +369,7 @@ static void notify_ready(void) {
 }
 
 static void maybe_send_watchdog(uint64_t now_ms) {
-    if (!g_control_handle
+    if (!g_control_handle || now_ms < g_last_watchdog_ms
         || now_ms - g_last_watchdog_ms < NAMED_WATCHDOG_INTERVAL_MS) {
         return;
     }
@@ -473,7 +478,12 @@ static void serve_invocation(uint32_t binding, NevaNamedView view,
             NamedEntry* dentry = find_dyn_entry_locked(
                 name, name_len, name_hash, NULL);
             if (dentry) {
-                if ((dentry->view_mask & vmask) == 0U) {
+                int view_allowed = (dentry->view_mask & vmask) != 0U;
+                int owner_allowed = !dentry->owner_only
+                    || invocation->caller_euid == dentry->owner_uid
+                    || invocation->caller_euid == 0U
+                    || view == NEVA_NAMED_VIEW_ADMIN;
+                if (!view_allowed || !owner_allowed) {
                     deny_acl = 1;
                     err = NEVA_STATUS_ACCESS_DENIED;
                 } else {
@@ -553,6 +563,8 @@ static void serve_invocation(uint32_t binding, NevaNamedView view,
                               : (NAMED_VIEW_MASK_PUBLIC | NAMED_VIEW_MASK_SYSTEM
                                  | NAMED_VIEW_MASK_ADMIN))
             : (NAMED_VIEW_MASK_PUBLIC | NAMED_VIEW_MASK_ADMIN);
+        uint8_t owner_only = (!allow_global || is_user_namespace_name(name))
+            ? 1U : 0U;
 
         NevaStatus reply = NEVA_STATUS_OK;
         const char* deny_reason = NULL;
@@ -571,6 +583,7 @@ static void serve_invocation(uint32_t binding, NevaNamedView view,
             } else {
                 old_handle = existing->handle;
                 existing->owner_uid = invocation->caller_euid;
+                existing->owner_only = owner_only;
                 existing->handle = durable;
                 existing->rights = safe_rights;
                 existing->view_mask = mask;
@@ -589,6 +602,7 @@ static void serve_invocation(uint32_t binding, NevaNamedView view,
                 NamedEntry* slot = &g_dyn_entries[slot_idx];
                 slot->active = 1;
                 slot->is_static = 0;
+                slot->owner_only = owner_only;
                 slot->owner_uid = invocation->caller_euid;
                 slot->handle = durable;
                 slot->rights = safe_rights;
@@ -773,8 +787,9 @@ void main(void) {
     neva_log_ok("NAMED_READY: PASS");
     notify_ready();
 
-    // Main thread serves PUBLIC view directly in blocking sys_service_recv
-    // (3 syscalls/lookup on static entries, 0.2 Hz idle watchdog; SILT-H36).
+    // Main thread serves PUBLIC view directly in blocking sys_service_recv.
+    // Check watchdog on every iteration so continuous PUBLIC traffic cannot
+    // starve initd's 30 s watchdog heartbeat.
     for (;;) {
         uint64_t next_wd_ms = g_last_watchdog_ms + NAMED_WATCHDOG_INTERVAL_MS;
         uint64_t deadline_ns = g_control_handle
@@ -782,9 +797,10 @@ void main(void) {
         NevaServiceInvocation inv = sys_service_recv(bindings[0], deadline_ns);
         if (inv.status == NEVA_STATUS_OK) {
             serve_invocation(bindings[0], views[0], &inv);
-            continue;
         }
-        uint64_t now_ms = sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0);
-        maybe_send_watchdog(now_ms);
+        if (g_control_handle) {
+            uint64_t now_ms = sys_rpc(g_system_handle, SYSTEM_RPC_UPTIME, 0, 0);
+            maybe_send_watchdog(now_ms);
+        }
     }
 }

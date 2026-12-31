@@ -549,7 +549,9 @@ static int seed_shadow_line(const char* line, size_t len, char* out, size_t cap,
     } else {
         return 0;
     }
-    static const char suffix[] = ":0:0:99999:7:::";
+    // Use lastchg=1 so dev-seeded accounts are not rejected by authd's
+    // shadow lastchg==0 must-change policy.
+    static const char suffix[] = ":1:0:99999:7:::";
     size_t ulen = strlen(user);
     size_t hlen = sizeof(g_seed_hash) - 1U;
     size_t slen = sizeof(suffix) - 1U;
