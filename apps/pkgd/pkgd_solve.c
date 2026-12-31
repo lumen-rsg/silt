@@ -6,12 +6,27 @@
 #include "poolarch.h"
 #include "queue.h"
 #include "repo.h"
+#include "repo_solv.h"
+#include "repo_write.h"
 #include "solvable.h"
 #include "solver.h"
 #include "transaction.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#define SOLV_CACHE_MAGIC 0x534C54534F4C5631ULL
+
+typedef struct {
+    uint64_t magic;
+    int64_t repo_rev;
+    int64_t cache_count;
+} SolvCacheStamp;
+
+void pkgd_solve_invalidate_cache(void) {
+    (void)unlink(PKGD_SOLV_CACHE_PATH);
+}
 
 static Id parse_dep_expr(Pool* pool, const char* expr) {
     char name[128];
@@ -77,6 +92,119 @@ static PkgPackage* find_pkg_by_name(PkgPackage* arr, size_t count, const char* n
         if (strcmp(arr[i].name, name) == 0) return &arr[i];
     }
     return NULL;
+}
+
+/* Binary search on ORDER BY name installed[] array */
+static PkgPackage* find_pkg_by_name_sorted(PkgPackage* arr, size_t count, const char* name) {
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        int cmp = strcmp(arr[mid].name, name);
+        if (cmp == 0) return &arr[mid];
+        if (cmp < 0) lo = mid + 1U;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+/* Load @repo from /var/lib/pkg/repo.solv when its stamp matches DB (rev, count);
+ * otherwise build from SQLite repo_cache and atomically persist repo.solv.
+ * Returns 0 on success, 1 if repo_cache is empty, -1 on error. */
+static int load_or_build_solv_repo(sqlite3* db,
+                                   Pool* pool,
+                                   Repo* rem_repo,
+                                   char* err,
+                                   size_t err_sz) {
+    int64_t rev = 0;
+    int64_t cache_cnt = 0;
+    (void)pkgd_db_get_repo_revision(db, &rev, &cache_cnt);
+    if (cache_cnt <= 0) {
+        return 1;
+    }
+
+    SolvCacheStamp want = {
+        .magic = SOLV_CACHE_MAGIC,
+        .repo_rev = rev,
+        .cache_count = cache_cnt,
+    };
+
+    FILE* fp = fopen(PKGD_SOLV_CACHE_PATH, "rb");
+    if (fp) {
+        unsigned char* ud = NULL;
+        int ud_len = 0;
+        if (solv_read_userdata(fp, &ud, &ud_len) == 0 &&
+            ud != NULL &&
+            ud_len == (int)sizeof(SolvCacheStamp) &&
+            memcmp(ud, &want, sizeof(SolvCacheStamp)) == 0) {
+            solv_free(ud);
+            rewind(fp);
+            if (repo_add_solv(rem_repo, fp, 0) == 0 && rem_repo->nsolvables > 0) {
+                fclose(fp);
+                return 0;
+            }
+            repo_empty(rem_repo, 1);
+        } else {
+            solv_free(ud);
+        }
+        fclose(fp);
+    }
+
+    /* Cache miss: load repo_cache metadata (skipping files[] and raw_manifest_json) */
+    PkgCachedEntry* cached = NULL;
+    size_t cached_count = 0;
+    if (pkgd_db_load_repo_cache(db, &cached, &cached_count) != 0) {
+        snprintf(err, err_sz, "failed loading repository cache");
+        return -1;
+    }
+    if (cached_count == 0) {
+        pkgd_cached_entries_free(cached, cached_count);
+        return 1;
+    }
+    for (size_t i = 0; i < cached_count; i++) {
+        add_pkg_to_repo(pool, rem_repo, &cached[i].pkg);
+    }
+    pkgd_cached_entries_free(cached, cached_count);
+
+    /* Persist binary .solv cache atomically for subsequent commands & restarts */
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", PKGD_SOLV_CACHE_PATH);
+    FILE* wfp = fopen(tmp_path, "wb");
+    if (wfp) {
+        Repowriter* writer = repowriter_create(rem_repo);
+        if (writer) {
+            repowriter_set_userdata(writer, &want, (int)sizeof(want));
+            int wrc = repowriter_write(writer, wfp);
+            repowriter_free(writer);
+            if (fclose(wfp) == 0 && wrc == 0) {
+                (void)rename(tmp_path, PKGD_SOLV_CACHE_PATH);
+            } else {
+                (void)unlink(tmp_path);
+            }
+        } else {
+            fclose(wfp);
+            (void)unlink(tmp_path);
+        }
+    }
+    return 0;
+}
+
+static void split_evr(const char* evr, char* out_ver, size_t ver_sz, int64_t* out_rel) {
+    *out_rel = 0;
+    if (!evr) {
+        if (ver_sz > 0) out_ver[0] = '\0';
+        return;
+    }
+    const char* dash = strrchr(evr, '-');
+    if (dash && dash > evr) {
+        size_t vlen = (size_t)(dash - evr);
+        if (vlen >= ver_sz) vlen = ver_sz - 1U;
+        memcpy(out_ver, evr, vlen);
+        out_ver[vlen] = '\0';
+        *out_rel = strtoll(dash + 1, NULL, 10);
+    } else {
+        snprintf(out_ver, ver_sz, "%s", evr);
+    }
 }
 
 static PkgPackage* clone_pkg_meta(const PkgPackage* src) {
@@ -147,7 +275,7 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
 
     PkgPackage* installed = NULL;
     size_t installed_count = 0;
-    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+    if (pkgd_db_load_installed_meta(db, &installed, &installed_count) != 0) {
         snprintf(err, err_sz, "failed to load installed packages");
         return -1;
     }
@@ -172,7 +300,7 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
     Queue job;
     queue_init(&job);
     for (size_t i = 0; i < incoming_count; i++) {
-        PkgPackage* already = find_pkg_by_name(installed, installed_count, incoming[i].name);
+        PkgPackage* already = find_pkg_by_name_sorted(installed, installed_count, incoming[i].name);
         if (is_upgrade && !already) {
             snprintf(err, err_sz, "package '%s' is not installed (cannot upgrade)", incoming[i].name);
             queue_free(&job);
@@ -217,14 +345,20 @@ int pkgd_solve_install_or_upgrade(sqlite3* db,
         if (type == SOLVER_TRANSACTION_INSTALL || type == SOLVER_TRANSACTION_UPGRADE ||
             type == SOLVER_TRANSACTION_DOWNGRADE || type == SOLVER_TRANSACTION_REINSTALL) {
             PkgPackage* inc = find_pkg_by_name(incoming, incoming_count, pname);
-            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
             step.action = oldp ? PKGD_STEP_UPGRADE : PKGD_STEP_INSTALL;
             step.new_pkg = inc;
-            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+            if (oldp) {
+                step.old_pkg = clone_pkg_meta(oldp);
+                if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+            }
         } else if (type == SOLVER_TRANSACTION_ERASE) {
-            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
             step.action = PKGD_STEP_ERASE;
-            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+            if (oldp) {
+                step.old_pkg = clone_pkg_meta(oldp);
+                if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+            }
         } else {
             free(step.pkg_name);
             continue;
@@ -283,13 +417,13 @@ int pkgd_solve_remove(sqlite3* db,
 
     PkgPackage* installed = NULL;
     size_t installed_count = 0;
-    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+    if (pkgd_db_load_installed_meta(db, &installed, &installed_count) != 0) {
         snprintf(err, err_sz, "failed to load installed packages");
         return -1;
     }
 
     for (size_t i = 0; i < pkg_count; i++) {
-        PkgPackage* target = find_pkg_by_name(installed, installed_count, pkg_names[i]);
+        PkgPackage* target = find_pkg_by_name_sorted(installed, installed_count, pkg_names[i]);
         if (!target) {
             snprintf(err, err_sz, "package '%s' is not installed", pkg_names[i]);
             for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
@@ -357,7 +491,7 @@ int pkgd_solve_remove(sqlite3* db,
         if (type != SOLVER_TRANSACTION_ERASE) continue;
         Solvable* s = pool_id2solvable(pool, p);
         const char* pname = pool_id2str(pool, s->name);
-        PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+        PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
         if (oldp && oldp->install_reason && strcmp(oldp->install_reason, "base") == 0) {
             snprintf(err, err_sz, "cannot remove protected base package '%s'", pname);
             pkgd_steps_free(steps, step_count);
@@ -373,7 +507,10 @@ int pkgd_solve_remove(sqlite3* db,
         memset(&step, 0, sizeof(step));
         step.action = PKGD_STEP_ERASE;
         step.pkg_name = strdup(pname);
-        if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        if (oldp) {
+            step.old_pkg = clone_pkg_meta(oldp);
+            if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+        }
         if (step_count == step_cap) {
             size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
             PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
@@ -427,7 +564,7 @@ int pkgd_solve_remote(sqlite3* db,
 
     PkgPackage* installed = NULL;
     size_t installed_count = 0;
-    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+    if (pkgd_db_load_installed_meta(db, &installed, &installed_count) != 0) {
         snprintf(err, err_sz, "failed to load installed packages");
         return -1;
     }
@@ -441,11 +578,9 @@ int pkgd_solve_remote(sqlite3* db,
     }
 
     Repo* rem_repo = repo_create(pool, "@repo");
-    Id* cached_sids = cached_count > 0 ? calloc(cached_count, sizeof(Id)) : NULL;
+    Id rem_first = pool->nsolvables;
     for (size_t i = 0; i < cached_count; i++) {
-        Id sid = pool->nsolvables;
         add_pkg_to_repo(pool, rem_repo, &cached[i].pkg);
-        cached_sids[i] = sid;
     }
     pool_createwhatprovides(pool);
 
@@ -459,7 +594,6 @@ int pkgd_solve_remote(sqlite3* db,
             if (!nid) {
                 snprintf(err, err_sz, "package '%s' not found in repositories", names[i]);
                 queue_free(&job);
-                free(cached_sids);
                 pool_free(pool);
                 for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
                 free(installed);
@@ -477,7 +611,6 @@ int pkgd_solve_remote(sqlite3* db,
         snprintf(err, err_sz, "dependency resolution failed: %s", pstr ? pstr : "conflict");
         solver_free(solv);
         queue_free(&job);
-        free(cached_sids);
         pool_free(pool);
         for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
         free(installed);
@@ -504,23 +637,26 @@ int pkgd_solve_remote(sqlite3* db,
 
         if (type == SOLVER_TRANSACTION_INSTALL || type == SOLVER_TRANSACTION_UPGRADE ||
             type == SOLVER_TRANSACTION_DOWNGRADE || type == SOLVER_TRANSACTION_REINSTALL) {
-            for (size_t c = 0; c < cached_count; c++) {
-                if (cached_sids[c] == p) {
-                    src = &cached[c];
-                    break;
-                }
+            if (p >= rem_first && (size_t)(p - rem_first) < cached_count) {
+                src = &cached[(size_t)(p - rem_first)];
             }
             if (!src) {
                 free(step.pkg_name);
                 continue;
             }
-            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
             step.action = oldp ? PKGD_STEP_UPGRADE : PKGD_STEP_INSTALL;
-            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+            if (oldp) {
+                step.old_pkg = clone_pkg_meta(oldp);
+                if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+            }
         } else if (type == SOLVER_TRANSACTION_ERASE) {
-            PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+            PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
             step.action = PKGD_STEP_ERASE;
-            if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+            if (oldp) {
+                step.old_pkg = clone_pkg_meta(oldp);
+                if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+            }
         } else {
             free(step.pkg_name);
             continue;
@@ -543,7 +679,6 @@ int pkgd_solve_remote(sqlite3* db,
                 transaction_free(trans);
                 solver_free(solv);
                 queue_free(&job);
-                free(cached_sids);
                 pool_free(pool);
                 for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
                 free(installed);
@@ -559,7 +694,6 @@ int pkgd_solve_remote(sqlite3* db,
     transaction_free(trans);
     solver_free(solv);
     queue_free(&job);
-    free(cached_sids);
     pool_free(pool);
     for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
     free(installed);
@@ -568,6 +702,181 @@ int pkgd_solve_remote(sqlite3* db,
     *out_step_count = step_count;
     *out_step_sources = sources;
     return 0;
+}
+
+/* Fast remote solve backed by /var/lib/pkg/repo.solv: avoids full repo_cache JSON
+ * loading and returns ONLY the selected step_count PkgCachedEntry records (owned).
+ * Returns 0 on success, 1 if repo_cache is empty, -1 on error. */
+int pkgd_solve_remote_fast(sqlite3* db,
+                           char** names,
+                           size_t name_count,
+                           bool is_upgrade,
+                           PkgdTxStep** out_steps,
+                           size_t* out_step_count,
+                           PkgCachedEntry** out_step_sources_owned,
+                           char* err,
+                           size_t err_sz) {
+    *out_steps = NULL;
+    *out_step_count = 0;
+    *out_step_sources_owned = NULL;
+
+    Pool* pool = pool_create();
+    pool_setarch(pool, "aarch64");
+    Repo* inst_repo = repo_create(pool, "@System");
+    pool_set_installed(pool, inst_repo);
+
+    PkgPackage* installed = NULL;
+    size_t installed_count = 0;
+    if (pkgd_db_load_installed_meta(db, &installed, &installed_count) != 0) {
+        pool_free(pool);
+        snprintf(err, err_sz, "failed to load installed packages");
+        return -1;
+    }
+    for (size_t i = 0; i < installed_count; i++) {
+        add_pkg_to_repo(pool, inst_repo, &installed[i]);
+    }
+
+    Repo* rem_repo = repo_create(pool, "@repo");
+    int lrc = load_or_build_solv_repo(db, pool, rem_repo, err, err_sz);
+    if (lrc != 0) {
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return lrc; /* 1 = empty cache, -1 = error */
+    }
+    pool_createwhatprovides(pool);
+
+    Queue job;
+    queue_init(&job);
+    if (is_upgrade && name_count == 0) {
+        queue_push2(&job, SOLVER_UPDATE | SOLVER_SOLVABLE_ALL, 0);
+    } else {
+        for (size_t i = 0; i < name_count; i++) {
+            Id nid = pool_str2id(pool, names[i], 0);
+            if (!nid) {
+                snprintf(err, err_sz, "package '%s' not found in repositories", names[i]);
+                queue_free(&job);
+                pool_free(pool);
+                for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+                free(installed);
+                return -1;
+            }
+            Id flag = is_upgrade ? SOLVER_UPDATE : SOLVER_INSTALL;
+            queue_push2(&job, flag | SOLVER_SOLVABLE_NAME, nid);
+        }
+    }
+
+    Solver* solv = solver_create(pool);
+    int pcnt = solver_solve(solv, &job);
+    if (pcnt > 0) {
+        const char* pstr = solver_problem2str(solv, 1);
+        snprintf(err, err_sz, "dependency resolution failed: %s", pstr ? pstr : "conflict");
+        solver_free(solv);
+        queue_free(&job);
+        pool_free(pool);
+        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+        free(installed);
+        return -1;
+    }
+
+    Transaction* trans = solver_create_transaction(solv);
+    transaction_order(trans, 0);
+
+    PkgdTxStep* steps = NULL;
+    PkgCachedEntry* owned_sources = NULL;
+    size_t step_count = 0;
+    size_t step_cap = 0;
+    for (int i = 0; i < trans->steps.count; i++) {
+        Id p = trans->steps.elements[i];
+        Id type = transaction_type(trans, p, SOLVER_TRANSACTION_SHOW_ACTIVE);
+        Solvable* s = pool_id2solvable(pool, p);
+        const char* pname = pool_id2str(pool, s->name);
+
+        PkgdTxStep step;
+        PkgCachedEntry ce;
+        memset(&step, 0, sizeof(step));
+        memset(&ce, 0, sizeof(ce));
+        step.pkg_name = strdup(pname);
+        if (!step.pkg_name) goto fail_fast;
+
+        if (type == SOLVER_TRANSACTION_INSTALL || type == SOLVER_TRANSACTION_UPGRADE ||
+            type == SOLVER_TRANSACTION_DOWNGRADE || type == SOLVER_TRANSACTION_REINSTALL) {
+            if (s->repo != rem_repo) {
+                free(step.pkg_name);
+                continue;
+            }
+            char ver_buf[128];
+            int64_t rel = 0;
+            split_evr(pool_id2str(pool, s->evr), ver_buf, sizeof(ver_buf), &rel);
+            if (pkgd_db_lookup_repo_entry(db, pname, ver_buf, rel, &ce) != 0) {
+                free(step.pkg_name);
+                snprintf(err, err_sz, "repository entry missing for %s-%s-%lld",
+                         pname, ver_buf, (long long)rel);
+                goto fail_fast;
+            }
+            PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
+            step.action = oldp ? PKGD_STEP_UPGRADE : PKGD_STEP_INSTALL;
+            if (oldp) {
+                step.old_pkg = clone_pkg_meta(oldp);
+                if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+            }
+        } else if (type == SOLVER_TRANSACTION_ERASE) {
+            PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
+            step.action = PKGD_STEP_ERASE;
+            if (oldp) {
+                step.old_pkg = clone_pkg_meta(oldp);
+                if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+            }
+        } else {
+            free(step.pkg_name);
+            continue;
+        }
+
+        if (step_count == step_cap) {
+            size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
+            PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
+            if (ns) steps = ns;
+            PkgCachedEntry* nsrc = ns ? realloc(owned_sources, ncap * sizeof(PkgCachedEntry)) : NULL;
+            if (nsrc) owned_sources = nsrc;
+            if (!ns || !nsrc) {
+                free(step.pkg_name);
+                if (step.old_pkg) {
+                    pkg_package_free(step.old_pkg);
+                    free(step.old_pkg);
+                }
+                pkgd_cached_entry_free(&ce);
+                snprintf(err, err_sz, "out of memory");
+                goto fail_fast;
+            }
+            step_cap = ncap;
+        }
+        steps[step_count] = step;
+        owned_sources[step_count] = ce;
+        step_count++;
+    }
+
+    transaction_free(trans);
+    solver_free(solv);
+    queue_free(&job);
+    pool_free(pool);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+
+    *out_steps = steps;
+    *out_step_count = step_count;
+    *out_step_sources_owned = owned_sources;
+    return 0;
+
+fail_fast:
+    pkgd_steps_free(steps, step_count);
+    pkgd_cached_entries_free(owned_sources, step_count);
+    transaction_free(trans);
+    solver_free(solv);
+    queue_free(&job);
+    pool_free(pool);
+    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
+    free(installed);
+    return -1;
 }
 
 int pkgd_solve_autoremove(sqlite3* db,
@@ -580,7 +889,7 @@ int pkgd_solve_autoremove(sqlite3* db,
 
     PkgPackage* installed = NULL;
     size_t installed_count = 0;
-    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
+    if (pkgd_db_load_installed_meta(db, &installed, &installed_count) != 0) {
         snprintf(err, err_sz, "failed to load installed packages");
         return -1;
     }
@@ -601,6 +910,15 @@ int pkgd_solve_autoremove(sqlite3* db,
     }
     pool_createwhatprovides(pool);
 
+    /* O(1) solvable-ID -> installed index lookup table */
+    int* sid_to_idx = malloc((size_t)pool->nsolvables * sizeof(int));
+    if (sid_to_idx) {
+        for (int s_i = 0; s_i < pool->nsolvables; s_i++) sid_to_idx[s_i] = -1;
+        for (size_t i = 0; i < installed_count; i++) {
+            if (sids[i] >= 0 && sids[i] < pool->nsolvables) sid_to_idx[sids[i]] = (int)i;
+        }
+    }
+
     /* BFS from explicit and base packages following SOLVABLE_REQUIRES */
     uint8_t* reachable = calloc(installed_count, 1);
     size_t* bfs_q = calloc(installed_count, sizeof(size_t));
@@ -612,26 +930,38 @@ int pkgd_solve_autoremove(sqlite3* db,
             bfs_q[qt++] = i;
         }
     }
+    Queue reqs;
+    queue_init(&reqs);
     while (qh < qt) {
         size_t idx = bfs_q[qh++];
         Solvable* s = pool_id2solvable(pool, sids[idx]);
-        Queue reqs;
-        queue_init(&reqs);
+        queue_empty(&reqs);
         solvable_lookup_idarray(s, SOLVABLE_REQUIRES, &reqs);
         for (int r = 0; r < reqs.count; r++) {
             Id dep = reqs.elements[r];
             Id p, pp;
             FOR_PROVIDES(p, pp, dep) {
-                for (size_t k = 0; k < installed_count; k++) {
-                    if (!reachable[k] && sids[k] == p) {
-                        reachable[k] = 1;
-                        bfs_q[qt++] = k;
+                if (sid_to_idx) {
+                    if (p >= 0 && p < pool->nsolvables) {
+                        int k = sid_to_idx[p];
+                        if (k >= 0 && !reachable[k]) {
+                            reachable[k] = 1;
+                            bfs_q[qt++] = (size_t)k;
+                        }
+                    }
+                } else {
+                    for (size_t k = 0; k < installed_count; k++) {
+                        if (!reachable[k] && sids[k] == p) {
+                            reachable[k] = 1;
+                            bfs_q[qt++] = k;
+                        }
                     }
                 }
             }
         }
-        queue_free(&reqs);
     }
+    queue_free(&reqs);
+    free(sid_to_idx);
 
     Queue job;
     queue_init(&job);
@@ -679,12 +1009,15 @@ int pkgd_solve_autoremove(sqlite3* db,
         if (type != SOLVER_TRANSACTION_ERASE) continue;
         Solvable* s = pool_id2solvable(pool, p);
         const char* pname = pool_id2str(pool, s->name);
-        PkgPackage* oldp = find_pkg_by_name(installed, installed_count, pname);
+        PkgPackage* oldp = find_pkg_by_name_sorted(installed, installed_count, pname);
         PkgdTxStep step;
         memset(&step, 0, sizeof(step));
         step.action = PKGD_STEP_ERASE;
         step.pkg_name = strdup(pname);
-        if (oldp) step.old_pkg = clone_pkg_meta(oldp);
+        if (oldp) {
+            step.old_pkg = clone_pkg_meta(oldp);
+            if (step.old_pkg) (void)pkgd_db_load_pkg_files(db, step.old_pkg);
+        }
         if (step_count == step_cap) {
             size_t ncap = (step_cap == 0) ? 8 : (step_cap * 2);
             PkgdTxStep* ns = realloc(steps, ncap * sizeof(PkgdTxStep));
@@ -735,23 +1068,54 @@ static void solve_sb_append(char** buf, size_t* len, size_t* cap, const char* s)
     *len += slen;
 }
 
+static void emit_update_row(char** buf,
+                            size_t* len,
+                            size_t* cap,
+                            int as_json,
+                            int* updates,
+                            const char* name,
+                            const char* inst_evr,
+                            const char* best_evr,
+                            const char* best_repo) {
+    if (as_json) {
+        if (*updates > 0) solve_sb_append(buf, len, cap, ",");
+        solve_sb_append(buf, len, cap, "{\"name\":");
+        pkgd_json_append_escaped(buf, len, cap, name);
+        solve_sb_append(buf, len, cap, ",\"installed\":");
+        pkgd_json_append_escaped(buf, len, cap, inst_evr);
+        solve_sb_append(buf, len, cap, ",\"available\":");
+        pkgd_json_append_escaped(buf, len, cap, best_evr);
+        solve_sb_append(buf, len, cap, ",\"repo\":");
+        pkgd_json_append_escaped(buf, len, cap, best_repo);
+        solve_sb_append(buf, len, cap, "}");
+    } else {
+        if (*updates == 0) {
+            solve_sb_append(buf, len, cap, "Package              | Installed       | Available       | Repository\n");
+            solve_sb_append(buf, len, cap, "---------------------+-----------------+-----------------+-----------\n");
+        }
+        char line[512];
+        snprintf(line, sizeof(line), "%-20s | %-15s | %-15s | %s\n",
+                 name, inst_evr, best_evr, best_repo);
+        solve_sb_append(buf, len, cap, line);
+    }
+    (*updates)++;
+}
+
 int pkgd_solve_check_update(sqlite3* db,
                             int as_json,
                             char** out_text,
                             char* err,
                             size_t err_sz) {
-    PkgPackage* installed = NULL;
-    size_t installed_count = 0;
-    if (pkgd_db_load_installed(db, &installed, &installed_count) != 0) {
-        snprintf(err, err_sz, "failed to load installed packages");
-        return -1;
-    }
-    PkgCachedEntry* cached = NULL;
-    size_t cached_count = 0;
-    if (pkgd_db_load_repo_cache(db, &cached, &cached_count) != 0) {
-        for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-        free(installed);
-        snprintf(err, err_sz, "failed to load repository cache");
+    /* Single indexed SQL JOIN: zero pkg_files N+1 reads and zero meta_json parsing */
+    sqlite3_stmt* st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT p.name, p.version, p.release, r.version, r.release, r.repo_name "
+            "FROM packages p "
+            "JOIN repo_cache r ON r.name = p.name "
+            "ORDER BY p.name",
+            -1, &st, NULL) != SQLITE_OK) {
+        snprintf(err, err_sz, "failed querying package updates");
         return -1;
     }
 
@@ -762,60 +1126,51 @@ int pkgd_solve_check_update(sqlite3* db,
     int updates = 0;
     if (as_json) solve_sb_append(&buf, &len, &cap, "[");
 
-    for (size_t i = 0; i < installed_count; i++) {
-        char inst_evr[128];
-        snprintf(inst_evr, sizeof(inst_evr), "%s-%lld",
-                 installed[i].version ? installed[i].version : "0",
-                 (long long)installed[i].release);
-        const PkgCachedEntry* best = NULL;
-        char best_evr[128] = "";
-        for (size_t c = 0; c < cached_count; c++) {
-            if (!cached[c].pkg.name || strcmp(cached[c].pkg.name, installed[i].name) != 0) continue;
-            char cand_evr[128];
-            snprintf(cand_evr, sizeof(cand_evr), "%s-%lld",
-                     cached[c].pkg.version ? cached[c].pkg.version : "0",
-                     (long long)cached[c].pkg.release);
-            if (!best) {
-                if (pool_evrcmp_str(pool, cand_evr, inst_evr, EVRCMP_COMPARE) > 0) {
-                    best = &cached[c];
-                    snprintf(best_evr, sizeof(best_evr), "%s", cand_evr);
-                }
-            } else if (pool_evrcmp_str(pool, cand_evr, best_evr, EVRCMP_COMPARE) > 0) {
-                best = &cached[c];
-                snprintf(best_evr, sizeof(best_evr), "%s", cand_evr);
+    char cur_name[256] = {0};
+    char cur_inst_evr[128] = {0};
+    char best_evr[128] = {0};
+    char best_repo[128] = {0};
+    int have_best = 0;
+
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char* name = (const char*)sqlite3_column_text(st, 0);
+        const char* iver = (const char*)sqlite3_column_text(st, 1);
+        int64_t irel = sqlite3_column_int64(st, 2);
+        const char* rver = (const char*)sqlite3_column_text(st, 3);
+        int64_t rrel = sqlite3_column_int64(st, 4);
+        const char* rrepo = (const char*)sqlite3_column_text(st, 5);
+        if (!name) continue;
+
+        if (cur_name[0] != '\0' && strcmp(cur_name, name) != 0) {
+            if (have_best) {
+                emit_update_row(&buf, &len, &cap, as_json, &updates,
+                                cur_name, cur_inst_evr, best_evr, best_repo);
             }
+            have_best = 0;
+            cur_name[0] = '\0';
         }
-        if (best) {
-            if (as_json) {
-                if (updates > 0) solve_sb_append(&buf, &len, &cap, ",");
-                solve_sb_append(&buf, &len, &cap, "{\"name\":");
-                pkgd_json_append_escaped(&buf, &len, &cap, installed[i].name);
-                solve_sb_append(&buf, &len, &cap, ",\"installed\":");
-                pkgd_json_append_escaped(&buf, &len, &cap, inst_evr);
-                solve_sb_append(&buf, &len, &cap, ",\"available\":");
-                pkgd_json_append_escaped(&buf, &len, &cap, best_evr);
-                solve_sb_append(&buf, &len, &cap, ",\"repo\":");
-                pkgd_json_append_escaped(&buf, &len, &cap, best->repo_name);
-                solve_sb_append(&buf, &len, &cap, "}");
-            } else {
-                if (updates == 0) {
-                    solve_sb_append(&buf, &len, &cap, "Package              | Installed       | Available       | Repository\n");
-                    solve_sb_append(&buf, &len, &cap, "---------------------+-----------------+-----------------+-----------\n");
-                }
-                char line[512];
-                snprintf(line, sizeof(line), "%-20s | %-15s | %-15s | %s\n",
-                         installed[i].name, inst_evr, best_evr,
-                         best->repo_name ? best->repo_name : "");
-                solve_sb_append(&buf, &len, &cap, line);
-            }
-            updates++;
+        if (cur_name[0] == '\0') {
+            snprintf(cur_name, sizeof(cur_name), "%s", name);
+            snprintf(cur_inst_evr, sizeof(cur_inst_evr), "%s-%lld",
+                     iver ? iver : "0", (long long)irel);
+        }
+
+        char cand_evr[128];
+        snprintf(cand_evr, sizeof(cand_evr), "%s-%lld", rver ? rver : "0", (long long)rrel);
+        const char* cmp_against = have_best ? best_evr : cur_inst_evr;
+        if (pool_evrcmp_str(pool, cand_evr, cmp_against, EVRCMP_COMPARE) > 0) {
+            snprintf(best_evr, sizeof(best_evr), "%s", cand_evr);
+            snprintf(best_repo, sizeof(best_repo), "%s", rrepo ? rrepo : "");
+            have_best = 1;
         }
     }
+    if (cur_name[0] != '\0' && have_best) {
+        emit_update_row(&buf, &len, &cap, as_json, &updates,
+                        cur_name, cur_inst_evr, best_evr, best_repo);
+    }
 
+    sqlite3_finalize(st);
     pool_free(pool);
-    pkgd_cached_entries_free(cached, cached_count);
-    for (size_t j = 0; j < installed_count; j++) pkg_package_free(&installed[j]);
-    free(installed);
 
     if (as_json) {
         solve_sb_append(&buf, &len, &cap, "]\n");

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include "libneva.h"
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,11 @@
 #define INITD_CONTROL_READY       1U
 #define PKGD_CLIENT_IO_TIMEOUT_S  30
 #define PKGD_CLIENT_IO_TIMEOUT_MS (PKGD_CLIENT_IO_TIMEOUT_S * 1000)
+#define PKGD_MAX_WORKERS          8
+
+static pthread_mutex_t g_db_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_worker_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_active_workers = 0;
 
 static void notify_initd_ready(void) {
     NevaStartupHandleV1 rec;
@@ -51,13 +57,17 @@ static int wait_client_io(int fd, short events) {
 }
 
 static int read_exact(int fd, void* buf, size_t len) {
+    /* Client socket has SO_RCVTIMEO; read directly and only poll() on EAGAIN. */
     uint8_t* p = buf;
     size_t got = 0;
     while (got < len) {
-        if (wait_client_io(fd, POLLIN) != 0) return -1;
         ssize_t r = read(fd, p + got, len - got);
         if (r < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (wait_client_io(fd, POLLIN) != 0) return -1;
+                continue;
+            }
             return -1;
         }
         if (r == 0) return -1;
@@ -67,13 +77,17 @@ static int read_exact(int fd, void* buf, size_t len) {
 }
 
 static int write_exact(int fd, const void* buf, size_t len) {
+    /* Client socket has SO_SNDTIMEO; write directly and only poll() on EAGAIN. */
     const uint8_t* p = buf;
     size_t sent = 0;
     while (sent < len) {
-        if (wait_client_io(fd, POLLOUT) != 0) return -1;
         ssize_t w = write(fd, p + sent, len - sent);
         if (w < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (wait_client_io(fd, POLLOUT) != 0) return -1;
+                continue;
+            }
             return -1;
         }
         if (w == 0) return -1;
@@ -286,11 +300,23 @@ static void handle_install_or_upgrade(sqlite3* db,
         send_resp(fd, -1, "out of memory\n");
         return;
     }
+    int is_dry_run = (req_flags & PKGD_REQ_FLAG_DRY_RUN) != 0;
+    const char* local_stage_dir = PKGD_STAGE_DIR "/local-tmp";
+    if (!is_dry_run) {
+        pkgd_remove_dir_tree(local_stage_dir);
+        if (pkgd_ensure_dir(local_stage_dir) != 0) {
+            free(pkgs);
+            send_resp(fd, -1, "cannot create local staging directory\n");
+            return;
+        }
+    }
+    size_t tx_mem_budget = PKGD_TX_MEM_BUDGET;
     char err[512] = {0};
     for (uint32_t i = 0; i < count; i++) {
         if (off > payload_len || payload_len - off < 4U) {
             for (uint32_t j = 0; j < i; j++) pkg_package_free(&pkgs[j]);
             free(pkgs);
+            if (!is_dry_run) pkgd_remove_dir_tree(local_stage_dir);
             send_resp(fd, -1, "truncated package stream\n");
             return;
         }
@@ -299,12 +325,19 @@ static void handle_install_or_upgrade(sqlite3* db,
         if (blen > payload_len - off) {
             for (uint32_t j = 0; j < i; j++) pkg_package_free(&pkgs[j]);
             free(pkgs);
+            if (!is_dry_run) pkgd_remove_dir_tree(local_stage_dir);
             send_resp(fd, -1, "truncated package blob\n");
             return;
         }
-        if (spkg_load_and_verify(payload + off, blen, PKGD_KEYS_PATH, &pkgs[i], err, sizeof(err)) != 0) {
+        if (spkg_load_and_verify_ex(payload + off, blen, PKGD_KEYS_PATH,
+                                    is_dry_run ? 1 : 0,
+                                    is_dry_run ? NULL : local_stage_dir,
+                                    (size_t)i,
+                                    is_dry_run ? NULL : &tx_mem_budget,
+                                    &pkgs[i], err, sizeof(err)) != 0) {
             for (uint32_t j = 0; j < i; j++) pkg_package_free(&pkgs[j]);
             free(pkgs);
+            if (!is_dry_run) pkgd_remove_dir_tree(local_stage_dir);
             char msg[600];
             snprintf(msg, sizeof(msg), "verification failed: %s\n", err);
             send_resp(fd, -1, msg);
@@ -318,13 +351,14 @@ static void handle_install_or_upgrade(sqlite3* db,
     if (pkgd_solve_install_or_upgrade(db, pkgs, count, is_upgrade, &steps, &step_count, err, sizeof(err)) != 0) {
         for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
         free(pkgs);
+        if (!is_dry_run) pkgd_remove_dir_tree(local_stage_dir);
         char msg[600];
         snprintf(msg, sizeof(msg), "solve failed: %s\n", err);
         send_resp(fd, -1, msg);
         return;
     }
 
-    if ((req_flags & PKGD_REQ_FLAG_DRY_RUN) != 0) {
+    if (is_dry_run) {
         char* preview = NULL;
         int show_dry_footer = ((req_flags & PKGD_REQ_FLAG_PREVIEW) == 0);
         (void)pkgd_format_tx_preview(is_upgrade ? "upgrade" : "install", steps, step_count, NULL,
@@ -340,11 +374,13 @@ static void handle_install_or_upgrade(sqlite3* db,
     send_progress(fd, req_flags, "Staging & applying transaction...\n");
     int64_t tx_id = 0;
     char notes[1024] = {0};
-    if (pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id,
-                        notes, sizeof(notes), err, sizeof(err)) != 0) {
-        pkgd_steps_free(steps, step_count);
-        for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
-        free(pkgs);
+    int txrc = pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count, &tx_id,
+                               notes, sizeof(notes), err, sizeof(err));
+    pkgd_remove_dir_tree(local_stage_dir);
+    pkgd_steps_free(steps, step_count);
+    for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
+    free(pkgs);
+    if (txrc != 0) {
         char msg[600];
         snprintf(msg, sizeof(msg), "transaction failed: %s\n", err);
         send_resp(fd, -1, msg);
@@ -354,9 +390,6 @@ static void handle_install_or_upgrade(sqlite3* db,
     char out[1536];
     snprintf(out, sizeof(out), "%sTransaction %lld committed (%zu package(s)).\n",
              notes, (long long)tx_id, step_count);
-    pkgd_steps_free(steps, step_count);
-    for (uint32_t i = 0; i < count; i++) pkg_package_free(&pkgs[i]);
-    free(pkgs);
     send_resp(fd, 0, out);
 }
 
@@ -467,7 +500,7 @@ static int split_newline_names(const char* arg, char** out_buf, char*** out_name
     return 0;
 }
 
-static void handle_client(sqlite3* db, int cfd) {
+static void handle_client(sqlite3* rw_db, int cfd, int allow_concurrent_ro) {
     struct timeval tv;
     tv.tv_sec = PKGD_CLIENT_IO_TIMEOUT_S;
     tv.tv_usec = 0;
@@ -480,7 +513,8 @@ static void handle_client(sqlite3* db, int cfd) {
         send_resp(cfd, -1, "invalid protocol magic\n");
         return;
     }
-    if (cmd_is_mutating(req.cmd)) {
+    int mutating = cmd_is_mutating(req.cmd);
+    if (mutating) {
         char auth_err[192] = {0};
         if (verify_peer_root(cfd, auth_err, sizeof(auth_err)) != 0) {
             send_resp(cfd, -1, auth_err);
@@ -505,6 +539,26 @@ static void handle_client(sqlite3* db, int cfd) {
         payload[req.payload_len] = '\0';
     }
     const char* arg = payload ? (const char*)payload : "";
+
+    /* In WAL mode, read-only queries use a dedicated read-only SQLite connection so they
+     * execute concurrently with active downloads/installs without contending on g_db_mutex. */
+    sqlite3* db = rw_db;
+    sqlite3* ro_db = NULL;
+    int locked_rw = 0;
+    if (allow_concurrent_ro && !mutating) {
+        char db_err[128] = {0};
+        if (pkgd_db_open_readonly(&ro_db, db_err, sizeof(db_err)) == 0) {
+            db = ro_db;
+        } else {
+            pthread_mutex_lock(&g_db_mutex);
+            locked_rw = 1;
+            db = rw_db;
+        }
+    } else if (allow_concurrent_ro) {
+        pthread_mutex_lock(&g_db_mutex);
+        locked_rw = 1;
+        db = rw_db;
+    }
 
     char* text = NULL;
     char err[512] = {0};
@@ -703,21 +757,18 @@ static void handle_client(sqlite3* db, int cfd) {
             send_resp(cfd, -1, "no package names specified\n");
             break;
         }
-        PkgCachedEntry* cached = NULL;
-        size_t cached_count = 0;
-        if (pkgd_db_load_repo_cache(db, &cached, &cached_count) != 0 || cached_count == 0) {
-            pkgd_cached_entries_free(cached, cached_count);
+        PkgdTxStep* steps = NULL;
+        size_t step_count = 0;
+        PkgCachedEntry* owned_sources = NULL;
+        int src_rc = pkgd_solve_remote_fast(db, names, name_count, is_upgrade,
+                                            &steps, &step_count, &owned_sources, err, sizeof(err));
+        if (src_rc == 1) {
             free(names);
             free(names_buf);
             send_resp(cfd, -1, "repository cache is empty; run 'pkg update' first\n");
             break;
         }
-        PkgdTxStep* steps = NULL;
-        size_t step_count = 0;
-        const PkgCachedEntry** sources = NULL;
-        if (pkgd_solve_remote(db, cached, cached_count, names, name_count, is_upgrade,
-                              &steps, &step_count, &sources, err, sizeof(err)) != 0) {
-            pkgd_cached_entries_free(cached, cached_count);
+        if (src_rc != 0) {
             free(names);
             free(names_buf);
             char msg[600];
@@ -728,11 +779,24 @@ static void handle_client(sqlite3* db, int cfd) {
         if (step_count == 0) {
             free(names);
             free(names_buf);
-            free(sources);
-            pkgd_cached_entries_free(cached, cached_count);
+            pkgd_cached_entries_free(owned_sources, step_count);
             send_resp_flags(cfd, 0, PKGD_RESP_FLAG_NOOP,
                             as_json ? "{\"op\":\"remote\",\"steps\":[]}\n" : "Nothing to do.\n");
             break;
+        }
+        const PkgCachedEntry** sources = calloc(step_count, sizeof(PkgCachedEntry*));
+        if (!sources) {
+            free(names);
+            free(names_buf);
+            pkgd_steps_free(steps, step_count);
+            pkgd_cached_entries_free(owned_sources, step_count);
+            send_resp(cfd, -1, "out of memory\n");
+            break;
+        }
+        for (size_t i = 0; i < step_count; i++) {
+            sources[i] = (steps[i].action != PKGD_STEP_ERASE && owned_sources[i].filename)
+                             ? &owned_sources[i]
+                             : NULL;
         }
         if (dry_run) {
             (void)pkgd_format_tx_preview(is_upgrade ? "upgrade" : "install",
@@ -741,7 +805,7 @@ static void handle_client(sqlite3* db, int cfd) {
             free(names_buf);
             pkgd_steps_free(steps, step_count);
             free(sources);
-            pkgd_cached_entries_free(cached, cached_count);
+            pkgd_cached_entries_free(owned_sources, step_count);
             send_resp(cfd, 0, text ? text : "");
             free(text);
             break;
@@ -751,7 +815,7 @@ static void handle_client(sqlite3* db, int cfd) {
             free(names_buf);
             pkgd_steps_free(steps, step_count);
             free(sources);
-            pkgd_cached_entries_free(cached, cached_count);
+            pkgd_cached_entries_free(owned_sources, step_count);
             char msg[600];
             snprintf(msg, sizeof(msg), "transaction failed: %s\n", err);
             send_resp(cfd, -1, msg);
@@ -764,7 +828,7 @@ static void handle_client(sqlite3* db, int cfd) {
             free(names_buf);
             pkgd_steps_free(steps, step_count);
             free(sources);
-            pkgd_cached_entries_free(cached, cached_count);
+            pkgd_cached_entries_free(owned_sources, step_count);
             send_resp(cfd, -1, "transaction failed: cannot create download staging directory\n");
             break;
         }
@@ -772,6 +836,7 @@ static void handle_client(sqlite3* db, int cfd) {
         for (size_t i = 0; i < step_count; i++) {
             if (sources[i]) dl_total++;
         }
+        size_t tx_mem_budget = PKGD_TX_MEM_BUDGET;
         size_t dl_idx = 0;
         int dl_ok = 1;
         for (size_t i = 0; i < step_count; i++) {
@@ -785,7 +850,9 @@ static void handle_client(sqlite3* db, int cfd) {
                 send_progress(cfd, req.flags, pmsg);
                 steps[i].new_pkg = calloc(1, sizeof(PkgPackage));
                 if (!steps[i].new_pkg ||
-                    pkgd_download_and_verify_spkg_to_dir(sources[i], dl_stage_dir, i, steps[i].new_pkg, err, sizeof(err)) != 0) {
+                    pkgd_download_and_verify_spkg_to_dir_budget(sources[i], dl_stage_dir, i,
+                                                                &tx_mem_budget, steps[i].new_pkg,
+                                                                err, sizeof(err)) != 0) {
                     dl_ok = 0;
                     break;
                 }
@@ -805,6 +872,8 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         free(names);
         free(names_buf);
+        free(sources);
+        pkgd_cached_entries_free(owned_sources, step_count);
         if (!dl_ok) {
             pkgd_remove_dir_tree(dl_stage_dir);
             for (size_t i = 0; i < step_count; i++) {
@@ -814,8 +883,6 @@ static void handle_client(sqlite3* db, int cfd) {
                 }
             }
             pkgd_steps_free(steps, step_count);
-            free(sources);
-            pkgd_cached_entries_free(cached, cached_count);
             char msg[600];
             snprintf(msg, sizeof(msg), "download/verify failed: %s\n", err);
             send_resp(cfd, -1, msg);
@@ -823,8 +890,8 @@ static void handle_client(sqlite3* db, int cfd) {
         }
         int64_t tx_id = 0;
         char notes[1024] = {0};
-        int txrc = pkgd_execute_tx(db, is_upgrade ? "upgrade" : "install", steps, step_count,
-                                   &tx_id, notes, sizeof(notes), err, sizeof(err));
+        int txrc = pkgd_execute_tx_ex(db, is_upgrade ? "upgrade" : "install", steps, step_count,
+                                      1, &tx_id, notes, sizeof(notes), err, sizeof(err));
         pkgd_remove_dir_tree(dl_stage_dir);
         for (size_t i = 0; i < step_count; i++) {
             if (steps[i].new_pkg) {
@@ -833,8 +900,6 @@ static void handle_client(sqlite3* db, int cfd) {
             }
         }
         pkgd_steps_free(steps, step_count);
-        free(sources);
-        pkgd_cached_entries_free(cached, cached_count);
         if (txrc != 0) {
             char msg[600];
             snprintf(msg, sizeof(msg), "transaction failed: %s\n", err);
@@ -916,7 +981,27 @@ static void handle_client(sqlite3* db, int cfd) {
         send_resp(cfd, -1, "unknown command\n");
         break;
     }
+    if (ro_db) pkgd_db_close(ro_db);
+    if (locked_rw) pthread_mutex_unlock(&g_db_mutex);
     free(payload);
+}
+
+typedef struct {
+    sqlite3* rw_db;
+    int cfd;
+} ClientWorkerArg;
+
+static void* client_worker_main(void* arg) {
+    ClientWorkerArg* w = (ClientWorkerArg*)arg;
+    sqlite3* rw_db = w->rw_db;
+    int cfd = w->cfd;
+    free(w);
+    handle_client(rw_db, cfd, 1);
+    close(cfd);
+    pthread_mutex_lock(&g_worker_mutex);
+    g_active_workers--;
+    pthread_mutex_unlock(&g_worker_mutex);
+    return NULL;
 }
 
 int main(void) {
@@ -960,6 +1045,7 @@ int main(void) {
         return 1;
     }
 
+    int wal_concurrent = pkgd_db_is_wal_mode();
     fprintf(stderr, "pkgd: ready on %s\n", PKGD_SOCK_PATH);
     notify_initd_ready();
 
@@ -969,7 +1055,37 @@ int main(void) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_client(db, cfd);
+        if (wal_concurrent) {
+            int spawn_slot = 0;
+            pthread_mutex_lock(&g_worker_mutex);
+            if (g_active_workers < PKGD_MAX_WORKERS) {
+                g_active_workers++;
+                spawn_slot = 1;
+            }
+            pthread_mutex_unlock(&g_worker_mutex);
+            if (spawn_slot) {
+                ClientWorkerArg* warg = malloc(sizeof(ClientWorkerArg));
+                if (warg) {
+                    warg->rw_db = db;
+                    warg->cfd = cfd;
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    pthread_attr_setstacksize(&attr, 262144U);
+                    pthread_t tid;
+                    if (pthread_create(&tid, &attr, client_worker_main, warg) == 0) {
+                        pthread_attr_destroy(&attr);
+                        continue;
+                    }
+                    pthread_attr_destroy(&attr);
+                    free(warg);
+                }
+                pthread_mutex_lock(&g_worker_mutex);
+                g_active_workers--;
+                pthread_mutex_unlock(&g_worker_mutex);
+            }
+        }
+        handle_client(db, cfd, wal_concurrent);
         close(cfd);
     }
 

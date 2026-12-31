@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <netdb.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
@@ -19,12 +20,18 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #define HTTP_MAX_BODY        (16U * 1024U * 1024U)
 #define HTTP_MAX_STREAM_BODY (512ULL * 1024ULL * 1024ULL)
 #define HTTP_MAX_REDIRECTS   3
 #define HTTP_IO_TIMEOUT_SEC  30
 #define HTTP_IO_TIMEOUT_MS   (HTTP_IO_TIMEOUT_SEC * 1000)
+#define HTTP_STREAM_BUF_SZ   262144U
+#define HTTP_KA_POOL_SIZE    4
+#define HTTP_TLS_SESS_SLOTS  8
+#define HTTP_DNS_CACHE_SLOTS 16
+#define HTTP_DNS_TTL_SEC     120
 
 typedef struct {
     int fd;
@@ -32,12 +39,33 @@ typedef struct {
     int is_https;
     char host[256];
     char port[16];
+    uint64_t lru;
 } HttpKeepAlive;
+
+typedef struct {
+    SSL_SESSION* sess;
+    char host[256];
+    char port[16];
+    uint64_t lru;
+} TlsSessEntry;
+
+typedef struct {
+    char host[256];
+    struct in_addr addr4;
+    time_t expires;
+    int valid;
+} DnsCacheEntry;
 
 static SSL_CTX* g_ssl_ctx = NULL;
 static time_t g_ca_mtime = 0;
 static off_t g_ca_size = 0;
-static HttpKeepAlive g_ka = {.fd = -1, .ssl = NULL, .is_https = 0, .host = {0}, .port = {0}};
+static uint64_t g_ka_lru_seq = 0;
+static HttpKeepAlive g_ka_pool[HTTP_KA_POOL_SIZE] = {
+    {.fd = -1}, {.fd = -1}, {.fd = -1}, {.fd = -1},
+};
+static TlsSessEntry g_tls_sess[HTTP_TLS_SESS_SLOTS];
+static uint64_t g_tls_sess_lru = 0;
+static DnsCacheEntry g_dns_cache[HTTP_DNS_CACHE_SLOTS];
 
 static void close_transport(int fd, SSL* ssl) {
     if (ssl) {
@@ -49,45 +77,159 @@ static void close_transport(int fd, SSL* ssl) {
     }
 }
 
-static void ka_close(void) {
-    if (g_ka.fd >= 0 || g_ka.ssl != NULL) {
-        close_transport(g_ka.fd, g_ka.ssl);
-        g_ka.fd = -1;
-        g_ka.ssl = NULL;
-        g_ka.is_https = 0;
-        g_ka.host[0] = '\0';
-        g_ka.port[0] = '\0';
+static void ka_close_slot(HttpKeepAlive* slot) {
+    if (slot->fd >= 0 || slot->ssl != NULL) {
+        close_transport(slot->fd, slot->ssl);
+        slot->fd = -1;
+        slot->ssl = NULL;
+        slot->is_https = 0;
+        slot->host[0] = '\0';
+        slot->port[0] = '\0';
+        slot->lru = 0;
     }
+}
+
+static void ka_close_all(void) {
+    for (int i = 0; i < HTTP_KA_POOL_SIZE; i++) {
+        ka_close_slot(&g_ka_pool[i]);
+    }
+}
+
+static void tls_sess_clear_all(void) {
+    for (int i = 0; i < HTTP_TLS_SESS_SLOTS; i++) {
+        if (g_tls_sess[i].sess) {
+            SSL_SESSION_free(g_tls_sess[i].sess);
+            g_tls_sess[i].sess = NULL;
+        }
+        g_tls_sess[i].host[0] = '\0';
+        g_tls_sess[i].port[0] = '\0';
+        g_tls_sess[i].lru = 0;
+    }
+}
+
+static SSL_SESSION* tls_sess_get(const char* host, const char* port) {
+    for (int i = 0; i < HTTP_TLS_SESS_SLOTS; i++) {
+        if (g_tls_sess[i].sess &&
+            strcmp(g_tls_sess[i].host, host) == 0 &&
+            strcmp(g_tls_sess[i].port, port) == 0) {
+            g_tls_sess[i].lru = ++g_tls_sess_lru;
+            return g_tls_sess[i].sess;
+        }
+    }
+    return NULL;
+}
+
+static void tls_sess_put(const char* host, const char* port, SSL* ssl) {
+    SSL_SESSION* s = SSL_get1_session(ssl);
+    if (!s) return;
+    int target = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < HTTP_TLS_SESS_SLOTS; i++) {
+        if (g_tls_sess[i].sess &&
+            strcmp(g_tls_sess[i].host, host) == 0 &&
+            strcmp(g_tls_sess[i].port, port) == 0) {
+            target = i;
+            break;
+        }
+        if (!g_tls_sess[i].sess) {
+            target = i;
+            oldest = 0;
+            break;
+        }
+        if (g_tls_sess[i].lru < oldest) {
+            oldest = g_tls_sess[i].lru;
+            target = i;
+        }
+    }
+    if (g_tls_sess[target].sess) SSL_SESSION_free(g_tls_sess[target].sess);
+    g_tls_sess[target].sess = s;
+    snprintf(g_tls_sess[target].host, sizeof(g_tls_sess[target].host), "%s", host);
+    snprintf(g_tls_sess[target].port, sizeof(g_tls_sess[target].port), "%s", port);
+    g_tls_sess[target].lru = ++g_tls_sess_lru;
 }
 
 static int ka_take(int is_https, const char* host, const char* port, int* out_fd, SSL** out_ssl) {
-    if (g_ka.fd < 0) return 0;
-    if (g_ka.is_https != is_https || strcmp(g_ka.host, host) != 0 || strcmp(g_ka.port, port) != 0) {
-        ka_close();
-        return 0;
+    for (int i = 0; i < HTTP_KA_POOL_SIZE; i++) {
+        HttpKeepAlive* slot = &g_ka_pool[i];
+        if (slot->fd < 0) continue;
+        if (slot->is_https != is_https || strcmp(slot->host, host) != 0 || strcmp(slot->port, port) != 0) {
+            continue;
+        }
+        struct pollfd pfd = {.fd = slot->fd, .events = POLLIN, .revents = 0};
+        int prc = poll(&pfd, 1, 0);
+        if (prc < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLIN)) != 0) {
+            ka_close_slot(slot);
+            continue;
+        }
+        *out_fd = slot->fd;
+        *out_ssl = slot->ssl;
+        slot->fd = -1;
+        slot->ssl = NULL;
+        slot->host[0] = '\0';
+        slot->port[0] = '\0';
+        slot->lru = 0;
+        return 1;
     }
-    struct pollfd pfd = {.fd = g_ka.fd, .events = POLLIN, .revents = 0};
-    int prc = poll(&pfd, 1, 0);
-    if (prc < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLIN)) != 0) {
-        ka_close();
-        return 0;
-    }
-    *out_fd = g_ka.fd;
-    *out_ssl = g_ka.ssl;
-    g_ka.fd = -1;
-    g_ka.ssl = NULL;
-    g_ka.host[0] = '\0';
-    g_ka.port[0] = '\0';
-    return 1;
+    return 0;
 }
 
 static void ka_put(int fd, SSL* ssl, int is_https, const char* host, const char* port) {
-    ka_close();
-    g_ka.fd = fd;
-    g_ka.ssl = ssl;
-    g_ka.is_https = is_https;
-    snprintf(g_ka.host, sizeof(g_ka.host), "%s", host);
-    snprintf(g_ka.port, sizeof(g_ka.port), "%s", port);
+    int target = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < HTTP_KA_POOL_SIZE; i++) {
+        if (g_ka_pool[i].fd < 0) {
+            target = i;
+            break;
+        }
+        if (g_ka_pool[i].lru < oldest) {
+            oldest = g_ka_pool[i].lru;
+            target = i;
+        }
+    }
+    ka_close_slot(&g_ka_pool[target]);
+    g_ka_pool[target].fd = fd;
+    g_ka_pool[target].ssl = ssl;
+    g_ka_pool[target].is_https = is_https;
+    snprintf(g_ka_pool[target].host, sizeof(g_ka_pool[target].host), "%s", host);
+    snprintf(g_ka_pool[target].port, sizeof(g_ka_pool[target].port), "%s", port);
+    g_ka_pool[target].lru = ++g_ka_lru_seq;
+}
+
+static int dns_resolve_ipv4_cached(const char* host, struct in_addr* out_addr) {
+    if (inet_pton(AF_INET, host, out_addr) == 1) return 0;
+    time_t now = time(NULL);
+    for (int i = 0; i < HTTP_DNS_CACHE_SLOTS; i++) {
+        if (g_dns_cache[i].valid && g_dns_cache[i].expires > now &&
+            strcmp(g_dns_cache[i].host, host) == 0) {
+            *out_addr = g_dns_cache[i].addr4;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void dns_cache_put(const char* host, struct in_addr addr4) {
+    time_t now = time(NULL);
+    int slot = 0;
+    time_t oldest = now + HTTP_DNS_TTL_SEC + 1;
+    for (int i = 0; i < HTTP_DNS_CACHE_SLOTS; i++) {
+        if (g_dns_cache[i].valid && strcmp(g_dns_cache[i].host, host) == 0) {
+            slot = i;
+            break;
+        }
+        if (!g_dns_cache[i].valid || g_dns_cache[i].expires <= now) {
+            slot = i;
+            break;
+        }
+        if (g_dns_cache[i].expires < oldest) {
+            oldest = g_dns_cache[i].expires;
+            slot = i;
+        }
+    }
+    snprintf(g_dns_cache[slot].host, sizeof(g_dns_cache[slot].host), "%s", host);
+    g_dns_cache[slot].addr4 = addr4;
+    g_dns_cache[slot].expires = now + HTTP_DNS_TTL_SEC;
+    g_dns_cache[slot].valid = 1;
 }
 
 static int parse_http_url(const char* url,
@@ -242,7 +384,8 @@ static SSL_CTX* get_shared_ssl_ctx(char* err, size_t err_sz) {
         return NULL;
     }
     if (g_ssl_ctx) {
-        ka_close();
+        ka_close_all();
+        tls_sess_clear_all();
         SSL_CTX_free(g_ssl_ctx);
     }
     g_ssl_ctx = ctx;
@@ -251,7 +394,7 @@ static SSL_CTX* get_shared_ssl_ctx(char* err, size_t err_sz) {
     return g_ssl_ctx;
 }
 
-static int tls_connect_fd(int fd, const char* host, SSL** out_ssl, char* err, size_t err_sz) {
+static int tls_connect_fd(int fd, const char* host, const char* port, SSL** out_ssl, char* err, size_t err_sz) {
     *out_ssl = NULL;
     SSL_CTX* ctx = get_shared_ssl_ctx(err, err_sz);
     if (!ctx) return -1;
@@ -286,6 +429,11 @@ static int tls_connect_fd(int fd, const char* host, SSL** out_ssl, char* err, si
         }
     }
 
+    SSL_SESSION* cached_sess = tls_sess_get(host, port);
+    if (cached_sess) {
+        (void)SSL_set_session(ssl, cached_sess);
+    }
+
     if (SSL_connect(ssl) != 1) {
         long vr = SSL_get_verify_result(ssl);
         if (vr != X509_V_OK) {
@@ -311,6 +459,7 @@ static int tls_connect_fd(int fd, const char* host, SSL** out_ssl, char* err, si
         return -1;
     }
 
+    tls_sess_put(host, port, ssl);
     *out_ssl = ssl;
     return 0;
 }
@@ -333,27 +482,51 @@ static int open_connection(int is_https,
         return 0;
     }
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = NULL;
-    int grc = getaddrinfo(host, port, &hints, &res);
-    if (grc != 0 || !res) {
-        snprintf(err, err_sz, "DNS lookup failed for %s: %s", host, gai_strerror(grc));
-        return -1;
+    int fd = -1;
+    struct in_addr cached_ip;
+    if (dns_resolve_ipv4_cached(host, &cached_ip) == 0) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((uint16_t)strtoul(port, NULL, 10));
+        sa.sin_addr = cached_ip;
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            set_socket_timeouts(fd);
+            if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) != 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
     }
 
-    int fd = -1;
-    for (struct addrinfo* ai = res; ai != NULL; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        set_socket_timeouts(fd);
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
+    if (fd < 0) {
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = NULL;
+        int grc = getaddrinfo(host, port, &hints, &res);
+        if (grc != 0 || !res) {
+            snprintf(err, err_sz, "DNS lookup failed for %s: %s", host, gai_strerror(grc));
+            return -1;
+        }
+        for (struct addrinfo* ai = res; ai != NULL; ai = ai->ai_next) {
+            fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (fd < 0) continue;
+            set_socket_timeouts(fd);
+            if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+                if (ai->ai_family == AF_INET && ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+                    const struct sockaddr_in* sin = (const struct sockaddr_in*)ai->ai_addr;
+                    dns_cache_put(host, sin->sin_addr);
+                }
+                break;
+            }
+            close(fd);
+            fd = -1;
+        }
+        freeaddrinfo(res);
     }
-    freeaddrinfo(res);
     if (fd < 0) {
         snprintf(err, err_sz, "connect(%s:%s) failed: %s", host, port, strerror(errno));
         return -1;
@@ -361,7 +534,7 @@ static int open_connection(int is_https,
 
     SSL* ssl = NULL;
     if (is_https) {
-        if (tls_connect_fd(fd, host, &ssl, err, err_sz) != 0) {
+        if (tls_connect_fd(fd, host, port, &ssl, err, err_sz) != 0) {
             close(fd);
             return -1;
         }
@@ -372,9 +545,9 @@ static int open_connection(int is_https,
 }
 
 static int transport_write_all(int fd, SSL* ssl, const char* buf, size_t len) {
+    /* Sockets carry SO_SNDTIMEO; write directly and only poll() on WANT_READ/WANT_WRITE/EAGAIN. */
     size_t off = 0;
     while (off < len) {
-        if (wait_fd_ready(fd, POLLOUT) != 0) return -1;
         ssize_t w = 0;
         if (ssl) {
             int r = SSL_write(ssl, buf + off, (int)(len - off));
@@ -384,7 +557,10 @@ static int transport_write_all(int fd, SSL* ssl, const char* buf, size_t len) {
                     if (wait_fd_ready(fd, POLLIN) != 0) return -1;
                     continue;
                 }
-                if (se == SSL_ERROR_WANT_WRITE) continue;
+                if (se == SSL_ERROR_WANT_WRITE) {
+                    if (wait_fd_ready(fd, POLLOUT) != 0) return -1;
+                    continue;
+                }
                 return -1;
             }
             w = (ssize_t)r;
@@ -392,6 +568,10 @@ static int transport_write_all(int fd, SSL* ssl, const char* buf, size_t len) {
             w = write(fd, buf + off, len - off);
             if (w < 0) {
                 if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (wait_fd_ready(fd, POLLOUT) != 0) return -1;
+                    continue;
+                }
                 return -1;
             }
             if (w == 0) return -1;
@@ -402,21 +582,22 @@ static int transport_write_all(int fd, SSL* ssl, const char* buf, size_t len) {
 }
 
 static ssize_t transport_read(int fd, SSL* ssl, uint8_t* buf, size_t cap, int* out_err) {
+    /* Sockets carry SO_RCVTIMEO; read directly without a per-chunk poll() IPC round-trip. */
     *out_err = 0;
     if (ssl) {
         for (;;) {
-            if (SSL_pending(ssl) <= 0) {
-                if (wait_fd_ready(fd, POLLIN) != 0) {
-                    *out_err = 1;
-                    return -1;
-                }
-            }
             int r = SSL_read(ssl, buf, (int)cap);
             if (r > 0) return (ssize_t)r;
             int se = SSL_get_error(ssl, r);
             if (se == SSL_ERROR_ZERO_RETURN) return 0;
             if (se == SSL_ERROR_SYSCALL && errno == 0 && ERR_peek_error() == 0) return 0;
-            if (se == SSL_ERROR_WANT_READ) continue;
+            if (se == SSL_ERROR_WANT_READ) {
+                if (SSL_pending(ssl) <= 0 && wait_fd_ready(fd, POLLIN) != 0) {
+                    *out_err = 1;
+                    return -1;
+                }
+                continue;
+            }
             if (se == SSL_ERROR_WANT_WRITE) {
                 if (wait_fd_ready(fd, POLLOUT) != 0) {
                     *out_err = 1;
@@ -429,13 +610,16 @@ static ssize_t transport_read(int fd, SSL* ssl, uint8_t* buf, size_t cap, int* o
         }
     }
     for (;;) {
-        if (wait_fd_ready(fd, POLLIN) != 0) {
-            *out_err = 1;
-            return -1;
-        }
         ssize_t n = read(fd, buf, cap);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (wait_fd_ready(fd, POLLIN) != 0) {
+                    *out_err = 1;
+                    return -1;
+                }
+                continue;
+            }
             *out_err = 1;
             return -1;
         }
@@ -449,6 +633,8 @@ typedef struct {
     int has_content_len;
     uint64_t content_len;
     int connection_close;
+    int is_gzip;
+    char etag[256];
     size_t hdr_end_off; /* offset of first body byte inside hdr_buf */
 } HttpRespMeta;
 
@@ -503,6 +689,7 @@ static int read_http_response_headers(int fd,
             snprintf(err, err_sz, "HTTP response headers too large");
             return -1;
         }
+        size_t scan_from = (total >= 3U) ? (total - 3U) : 0U;
         int rerr = 0;
         ssize_t n = transport_read(fd, ssl, hdr_buf + total, hdr_cap - total, &rerr);
         if (n < 0) {
@@ -511,7 +698,7 @@ static int read_http_response_headers(int fd,
         }
         if (n == 0) break;
         total += (size_t)n;
-        for (size_t i = 0; i + 3 < total; i++) {
+        for (size_t i = scan_from; i + 3 < total; i++) {
             if (hdr_buf[i] == '\r' && hdr_buf[i + 1] == '\n' &&
                 hdr_buf[i + 2] == '\r' && hdr_buf[i + 3] == '\n') {
                 sep = hdr_buf + i;
@@ -524,14 +711,9 @@ static int read_http_response_headers(int fd,
         return -1;
     }
 
-    size_t hdr_len = (size_t)(sep - hdr_buf);
-    char* hdrs = malloc(hdr_len + 1);
-    if (!hdrs) {
-        snprintf(err, err_sz, "out of memory");
-        return -1;
-    }
-    memcpy(hdrs, hdr_buf, hdr_len);
-    hdrs[hdr_len] = '\0';
+    /* Parse headers in-place directly inside hdr_buf (body starts at sep + 4) */
+    char* hdrs = (char*)hdr_buf;
+    *sep = '\0';
 
     int http_minor = 0;
     if (strncmp(hdrs, "HTTP/1.1 ", 9) == 0) {
@@ -541,7 +723,6 @@ static int read_http_response_headers(int fd,
         http_minor = 0;
         meta->status = atoi(hdrs + 9);
     } else {
-        free(hdrs);
         snprintf(err, err_sz, "invalid HTTP status line");
         return -1;
     }
@@ -559,12 +740,24 @@ static int read_http_response_headers(int fd,
             uint64_t cl = 0;
             if (parse_u64_strict(line + 15, &cl) != 0 ||
                 (meta->has_content_len && meta->content_len != cl)) {
-                free(hdrs);
                 snprintf(err, err_sz, "invalid Content-Length header");
                 return -1;
             }
             meta->has_content_len = 1;
             meta->content_len = cl;
+        } else if (strncasecmp(line, "Content-Encoding:", 17) == 0) {
+            if (strcasestr(line + 17, "gzip") != NULL) {
+                meta->is_gzip = 1;
+            }
+        } else if (strncasecmp(line, "ETag:", 5) == 0) {
+            const char* v = line + 5;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t vlen = strlen(v);
+            while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
+            if (vlen > 0 && vlen < sizeof(meta->etag)) {
+                memcpy(meta->etag, v, vlen);
+                meta->etag[vlen] = '\0';
+            }
         } else if (strncasecmp(line, "Connection:", 11) == 0) {
             if (strcasestr(line + 11, "close") != NULL) {
                 meta->connection_close = 1;
@@ -578,7 +771,6 @@ static int read_http_response_headers(int fd,
         }
         line = next;
     }
-    free(hdrs);
 
     meta->hdr_end_off = (size_t)(sep - hdr_buf) + 4U;
     *out_total = total;
@@ -757,14 +949,82 @@ static int decode_chunked_stream(HttpFileReader* r,
     }
 }
 
+static int inflate_gzip_body(const uint8_t* in,
+                             size_t in_len,
+                             uint8_t** out_buf,
+                             size_t* out_len,
+                             char* err,
+                             size_t err_sz) {
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+        snprintf(err, err_sz, "gzip inflate init failed");
+        return -1;
+    }
+    size_t cap = (in_len > 4096U) ? (in_len * 2U) : 8192U;
+    if (cap > HTTP_MAX_BODY) cap = HTTP_MAX_BODY;
+    uint8_t* out = malloc(cap);
+    if (!out) {
+        inflateEnd(&zs);
+        snprintf(err, err_sz, "out of memory");
+        return -1;
+    }
+    zs.next_in = (Bytef*)(uintptr_t)in;
+    zs.avail_in = (uInt)in_len;
+    size_t got = 0;
+    for (;;) {
+        if (got == cap) {
+            if (cap >= HTTP_MAX_BODY) {
+                free(out);
+                inflateEnd(&zs);
+                snprintf(err, err_sz, "decompressed HTTP body exceeds limit");
+                return -1;
+            }
+            size_t ncap = (cap > HTTP_MAX_BODY / 2U) ? HTTP_MAX_BODY : (cap * 2U);
+            uint8_t* nb = realloc(out, ncap);
+            if (!nb) {
+                free(out);
+                inflateEnd(&zs);
+                snprintf(err, err_sz, "out of memory");
+                return -1;
+            }
+            out = nb;
+            cap = ncap;
+        }
+        zs.next_out = out + got;
+        zs.avail_out = (uInt)(cap - got);
+        int zrc = inflate(&zs, Z_NO_FLUSH);
+        got = cap - (size_t)zs.avail_out;
+        if (zrc == Z_STREAM_END) break;
+        if (zrc != Z_OK) {
+            free(out);
+            inflateEnd(&zs);
+            snprintf(err, err_sz, "gzip HTTP body decompression failed (%d)", zrc);
+            return -1;
+        }
+    }
+    inflateEnd(&zs);
+    *out_buf = out;
+    *out_len = got;
+    return 0;
+}
+
 static int http_get_once(const char* url,
+                         const char* if_none_match,
+                         int accept_gzip,
                          uint8_t** out_buf,
                          size_t* out_len,
+                         char* out_etag,
+                         size_t out_etag_sz,
+                         int* out_not_modified,
                          int* out_was_https,
                          char* redirect_url,
                          size_t redirect_sz,
                          char* err,
                          size_t err_sz) {
+    if (out_etag && out_etag_sz > 0) out_etag[0] = '\0';
+    if (out_not_modified) *out_not_modified = 0;
+
     int is_https = 0;
     char host[256], port[16], path[1024];
     if (parse_http_url(url, &is_https, host, sizeof(host), port, sizeof(port), path, sizeof(path), err, err_sz) != 0) {
@@ -772,12 +1032,34 @@ static int http_get_once(const char* url,
     }
     *out_was_https = is_https;
 
-    char req[1536];
+    /* Sanitize optional If-None-Match against header injection */
+    int use_inm = 0;
+    if (if_none_match && if_none_match[0] != '\0') {
+        use_inm = 1;
+        for (const unsigned char* c = (const unsigned char*)if_none_match; *c; c++) {
+            if (*c < 0x20U || *c == 0x7fU) {
+                use_inm = 0;
+                break;
+            }
+        }
+    }
+
+    char req[2048];
     int rlen = snprintf(req,
                         sizeof(req),
-                        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: silt-pkgd/0.1\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
+                        "GET %s HTTP/1.1\r\n"
+                        "Host: %s\r\n"
+                        "User-Agent: silt-pkgd/0.1\r\n"
+                        "Accept: */*\r\n"
+                        "%s"
+                        "%s%s%s"
+                        "Connection: keep-alive\r\n\r\n",
                         path,
-                        host);
+                        host,
+                        accept_gzip ? "Accept-Encoding: gzip\r\n" : "",
+                        use_inm ? "If-None-Match: " : "",
+                        use_inm ? if_none_match : "",
+                        use_inm ? "\r\n" : "");
     if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
         snprintf(err, err_sz, "HTTP request too large");
         return -1;
@@ -813,6 +1095,22 @@ static int http_get_once(const char* url,
         break;
     }
 
+    if (out_etag && out_etag_sz > 0 && meta.etag[0] != '\0') {
+        snprintf(out_etag, out_etag_sz, "%s", meta.etag);
+    }
+
+    if (meta.status == 304) {
+        if (!meta.connection_close && total == meta.hdr_end_off) {
+            ka_put(fd, ssl, is_https, host, port);
+        } else {
+            close_transport(fd, ssl);
+        }
+        if (out_not_modified) *out_not_modified = 1;
+        *out_buf = NULL;
+        *out_len = 0;
+        return 0;
+    }
+
     if (meta.status == 301 || meta.status == 302 || meta.status == 307 || meta.status == 308) {
         close_transport(fd, ssl);
         if (redirect_url[0] == '\0') {
@@ -830,6 +1128,8 @@ static int http_get_once(const char* url,
     const uint8_t* body_ptr = hdr_buf + meta.hdr_end_off;
     size_t body_avail = total - meta.hdr_end_off;
     int can_reuse = !meta.connection_close;
+    uint8_t* raw_body = NULL;
+    size_t raw_len = 0;
 
     if (meta.chunked) {
         HttpFileReader* reader = calloc(1, sizeof(HttpFileReader));
@@ -842,7 +1142,7 @@ static int http_get_once(const char* url,
         reader->ssl = ssl;
         reader->pre = body_ptr;
         reader->pre_len = body_avail;
-        int rc = decode_chunked_stream(reader, out_buf, out_len, err, err_sz);
+        int rc = decode_chunked_stream(reader, &raw_body, &raw_len, err, err_sz);
         int extra_buffered = (reader->pre_off < reader->pre_len || reader->buf_off < reader->buf_len);
         free(reader);
         if (rc != 0) {
@@ -851,10 +1151,7 @@ static int http_get_once(const char* url,
         }
         if (can_reuse && !extra_buffered) ka_put(fd, ssl, is_https, host, port);
         else close_transport(fd, ssl);
-        return 0;
-    }
-
-    if (meta.has_content_len) {
+    } else if (meta.has_content_len) {
         if (meta.content_len > HTTP_MAX_BODY) {
             close_transport(fd, ssl);
             snprintf(err, err_sz, "HTTP response too large");
@@ -896,63 +1193,84 @@ static int http_get_once(const char* url,
         }
         if (can_reuse) ka_put(fd, ssl, is_https, host, port);
         else close_transport(fd, ssl);
-        *out_buf = body;
-        *out_len = clen;
-        return 0;
-    }
-
-    /* Close-delimited body (no Content-Length and not chunked) */
-    size_t cap = body_avail > 8192 ? body_avail : 8192;
-    if (cap > HTTP_MAX_BODY) {
-        close_transport(fd, ssl);
-        snprintf(err, err_sz, "HTTP response too large");
-        return -1;
-    }
-    uint8_t* body = malloc(cap);
-    if (!body) {
-        close_transport(fd, ssl);
-        snprintf(err, err_sz, "out of memory");
-        return -1;
-    }
-    size_t got = body_avail;
-    if (body_avail > 0) memcpy(body, body_ptr, body_avail);
-    for (;;) {
-        if (got == cap) {
-            if (cap >= HTTP_MAX_BODY) {
-                free(body);
-                close_transport(fd, ssl);
-                snprintf(err, err_sz, "HTTP response too large");
-                return -1;
-            }
-            size_t ncap = (cap > HTTP_MAX_BODY / 2) ? HTTP_MAX_BODY : (cap * 2);
-            uint8_t* nb = realloc(body, ncap);
-            if (!nb) {
-                free(body);
-                close_transport(fd, ssl);
-                snprintf(err, err_sz, "out of memory");
-                return -1;
-            }
-            body = nb;
-            cap = ncap;
-        }
-        int rerr = 0;
-        ssize_t n = transport_read(fd, ssl, body + got, cap - got, &rerr);
-        if (n < 0) {
-            free(body);
+        raw_body = body;
+        raw_len = clen;
+    } else {
+        /* Close-delimited body (no Content-Length and not chunked) */
+        size_t cap = body_avail > 8192 ? body_avail : 8192;
+        if (cap > HTTP_MAX_BODY) {
             close_transport(fd, ssl);
-            snprintf(err, err_sz, "HTTP read failed: %s", rerr ? strerror(errno) : "TLS error");
+            snprintf(err, err_sz, "HTTP response too large");
             return -1;
         }
-        if (n == 0) break;
-        got += (size_t)n;
+        uint8_t* body = malloc(cap);
+        if (!body) {
+            close_transport(fd, ssl);
+            snprintf(err, err_sz, "out of memory");
+            return -1;
+        }
+        size_t got = body_avail;
+        if (body_avail > 0) memcpy(body, body_ptr, body_avail);
+        for (;;) {
+            if (got == cap) {
+                if (cap >= HTTP_MAX_BODY) {
+                    free(body);
+                    close_transport(fd, ssl);
+                    snprintf(err, err_sz, "HTTP response too large");
+                    return -1;
+                }
+                size_t ncap = (cap > HTTP_MAX_BODY / 2) ? HTTP_MAX_BODY : (cap * 2);
+                uint8_t* nb = realloc(body, ncap);
+                if (!nb) {
+                    free(body);
+                    close_transport(fd, ssl);
+                    snprintf(err, err_sz, "out of memory");
+                    return -1;
+                }
+                body = nb;
+                cap = ncap;
+            }
+            int rerr = 0;
+            ssize_t n = transport_read(fd, ssl, body + got, cap - got, &rerr);
+            if (n < 0) {
+                free(body);
+                close_transport(fd, ssl);
+                snprintf(err, err_sz, "HTTP read failed: %s", rerr ? strerror(errno) : "TLS error");
+                return -1;
+            }
+            if (n == 0) break;
+            got += (size_t)n;
+        }
+        close_transport(fd, ssl);
+        raw_body = body;
+        raw_len = got;
     }
-    close_transport(fd, ssl);
-    *out_buf = body;
-    *out_len = got;
+
+    if (meta.is_gzip) {
+        uint8_t* dec = NULL;
+        size_t dec_len = 0;
+        int zrc = inflate_gzip_body(raw_body, raw_len, &dec, &dec_len, err, err_sz);
+        free(raw_body);
+        if (zrc != 0) return -1;
+        *out_buf = dec;
+        *out_len = dec_len;
+        return 0;
+    }
+    *out_buf = raw_body;
+    *out_len = raw_len;
     return 0;
 }
 
-int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err, size_t err_sz) {
+int pkgd_http_get_conditional(const char* url,
+                              const char* if_none_match,
+                              int accept_gzip,
+                              uint8_t** out_buf,
+                              size_t* out_len,
+                              char* out_etag,
+                              size_t out_etag_sz,
+                              int* out_not_modified,
+                              char* err,
+                              size_t err_sz) {
     char cur[1024];
     int n = snprintf(cur, sizeof(cur), "%s", url ? url : "");
     if (n <= 0 || (size_t)n >= sizeof(cur)) {
@@ -962,7 +1280,9 @@ int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err
     for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
         char next_url[1024];
         int was_https = 0;
-        int rc = http_get_once(cur, out_buf, out_len, &was_https, next_url, sizeof(next_url), err, err_sz);
+        int rc = http_get_once(cur, if_none_match, accept_gzip, out_buf, out_len,
+                               out_etag, out_etag_sz, out_not_modified,
+                               &was_https, next_url, sizeof(next_url), err, err_sz);
         if (rc <= 0) return rc;
         if (was_https && strncmp(next_url, "http://", 7) == 0) {
             snprintf(err, err_sz, "refusing HTTPS-to-HTTP downgrade redirect");
@@ -972,6 +1292,10 @@ int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err
     }
     snprintf(err, err_sz, "too many HTTP redirects");
     return -1;
+}
+
+int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err, size_t err_sz) {
+    return pkgd_http_get_conditional(url, NULL, 0, out_buf, out_len, NULL, 0, NULL, err, err_sz);
 }
 
 static int write_all_fd(int fd, const uint8_t* data, size_t len) {
@@ -991,9 +1315,10 @@ static int write_all_fd(int fd, const uint8_t* data, size_t len) {
 static int stream_chunked_to_fd(HttpFileReader* r,
                                 int out_fd,
                                 uint64_t max_bytes,
+                                EVP_MD_CTX* md_ctx,
                                 char* err,
                                 size_t err_sz) {
-    uint8_t* wbuf = malloc(65536);
+    uint8_t* wbuf = malloc(HTTP_STREAM_BUF_SZ);
     if (!wbuf) {
         snprintf(err, err_sz, "out of memory");
         return -1;
@@ -1073,14 +1398,15 @@ static int stream_chunked_to_fd(HttpFileReader* r,
             }
             size_t off = 0;
             while (off < avail) {
-                size_t room = 65536 - wfill;
+                size_t room = HTTP_STREAM_BUF_SZ - wfill;
                 size_t take = avail - off;
                 if (take > room) take = room;
                 memcpy(wbuf + wfill, src + off, take);
                 wfill += take;
                 off += take;
-                if (wfill == 65536) {
-                    if (write_all_fd(out_fd, wbuf, wfill) != 0) {
+                if (wfill == HTTP_STREAM_BUF_SZ) {
+                    if ((md_ctx && EVP_DigestUpdate(md_ctx, wbuf, wfill) != 1) ||
+                        write_all_fd(out_fd, wbuf, wfill) != 0) {
                         snprintf(err, err_sz, "write failed");
                         rc_out = -1;
                         goto done;
@@ -1101,9 +1427,12 @@ static int stream_chunked_to_fd(HttpFileReader* r,
             goto done;
         }
     }
-    if (wfill > 0 && write_all_fd(out_fd, wbuf, wfill) != 0) {
-        snprintf(err, err_sz, "write failed");
-        rc_out = -1;
+    if (wfill > 0) {
+        if ((md_ctx && EVP_DigestUpdate(md_ctx, wbuf, wfill) != 1) ||
+            write_all_fd(out_fd, wbuf, wfill) != 0) {
+            snprintf(err, err_sz, "write failed");
+            rc_out = -1;
+        }
     }
 done:
     free(wbuf);
@@ -1113,11 +1442,13 @@ done:
 static int http_get_to_file_once(const char* url,
                                  const char* dst_path,
                                  uint64_t max_bytes,
+                                 char out_sha256[65],
                                  int* out_was_https,
                                  char* redirect_url,
                                  size_t redirect_sz,
                                  char* err,
                                  size_t err_sz) {
+    if (out_sha256) out_sha256[0] = '\0';
     int is_https = 0;
     char host[256];
     char port[16];
@@ -1188,8 +1519,20 @@ static int http_get_to_file_once(const char* url,
         return -1;
     }
 
+    EVP_MD_CTX* md_ctx = NULL;
+    if (out_sha256) {
+        md_ctx = EVP_MD_CTX_new();
+        if (!md_ctx || EVP_DigestInit_ex(md_ctx, EVP_sha256(), NULL) != 1) {
+            if (md_ctx) EVP_MD_CTX_free(md_ctx);
+            close_transport(fd, ssl);
+            snprintf(err, err_sz, "SHA-256 init failed");
+            return -1;
+        }
+    }
+
     int out_fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (out_fd < 0) {
+        if (md_ctx) EVP_MD_CTX_free(md_ctx);
         close_transport(fd, ssl);
         snprintf(err, err_sz, "cannot open %s for writing", dst_path);
         return -1;
@@ -1210,7 +1553,7 @@ static int http_get_to_file_once(const char* url,
             reader->ssl = ssl;
             reader->pre = body_ptr;
             reader->pre_len = body_avail;
-            rc = stream_chunked_to_fd(reader, out_fd, max_bytes, err, err_sz);
+            rc = stream_chunked_to_fd(reader, out_fd, max_bytes, md_ctx, err, err_sz);
             if (reader->pre_off < reader->pre_len || reader->buf_off < reader->buf_len) {
                 can_reuse = 0;
             }
@@ -1227,7 +1570,7 @@ static int http_get_to_file_once(const char* url,
             snprintf(err, err_sz, "HTTP download exceeds maximum allowed size");
             rc = -1;
         }
-        uint8_t* io_buf = (rc == 0) ? malloc(65536) : NULL;
+        uint8_t* io_buf = (rc == 0) ? malloc(HTTP_STREAM_BUF_SZ) : NULL;
         if (rc == 0 && !io_buf) {
             snprintf(err, err_sz, "out of memory");
             rc = -1;
@@ -1237,12 +1580,13 @@ static int http_get_to_file_once(const char* url,
             size_t pre_off = 0;
             while (pre_off < first_take) {
                 size_t take = first_take - pre_off;
-                if (take > 65536 - buf_fill) take = 65536 - buf_fill;
+                if (take > HTTP_STREAM_BUF_SZ - buf_fill) take = HTTP_STREAM_BUF_SZ - buf_fill;
                 memcpy(io_buf + buf_fill, body_ptr + pre_off, take);
                 buf_fill += take;
                 pre_off += take;
-                if (buf_fill == 65536) {
-                    if (write_all_fd(out_fd, io_buf, buf_fill) != 0) {
+                if (buf_fill == HTTP_STREAM_BUF_SZ) {
+                    if ((md_ctx && EVP_DigestUpdate(md_ctx, io_buf, buf_fill) != 1) ||
+                        write_all_fd(out_fd, io_buf, buf_fill) != 0) {
                         snprintf(err, err_sz, "write failed");
                         rc = -1;
                         break;
@@ -1252,7 +1596,7 @@ static int http_get_to_file_once(const char* url,
                 }
             }
             while (rc == 0 && (!meta.has_content_len || written + buf_fill < meta.content_len)) {
-                size_t want = 65536 - buf_fill;
+                size_t want = HTTP_STREAM_BUF_SZ - buf_fill;
                 if (meta.has_content_len) {
                     uint64_t rem = meta.content_len - (written + buf_fill);
                     if (rem < (uint64_t)want) want = (size_t)rem;
@@ -1283,8 +1627,9 @@ static int http_get_to_file_once(const char* url,
                 }
                 if (n == 0) break;
                 buf_fill += (size_t)n;
-                if (buf_fill == 65536) {
-                    if (write_all_fd(out_fd, io_buf, buf_fill) != 0) {
+                if (buf_fill == HTTP_STREAM_BUF_SZ) {
+                    if ((md_ctx && EVP_DigestUpdate(md_ctx, io_buf, buf_fill) != 1) ||
+                        write_all_fd(out_fd, io_buf, buf_fill) != 0) {
                         snprintf(err, err_sz, "write failed");
                         rc = -1;
                         break;
@@ -1294,7 +1639,8 @@ static int http_get_to_file_once(const char* url,
                 }
             }
             if (rc == 0 && buf_fill > 0) {
-                if (write_all_fd(out_fd, io_buf, buf_fill) != 0) {
+                if ((md_ctx && EVP_DigestUpdate(md_ctx, io_buf, buf_fill) != 1) ||
+                    write_all_fd(out_fd, io_buf, buf_fill) != 0) {
                     snprintf(err, err_sz, "write failed");
                     rc = -1;
                 } else {
@@ -1312,6 +1658,25 @@ static int http_get_to_file_once(const char* url,
         }
     }
 
+    if (md_ctx) {
+        if (rc == 0) {
+            uint8_t digest[32];
+            unsigned int dlen = 0;
+            if (EVP_DigestFinal_ex(md_ctx, digest, &dlen) == 1 && dlen == 32) {
+                static const char hex[] = "0123456789abcdef";
+                for (size_t b = 0; b < 32; b++) {
+                    out_sha256[b * 2] = hex[(digest[b] >> 4) & 0xF];
+                    out_sha256[b * 2 + 1] = hex[digest[b] & 0xF];
+                }
+                out_sha256[64] = '\0';
+            } else {
+                snprintf(err, err_sz, "SHA-256 finalize failed");
+                rc = -1;
+            }
+        }
+        EVP_MD_CTX_free(md_ctx);
+    }
+
     close(out_fd);
     if (rc == 0 && can_reuse) {
         ka_put(fd, ssl, is_https, host, port);
@@ -1322,11 +1687,12 @@ static int http_get_to_file_once(const char* url,
     return rc;
 }
 
-int pkgd_http_get_to_file_capped(const char* url,
-                                 const char* dst_path,
-                                 uint64_t max_bytes,
-                                 char* err,
-                                 size_t err_sz) {
+int pkgd_http_get_to_file_ex(const char* url,
+                             const char* dst_path,
+                             uint64_t max_bytes,
+                             char out_sha256[65],
+                             char* err,
+                             size_t err_sz) {
     if (max_bytes == 0 || max_bytes > HTTP_MAX_STREAM_BODY) {
         max_bytes = HTTP_MAX_STREAM_BODY;
     }
@@ -1339,7 +1705,7 @@ int pkgd_http_get_to_file_capped(const char* url,
     for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
         char next_url[1024];
         int was_https = 0;
-        int rc = http_get_to_file_once(cur, dst_path, max_bytes, &was_https,
+        int rc = http_get_to_file_once(cur, dst_path, max_bytes, out_sha256, &was_https,
                                        next_url, sizeof(next_url), err, err_sz);
         if (rc <= 0) return rc;
         if (was_https && strncmp(next_url, "http://", 7) == 0) {
@@ -1352,6 +1718,14 @@ int pkgd_http_get_to_file_capped(const char* url,
     return -1;
 }
 
+int pkgd_http_get_to_file_capped(const char* url,
+                                 const char* dst_path,
+                                 uint64_t max_bytes,
+                                 char* err,
+                                 size_t err_sz) {
+    return pkgd_http_get_to_file_ex(url, dst_path, max_bytes, NULL, err, err_sz);
+}
+
 int pkgd_http_get_to_file(const char* url, const char* dst_path, char* err, size_t err_sz) {
-    return pkgd_http_get_to_file_capped(url, dst_path, HTTP_MAX_STREAM_BODY, err, err_sz);
+    return pkgd_http_get_to_file_ex(url, dst_path, HTTP_MAX_STREAM_BODY, NULL, err, err_sz);
 }

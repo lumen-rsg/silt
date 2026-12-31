@@ -211,11 +211,13 @@ int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text) {
         return -1;
     }
     buf[0] = '\0';
+    if (count > 0) {
+        (void)pkgd_db_fill_repos_synced_at(db, repos, count);
+    }
     if (as_json) {
         repo_sb_append(&buf, &len, &cap, "[");
         for (size_t i = 0; i < count; i++) {
-            int64_t synced_at = 0;
-            (void)pkgd_db_get_repo_synced_at(db, repos[i].name, &synced_at);
+            int64_t synced_at = repos[i].synced_at;
             if (i > 0) repo_sb_append(&buf, &len, &cap, ",");
             repo_sb_append(&buf, &len, &cap, "{\"name\":");
             pkgd_json_append_escaped(&buf, &len, &cap, repos[i].name);
@@ -230,8 +232,7 @@ int pkgd_repo_format_list(sqlite3* db, int as_json, char** out_text) {
         snprintf(buf, cap, "(no repositories configured)\n");
     } else {
         for (size_t i = 0; i < count; i++) {
-            int64_t synced_at = 0;
-            (void)pkgd_db_get_repo_synced_at(db, repos[i].name, &synced_at);
+            int64_t synced_at = repos[i].synced_at;
             char sync_buf[48] = "never";
             if (synced_at > 0) {
                 time_t tt = (time_t)synced_at;
@@ -286,19 +287,89 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
             return -1;
         }
 
+        int64_t prev_serial = 0;
+        int64_t prev_expires_at = 0;
+        char prev_url[512] = {0};
+        char prev_etag[256] = {0};
+        char prev_sig_etag[256] = {0};
+        (void)pkgd_db_get_repo_sync_meta(db, repos[i].name,
+                                         &prev_serial, &prev_expires_at,
+                                         prev_url, sizeof(prev_url),
+                                         prev_etag, sizeof(prev_etag),
+                                         prev_sig_etag, sizeof(prev_sig_etag));
+
+        time_t now_ts = time(NULL);
+        int same_url = (prev_url[0] != '\0' && strcmp(prev_url, repos[i].url) == 0);
+        int can_cond = same_url && prev_etag[0] != '\0' && prev_sig_etag[0] != '\0' &&
+                       (prev_expires_at == 0 || (now_ts > 0 && (int64_t)now_ts <= prev_expires_at));
+
         uint8_t *idx_buf = NULL, *sig_buf = NULL;
         size_t idx_len = 0, sig_len = 0;
-        if (pkgd_http_get(idx_url, &idx_buf, &idx_len, err, err_sz) != 0) {
+        char new_etag[256] = {0};
+        char new_sig_etag[256] = {0};
+        int idx_not_mod = 0;
+        int sig_not_mod = 0;
+
+        if (pkgd_http_get_conditional(idx_url,
+                                      can_cond ? prev_etag : NULL,
+                                      1,
+                                      &idx_buf,
+                                      &idx_len,
+                                      new_etag,
+                                      sizeof(new_etag),
+                                      &idx_not_mod,
+                                      err,
+                                      err_sz) != 0) {
             free(out);
             pkgd_repos_free(repos, repo_cnt);
             return -1;
         }
-        if (pkgd_http_get(sig_url, &sig_buf, &sig_len, err, err_sz) != 0) {
-            free(idx_buf);
-            free(out);
-            pkgd_repos_free(repos, repo_cnt);
-            return -1;
+        if (idx_not_mod) {
+            /* Verify index.json.sig is also unchanged before trusting 304 fast path */
+            if (pkgd_http_get_conditional(sig_url,
+                                          prev_sig_etag,
+                                          0,
+                                          &sig_buf,
+                                          &sig_len,
+                                          new_sig_etag,
+                                          sizeof(new_sig_etag),
+                                          &sig_not_mod,
+                                          err,
+                                          err_sz) != 0) {
+                free(out);
+                pkgd_repos_free(repos, repo_cnt);
+                return -1;
+            }
+            if (sig_not_mod) {
+                size_t cached_cnt = 0;
+                const char* keep_etag = new_etag[0] ? new_etag : prev_etag;
+                const char* keep_sig_etag = new_sig_etag[0] ? new_sig_etag : prev_sig_etag;
+                (void)pkgd_db_touch_repo_sync(db, repos[i].name, repos[i].url,
+                                              prev_serial, prev_expires_at,
+                                              keep_etag, keep_sig_etag, &cached_cnt);
+                char line[256];
+                snprintf(line, sizeof(line), "Updated '%s': %zu package(s).\n", repos[i].name, cached_cnt);
+                repo_sb_append(&out, &len, &cap, line);
+                continue;
+            }
+            /* Signature changed while index returned 304: re-fetch index unconditionally */
+            if (pkgd_http_get_conditional(idx_url, NULL, 1, &idx_buf, &idx_len,
+                                          new_etag, sizeof(new_etag), NULL, err, err_sz) != 0) {
+                free(sig_buf);
+                free(out);
+                pkgd_repos_free(repos, repo_cnt);
+                return -1;
+            }
+        } else {
+            if (pkgd_http_get_conditional(sig_url, NULL, 0, &sig_buf, &sig_len,
+                                          new_sig_etag, sizeof(new_sig_etag), NULL, err, err_sz) != 0) {
+                free(idx_buf);
+                free(out);
+                pkgd_repos_free(repos, repo_cnt);
+                return -1;
+            }
         }
+
         if (sig_len != 64 || spkg_verify_ed25519_detached(PKGD_KEYS_PATH, idx_buf, idx_len, sig_buf) != 0) {
             free(sig_buf);
             free(idx_buf);
@@ -333,8 +404,6 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
             }
         }
         if (meta.has_serial) {
-            int64_t prev_serial = 0;
-            (void)pkgd_db_get_repo_serial(db, repos[i].name, &prev_serial);
             if (prev_serial > 0 && meta.serial < prev_serial) {
                 pkgd_cached_entries_free(entries, entry_cnt);
                 free(out);
@@ -346,8 +415,21 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
             }
         }
 
-        if (pkgd_db_replace_repo_cache(db, repos[i].name, repos[i].url, entries, entry_cnt,
-                                       meta.has_serial ? meta.serial : 0) != 0) {
+        if (same_url && meta.has_serial && prev_serial > 0 && meta.serial == prev_serial) {
+            /* Signed serial unchanged on same URL: skip full repo_cache rewrite */
+            if (pkgd_db_touch_repo_sync(db, repos[i].name, repos[i].url,
+                                        meta.serial, meta.has_expires_at ? meta.expires_at : 0,
+                                        new_etag, new_sig_etag, NULL) != 0) {
+                pkgd_cached_entries_free(entries, entry_cnt);
+                free(out);
+                pkgd_repos_free(repos, repo_cnt);
+                snprintf(err, err_sz, "failed updating sync metadata for '%s'", repos[i].name);
+                return -1;
+            }
+        } else if (pkgd_db_replace_repo_cache_ex(db, repos[i].name, repos[i].url, entries, entry_cnt,
+                                                 meta.has_serial ? meta.serial : 0,
+                                                 meta.has_expires_at ? meta.expires_at : 0,
+                                                 new_etag, new_sig_etag) != 0) {
             pkgd_cached_entries_free(entries, entry_cnt);
             free(out);
             pkgd_repos_free(repos, repo_cnt);
@@ -356,25 +438,8 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
         }
 
         char line[256];
-        int n = snprintf(line, sizeof(line), "Updated '%s': %zu package(s).\n", repos[i].name, entry_cnt);
-        if (n > 0) {
-            if (len + (size_t)n + 1 > cap) {
-                size_t ncap = cap;
-                while (ncap < len + (size_t)n + 1) ncap *= 2;
-                char* nout = realloc(out, ncap);
-                if (!nout) {
-                    pkgd_cached_entries_free(entries, entry_cnt);
-                    free(out);
-                    pkgd_repos_free(repos, repo_cnt);
-                    snprintf(err, err_sz, "out of memory");
-                    return -1;
-                }
-                out = nout;
-                cap = ncap;
-            }
-            memcpy(out + len, line, (size_t)n + 1);
-            len += (size_t)n;
-        }
+        snprintf(line, sizeof(line), "Updated '%s': %zu package(s).\n", repos[i].name, entry_cnt);
+        repo_sb_append(&out, &len, &cap, line);
         pkgd_cached_entries_free(entries, entry_cnt);
     }
 
@@ -492,12 +557,13 @@ int pkgd_download_and_verify_spkg(const PkgCachedEntry* entry, PkgPackage* out_p
     return 0;
 }
 
-int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
-                                         const char* dl_stage_dir,
-                                         size_t step_idx,
-                                         PkgPackage* out_pkg,
-                                         char* err,
-                                         size_t err_sz) {
+int pkgd_download_and_verify_spkg_to_dir_budget(const PkgCachedEntry* entry,
+                                                const char* dl_stage_dir,
+                                                size_t step_idx,
+                                                size_t* tx_mem_budget,
+                                                PkgPackage* out_pkg,
+                                                char* err,
+                                                size_t err_sz) {
     if (!entry || !pkgd_repo_valid_filename(entry->filename)) {
         snprintf(err, err_sz, "invalid package filename");
         return -1;
@@ -513,42 +579,63 @@ int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
         return -1;
     }
 
-    char hex[65] = {0};
-    int have_cached = (sha256_hex_file(cache_path, hex, NULL) == 0 && strcmp(hex, entry->pkg_sha256) == 0);
-    if (!have_cached) {
-        char url[1024];
-        size_t ulen = strlen(entry->repo_url);
-        const char* sep = (ulen > 0 && entry->repo_url[ulen - 1] == '/') ? "" : "/";
-        int un = snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
-        if (un <= 0 || (size_t)un >= sizeof(url)) {
-            snprintf(err, err_sz, "package URL too long");
-            return -1;
+    /* Cache-hit single-pass fast path: verify full-file SHA-256, Ed25519 signature,
+     * payload SHA-256, and extract in ONE read pass without pre-scanning cache_path. */
+    struct stat cst;
+    if (lstat(cache_path, &cst) == 0 && S_ISREG(cst.st_mode)) {
+        size_t saved_budget = tx_mem_budget ? *tx_mem_budget : 0;
+        char cache_err[256] = {0};
+        if (spkg_load_and_verify_file_ex(cache_path, PKGD_KEYS_PATH, dl_stage_dir, step_idx,
+                                         entry->pkg_sha256, tx_mem_budget, out_pkg,
+                                         cache_err, sizeof(cache_err)) == 0) {
+            if (verify_pkg_matches_entry(entry, out_pkg, err, err_sz) != 0) {
+                for (size_t i = 0; i < out_pkg->files_count; i++) {
+                    if (out_pkg->files[i].staged_path) unlink(out_pkg->files[i].staged_path);
+                }
+                pkg_package_free(out_pkg);
+                return -1;
+            }
+            return 0;
         }
-
-        char tmp_path[544];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.part", cache_path);
-        unlink(tmp_path);
-        uint64_t max_dl = 0;
-        if (entry->comp_size > 0 && entry->comp_size <= 510ULL * 1024ULL * 1024ULL) {
-            max_dl = entry->comp_size + 2ULL * 1024ULL * 1024ULL;
-        }
-        if (pkgd_http_get_to_file_capped(url, tmp_path, max_dl, err, err_sz) != 0) {
-            return -1;
-        }
-        if (sha256_hex_file(tmp_path, hex, NULL) != 0 || strcmp(hex, entry->pkg_sha256) != 0) {
-            unlink(tmp_path);
-            snprintf(err, err_sz, "downloaded %s SHA-256 mismatch", entry->filename);
-            return -1;
-        }
+        /* Cached file was stale or corrupt; restore budget, remove it, and re-download */
+        if (tx_mem_budget) *tx_mem_budget = saved_budget;
         unlink(cache_path);
-        if (rename(tmp_path, cache_path) != 0) {
-            unlink(tmp_path);
-            snprintf(err, err_sz, "failed caching %s", entry->filename);
-            return -1;
-        }
     }
 
-    if (spkg_load_and_verify_file(cache_path, PKGD_KEYS_PATH, dl_stage_dir, step_idx, out_pkg, err, err_sz) != 0) {
+    char url[1024];
+    size_t ulen = strlen(entry->repo_url);
+    const char* sep = (ulen > 0 && entry->repo_url[ulen - 1] == '/') ? "" : "/";
+    int un = snprintf(url, sizeof(url), "%s%s%s", entry->repo_url, sep, entry->filename);
+    if (un <= 0 || (size_t)un >= sizeof(url)) {
+        snprintf(err, err_sz, "package URL too long");
+        return -1;
+    }
+
+    char tmp_path[544];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.part", cache_path);
+    unlink(tmp_path);
+    uint64_t max_dl = 0;
+    if (entry->comp_size > 0 && entry->comp_size <= 510ULL * 1024ULL * 1024ULL) {
+        max_dl = entry->comp_size + 2ULL * 1024ULL * 1024ULL;
+    }
+    char dl_hex[65] = {0};
+    if (pkgd_http_get_to_file_ex(url, tmp_path, max_dl, dl_hex, err, err_sz) != 0) {
+        return -1;
+    }
+    if (strcmp(dl_hex, entry->pkg_sha256) != 0) {
+        unlink(tmp_path);
+        snprintf(err, err_sz, "downloaded %s SHA-256 mismatch", entry->filename);
+        return -1;
+    }
+    unlink(cache_path);
+    if (rename(tmp_path, cache_path) != 0) {
+        unlink(tmp_path);
+        snprintf(err, err_sz, "failed caching %s", entry->filename);
+        return -1;
+    }
+
+    if (spkg_load_and_verify_file_ex(cache_path, PKGD_KEYS_PATH, dl_stage_dir, step_idx,
+                                     NULL, tx_mem_budget, out_pkg, err, err_sz) != 0) {
         return -1;
     }
     if (verify_pkg_matches_entry(entry, out_pkg, err, err_sz) != 0) {
@@ -559,4 +646,13 @@ int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
         return -1;
     }
     return 0;
+}
+
+int pkgd_download_and_verify_spkg_to_dir(const PkgCachedEntry* entry,
+                                         const char* dl_stage_dir,
+                                         size_t step_idx,
+                                         PkgPackage* out_pkg,
+                                         char* err,
+                                         size_t err_sz) {
+    return pkgd_download_and_verify_spkg_to_dir_budget(entry, dl_stage_dir, step_idx, NULL, out_pkg, err, err_sz);
 }

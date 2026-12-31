@@ -505,10 +505,15 @@ int waylandd_xdg_shell_init(WaylanddCompositor* comp) {
 
 void waylandd_focus_toplevel(WaylanddCompositor* comp, WaylanddToplevel* tl) {
     if (!comp || !tl || !tl->xdg_surface || !tl->xdg_surface->surface) return;
-    wl_list_remove(&tl->link);
-    wl_list_insert(comp->toplevels.prev, &tl->link);
+    int z_changed = (tl->link.next != &comp->toplevels);
+    if (z_changed) {
+        wl_list_remove(&tl->link);
+        wl_list_insert(comp->toplevels.prev, &tl->link);
+    }
     waylandd_seat_set_kbd_focus(&comp->seat, tl->xdg_surface->surface);
-    waylandd_damage_toplevel(comp, tl);
+    if (z_changed) {
+        waylandd_damage_toplevel(comp, tl);
+    }
 }
 
 void waylandd_focus_topmost_toplevel(WaylanddCompositor* comp,

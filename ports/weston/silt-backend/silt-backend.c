@@ -23,6 +23,7 @@
 #include "pixel-formats.h"
 #include "pixman-renderer.h"
 #include "shared/helpers.h"
+#include "shared/timespec-util.h"
 #include "shared/xalloc.h"
 
 #include "display_service.h"
@@ -32,6 +33,31 @@
 
 #define INITD_CONTROL_READY 1U
 #define SILT_MAX_INPUTS 4U
+#define SILT_MAX_WAIT_HANDLES (SILT_MAX_INPUTS + 2U)
+#define SILT_WAKE_DISPLAY_BIT (1U << 31)
+#define SILT_SYS_EVENT_WAIT_ANY_EX 82ULL
+
+static inline NevaStatus
+silt_event_wait_any_ex(const uint32_t *handles, uint32_t count,
+                       uint64_t deadline_ns, uint32_t flags,
+                       uint64_t signal_epoch,
+                       uint32_t *ready_index_out, uint64_t *ready_mask_out)
+{
+#ifdef SYS_EVENT_WAIT_ANY_EX
+    return sys_event_wait_any_ex(handles, count, deadline_ns, flags,
+                                 signal_epoch, ready_index_out, ready_mask_out);
+#else
+    NevaArchSyscallRet5 ret;
+    neva_arch_syscall_ret5(SILT_SYS_EVENT_WAIT_ANY_EX,
+                           (uint64_t)(uintptr_t)handles, (uint64_t)count,
+                           deadline_ns, (uint64_t)flags, signal_epoch, &ret);
+    if (ready_index_out)
+        *ready_index_out = (uint32_t)ret.r1;
+    if (ready_mask_out)
+        *ready_mask_out = ret.r2;
+    return (NevaStatus)(int64_t)ret.r0;
+#endif
+}
 #define SILT_EV_SYN 0U
 #define SILT_EV_KEY 1U
 #define SILT_EV_REL 2U
@@ -54,6 +80,7 @@ struct silt_output {
     struct weston_output base;
     struct silt_backend *backend;
     struct wl_event_source *finish_frame_timer;
+    struct wl_event_source *finish_frame_idle;
     struct weston_renderbuffer *renderbuffer;
     bool first_repaint;
 };
@@ -69,8 +96,15 @@ struct silt_backend {
 
     int input_efd;
     uint32_t input_stop_event;
+    pthread_mutex_t wake_lock;
     pthread_t input_thread;
     bool input_thread_started;
+    uint32_t wait_handles[SILT_MAX_WAIT_HANDLES];
+    uint32_t wait_bits[SILT_MAX_WAIT_HANDLES];
+    uint32_t wait_count;
+    uint32_t input_event_mask;
+    uint32_t input_ready_mask;
+    uint32_t wake_pending;
     volatile uint32_t input_stop;
 
     uint32_t display_handle;
@@ -109,10 +143,15 @@ silt_console_log_tag(const char *tag, const char *msg)
 {
     if (!msg)
         return;
-    NevaStartupHandleV1 rec;
-    uint32_t con = 1U;
-    if (neva_startup_find("console", &rec) == NEVA_STATUS_OK && rec.handle)
-        con = rec.handle;
+    static uint32_t cached_con = 0U;
+    uint32_t con = __atomic_load_n(&cached_con, __ATOMIC_ACQUIRE);
+    if (!con) {
+        NevaStartupHandleV1 rec;
+        con = 1U;
+        if (neva_startup_find("console", &rec) == NEVA_STATUS_OK && rec.handle)
+            con = rec.handle;
+        __atomic_store_n(&cached_con, con, __ATOMIC_RELEASE);
+    }
     char line[384];
     int n = snprintf(line, sizeof(line), "%s%s\n", tag ? tag : "", msg);
     if (n <= 0)
@@ -181,13 +220,6 @@ silt_notify_ready(void *data)
     char banner[128];
 
     b->ready_idle = NULL;
-    snprintf(banner, sizeof(banner),
-             "WESTON_SILT_READY: %ux%u backend=%s inputs=%u",
-             b->width, b->height,
-             b->is_virtio_gpu ? "virtio-gpu" : "headless",
-             b->input_count);
-    silt_console_log_tag("[\033[1;32m  OK  \033[0m]  ::  ", banner);
-
     silt_write_active_display(b);
 
     uint32_t control = silt_startup_handle("control",
@@ -199,6 +231,13 @@ silt_notify_ready(void *data)
                                startup->instance_generation, 0, 0,
                                NEVA_DEADLINE_INFINITE);
     }
+
+    snprintf(banner, sizeof(banner),
+             "WESTON_SILT_READY: %ux%u backend=%s inputs=%u",
+             b->width, b->height,
+             b->is_virtio_gpu ? "virtio-gpu" : "headless",
+             b->input_count);
+    silt_console_log_tag("[\033[1;32m  OK  \033[0m]  ::  ", banner);
 }
 
 static void
@@ -349,14 +388,20 @@ silt_flush_pointer_motion(struct silt_backend *b, const struct timespec *ts,
 }
 
 static bool
-silt_drain_inputs(struct silt_backend *b, bool skip_event_check)
+silt_drain_inputs(struct silt_backend *b, uint32_t device_mask,
+                  bool skip_event_check)
 {
     struct timespec ts;
     bool had_events = false;
 
+    if (device_mask == 0U || b->input_count == 0U)
+        return false;
+
     weston_compositor_read_presentation_clock(b->compositor, &ts);
 
     for (uint32_t i = 0; i < b->input_count; i++) {
+        if ((device_mask & (1U << i)) == 0U)
+            continue;
         if (!skip_event_check && b->input_events[i]) {
             if (sys_event_wait(b->input_events[i], 0, EVENT_WAIT_NONBLOCK) !=
                 NEVA_STATUS_OK) {
@@ -369,13 +414,17 @@ silt_drain_inputs(struct silt_backend *b, bool skip_event_check)
         bool ptr_dirty = false;
 
         for (;;) {
-            NevaInputBatchV1 batch = { 0 };
+            NevaInputBatchV1 batch;
+            batch.magic = 0U;
+            batch.count = 0U;
+            batch.has_more = 0U;
             NevaServiceResult res = sys_service_call(
                 b->input_handles[i], INPUT_DRIVER_RPC_READ_EVENTS,
                 (uint64_t)(uintptr_t)&batch, 0, 0, sizeof(batch),
                 NEVA_DEADLINE_INFINITE);
             if (res.status != NEVA_STATUS_OK ||
-                batch.magic != NEVA_INPUT_BATCH_MAGIC) {
+                batch.magic != NEVA_INPUT_BATCH_MAGIC ||
+                batch.count > NEVA_INPUT_BATCH_MAX) {
                 break;
             }
             if (batch.count > 0)
@@ -460,34 +509,81 @@ static int
 silt_input_timer_handler(void *data)
 {
     struct silt_backend *b = data;
-    bool had_events = silt_drain_inputs(b, false);
+    uint32_t all_mask = (b->input_count >= 32U) ? 0xFFFFFFFFU
+                                                : ((1U << b->input_count) - 1U);
+    uint32_t poll_mask = all_mask & ~b->input_event_mask;
+    if (poll_mask == 0U)
+        return 1;
+    bool had_events = silt_drain_inputs(b, poll_mask, false);
 
     wl_event_source_timer_update(b->input_timer, had_events ? 8 : 16);
     return 1;
 }
 
+/* Single event-multiplexer thread using SYS_EVENT_WAIT_ANY_EX (NV-H17 / SILT-H45):
+ * wakes with the exact ready index/bitmask so only the woken input driver (or
+ * display resize event) is serviced, with zero broadcast IPC and one 64 KiB stack. */
 static void *
-silt_input_thread_main(void *arg)
+silt_event_waiter_main(void *arg)
 {
     struct silt_backend *b = arg;
-    uint32_t handles[SILT_MAX_INPUTS + 2];
-    uint32_t n = 0;
-
-    handles[n++] = b->input_stop_event;
-    if (b->display_event)
-        handles[n++] = b->display_event;
-    for (uint32_t i = 0; i < b->input_count && i < SILT_MAX_INPUTS; i++) {
-        if (b->input_events[i])
-            handles[n++] = b->input_events[i];
-    }
+    const uint32_t *handles = b->wait_handles;
+    const uint32_t *bits_map = b->wait_bits;
+    uint32_t count = b->wait_count;
+    bool use_ex = true;
 
     while (!__atomic_load_n(&b->input_stop, __ATOMIC_ACQUIRE)) {
-        NevaStatus st = sys_event_wait_any(handles, n, NEVA_DEADLINE_INFINITE, 0);
+        uint32_t ready_idx = UINT32_MAX;
+        uint64_t ready_mask = 0ULL;
+        NevaStatus st;
+
+        if (use_ex) {
+            st = silt_event_wait_any_ex(handles, count,
+                                        NEVA_DEADLINE_INFINITE, 0U, 0ULL,
+                                        &ready_idx, &ready_mask);
+            if (st == NEVA_STATUS_NOT_SUPPORTED) {
+                use_ex = false;
+                continue;
+            }
+        } else {
+            st = sys_event_wait_any(handles, count, NEVA_DEADLINE_INFINITE, 0U);
+            if (st == NEVA_STATUS_OK)
+                ready_mask = ((1ULL << count) - 1ULL) & ~1ULL;
+        }
+
         if (__atomic_load_n(&b->input_stop, __ATOMIC_ACQUIRE))
             break;
+
         if (st == NEVA_STATUS_OK) {
-            uint64_t one = 1;
-            (void)write(b->input_efd, &one, sizeof(one));
+            if (ready_mask == 0ULL && ready_idx < count)
+                ready_mask = (1ULL << ready_idx);
+            if (ready_mask & 1ULL)
+                break;
+
+            uint32_t bits = 0U;
+            for (uint32_t k = 1U; k < count; k++) {
+                if ((ready_mask & (1ULL << k)) == 0ULL)
+                    continue;
+                bits |= bits_map[k];
+                if (use_ex && k != ready_idx)
+                    (void)sys_event_wait(handles[k], 0ULL, EVENT_WAIT_NONBLOCK);
+            }
+            if (bits == 0U) {
+                /* Defensive fallback if wake raced with counter drain */
+                for (uint32_t k = 1U; k < count; k++)
+                    bits |= bits_map[k];
+            }
+            if (bits != 0U) {
+                pthread_mutex_lock(&b->wake_lock);
+                b->input_ready_mask |= bits;
+                bool need_write = (b->wake_pending == 0U);
+                b->wake_pending = 1U;
+                pthread_mutex_unlock(&b->wake_lock);
+                if (need_write) {
+                    uint64_t one = 1;
+                    (void)write(b->input_efd, &one, sizeof(one));
+                }
+            }
         } else if (st != NEVA_STATUS_INTERRUPTED &&
                    st != NEVA_STATUS_WOULD_BLOCK) {
             break;
@@ -504,13 +600,17 @@ silt_input_fd_handler(int fd, uint32_t mask, void *data)
     uint64_t val = 0;
     (void)mask;
 
-    while (read(fd, &val, sizeof(val)) > 0) {}
-    if (b->display_event &&
-        sys_event_wait(b->display_event, 0, EVENT_WAIT_NONBLOCK) ==
-            NEVA_STATUS_OK) {
+    (void)read(fd, &val, sizeof(val));
+    pthread_mutex_lock(&b->wake_lock);
+    b->wake_pending = 0U;
+    uint32_t ready = b->input_ready_mask;
+    b->input_ready_mask = 0U;
+    pthread_mutex_unlock(&b->wake_lock);
+    if (ready & SILT_WAKE_DISPLAY_BIT)
         silt_handle_display_resize(b);
-    }
-    (void)silt_drain_inputs(b, true);
+    uint32_t input_mask = ready & ((1U << SILT_MAX_INPUTS) - 1U);
+    if (input_mask != 0U)
+        (void)silt_drain_inputs(b, input_mask, true);
     return 0;
 }
 
@@ -531,6 +631,55 @@ silt_finish_frame_handler(void *data)
     return 1;
 }
 
+static void
+silt_finish_frame_idle_cb(void *data)
+{
+    struct silt_output *output = data;
+    output->finish_frame_idle = NULL;
+    weston_output_finish_frame_from_timer(&output->base);
+}
+
+static void
+silt_schedule_finish_frame(struct silt_output *output)
+{
+    struct weston_compositor *ec = output->base.compositor;
+    struct timespec now;
+    struct timespec target;
+    uint32_t refresh = output->base.current_mode
+        ? output->base.current_mode->refresh : 60000U;
+    int64_t refresh_nsec = refresh ? millihz_to_nsec(refresh) : 16666667;
+
+    weston_compositor_read_presentation_clock(ec, &now);
+    timespec_add_nsec(&target, &output->base.frame_time, refresh_nsec);
+    int64_t rem_nsec = timespec_sub_to_nsec(&target, &now);
+
+    if (rem_nsec < 1000000) {
+        wl_event_source_timer_update(output->finish_frame_timer, 0);
+        if (!output->finish_frame_idle) {
+            struct wl_event_loop *loop =
+                wl_display_get_event_loop(ec->wl_display);
+            output->finish_frame_idle =
+                wl_event_loop_add_idle(loop, silt_finish_frame_idle_cb, output);
+        }
+        if (output->finish_frame_idle)
+            return;
+        wl_event_source_timer_update(output->finish_frame_timer, 1);
+        return;
+    }
+
+    if (output->finish_frame_idle) {
+        wl_event_source_remove(output->finish_frame_idle);
+        output->finish_frame_idle = NULL;
+    }
+    int delay_ms = (int)(rem_nsec / 1000000);
+    int max_ms = (int)(refresh_nsec / 1000000) + 1;
+    if (delay_ms < 1)
+        delay_ms = 1;
+    if (delay_ms > max_ms)
+        delay_ms = max_ms;
+    wl_event_source_timer_update(output->finish_frame_timer, delay_ms);
+}
+
 static int
 silt_output_repaint(struct weston_output *output_base)
 {
@@ -538,8 +687,6 @@ silt_output_repaint(struct weston_output *output_base)
     struct silt_backend *b = output->backend;
     struct weston_compositor *ec = output->base.compositor;
     pixman_region32_t damage;
-    struct timespec t0 = { 0 }, t1 = { 0 };
-    clock_gettime(CLOCK_MONOTONIC, &t0);
 
     pixman_region32_init(&damage);
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
@@ -560,7 +707,7 @@ silt_output_repaint(struct weston_output *output_base)
         }
         if (!has_client) {
             pixman_region32_fini(&damage);
-            wl_event_source_timer_update(output->finish_frame_timer, 16);
+            silt_schedule_finish_frame(output);
             return 0;
         }
         b->had_client_frame = true;
@@ -573,25 +720,58 @@ silt_output_repaint(struct weston_output *output_base)
             output->first_repaint = false;
             silt_flush_display(b, 0, 0, b->width, b->height);
         } else if (pixman_region32_not_empty(&damage)) {
+            int nrects = 0;
+            pixman_box32_t *rects = pixman_region32_rectangles(&damage, &nrects);
             pixman_box32_t *ext = pixman_region32_extents(&damage);
-            int32_t x1 = MAX(0, ext->x1);
-            int32_t y1 = MAX(0, ext->y1);
-            int32_t x2 = MIN((int32_t)b->width, ext->x2);
-            int32_t y2 = MIN((int32_t)b->height, ext->y2);
-            if (x2 > x1 && y2 > y1) {
-                silt_flush_display(b, (uint32_t)x1, (uint32_t)y1,
-                                   (uint32_t)(x2 - x1), (uint32_t)(y2 - y1));
+            int32_t ex1 = MAX(0, ext->x1);
+            int32_t ey1 = MAX(0, ext->y1);
+            int32_t ex2 = MIN((int32_t)b->width, ext->x2);
+            int32_t ey2 = MIN((int32_t)b->height, ext->y2);
+            if (ex2 > ex1 && ey2 > ey1) {
+                uint64_t ext_area =
+                    (uint64_t)(ex2 - ex1) * (uint64_t)(ey2 - ey1);
+                bool flush_individual = false;
+                if (nrects > 1 && nrects <= 4 && rects) {
+                    uint64_t sum_area = 0;
+                    for (int i = 0; i < nrects; i++) {
+                        int32_t rx1 = MAX(0, rects[i].x1);
+                        int32_t ry1 = MAX(0, rects[i].y1);
+                        int32_t rx2 = MIN((int32_t)b->width, rects[i].x2);
+                        int32_t ry2 = MIN((int32_t)b->height, rects[i].y2);
+                        if (rx2 > rx1 && ry2 > ry1) {
+                            sum_area += (uint64_t)(rx2 - rx1) *
+                                        (uint64_t)(ry2 - ry1);
+                        }
+                    }
+                    if (sum_area > 0 && sum_area * 2ULL < ext_area)
+                        flush_individual = true;
+                }
+                if (flush_individual) {
+                    uint32_t gen_before = b->display_generation;
+                    for (int i = 0; i < nrects; i++) {
+                        int32_t rx1 = MAX(0, rects[i].x1);
+                        int32_t ry1 = MAX(0, rects[i].y1);
+                        int32_t rx2 = MIN((int32_t)b->width, rects[i].x2);
+                        int32_t ry2 = MIN((int32_t)b->height, rects[i].y2);
+                        if (rx2 > rx1 && ry2 > ry1) {
+                            silt_flush_display(b, (uint32_t)rx1, (uint32_t)ry1,
+                                               (uint32_t)(rx2 - rx1),
+                                               (uint32_t)(ry2 - ry1));
+                            if (b->display_generation != gen_before)
+                                break;
+                        }
+                    }
+                } else {
+                    silt_flush_display(b, (uint32_t)ex1, (uint32_t)ey1,
+                                       (uint32_t)(ex2 - ex1),
+                                       (uint32_t)(ey2 - ey1));
+                }
             }
         }
     }
 
     pixman_region32_fini(&damage);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    int64_t elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000
-        + (int64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000;
-    int delay_ms = (elapsed_ms >= 15) ? 1
-        : (elapsed_ms <= 0 ? 16 : (int)(16 - elapsed_ms));
-    wl_event_source_timer_update(output->finish_frame_timer, delay_ms);
+    silt_schedule_finish_frame(output);
     return 0;
 }
 
@@ -658,6 +838,10 @@ silt_output_disable(struct weston_output *base)
     if (!output->base.enabled)
         return 0;
 
+    if (output->finish_frame_idle) {
+        wl_event_source_remove(output->finish_frame_idle);
+        output->finish_frame_idle = NULL;
+    }
     if (output->finish_frame_timer) {
         wl_event_source_remove(output->finish_frame_timer);
         output->finish_frame_timer = NULL;
@@ -767,9 +951,10 @@ silt_destroy(struct weston_backend *backend)
     if (b->input_thread_started) {
         __atomic_store_n(&b->input_stop, 1U, __ATOMIC_RELEASE);
         if (b->input_stop_event)
-            (void)sys_event_signal(b->input_stop_event, 1);
+            (void)sys_event_signal(b->input_stop_event, 1U);
         pthread_join(b->input_thread, NULL);
         b->input_thread_started = false;
+        b->wait_count = 0U;
     }
     if (b->input_fd_source)
         wl_event_source_remove(b->input_fd_source);
@@ -781,6 +966,7 @@ silt_destroy(struct weston_backend *backend)
         (void)sys_handle_close(b->input_stop_event);
         b->input_stop_event = 0;
     }
+    pthread_mutex_destroy(&b->wake_lock);
 
     if (b->ready_idle)
         wl_event_source_remove(b->ready_idle);
@@ -833,6 +1019,7 @@ silt_backend_create(struct weston_compositor *compositor)
         return NULL;
 
     b->input_efd = -1;
+    pthread_mutex_init(&b->wake_lock, NULL);
     b->compositor = compositor;
     wl_list_insert(&compositor->backend_list, &b->base.link);
     b->base.supported_presentation_clocks = WESTON_PRESENTATION_CLOCKS_SOFTWARE;
@@ -934,23 +1121,65 @@ silt_backend_create(struct weston_compositor *compositor)
         if (b->input_events[i])
             valid_events++;
     }
-    if ((b->input_count > 0 && valid_events == b->input_count) ||
-        b->display_event) {
+    if (valid_events > 0U || b->display_event) {
         b->input_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         b->input_stop_event = sys_event_create(0, UINT64_MAX);
         if (b->input_efd >= 0 && b->input_stop_event) {
             b->input_fd_source = wl_event_loop_add_fd(
                 loop, b->input_efd, WL_EVENT_READABLE,
                 silt_input_fd_handler, b);
-            if (b->input_fd_source &&
-                pthread_create(&b->input_thread, NULL,
-                               silt_input_thread_main, b) == 0) {
-                uint64_t one = 1;
-                b->input_thread_started = true;
-                (void)write(b->input_efd, &one, sizeof(one));
+            if (b->input_fd_source) {
+                b->wait_count = 0U;
+                b->wait_handles[b->wait_count] = b->input_stop_event;
+                b->wait_bits[b->wait_count] = 0U;
+                b->wait_count++;
+
+                if (b->display_event && b->wait_count < SILT_MAX_WAIT_HANDLES) {
+                    b->wait_handles[b->wait_count] = b->display_event;
+                    b->wait_bits[b->wait_count] = SILT_WAKE_DISPLAY_BIT;
+                    b->wait_count++;
+                }
+                uint32_t attached_inputs = 0U;
+                for (uint32_t i = 0;
+                     i < b->input_count && b->wait_count < SILT_MAX_WAIT_HANDLES;
+                     i++) {
+                    if (!b->input_events[i])
+                        continue;
+                    b->wait_handles[b->wait_count] = b->input_events[i];
+                    b->wait_bits[b->wait_count] = (1U << i);
+                    b->wait_count++;
+                    attached_inputs |= (1U << i);
+                }
+
+                if (b->wait_count > 1U) {
+                    pthread_attr_t attr;
+                    bool have_attr = (pthread_attr_init(&attr) == 0);
+                    if (have_attr)
+                        (void)pthread_attr_setstacksize(&attr, 65536U);
+                    if (pthread_create(&b->input_thread,
+                                       have_attr ? &attr : NULL,
+                                       silt_event_waiter_main, b) == 0) {
+                        b->input_thread_started = true;
+                        b->input_event_mask = attached_inputs;
+                    }
+                    if (have_attr)
+                        (void)pthread_attr_destroy(&attr);
+                }
             }
         }
-        if (!b->input_thread_started) {
+        if (b->input_thread_started) {
+            if (b->input_event_mask != 0U) {
+                pthread_mutex_lock(&b->wake_lock);
+                b->input_ready_mask |= b->input_event_mask;
+                bool need_write = (b->wake_pending == 0U);
+                b->wake_pending = 1U;
+                pthread_mutex_unlock(&b->wake_lock);
+                if (need_write) {
+                    uint64_t one = 1;
+                    (void)write(b->input_efd, &one, sizeof(one));
+                }
+            }
+        } else {
             if (b->input_fd_source) {
                 wl_event_source_remove(b->input_fd_source);
                 b->input_fd_source = NULL;
@@ -965,7 +1194,9 @@ silt_backend_create(struct weston_compositor *compositor)
             }
         }
     }
-    if (!b->input_thread_started) {
+    uint32_t all_inputs_mask = (b->input_count >= 32U)
+        ? 0xFFFFFFFFU : ((1U << b->input_count) - 1U);
+    if ((all_inputs_mask & ~b->input_event_mask) != 0U) {
         b->input_timer =
             wl_event_loop_add_timer(loop, silt_input_timer_handler, b);
         if (!b->input_timer) {

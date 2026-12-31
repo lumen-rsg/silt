@@ -131,24 +131,24 @@ static const char* const g_us_keymap_parts[] = {
     "};\n",
 };
 
-// Allocate a fresh, kernel-sealed per-client keymap memfd so clients receive an
-// immutable read-only keymap and can never poison or ftruncate it.
-static int create_client_keymap_fd(const WaylanddSeat* seat) {
-    if (!seat || !seat->keymap_text || seat->keymap_size == 0) return -1;
+// Allocate a single kernel-sealed keymap memfd at startup so all clients
+// receive an immutable read-only keymap and can never poison or ftruncate it.
+static int create_sealed_keymap_fd(const char* text, size_t size) {
+    if (!text || size == 0) return -1;
     int fd = memfd_create("waylandd-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return -1;
-    if (ftruncate(fd, (off_t)seat->keymap_size) < 0) {
+    if (ftruncate(fd, (off_t)size) < 0) {
         close(fd);
         return -1;
     }
-    void* map = mmap(NULL, seat->keymap_size, PROT_READ | PROT_WRITE,
+    void* map = mmap(NULL, size, PROT_READ | PROT_WRITE,
                      MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         close(fd);
         return -1;
     }
-    memcpy(map, seat->keymap_text, seat->keymap_size);
-    if (munmap(map, seat->keymap_size) < 0) {
+    memcpy(map, text, size);
+    if (munmap(map, size) < 0) {
         close(fd);
         return -1;
     }
@@ -178,6 +178,7 @@ static const struct wl_keyboard_interface g_keyboard_impl = {
 void waylandd_seat_damage_cursor_at(WaylanddSeat* seat,
                                     int32_t px, int32_t py) {
     if (!seat || !seat->comp) return;
+    if (seat->comp->hw_cursor_active) return;
     WaylanddSurface* cs = seat->cursor_surface;
     if (cs && cs->buffer_resource && cs->width > 0 && cs->height > 0) {
         int64_t cx = (int64_t)px - (int64_t)seat->cursor_hotspot_x;
@@ -185,13 +186,129 @@ void waylandd_seat_damage_cursor_at(WaylanddSeat* seat,
         waylandd_damage_rect64(seat->comp, cx, cy,
                                (int64_t)cs->width, (int64_t)cs->height);
     } else if (!seat->cursor_hidden) {
-        waylandd_damage_rect(seat->comp, px, py, 16, 16);
+        waylandd_damage_rect(seat->comp, px, py, 8, 8);
     }
 }
 
 void waylandd_seat_damage_cursor(WaylanddSeat* seat) {
     if (!seat) return;
     waylandd_seat_damage_cursor_at(seat, seat->ptr_x, seat->ptr_y);
+}
+
+static void fill_default_hw_cursor(uint32_t* dst) {
+    static const uint8_t arrow[8] = {
+        0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xE0, 0xB0, 0x18,
+    };
+    memset(dst, 0, 64U * 64U * sizeof(uint32_t));
+    for (int dy = 0; dy < 8; dy++) {
+        for (int dx = 0; dx < 8; dx++) {
+            if ((arrow[dy] & (0x80U >> dx)) != 0) {
+                dst[(size_t)dy * 64U + (size_t)dx] = 0xFFFFFFFFU;
+            }
+        }
+    }
+}
+
+void waylandd_seat_sync_hw_cursor(WaylanddSeat* seat, int update_image) {
+    if (!seat || !seat->comp) return;
+    WaylanddCompositor* comp = seat->comp;
+    if (!comp->hw_cursor_supported || !comp->cursor_pixels) return;
+
+    if (seat->cursor_hidden || comp->input_count == 0U) {
+        if (comp->hw_cursor_active) {
+            (void)waylandd_backend_update_cursor(comp, 0, 0, 0, 0, 0, 0);
+            comp->hw_cursor_active = 0;
+        }
+        return;
+    }
+
+    WaylanddSurface* cs = seat->cursor_surface;
+    if (cs) {
+        if (!cs->buffer_resource || cs->width <= 0 || cs->height <= 0) {
+            if (comp->hw_cursor_active) {
+                (void)waylandd_backend_update_cursor(comp, 0, 0, 0, 0, 0, 0);
+                comp->hw_cursor_active = 0;
+            }
+            return;
+        }
+        if (cs->width > 64 || cs->height > 64
+            || seat->cursor_hotspot_x < 0 || seat->cursor_hotspot_x >= 64
+            || seat->cursor_hotspot_y < 0 || seat->cursor_hotspot_y >= 64) {
+            if (comp->hw_cursor_active) {
+                (void)waylandd_backend_update_cursor(comp, 0, 0, 0, 0, 0, 0);
+                comp->hw_cursor_active = 0;
+                waylandd_seat_damage_cursor(seat);
+            }
+            return;
+        }
+        int need_img = update_image || !comp->hw_cursor_active;
+        if (need_img) {
+            struct wl_shm_buffer* shm_buf =
+                wl_shm_buffer_get(cs->buffer_resource);
+            if (!shm_buf) {
+                if (comp->hw_cursor_active) {
+                    (void)waylandd_backend_update_cursor(
+                        comp, 0, 0, 0, 0, 0, 0);
+                    comp->hw_cursor_active = 0;
+                }
+                return;
+            }
+            wl_shm_buffer_begin_access(shm_buf);
+            const uint8_t* src_base = wl_shm_buffer_get_data(shm_buf);
+            int32_t src_stride = wl_shm_buffer_get_stride(shm_buf);
+            uint32_t fmt = wl_shm_buffer_get_format(shm_buf);
+            int32_t bw = wl_shm_buffer_get_width(shm_buf);
+            int32_t bh = wl_shm_buffer_get_height(shm_buf);
+            memset(comp->cursor_pixels, 0, 64U * 64U * sizeof(uint32_t));
+            if (src_base && bw > 0 && bh > 0 && bw <= 64 && bh <= 64
+                && (int64_t)src_stride >= (int64_t)bw * 4
+                && (src_stride % 4) == 0) {
+                for (int32_t y = 0; y < bh; y++) {
+                    const uint32_t* srow = (const uint32_t*)(
+                        src_base + (size_t)y * (size_t)src_stride);
+                    uint32_t* drow = comp->cursor_pixels + (size_t)y * 64U;
+                    if (fmt == WL_SHM_FORMAT_ARGB8888) {
+                        memcpy(drow, srow, (size_t)bw * sizeof(uint32_t));
+                    } else {
+                        for (int32_t x = 0; x < bw; x++) {
+                            drow[x] = srow[x] | 0xFF000000U;
+                        }
+                    }
+                }
+            }
+            wl_shm_buffer_end_access(shm_buf);
+        }
+        int was_active = comp->hw_cursor_active;
+        if (waylandd_backend_update_cursor(
+                comp, 1, need_img, seat->ptr_x, seat->ptr_y,
+                (uint32_t)seat->cursor_hotspot_x,
+                (uint32_t)seat->cursor_hotspot_y) == 0) {
+            if (!was_active) {
+                waylandd_seat_damage_cursor(seat);
+            }
+            comp->hw_cursor_active = 1;
+        } else if (was_active) {
+            comp->hw_cursor_active = 0;
+            waylandd_seat_damage_cursor(seat);
+        }
+        return;
+    }
+
+    int need_img = update_image || !comp->hw_cursor_active;
+    if (need_img) {
+        fill_default_hw_cursor(comp->cursor_pixels);
+    }
+    int was_active = comp->hw_cursor_active;
+    if (waylandd_backend_update_cursor(
+            comp, 1, need_img, seat->ptr_x, seat->ptr_y, 0U, 0U) == 0) {
+        if (!was_active) {
+            waylandd_seat_damage_cursor(seat);
+        }
+        comp->hw_cursor_active = 1;
+    } else if (was_active) {
+        comp->hw_cursor_active = 0;
+        waylandd_seat_damage_cursor(seat);
+    }
 }
 
 void waylandd_seat_reset_cursor(WaylanddSeat* seat) {
@@ -202,6 +319,7 @@ void waylandd_seat_reset_cursor(WaylanddSeat* seat) {
     seat->cursor_hotspot_x = 0;
     seat->cursor_hotspot_y = 0;
     seat->cursor_hidden = 0;
+    waylandd_seat_sync_hw_cursor(seat, 1);
     waylandd_seat_damage_cursor(seat);
 }
 
@@ -235,6 +353,7 @@ static void ptr_set_cursor(struct wl_client* client,
         seat->cursor_hotspot_x = 0;
         seat->cursor_hotspot_y = 0;
         seat->cursor_hidden = 1;
+        waylandd_seat_sync_hw_cursor(seat, 1);
         return;
     }
 
@@ -244,6 +363,7 @@ static void ptr_set_cursor(struct wl_client* client,
     seat->cursor_hotspot_y = hotspot_y;
     seat->cursor_hidden = 0;
 
+    waylandd_seat_sync_hw_cursor(seat, 1);
     waylandd_seat_damage_cursor(seat);
 }
 
@@ -290,13 +410,8 @@ static void seat_get_pointer(struct wl_client* client,
 static void seat_get_keyboard(struct wl_client* client,
                               struct wl_resource* resource, uint32_t id) {
     WaylanddSeat* seat = wl_resource_get_user_data(resource);
-    int keymap_fd = create_client_keymap_fd(seat);
-    if (keymap_fd < 0) {
-        char msg[128];
-        snprintf(msg, sizeof(msg),
-                 "waylandd: failed to create sealed keymap memfd (errno=%d)",
-                 errno);
-        waylandd_log(msg);
+    if (!seat || seat->keymap_fd < 0 || seat->keymap_size == 0) {
+        waylandd_log("waylandd: sealed keymap memfd unavailable");
         wl_resource_post_no_memory(resource);
         return;
     }
@@ -304,7 +419,6 @@ static void seat_get_keyboard(struct wl_client* client,
     struct wl_resource* kbd_res = wl_resource_create(
         client, &wl_keyboard_interface, (int)ver, id);
     if (!kbd_res) {
-        close(keymap_fd);
         wl_resource_post_no_memory(resource);
         return;
     }
@@ -315,8 +429,7 @@ static void seat_get_keyboard(struct wl_client* client,
 
     wl_keyboard_send_keymap(
         kbd_res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
-        keymap_fd, seat->keymap_size);
-    close(keymap_fd);
+        seat->keymap_fd, seat->keymap_size);
     if (ver >= 4U) {
         wl_keyboard_send_repeat_info(kbd_res, 25, 400);
     }
@@ -373,7 +486,7 @@ static void bind_seat(struct wl_client* client, void* data,
 int waylandd_seat_init(WaylanddCompositor* comp) {
     WaylanddSeat* seat = &comp->seat;
     seat->comp = comp;
-    seat->keymap_text = NULL;
+    seat->keymap_fd = -1;
     seat->keymap_size = 0;
     seat->ptr_x = (int32_t)(comp->width / 2U);
     seat->ptr_y = (int32_t)(comp->height / 2U);
@@ -416,12 +529,24 @@ int waylandd_seat_init(WaylanddCompositor* comp) {
         free(text);
         return -1;
     }
-    seat->keymap_text = text;
+    seat->keymap_fd = create_sealed_keymap_fd(text, len);
+    free(text);
+    if (seat->keymap_fd < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "waylandd: failed to create sealed keymap memfd (errno=%d)",
+                 errno);
+        waylandd_log(msg);
+        return -1;
+    }
     seat->keymap_size = (uint32_t)len;
 
     if (!wl_global_create(comp->display, &wl_seat_interface, 5,
                           comp, bind_seat)) {
         return -1;
+    }
+    if (comp->input_count > 0U) {
+        waylandd_seat_sync_hw_cursor(seat, 1);
     }
     return 0;
 }
@@ -496,8 +621,8 @@ void waylandd_seat_set_kbd_focus(WaylanddSeat* seat, WaylanddSurface* surface) {
             }
         }
         if (old_surface->xdg_surface && old_surface->xdg_surface->toplevel) {
-            waylandd_damage_toplevel(seat->comp,
-                                     old_surface->xdg_surface->toplevel);
+            waylandd_damage_toplevel_chrome(
+                seat->comp, old_surface->xdg_surface->toplevel);
         }
     }
     seat->kbd_focus = surface;
@@ -515,17 +640,144 @@ void waylandd_seat_set_kbd_focus(WaylanddSeat* seat, WaylanddSurface* surface) {
         }
         wl_array_release(&keys);
         if (surface->xdg_surface && surface->xdg_surface->toplevel) {
-            waylandd_damage_toplevel(seat->comp,
-                                     surface->xdg_surface->toplevel);
+            waylandd_damage_toplevel_chrome(
+                seat->comp, surface->xdg_surface->toplevel);
         }
         waylandd_data_device_send_selection_to_client(
             &seat->comp->data_mgr, new_client);
     }
 }
 
+static void seat_update_pointer_focus(WaylanddSeat* seat,
+                                      WaylanddToplevel* hit,
+                                      WaylanddSurface* target) {
+    if (target == seat->ptr_focus) return;
+    uint32_t serial = wl_display_next_serial(seat->comp->display);
+    if (seat->ptr_focus) {
+        struct wl_client* old_cl =
+            wl_resource_get_client(seat->ptr_focus->resource);
+        struct wl_resource* res;
+        wl_resource_for_each(res, &seat->pointer_resources) {
+            if (wl_resource_get_client(res) == old_cl) {
+                wl_pointer_send_leave(res, serial, seat->ptr_focus->resource);
+            }
+        }
+    }
+    seat->ptr_focus = target;
+    waylandd_seat_reset_cursor(seat);
+    if (target && hit) {
+        struct wl_client* new_cl = wl_resource_get_client(target->resource);
+        wl_fixed_t sx = wl_fixed_from_int(seat->ptr_x - hit->x);
+        wl_fixed_t sy = wl_fixed_from_int(seat->ptr_y - hit->y);
+        struct wl_resource* res;
+        wl_resource_for_each(res, &seat->pointer_resources) {
+            if (wl_resource_get_client(res) == new_cl) {
+                wl_pointer_send_enter(res, serial, target->resource, sx, sy);
+            }
+        }
+    }
+}
+
+void waylandd_seat_handle_rel_motion(WaylanddSeat* seat, int32_t dx,
+                                     int32_t dy, uint32_t time_ms) {
+    if (!seat || !seat->comp) return;
+    int32_t old_x = seat->ptr_x;
+    int32_t old_y = seat->ptr_y;
+    seat->ptr_x += dx;
+    if (seat->ptr_x < 0) seat->ptr_x = 0;
+    if (seat->ptr_x >= (int32_t)seat->comp->width) {
+        seat->ptr_x = (int32_t)seat->comp->width - 1;
+    }
+    seat->ptr_y += dy;
+    if (seat->ptr_y < 0) seat->ptr_y = 0;
+    if (seat->ptr_y >= (int32_t)seat->comp->height) {
+        seat->ptr_y = (int32_t)seat->comp->height - 1;
+    }
+
+    int moved = (seat->ptr_x != old_x || seat->ptr_y != old_y);
+    if (moved) {
+        if (seat->comp->hw_cursor_active) {
+            waylandd_seat_sync_hw_cursor(seat, 0);
+        } else {
+            waylandd_seat_damage_cursor_at(seat, old_x, old_y);
+            waylandd_seat_damage_cursor_at(seat, seat->ptr_x, seat->ptr_y);
+        }
+    }
+
+    if (seat->grab_kind != WAYLANDD_GRAB_NONE && seat->grab_toplevel) {
+        WaylanddToplevel* tl = seat->grab_toplevel;
+        int32_t gdx = seat->ptr_x - seat->grab_start_ptr_x;
+        int32_t gdy = seat->ptr_y - seat->grab_start_ptr_y;
+        if (seat->grab_kind == WAYLANDD_GRAB_MOVE) {
+            int32_t nx = seat->grab_orig_x + gdx;
+            int32_t ny = seat->grab_orig_y + gdy;
+            if (ny < WAYLANDD_TITLEBAR_H) ny = WAYLANDD_TITLEBAR_H;
+            if (nx != tl->x || ny != tl->y) {
+                waylandd_damage_toplevel(seat->comp, tl);
+                tl->x = nx;
+                tl->y = ny;
+                waylandd_damage_toplevel(seat->comp, tl);
+            }
+        } else if (seat->grab_kind == WAYLANDD_GRAB_RESIZE) {
+            int32_t nw = seat->grab_orig_w;
+            int32_t nh = seat->grab_orig_h;
+            if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) {
+                nw += gdx;
+            } else if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) {
+                nw -= gdx;
+            }
+            if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) {
+                nh += gdy;
+            } else if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) {
+                nh -= gdy;
+            }
+            int32_t min_w = tl->min_width > 120 ? tl->min_width : 120;
+            int32_t min_h = tl->min_height > 80 ? tl->min_height : 80;
+            int32_t max_w = (tl->max_width > 0
+                             && tl->max_width < (int32_t)seat->comp->width)
+                                ? tl->max_width
+                                : (int32_t)seat->comp->width;
+            int32_t max_h = (tl->max_height > 0
+                             && tl->max_height < (int32_t)seat->comp->height)
+                                ? tl->max_height
+                                : (int32_t)seat->comp->height;
+            if (nw < min_w) nw = min_w;
+            if (nh < min_h) nh = min_h;
+            if (nw > max_w) nw = max_w;
+            if (nh > max_h) nh = max_h;
+            if (nw != seat->last_resize_w || nh != seat->last_resize_h) {
+                seat->last_resize_w = nw;
+                seat->last_resize_h = nh;
+                waylandd_toplevel_send_configure(tl, nw, nh, 1);
+            }
+        }
+        return;
+    }
+
+    WaylanddToplevel* hit = waylandd_toplevel_at(
+        seat->comp, seat->ptr_x, seat->ptr_y);
+    WaylanddSurface* target = (hit && hit->xdg_surface)
+        ? hit->xdg_surface->surface : NULL;
+    seat_update_pointer_focus(seat, hit, target);
+    if (target && hit) {
+        struct wl_client* cl = wl_resource_get_client(target->resource);
+        wl_fixed_t sx = wl_fixed_from_int(seat->ptr_x - hit->x);
+        wl_fixed_t sy = wl_fixed_from_int(seat->ptr_y - hit->y);
+        struct wl_resource* res;
+        wl_resource_for_each(res, &seat->pointer_resources) {
+            if (wl_resource_get_client(res) == cl) {
+                wl_pointer_send_motion(res, time_ms, sx, sy);
+                if (wl_resource_get_version(res) >= 5) {
+                    wl_pointer_send_frame(res);
+                }
+            }
+        }
+    }
+}
+
 void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
-                                uint16_t code, int32_t value) {
-    uint32_t now_ms = waylandd_backend_uptime_ms(seat->comp);
+                                uint16_t code, int32_t value,
+                                uint32_t time_ms) {
     if (type == WAYLANDD_EV_KEY) {
         if (code == WAYLANDD_BTN_LEFT || code == WAYLANDD_BTN_RIGHT
             || code == WAYLANDD_BTN_MIDDLE) {
@@ -575,7 +827,7 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
                 struct wl_resource* res;
                 wl_resource_for_each(res, &seat->pointer_resources) {
                     if (wl_resource_get_client(res) == cl) {
-                        wl_pointer_send_button(res, serial, now_ms, code,
+                        wl_pointer_send_button(res, serial, time_ms, code,
                                                state);
                         if (wl_resource_get_version(res) >= 5) {
                             wl_pointer_send_frame(res);
@@ -588,8 +840,8 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
 
         enum xkb_key_direction dir =
             value ? XKB_KEY_DOWN : XKB_KEY_UP;
-        (void)xkb_state_update_key(seat->xkb_state, (xkb_keycode_t)(code + 8U),
-                                   dir);
+        enum xkb_state_component changed = xkb_state_update_key(
+            seat->xkb_state, (xkb_keycode_t)(code + 8U), dir);
 
         // Compositor hotkey: Alt+Tab cycles window focus.
         if (value == 1 && code == WAYLANDD_KEY_TAB
@@ -609,8 +861,10 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
             struct wl_resource* res;
             wl_resource_for_each(res, &seat->keyboard_resources) {
                 if (wl_resource_get_client(res) == cl) {
-                    wl_keyboard_send_key(res, serial, now_ms, code, kstate);
-                    send_modifiers_to(seat, res, serial);
+                    wl_keyboard_send_key(res, serial, time_ms, code, kstate);
+                    if (changed != 0) {
+                        send_modifiers_to(seat, res, serial);
+                    }
                 }
             }
         }
@@ -618,126 +872,32 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
     }
 
     if (type == WAYLANDD_EV_REL) {
-        int32_t old_x = seat->ptr_x;
-        int32_t old_y = seat->ptr_y;
-        int moved = 0;
         if (code == WAYLANDD_REL_X) {
-            seat->ptr_x += value;
-            if (seat->ptr_x < 0) seat->ptr_x = 0;
-            if (seat->ptr_x >= (int32_t)seat->comp->width) {
-                seat->ptr_x = (int32_t)seat->comp->width - 1;
-            }
-            moved = (seat->ptr_x != old_x);
-        } else if (code == WAYLANDD_REL_Y) {
-            seat->ptr_y += value;
-            if (seat->ptr_y < 0) seat->ptr_y = 0;
-            if (seat->ptr_y >= (int32_t)seat->comp->height) {
-                seat->ptr_y = (int32_t)seat->comp->height - 1;
-            }
-            moved = (seat->ptr_y != old_y);
-        }
-        if (moved) {
-            waylandd_seat_damage_cursor_at(seat, old_x, old_y);
-            waylandd_seat_damage_cursor_at(seat, seat->ptr_x, seat->ptr_y);
-        }
-
-        if (seat->grab_kind != WAYLANDD_GRAB_NONE && seat->grab_toplevel) {
-            WaylanddToplevel* tl = seat->grab_toplevel;
-            int32_t dx = seat->ptr_x - seat->grab_start_ptr_x;
-            int32_t dy = seat->ptr_y - seat->grab_start_ptr_y;
-            if (seat->grab_kind == WAYLANDD_GRAB_MOVE) {
-                waylandd_damage_toplevel(seat->comp, tl);
-                tl->x = seat->grab_orig_x + dx;
-                tl->y = seat->grab_orig_y + dy;
-                if (tl->y < WAYLANDD_TITLEBAR_H) {
-                    tl->y = WAYLANDD_TITLEBAR_H;
-                }
-                waylandd_damage_toplevel(seat->comp, tl);
-            } else if (seat->grab_kind == WAYLANDD_GRAB_RESIZE) {
-                int32_t nw = seat->grab_orig_w;
-                int32_t nh = seat->grab_orig_h;
-                if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) {
-                    nw += dx;
-                } else if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) {
-                    nw -= dx;
-                }
-                if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) {
-                    nh += dy;
-                } else if (seat->grab_edges & XDG_TOPLEVEL_RESIZE_EDGE_TOP) {
-                    nh -= dy;
-                }
-                int32_t min_w = tl->min_width > 120 ? tl->min_width : 120;
-                int32_t min_h = tl->min_height > 80 ? tl->min_height : 80;
-                int32_t max_w = (tl->max_width > 0
-                                 && tl->max_width < (int32_t)seat->comp->width)
-                                    ? tl->max_width
-                                    : (int32_t)seat->comp->width;
-                int32_t max_h = (tl->max_height > 0
-                                 && tl->max_height < (int32_t)seat->comp->height)
-                                    ? tl->max_height
-                                    : (int32_t)seat->comp->height;
-                if (nw < min_w) nw = min_w;
-                if (nh < min_h) nh = min_h;
-                if (nw > max_w) nw = max_w;
-                if (nh > max_h) nh = max_h;
-                if (nw != seat->last_resize_w || nh != seat->last_resize_h) {
-                    seat->last_resize_w = nw;
-                    seat->last_resize_h = nh;
-                    waylandd_toplevel_send_configure(tl, nw, nh, 1);
-                }
-            }
+            waylandd_seat_handle_rel_motion(seat, value, 0, time_ms);
             return;
         }
-
-        WaylanddToplevel* hit = waylandd_toplevel_at(
-            seat->comp, seat->ptr_x, seat->ptr_y);
-        WaylanddSurface* target = (hit && hit->xdg_surface)
-            ? hit->xdg_surface->surface : NULL;
-        uint32_t serial = wl_display_next_serial(seat->comp->display);
-        if (target != seat->ptr_focus) {
-            if (seat->ptr_focus) {
-                struct wl_client* old_cl =
-                    wl_resource_get_client(seat->ptr_focus->resource);
-                struct wl_resource* res;
-                wl_resource_for_each(res, &seat->pointer_resources) {
-                    if (wl_resource_get_client(res) == old_cl) {
-                        wl_pointer_send_leave(res, serial,
-                                              seat->ptr_focus->resource);
-                    }
-                }
-            }
-            seat->ptr_focus = target;
-            waylandd_seat_reset_cursor(seat);
-            if (target && hit) {
-                struct wl_client* new_cl =
-                    wl_resource_get_client(target->resource);
-                wl_fixed_t sx = wl_fixed_from_int(seat->ptr_x - hit->x);
-                wl_fixed_t sy = wl_fixed_from_int(seat->ptr_y - hit->y);
-                struct wl_resource* res;
-                wl_resource_for_each(res, &seat->pointer_resources) {
-                    if (wl_resource_get_client(res) == new_cl) {
-                        wl_pointer_send_enter(res, serial, target->resource,
-                                              sx, sy);
-                    }
-                }
-            }
+        if (code == WAYLANDD_REL_Y) {
+            waylandd_seat_handle_rel_motion(seat, 0, value, time_ms);
+            return;
         }
-        if (target && hit) {
-            struct wl_client* cl = wl_resource_get_client(target->resource);
-            wl_fixed_t sx = wl_fixed_from_int(seat->ptr_x - hit->x);
-            wl_fixed_t sy = wl_fixed_from_int(seat->ptr_y - hit->y);
-            struct wl_resource* res;
-            wl_resource_for_each(res, &seat->pointer_resources) {
-                if (wl_resource_get_client(res) == cl) {
-                    if (code == WAYLANDD_REL_WHEEL) {
+        if (code == WAYLANDD_REL_WHEEL) {
+            WaylanddToplevel* hit = waylandd_toplevel_at(
+                seat->comp, seat->ptr_x, seat->ptr_y);
+            WaylanddSurface* target = (hit && hit->xdg_surface)
+                ? hit->xdg_surface->surface : NULL;
+            seat_update_pointer_focus(seat, hit, target);
+            if (target && hit) {
+                struct wl_client* cl =
+                    wl_resource_get_client(target->resource);
+                struct wl_resource* res;
+                wl_resource_for_each(res, &seat->pointer_resources) {
+                    if (wl_resource_get_client(res) == cl) {
                         wl_pointer_send_axis(
-                            res, now_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                            res, time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
                             wl_fixed_from_int(value * 10));
-                    } else {
-                        wl_pointer_send_motion(res, now_ms, sx, sy);
-                    }
-                    if (wl_resource_get_version(res) >= 5) {
-                        wl_pointer_send_frame(res);
+                        if (wl_resource_get_version(res) >= 5) {
+                            wl_pointer_send_frame(res);
+                        }
                     }
                 }
             }
@@ -746,9 +906,9 @@ void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
 }
 
 void waylandd_seat_cleanup(WaylanddSeat* seat) {
-    if (seat->keymap_text) {
-        free(seat->keymap_text);
-        seat->keymap_text = NULL;
+    if (seat->keymap_fd >= 0) {
+        close(seat->keymap_fd);
+        seat->keymap_fd = -1;
     }
     seat->keymap_size = 0;
     if (seat->xkb_state) {

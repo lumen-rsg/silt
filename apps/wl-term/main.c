@@ -46,13 +46,23 @@ typedef struct {
     uint8_t attr;
 } TermCell;
 
+typedef struct {
+    uint16_t used_cols;
+    uint32_t blank_fg;
+    uint32_t blank_bg;
+    TermCell cells[TERM_MAX_COLS];
+} TermRow;
+
 typedef struct WlTermApp WlTermApp;
 
 typedef struct {
     WlTermApp* app;
     struct wl_buffer* buffer;
     uint32_t* pixels;
-    uint8_t dirty_rows[TERM_MAX_ROWS];
+    uint64_t dirty_lo;
+    uint64_t dirty_hi;
+    uint16_t dirty_col_min[TERM_MAX_ROWS];
+    uint16_t dirty_col_max[TERM_MAX_ROWS];
     int full_dirty;
     int busy;
 } TermShmBuf;
@@ -94,13 +104,12 @@ struct WlTermApp {
     int rows;
     int last_cursor_visible;
 
-    TermCell primary[TERM_MAX_ROWS][TERM_MAX_COLS];
-    TermCell alt[TERM_MAX_ROWS][TERM_MAX_COLS];
-    TermCell* scrollback[TERM_SCROLLBACK_LINES];
+    TermRow* primary_rows[TERM_MAX_ROWS];
+    TermRow* alt_rows[TERM_MAX_ROWS];
+    TermRow* scrollback[TERM_SCROLLBACK_LINES];
     int scrollback_head;
     int scrollback_count;
     int scroll_offset;
-    uint8_t dirty_rows[TERM_MAX_ROWS];
     int use_alt;
 
     int cur_row;
@@ -113,8 +122,11 @@ struct WlTermApp {
     int scroll_bottom;
 
     uint32_t cur_fg;
+    uint32_t cur_eff_fg;
     uint32_t cur_bg;
     uint8_t cur_attr;
+
+    char pty_read_buf[16384];
 
     int saved_row;
     int saved_col;
@@ -211,8 +223,8 @@ static uint32_t color_from_256(int idx) {
     return 0xFF000000U | (v << 16) | (v << 8) | v;
 }
 
-static inline TermCell* active_grid(WlTermApp* app, int r) {
-    return app->use_alt ? app->alt[r] : app->primary[r];
+static inline TermRow* active_row(WlTermApp* app, int r) {
+    return app->use_alt ? app->alt_rows[r] : app->primary_rows[r];
 }
 
 static inline TermCell blank_cell(const WlTermApp* app) {
@@ -224,51 +236,101 @@ static inline TermCell blank_cell(const WlTermApp* app) {
     };
 }
 
-static void mark_dirty_row(WlTermApp* app, int r) {
-    int vr = app->use_alt ? r : (r + app->scroll_offset);
-    if (vr >= 0 && vr < app->rows) {
-        app->dirty_rows[vr] = 1;
-        for (int b = 0; b < TERM_SHM_BUFS; b++) {
-            app->bufs[b].dirty_rows[vr] = 1;
-        }
-        app->dirty = 1;
+static inline void term_row_reset(TermRow* row, uint32_t fg, uint32_t bg) {
+    row->used_cols = 0U;
+    row->blank_fg = fg;
+    row->blank_bg = bg;
+}
+
+static void term_row_materialize(TermRow* row, int upto_col) {
+    if (upto_col > TERM_MAX_COLS) upto_col = TERM_MAX_COLS;
+    if ((int)row->used_cols >= upto_col) return;
+    TermCell blank = {
+        .cp = ' ',
+        .fg = row->blank_fg,
+        .bg = row->blank_bg,
+        .attr = 0,
+    };
+    for (int c = (int)row->used_cols; c < upto_col; c++) {
+        row->cells[c] = blank;
+    }
+    row->used_cols = (uint16_t)upto_col;
+}
+
+static inline int buf_row_is_dirty(const TermShmBuf* buf, int vr) {
+    if (vr < 64) {
+        return (int)((buf->dirty_lo >> (unsigned)vr) & 1ULL);
+    }
+    return (int)((buf->dirty_hi >> (unsigned)(vr - 64)) & 1ULL);
+}
+
+static inline void buf_row_set_dirty_bit(TermShmBuf* buf, int vr) {
+    if (vr < 64) {
+        buf->dirty_lo |= (1ULL << (unsigned)vr);
+    } else {
+        buf->dirty_hi |= (1ULL << (unsigned)(vr - 64));
     }
 }
 
-static void mark_all_dirty(WlTermApp* app) {
-    for (int r = 0; r < app->rows; r++) {
-        app->dirty_rows[r] = 1;
-        for (int b = 0; b < TERM_SHM_BUFS; b++) {
-            app->bufs[b].dirty_rows[r] = 1;
-        }
-    }
+static void mark_dirty_span(WlTermApp* app, int r, int c0, int c1) {
+    int vr = app->use_alt ? r : (r + app->scroll_offset);
+    if (vr < 0 || vr >= app->rows) return;
+    if (c0 < 0) c0 = 0;
+    if (c1 > app->cols) c1 = app->cols;
+    if (c0 >= c1) return;
     for (int b = 0; b < TERM_SHM_BUFS; b++) {
-        app->bufs[b].full_dirty = 1;
+        TermShmBuf* buf = &app->bufs[b];
+        if (!buf_row_is_dirty(buf, vr)) {
+            buf_row_set_dirty_bit(buf, vr);
+            buf->dirty_col_min[vr] = (uint16_t)c0;
+            buf->dirty_col_max[vr] = (uint16_t)c1;
+        } else {
+            if ((uint16_t)c0 < buf->dirty_col_min[vr]) {
+                buf->dirty_col_min[vr] = (uint16_t)c0;
+            }
+            if ((uint16_t)c1 > buf->dirty_col_max[vr]) {
+                buf->dirty_col_max[vr] = (uint16_t)c1;
+            }
+        }
     }
     app->dirty = 1;
 }
 
-static void scrollback_push_row(WlTermApp* app, const TermCell* src) {
+static void mark_dirty_row(WlTermApp* app, int r) {
+    mark_dirty_span(app, r, 0, app->cols);
+}
+
+static void mark_all_dirty(WlTermApp* app) {
+    uint64_t lo = (app->rows >= 64) ? ~0ULL
+        : ((app->rows > 0) ? ((1ULL << (unsigned)app->rows) - 1ULL) : 0ULL);
+    uint64_t hi = (app->rows > 64)
+        ? ((1ULL << (unsigned)(app->rows - 64)) - 1ULL) : 0ULL;
+    for (int b = 0; b < TERM_SHM_BUFS; b++) {
+        TermShmBuf* buf = &app->bufs[b];
+        buf->dirty_lo = lo;
+        buf->dirty_hi = hi;
+        for (int r = 0; r < app->rows; r++) {
+            buf->dirty_col_min[r] = 0U;
+            buf->dirty_col_max[r] = (uint16_t)app->cols;
+        }
+        buf->full_dirty = 1;
+    }
+    app->dirty = 1;
+}
+
+static TermRow* scrollback_swap_row(WlTermApp* app, TermRow* evicted) {
     int idx = app->scrollback_head;
-    if (!app->scrollback[idx]) {
-        app->scrollback[idx] = malloc(TERM_MAX_COLS * sizeof(TermCell));
-        if (!app->scrollback[idx]) return;
+    TermRow* recycled = app->scrollback[idx];
+    if (!recycled) {
+        recycled = malloc(sizeof(TermRow));
+        if (!recycled) {
+            return evicted;
+        }
     }
-    int copy_cols = app->cols;
-    if (copy_cols < 0) copy_cols = 0;
-    if (copy_cols > TERM_MAX_COLS) copy_cols = TERM_MAX_COLS;
-    if (copy_cols > 0) {
-        memcpy(app->scrollback[idx], src, (size_t)copy_cols * sizeof(TermCell));
+    if ((int)evicted->used_cols > app->cols) {
+        evicted->used_cols = (uint16_t)app->cols;
     }
-    TermCell blank = {
-        .cp = ' ',
-        .fg = TERM_DEFAULT_FG,
-        .bg = TERM_DEFAULT_BG,
-        .attr = 0,
-    };
-    for (int c = copy_cols; c < TERM_MAX_COLS; c++) {
-        app->scrollback[idx][c] = blank;
-    }
+    app->scrollback[idx] = evicted;
     app->scrollback_head = (idx + 1) % TERM_SCROLLBACK_LINES;
     if (app->scrollback_count < TERM_SCROLLBACK_LINES) {
         app->scrollback_count++;
@@ -280,6 +342,7 @@ static void scrollback_push_row(WlTermApp* app, const TermCell* src) {
             mark_all_dirty(app);
         }
     }
+    return recycled;
 }
 
 static void scrollback_clear(WlTermApp* app) {
@@ -291,7 +354,13 @@ static void scrollback_clear(WlTermApp* app) {
     }
 }
 
-static void scrollback_free(WlTermApp* app) {
+static void term_free_rows(WlTermApp* app) {
+    for (int i = 0; i < TERM_MAX_ROWS; i++) {
+        free(app->primary_rows[i]);
+        app->primary_rows[i] = NULL;
+        free(app->alt_rows[i]);
+        app->alt_rows[i] = NULL;
+    }
     for (int i = 0; i < TERM_SCROLLBACK_LINES; i++) {
         free(app->scrollback[i]);
         app->scrollback[i] = NULL;
@@ -299,6 +368,20 @@ static void scrollback_free(WlTermApp* app) {
     app->scrollback_head = 0;
     app->scrollback_count = 0;
     app->scroll_offset = 0;
+}
+
+static int term_init_rows(WlTermApp* app) {
+    for (int i = 0; i < TERM_MAX_ROWS; i++) {
+        app->primary_rows[i] = malloc(sizeof(TermRow));
+        app->alt_rows[i] = malloc(sizeof(TermRow));
+        if (!app->primary_rows[i] || !app->alt_rows[i]) {
+            term_free_rows(app);
+            return -1;
+        }
+        term_row_reset(app->primary_rows[i], TERM_DEFAULT_FG, TERM_DEFAULT_BG);
+        term_row_reset(app->alt_rows[i], TERM_DEFAULT_FG, TERM_DEFAULT_BG);
+    }
+    return 0;
 }
 
 static void term_scroll_view(WlTermApp* app, int delta) {
@@ -319,9 +402,9 @@ static void term_snap_to_bottom(WlTermApp* app) {
     }
 }
 
-static const TermCell* viewport_row(const WlTermApp* app, int r) {
+static const TermRow* viewport_row(const WlTermApp* app, int r) {
     if (app->use_alt) {
-        return app->alt[r];
+        return app->alt_rows[r];
     }
     int off = app->scroll_offset;
     if (off > app->scrollback_count) off = app->scrollback_count;
@@ -333,25 +416,44 @@ static const TermCell* viewport_row(const WlTermApp* app, int r) {
         if (app->scrollback[idx] != NULL) {
             return app->scrollback[idx];
         }
-        return app->primary[0];
+        return app->primary_rows[0];
     }
-    return app->primary[vrow];
+    return app->primary_rows[vrow];
 }
 
 static void clear_cell_range(WlTermApp* app, int r, int c0, int c1) {
     if (r < 0 || r >= app->rows) return;
     if (c0 < 0) c0 = 0;
     if (c1 > app->cols) c1 = app->cols;
-    TermCell* row = active_grid(app, r);
+    if (c0 >= c1) return;
+    TermRow* row = active_row(app, r);
+    if (c0 == 0 && c1 >= app->cols) {
+        term_row_reset(row, app->cur_fg, app->cur_bg);
+        mark_dirty_row(app, r);
+        return;
+    }
+    if (c1 >= app->cols && app->cur_bg == row->blank_bg
+        && app->cur_fg == row->blank_fg) {
+        if ((int)row->used_cols > c0) {
+            row->used_cols = (uint16_t)c0;
+        }
+        mark_dirty_span(app, r, c0, app->cols);
+        return;
+    }
+    if (c0 > (int)row->used_cols) {
+        term_row_materialize(row, c0);
+    }
     TermCell blank = blank_cell(app);
-    for (int c = c0; c < c1; c++) row[c] = blank;
-    mark_dirty_row(app, r);
+    for (int c = c0; c < c1; c++) row->cells[c] = blank;
+    if (c1 > (int)row->used_cols) {
+        row->used_cols = (uint16_t)c1;
+    }
+    mark_dirty_span(app, r, c0, c1);
 }
 
-static void clear_all_cells(TermCell grid[TERM_MAX_ROWS][TERM_MAX_COLS]) {
-    TermCell blank = { .cp = ' ', .fg = TERM_DEFAULT_FG, .bg = TERM_DEFAULT_BG };
+static void clear_all_rows(TermRow* rows[TERM_MAX_ROWS]) {
     for (int r = 0; r < TERM_MAX_ROWS; r++) {
-        for (int c = 0; c < TERM_MAX_COLS; c++) grid[r][c] = blank;
+        term_row_reset(rows[r], TERM_DEFAULT_FG, TERM_DEFAULT_BG);
     }
 }
 
@@ -361,18 +463,31 @@ static void scroll_region_up(WlTermApp* app, int top, int bot, int count) {
     if (top > bot || count <= 0) return;
     int height = bot - top + 1;
     if (count > height) count = height;
+
+    TermRow** rows = app->use_alt ? app->alt_rows : app->primary_rows;
+    TermRow* recycled[TERM_MAX_ROWS];
+
     if (!app->use_alt && top == 0 && bot == app->rows - 1) {
-        for (int r = 0; r < count; r++) {
-            scrollback_push_row(app, app->primary[r]);
+        for (int k = 0; k < count; k++) {
+            recycled[k] = scrollback_swap_row(app, rows[k]);
+        }
+    } else {
+        for (int k = 0; k < count; k++) {
+            recycled[k] = rows[top + k];
         }
     }
-    for (int r = top; r <= bot - count; r++) {
-        memcpy(active_grid(app, r), active_grid(app, r + count),
-               (size_t)app->cols * sizeof(TermCell));
-        mark_dirty_row(app, r);
+
+    int keep = height - count;
+    if (keep > 0) {
+        memmove(&rows[top], &rows[top + count], (size_t)keep * sizeof(TermRow*));
     }
-    for (int r = bot - count + 1; r <= bot; r++) {
-        clear_cell_range(app, r, 0, app->cols);
+    for (int k = 0; k < count; k++) {
+        TermRow* nr = recycled[k];
+        term_row_reset(nr, app->cur_fg, app->cur_bg);
+        rows[bot - count + 1 + k] = nr;
+    }
+    for (int r = top; r <= bot; r++) {
+        mark_dirty_row(app, r);
     }
 }
 
@@ -382,13 +497,23 @@ static void scroll_region_down(WlTermApp* app, int top, int bot, int count) {
     if (top > bot || count <= 0) return;
     int height = bot - top + 1;
     if (count > height) count = height;
-    for (int r = bot; r >= top + count; r--) {
-        memcpy(active_grid(app, r), active_grid(app, r - count),
-               (size_t)app->cols * sizeof(TermCell));
-        mark_dirty_row(app, r);
+
+    TermRow** rows = app->use_alt ? app->alt_rows : app->primary_rows;
+    TermRow* recycled[TERM_MAX_ROWS];
+    for (int k = 0; k < count; k++) {
+        recycled[k] = rows[bot - count + 1 + k];
     }
-    for (int r = top; r < top + count; r++) {
-        clear_cell_range(app, r, 0, app->cols);
+    int keep = height - count;
+    if (keep > 0) {
+        memmove(&rows[top + count], &rows[top], (size_t)keep * sizeof(TermRow*));
+    }
+    for (int k = 0; k < count; k++) {
+        TermRow* nr = recycled[k];
+        term_row_reset(nr, app->cur_fg, app->cur_bg);
+        rows[top + k] = nr;
+    }
+    for (int r = top; r <= bot; r++) {
+        mark_dirty_row(app, r);
     }
 }
 
@@ -418,12 +543,30 @@ static void term_save_cursor(WlTermApp* app) {
     app->saved_attr = app->cur_attr;
 }
 
+static uint32_t compute_effective_fg(uint32_t fg, uint8_t attr) {
+    if ((attr & ATTR_BOLD) != 0U) {
+        for (int i = 0; i < 8; i++) {
+            if (fg == g_ansi16[i]) {
+                return g_ansi16[i + 8];
+            }
+        }
+    } else if ((attr & ATTR_DIM) != 0U && fg == TERM_DEFAULT_FG) {
+        return g_ansi16[8];
+    }
+    return fg;
+}
+
+static inline void update_cur_eff_fg(WlTermApp* app) {
+    app->cur_eff_fg = compute_effective_fg(app->cur_fg, app->cur_attr);
+}
+
 static void term_restore_cursor(WlTermApp* app) {
     app->cur_row = app->saved_row < app->rows ? app->saved_row : app->rows - 1;
     app->cur_col = app->saved_col < app->cols ? app->saved_col : app->cols - 1;
     app->cur_fg = app->saved_fg;
     app->cur_bg = app->saved_bg;
     app->cur_attr = app->saved_attr;
+    update_cur_eff_fg(app);
     app->wrap_pending = 0;
 }
 
@@ -436,7 +579,7 @@ static void term_set_alt_screen(WlTermApp* app, int enable, int save_cur) {
             app->alt_saved_bg = app->cur_bg;
             app->alt_saved_attr = app->cur_attr;
         }
-        clear_all_cells(app->alt);
+        clear_all_rows(app->alt_rows);
         app->use_alt = 1;
         app->scroll_offset = 0;
         app->cur_row = 0;
@@ -455,6 +598,7 @@ static void term_set_alt_screen(WlTermApp* app, int enable, int save_cur) {
             app->cur_fg = app->alt_saved_fg;
             app->cur_bg = app->alt_saved_bg;
             app->cur_attr = app->alt_saved_attr;
+            update_cur_eff_fg(app);
         }
         app->wrap_pending = 0;
         app->scroll_top = 0;
@@ -464,8 +608,8 @@ static void term_set_alt_screen(WlTermApp* app, int enable, int save_cur) {
 }
 
 static void term_reset(WlTermApp* app) {
-    clear_all_cells(app->primary);
-    clear_all_cells(app->alt);
+    clear_all_rows(app->primary_rows);
+    clear_all_rows(app->alt_rows);
     scrollback_clear(app);
     app->use_alt = 0;
     app->cur_row = 0;
@@ -479,6 +623,7 @@ static void term_reset(WlTermApp* app) {
     app->cur_fg = TERM_DEFAULT_FG;
     app->cur_bg = TERM_DEFAULT_BG;
     app->cur_attr = 0;
+    update_cur_eff_fg(app);
     app->esc_state = 0;
     app->osc_cmd = -1;
     app->osc_in_text = 0;
@@ -494,6 +639,7 @@ static void apply_sgr(WlTermApp* app) {
         app->cur_fg = TERM_DEFAULT_FG;
         app->cur_bg = TERM_DEFAULT_BG;
         app->cur_attr = 0;
+        update_cur_eff_fg(app);
         return;
     }
     for (int i = 0; i < app->csi_param_count; i++) {
@@ -554,6 +700,7 @@ static void apply_sgr(WlTermApp* app) {
             app->cur_bg = g_ansi16[p - 100 + 8];
         }
     }
+    update_cur_eff_fg(app);
 }
 
 static int csi_arg(const WlTermApp* app, int idx, int def) {
@@ -696,23 +843,27 @@ static void dispatch_csi(WlTermApp* app, char fin) {
         break;
     }
     case 'P': {
-        TermCell* row = active_grid(app, app->cur_row);
+        TermRow* row = active_row(app, app->cur_row);
+        term_row_materialize(row, app->cols);
         int del = n;
         if (del > app->cols - app->cur_col) del = app->cols - app->cur_col;
         for (int c = app->cur_col; c < app->cols - del; c++) {
-            row[c] = row[c + del];
+            row->cells[c] = row->cells[c + del];
         }
         clear_cell_range(app, app->cur_row, app->cols - del, app->cols);
+        mark_dirty_span(app, app->cur_row, app->cur_col, app->cols);
         break;
     }
     case '@': {
-        TermCell* row = active_grid(app, app->cur_row);
+        TermRow* row = active_row(app, app->cur_row);
+        term_row_materialize(row, app->cols);
         int ins = n;
         if (ins > app->cols - app->cur_col) ins = app->cols - app->cur_col;
         for (int c = app->cols - 1; c >= app->cur_col + ins; c--) {
-            row[c] = row[c - ins];
+            row->cells[c] = row->cells[c - ins];
         }
         clear_cell_range(app, app->cur_row, app->cur_col, app->cur_col + ins);
+        mark_dirty_span(app, app->cur_row, app->cur_col, app->cols);
         break;
     }
     case 'L':
@@ -773,35 +924,27 @@ static void dispatch_csi(WlTermApp* app, char fin) {
     }
 }
 
-static uint32_t effective_fg(const TermCell* cell) {
-    uint32_t fg = cell->fg;
-    if ((cell->attr & ATTR_BOLD) != 0U) {
-        for (int i = 0; i < 8; i++) {
-            if (fg == g_ansi16[i]) {
-                fg = g_ansi16[i + 8];
-                break;
-            }
-        }
-    } else if ((cell->attr & ATTR_DIM) != 0U && fg == TERM_DEFAULT_FG) {
-        fg = g_ansi16[8];
-    }
-    return fg;
-}
-
 static void term_put_codepoint(WlTermApp* app, uint32_t cp) {
     if (app->wrap_pending && app->autowrap) {
         app->cur_col = 0;
         term_lf(app);
     }
     app->wrap_pending = 0;
-    TermCell* row = active_grid(app, app->cur_row);
-    row[app->cur_col] = (TermCell){
+    TermRow* row = active_row(app, app->cur_row);
+    int col = app->cur_col;
+    if (col > (int)row->used_cols) {
+        term_row_materialize(row, col);
+    }
+    row->cells[col] = (TermCell){
         .cp = cp,
-        .fg = effective_fg(&(TermCell){ .fg = app->cur_fg, .attr = app->cur_attr }),
+        .fg = app->cur_eff_fg,
         .bg = app->cur_bg,
         .attr = app->cur_attr,
     };
-    mark_dirty_row(app, app->cur_row);
+    if (col + 1 > (int)row->used_cols) {
+        row->used_cols = (uint16_t)(col + 1);
+    }
+    mark_dirty_span(app, app->cur_row, col, col + 1);
     if (app->cur_col < app->cols - 1) {
         app->cur_col++;
     } else if (app->autowrap) {
@@ -1021,13 +1164,60 @@ static TermShmBuf* acquire_term_buffer(WlTermApp* app) {
     return NULL;
 }
 
+static inline void fill_u32_span(uint32_t* dst, int count, uint32_t color) {
+    int i = 0;
+    if (count >= 2 && (((uintptr_t)dst & 7U) == 0U)) {
+        uint64_t pair = ((uint64_t)color << 32) | (uint64_t)color;
+        uint64_t* d64 = (uint64_t*)dst;
+        int pairs = count / 2;
+        for (int p = 0; p < pairs; p++) {
+            d64[p] = pair;
+        }
+        i = pairs * 2;
+    }
+    for (; i < count; i++) {
+        dst[i] = color;
+    }
+}
+
+static inline void fill_cell_solid(uint32_t* dst, size_t stride, uint32_t bg) {
+    uint64_t pair = ((uint64_t)bg << 32) | (uint64_t)bg;
+    if (((uintptr_t)dst & 7U) == 0U && (stride & 1U) == 0U) {
+        for (int py = 0; py < CELL_H; py++) {
+            uint64_t* d64 = (uint64_t*)dst;
+            d64[0] = pair;
+            d64[1] = pair;
+            d64[2] = pair;
+            d64[3] = pair;
+            dst += stride;
+        }
+    } else {
+        for (int py = 0; py < CELL_H; py++) {
+            dst[0] = bg; dst[1] = bg; dst[2] = bg; dst[3] = bg;
+            dst[4] = bg; dst[5] = bg; dst[6] = bg; dst[7] = bg;
+            dst += stride;
+        }
+    }
+}
+
+static void emit_damage_rect(WlTermApp* app, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (app->compositor_ver >= 4U) {
+        wl_surface_damage_buffer(app->surface, x, y, w, h);
+    } else {
+        wl_surface_damage(app->surface, x, y, w, h);
+    }
+}
+
 static void render_term(WlTermApp* app) {
     if (!app->configured || !app->shm_base) return;
     int cursor_shown = app->cursor_visible && (app->use_alt || app->scroll_offset == 0);
     if (app->last_cursor_row != app->cur_row || app->last_cursor_col != app->cur_col
         || app->last_cursor_visible != cursor_shown) {
-        mark_dirty_row(app, app->last_cursor_row);
-        mark_dirty_row(app, app->cur_row);
+        mark_dirty_span(app, app->last_cursor_row,
+                        app->last_cursor_col, app->last_cursor_col + 1);
+        mark_dirty_span(app, app->cur_row,
+                        app->cur_col, app->cur_col + 1);
         app->last_cursor_row = app->cur_row;
         app->last_cursor_col = app->cur_col;
         app->last_cursor_visible = cursor_shown;
@@ -1039,23 +1229,52 @@ static void render_term(WlTermApp* app) {
     if (!buf) return;
     app->dirty = 0;
 
-    int min_r = app->rows;
-    int max_r = -1;
     int full_dmg = buf->full_dirty;
     buf->full_dirty = 0;
-    for (int r = 0; r < app->rows; r++) {
-        app->dirty_rows[r] = 0;
-        if (!full_dmg && !buf->dirty_rows[r]) continue;
-        buf->dirty_rows[r] = 0;
-        if (r < min_r) min_r = r;
-        if (r > max_r) max_r = r;
+    uint64_t dirty_lo = buf->dirty_lo;
+    uint64_t dirty_hi = buf->dirty_hi;
+    buf->dirty_lo = 0ULL;
+    buf->dirty_hi = 0ULL;
 
-        const TermCell* row = viewport_row(app, r);
-        for (int c = 0; c < app->cols; c++) {
-            TermCell cell = row[c];
-            uint32_t cell_fg = cell.fg;
-            uint32_t cell_bg = cell.bg;
-            if (cell.attr & ATTR_REVERSE) {
+    if (!full_dmg && dirty_lo == 0ULL && dirty_hi == 0ULL) {
+        return;
+    }
+
+    const size_t stride = (size_t)app->win_w;
+    int used_w = app->cols * CELL_W;
+
+    int dmg_rects_x[TERM_MAX_ROWS];
+    int dmg_rects_y[TERM_MAX_ROWS];
+    int dmg_rects_w[TERM_MAX_ROWS];
+    int dmg_rects_h[TERM_MAX_ROWS];
+    int dmg_count = 0;
+
+    for (int r = 0; r < app->rows; r++) {
+        int is_dirty = full_dmg;
+        if (!is_dirty) {
+            is_dirty = (r < 64)
+                ? (int)((dirty_lo >> (unsigned)r) & 1ULL)
+                : (int)((dirty_hi >> (unsigned)(r - 64)) & 1ULL);
+        }
+        if (!is_dirty) continue;
+
+        int c_start = full_dmg ? 0 : (int)buf->dirty_col_min[r];
+        int c_end = full_dmg ? app->cols : (int)buf->dirty_col_max[r];
+        if (c_start < 0) c_start = 0;
+        if (c_end > app->cols) c_end = app->cols;
+        if (c_start >= c_end) continue;
+
+        const TermRow* row = viewport_row(app, r);
+        uint32_t* row_base = buf->pixels + (size_t)(r * CELL_H) * stride;
+        int row_used = (int)row->used_cols;
+        if (row_used > app->cols) row_used = app->cols;
+        int cell_end = c_end < row_used ? c_end : row_used;
+
+        for (int c = c_start; c < cell_end; c++) {
+            const TermCell* cell = &row->cells[c];
+            uint32_t cell_fg = cell->fg;
+            uint32_t cell_bg = cell->bg;
+            if (cell->attr & ATTR_REVERSE) {
                 uint32_t tmp = cell_fg;
                 cell_fg = cell_bg;
                 cell_bg = tmp;
@@ -1064,55 +1283,101 @@ static void render_term(WlTermApp* app) {
                 cell_bg = TERM_CURSOR_BG;
                 cell_fg = TERM_DEFAULT_BG;
             }
-            uint8_t glyph[CELL_H];
-            font8x16_glyph(cell.cp, glyph);
+            uint32_t* dst = row_base + (size_t)(c * CELL_W);
+            if (cell->cp == ' ' && (cell->attr & ATTR_UNDERLINE) == 0U) {
+                fill_cell_solid(dst, stride, cell_bg);
+                continue;
+            }
+            uint8_t scratch[CELL_H];
+            const uint8_t* glyph = font8x16_lookup(cell->cp, scratch);
+            uint32_t* p = dst;
             for (int py = 0; py < CELL_H; py++) {
-                uint32_t* dst = buf->pixels
-                    + (size_t)(r * CELL_H + py) * (size_t)app->win_w
-                    + (size_t)(c * CELL_W);
                 uint8_t bits = glyph[py];
-                if ((cell.attr & ATTR_UNDERLINE) != 0U && py == CELL_H - 2) {
-                    bits = 0xFFU;
+                if (bits == 0U) {
+                    p[0] = cell_bg; p[1] = cell_bg; p[2] = cell_bg; p[3] = cell_bg;
+                    p[4] = cell_bg; p[5] = cell_bg; p[6] = cell_bg; p[7] = cell_bg;
+                } else {
+                    p[0] = (bits & 0x80U) ? cell_fg : cell_bg;
+                    p[1] = (bits & 0x40U) ? cell_fg : cell_bg;
+                    p[2] = (bits & 0x20U) ? cell_fg : cell_bg;
+                    p[3] = (bits & 0x10U) ? cell_fg : cell_bg;
+                    p[4] = (bits & 0x08U) ? cell_fg : cell_bg;
+                    p[5] = (bits & 0x04U) ? cell_fg : cell_bg;
+                    p[6] = (bits & 0x02U) ? cell_fg : cell_bg;
+                    p[7] = (bits & 0x01U) ? cell_fg : cell_bg;
                 }
-                for (int px = 0; px < CELL_W; px++) {
-                    dst[px] = (bits & (0x80U >> px)) ? cell_fg : cell_bg;
-                }
+                p += stride;
+            }
+            if ((cell->attr & ATTR_UNDERLINE) != 0U) {
+                uint32_t* ul = dst + (size_t)(CELL_H - 2) * stride;
+                ul[0] = cell_fg; ul[1] = cell_fg; ul[2] = cell_fg; ul[3] = cell_fg;
+                ul[4] = cell_fg; ul[5] = cell_fg; ul[6] = cell_fg; ul[7] = cell_fg;
             }
         }
-        int used_w = app->cols * CELL_W;
-        if (used_w < app->win_w) {
+
+        int blank_start = c_start > row_used ? c_start : row_used;
+        if (blank_start < c_end) {
+            int span_px = (c_end - blank_start) * CELL_W;
+            uint32_t* bdst = row_base + (size_t)(blank_start * CELL_W);
+            uint32_t bcol = row->blank_bg;
             for (int py = 0; py < CELL_H; py++) {
-                uint32_t* dst = buf->pixels
-                    + (size_t)(r * CELL_H + py) * (size_t)app->win_w + used_w;
-                for (int px = 0; px < app->win_w - used_w; px++) {
-                    dst[px] = TERM_DEFAULT_BG;
-                }
+                fill_u32_span(bdst, span_px, bcol);
+                bdst += stride;
+            }
+            if (cursor_shown && r == app->cur_row
+                && app->cur_col >= blank_start && app->cur_col < c_end) {
+                fill_cell_solid(row_base + (size_t)(app->cur_col * CELL_W),
+                                stride, TERM_CURSOR_BG);
+            }
+        }
+
+        if (full_dmg && used_w < app->win_w) {
+            int pad_w = app->win_w - used_w;
+            uint32_t* pdst = row_base + (size_t)used_w;
+            for (int py = 0; py < CELL_H; py++) {
+                fill_u32_span(pdst, pad_w, TERM_DEFAULT_BG);
+                pdst += stride;
+            }
+        }
+
+        if (!full_dmg) {
+            int rx = c_start * CELL_W;
+            int rw = (c_end - c_start) * CELL_W;
+            int ry = r * CELL_H;
+            if (dmg_count > 0
+                && dmg_rects_y[dmg_count - 1] + dmg_rects_h[dmg_count - 1] == ry
+                && dmg_rects_x[dmg_count - 1] == rx
+                && dmg_rects_w[dmg_count - 1] == rw) {
+                dmg_rects_h[dmg_count - 1] += CELL_H;
+            } else if (dmg_count < TERM_MAX_ROWS) {
+                dmg_rects_x[dmg_count] = rx;
+                dmg_rects_y[dmg_count] = ry;
+                dmg_rects_w[dmg_count] = rw;
+                dmg_rects_h[dmg_count] = CELL_H;
+                dmg_count++;
             }
         }
     }
+
     int used_h = app->rows * CELL_H;
-    if (used_h < app->win_h && (full_dmg || max_r >= app->rows - 1)) {
+    if (used_h < app->win_h && full_dmg) {
         for (int py = used_h; py < app->win_h; py++) {
-            uint32_t* dst = buf->pixels + (size_t)py * (size_t)app->win_w;
-            for (int px = 0; px < app->win_w; px++) dst[px] = TERM_DEFAULT_BG;
+            fill_u32_span(buf->pixels + (size_t)py * stride,
+                          app->win_w, TERM_DEFAULT_BG);
         }
-        full_dmg = 1;
-    }
-    if (min_r > max_r) {
-        min_r = 0;
-        max_r = app->rows - 1;
     }
 
     buf->busy = 1;
     app->frame_cb = wl_surface_frame(app->surface);
     wl_callback_add_listener(app->frame_cb, &g_term_frame_listener, app);
     wl_surface_attach(app->surface, buf->buffer, 0, 0);
-    int dmg_y = full_dmg ? 0 : (min_r * CELL_H);
-    int dmg_h = full_dmg ? app->win_h : ((max_r - min_r + 1) * CELL_H);
-    if (app->compositor_ver >= 4U) {
-        wl_surface_damage_buffer(app->surface, 0, dmg_y, app->win_w, dmg_h);
+    if (full_dmg || dmg_count == 0) {
+        emit_damage_rect(app, 0, 0, app->win_w, app->win_h);
     } else {
-        wl_surface_damage(app->surface, 0, dmg_y, app->win_w, dmg_h);
+        for (int i = 0; i < dmg_count; i++) {
+            emit_damage_rect(app, dmg_rects_x[i], dmg_rects_y[i],
+                             dmg_rects_w[i], dmg_rects_h[i]);
+        }
     }
     wl_surface_commit(app->surface);
     if (!app->ready_printed) {
@@ -1226,9 +1491,9 @@ static void replay_kernel_console(WlTermApp* app) {
     if (neva_startup_find("console", &rec) != NEVA_STATUS_OK || !rec.handle) {
         return;
     }
-    char buf[512];
+    char buf[4096];
     uint64_t off = 0;
-    for (int pass = 0; pass < 256; pass++) {
+    for (int pass = 0; pass < 64; pass++) {
         int64_t n = (int64_t)sys_rpc5(
             rec.handle, CONSOLE_RPC_READ_OUTPUT,
             (uint64_t)(uintptr_t)buf, sizeof(buf), off);
@@ -1758,11 +2023,14 @@ int main(int argc, char* argv[]) {
     app->rows = 25;
     app->scroll_bottom = 24;
     app->cur_fg = TERM_DEFAULT_FG;
+    app->cur_eff_fg = TERM_DEFAULT_FG;
     app->cur_bg = TERM_DEFAULT_BG;
     app->repeat_rate = 25;
     app->repeat_delay = 400;
-    clear_all_cells(app->primary);
-    clear_all_cells(app->alt);
+    if (term_init_rows(app) < 0) {
+        free(app);
+        return 1;
+    }
 
     int arg_idx = 1;
     if (arg_idx < argc && strcmp(argv[arg_idx], "--replay-console") == 0) {
@@ -1817,25 +2085,33 @@ int main(int argc, char* argv[]) {
             }
         }
         if (!app->running) break;
-        if (wl_display_flush(app->display) < 0 && errno != EAGAIN) {
-            wl_display_cancel_read(app->display);
-            break;
+        int need_flush = 0;
+        if (wl_display_flush(app->display) < 0) {
+            if (errno == EAGAIN) {
+                need_flush = 1;
+            } else {
+                wl_display_cancel_read(app->display);
+                break;
+            }
         }
 
-        int timeout_ms = 100;
+        int timeout_ms = -1;
         if (app->repeat_active && app->repeat_rate > 0) {
             uint64_t t = now_ms();
             if (t >= app->repeat_next_ms) {
                 timeout_ms = 0;
             } else {
                 uint64_t diff = app->repeat_next_ms - t;
-                if (diff < (uint64_t)timeout_ms) timeout_ms = (int)diff;
+                timeout_ms = (diff > (uint64_t)INT_MAX) ? INT_MAX : (int)diff;
             }
         }
 
         struct pollfd pfds[2];
         nfds_t nfds = 1;
-        pfds[0] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
+        pfds[0] = (struct pollfd){
+            .fd = wl_fd,
+            .events = (short)(POLLIN | (need_flush ? POLLOUT : 0)),
+        };
         if (app->pty_master >= 0) {
             pfds[1] = (struct pollfd){ .fd = app->pty_master, .events = POLLIN };
             nfds = 2;
@@ -1867,13 +2143,20 @@ int main(int argc, char* argv[]) {
 
         if (nfds == 2) {
             if (pfds[1].revents & POLLIN) {
-                char buf[2048];
                 int eof = 0;
-                for (int reads = 0; reads < 16; reads++) {
-                    ssize_t n = read(app->pty_master, buf, sizeof(buf));
+                uint64_t burst_start = 0;
+                for (int reads = 0; reads < 4; reads++) {
+                    ssize_t n = read(app->pty_master, app->pty_read_buf,
+                                     sizeof(app->pty_read_buf));
                     if (n > 0) {
                         for (ssize_t i = 0; i < n; i++) {
-                            term_put_byte(app, (uint8_t)buf[i]);
+                            term_put_byte(app, (uint8_t)app->pty_read_buf[i]);
+                        }
+                        if ((size_t)n < sizeof(app->pty_read_buf)) break;
+                        if (reads == 0) {
+                            burst_start = now_ms();
+                        } else if (now_ms() - burst_start >= 4ULL) {
+                            break;
                         }
                     } else {
                         if (n == 0) eof = 1;
@@ -1911,7 +2194,7 @@ int main(int argc, char* argv[]) {
     if (app->xkb_state) xkb_state_unref(app->xkb_state);
     if (app->xkb_keymap) xkb_keymap_unref(app->xkb_keymap);
     xkb_context_unref(app->xkb_ctx);
-    scrollback_free(app);
+    term_free_rows(app);
     free(app);
     return 0;
 }

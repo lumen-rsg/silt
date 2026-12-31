@@ -44,7 +44,10 @@ static bool waylandd_global_filter(const struct wl_client* client,
                                    void* data) {
     (void)global;
     const WaylanddCompositor* comp = (const WaylanddCompositor*)data;
-    return waylandd_client_authorized(comp, client);
+    if (!comp || !client) return false;
+    uid_t uid = (uid_t)-1;
+    wl_client_get_credentials((struct wl_client*)client, NULL, &uid, NULL);
+    return uid == comp->owner_uid || uid == 0;
 }
 
 static void on_client_created(struct wl_listener* listener, void* data) {
@@ -117,6 +120,7 @@ int main(void) {
         waylandd_log(err_msg);
         waylandd_data_device_cleanup(&comp.data_mgr);
         waylandd_seat_cleanup(&comp.seat);
+        waylandd_compositor_cleanup(&comp);
         waylandd_backend_cleanup(&comp);
         wl_display_destroy(comp.display);
         return 1;
@@ -137,24 +141,31 @@ int main(void) {
              comp.input_count);
     waylandd_log(ready_msg);
 
+    uint32_t all_inputs_mask = (comp.input_count >= 32U)
+        ? 0xFFFFFFFFU : ((1U << comp.input_count) - 1U);
     while (g_running) {
         wl_display_flush_clients(comp.display);
-        int timeout_ms =
-            (comp.input_count > 0 && !comp.input_thread_started) ? 16 : -1;
+        int need_poll = ((all_inputs_mask & ~comp.input_event_mask) != 0U);
+        int timeout_ms = need_poll ? 16 : -1;
         if (wl_event_loop_dispatch(comp.loop, timeout_ms) < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (comp.input_count > 0 && !comp.input_thread_started) {
-            waylandd_backend_poll_inputs(&comp);
+        if (need_poll) {
+            waylandd_backend_poll_inputs_mask(
+                &comp, all_inputs_mask & ~comp.input_event_mask, 0);
         }
+        // Flush pending input/configure events to clients before any blocking
+        // VirtioGPU flush so clients can process input concurrently.
+        wl_display_flush_clients(comp.display);
         if (comp.dirty) {
-            waylandd_repaint(&comp);
+            waylandd_maybe_repaint(&comp);
         }
     }
 
     waylandd_data_device_cleanup(&comp.data_mgr);
     waylandd_seat_cleanup(&comp.seat);
+    waylandd_compositor_cleanup(&comp);
     waylandd_backend_cleanup(&comp);
     wl_display_destroy(comp.display);
     return 0;

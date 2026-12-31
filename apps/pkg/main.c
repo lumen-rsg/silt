@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PKG_MAX_RESP_PAYLOAD (16U * 1024U * 1024U)
@@ -51,37 +52,18 @@ static void write_u32_le(uint8_t* p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
-static uint8_t* read_file_bytes(const char* path, size_t* out_len) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uint64_t)st.st_size > PKG_MAX_REQ_PAYLOAD) {
-        close(fd);
-        if (st.st_size >= 0 && (uint64_t)st.st_size > PKG_MAX_REQ_PAYLOAD) errno = EFBIG;
-        return NULL;
-    }
-    size_t cap = (size_t)st.st_size;
-    uint8_t* buf = malloc(cap > 0 ? cap : 1);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
+static int read_fd_exact(int fd, uint8_t* buf, size_t len) {
     size_t off = 0;
-    while (off < cap) {
-        ssize_t r = read(fd, buf + off, cap - off);
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
         if (r < 0) {
             if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return NULL;
+            return -1;
         }
-        if (r == 0) break;
+        if (r == 0) return -1;
         off += (size_t)r;
     }
-    close(fd);
-    *out_len = off;
-    return buf;
+    return 0;
 }
 
 static int send_pkgd_request_ex(uint32_t cmd,
@@ -90,19 +72,33 @@ static int send_pkgd_request_ex(uint32_t cmd,
                                 uint32_t payload_len,
                                 uint32_t* out_resp_flags) {
     if (out_resp_flags) *out_resp_flags = 0;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        fprintf(stderr, "pkg: socket failed: %s\n", strerror(errno));
-        return 1;
-    }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", PKGD_SOCK_PATH);
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        fprintf(stderr, "pkg: cannot connect to %s: %s\n", PKGD_SOCK_PATH, strerror(errno));
+
+    /* pkgd.service may still be initializing right after boot (Wants=);
+     * briefly retry ENOENT/ECONNREFUSED, but NEVER retry EACCES/EPERM. */
+    int fd = -1;
+    int last_err = 0;
+    for (int attempt = 0; attempt < 60; attempt++) {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            fprintf(stderr, "pkg: socket failed: %s\n", strerror(errno));
+            return 1;
+        }
+        if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+            break;
+        }
+        last_err = errno;
         close(fd);
-        return 1;
+        fd = -1;
+        if ((last_err != ENOENT && last_err != ECONNREFUSED) || attempt + 1 >= 60) {
+            fprintf(stderr, "pkg: cannot connect to %s: %s\n", PKGD_SOCK_PATH, strerror(last_err));
+            return 1;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 50L * 1000L * 1000L};
+        (void)nanosleep(&ts, NULL);
     }
 
     PkgdReqHeader req = {
@@ -211,30 +207,44 @@ static int do_spkg_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count
         fprintf(stderr, "pkg: expected at least one .spkg path\n");
         return 1;
     }
-    size_t total = 4;
-    uint8_t** blobs = calloc((size_t)count, sizeof(uint8_t*));
+    /* Single-buffer pack: open + fstat all inputs first so we read directly into
+     * payload without holding a second copy in blobs[]. */
+    int* fds = malloc((size_t)count * sizeof(int));
     size_t* lens = calloc((size_t)count, sizeof(size_t));
-    if (!blobs || !lens) {
-        free(blobs);
+    if (!fds || !lens) {
+        free(fds);
         free(lens);
         return 1;
     }
+    for (int i = 0; i < count; i++) fds[i] = -1;
 
+    size_t total = 4;
     for (int i = 0; i < count; i++) {
-        blobs[i] = read_file_bytes(paths[i], &lens[i]);
-        if (!blobs[i]) {
+        fds[i] = open(paths[i], O_RDONLY);
+        if (fds[i] < 0) {
             fprintf(stderr, "pkg: cannot read %s: %s\n", paths[i], strerror(errno));
-            for (int j = 0; j < i; j++) free(blobs[j]);
-            free(blobs);
+            for (int j = 0; j < i; j++) close(fds[j]);
+            free(fds);
             free(lens);
             return 1;
         }
+        struct stat st;
+        if (fstat(fds[i], &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            (uint64_t)st.st_size > PKG_MAX_REQ_PAYLOAD) {
+            int err = (st.st_size >= 0 && (uint64_t)st.st_size > PKG_MAX_REQ_PAYLOAD) ? EFBIG : EINVAL;
+            fprintf(stderr, "pkg: cannot read %s: %s\n", paths[i], strerror(err));
+            for (int j = 0; j <= i; j++) close(fds[j]);
+            free(fds);
+            free(lens);
+            return 1;
+        }
+        lens[i] = (size_t)st.st_size;
         if (lens[i] > UINT32_MAX - 4U ||
             total > (size_t)UINT32_MAX - 4U - lens[i] ||
             total + 4U + lens[i] > PKG_MAX_REQ_PAYLOAD) {
             fprintf(stderr, "pkg: combined package payload exceeds limit\n");
-            for (int j = 0; j <= i; j++) free(blobs[j]);
-            free(blobs);
+            for (int j = 0; j <= i; j++) close(fds[j]);
+            free(fds);
             free(lens);
             return 1;
         }
@@ -243,8 +253,8 @@ static int do_spkg_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count
 
     uint8_t* payload = malloc(total);
     if (!payload) {
-        for (int i = 0; i < count; i++) free(blobs[i]);
-        free(blobs);
+        for (int i = 0; i < count; i++) close(fds[i]);
+        free(fds);
         free(lens);
         return 1;
     }
@@ -253,11 +263,19 @@ static int do_spkg_cmd(uint32_t cmd, uint32_t req_flags, int auto_yes, int count
     for (int i = 0; i < count; i++) {
         write_u32_le(payload + off, (uint32_t)lens[i]);
         off += 4;
-        memcpy(payload + off, blobs[i], lens[i]);
+        if (lens[i] > 0 && read_fd_exact(fds[i], payload + off, lens[i]) != 0) {
+            fprintf(stderr, "pkg: cannot read %s: %s\n", paths[i], strerror(errno ? errno : EIO));
+            for (int j = i; j < count; j++) close(fds[j]);
+            free(fds);
+            free(lens);
+            free(payload);
+            return 1;
+        }
+        close(fds[i]);
+        fds[i] = -1;
         off += lens[i];
-        free(blobs[i]);
     }
-    free(blobs);
+    free(fds);
     free(lens);
 
     int rc = confirm_and_run(cmd, req_flags, auto_yes, payload, (uint32_t)total);

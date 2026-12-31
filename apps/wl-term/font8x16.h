@@ -306,3 +306,11 @@ static inline void font8x16_glyph(uint32_t cp, uint8_t out[16]) {
         return;
     }
 }
+
+static inline const uint8_t* font8x16_lookup(uint32_t cp, uint8_t scratch[16]) {
+    if (cp >= 32U && cp <= 126U) {
+        return g_font8x16[cp - 32U];
+    }
+    font8x16_glyph(cp, scratch);
+    return scratch;
+}

@@ -7,6 +7,7 @@
 #include <wayland-server-protocol.h>
 #include <xkbcommon/xkbcommon.h>
 
+#define WAYLANDD_EV_SYN 0x00U
 #define WAYLANDD_EV_KEY 0x01U
 #define WAYLANDD_EV_REL 0x02U
 #define WAYLANDD_REL_X  0x00U
@@ -21,6 +22,9 @@
 #define WAYLANDD_BORDER_W   2
 #define WAYLANDD_CLOSE_BTN_W 20
 #define WAYLANDD_MAX_SURFACE_DIM 8192
+#define WAYLANDD_REGION_MAX_RECTS 16
+#define WAYLANDD_DAMAGE_MAX_RECTS 8
+#define WAYLANDD_MAX_INPUTS 4U
 
 #define WAYLANDD_MAX_MIME_TYPES 16U
 #define WAYLANDD_MAX_MIME_LEN   128U
@@ -45,7 +49,13 @@ typedef struct {
 } WaylanddRect;
 
 typedef struct {
+    WaylanddRect rects[WAYLANDD_REGION_MAX_RECTS];
+    int count;
+} WaylanddRegion;
+
+typedef struct {
     struct wl_list link;
+    struct wl_list comp_link;
     struct wl_resource* resource;
 } WaylanddFrameCallback;
 
@@ -56,6 +66,7 @@ struct WaylanddSurface {
 
     struct wl_resource* buffer_resource;
     struct wl_listener buffer_destroy_listener;
+    uint32_t buffer_format;
     struct wl_resource* pending_buffer;
     struct wl_listener pending_buffer_destroy_listener;
     int has_pending_buffer;
@@ -63,6 +74,12 @@ struct WaylanddSurface {
 
     WaylanddRect pending_damage;
     int has_pending_damage;
+
+    WaylanddRegion opaque_region;
+    WaylanddRegion pending_opaque_region;
+    int has_pending_opaque_region;
+    WaylanddRegion cached_opaque_region;
+    int has_cached_opaque_region;
 
     struct wl_list frame_callbacks;
     struct wl_list pending_frame_callbacks;
@@ -150,7 +167,7 @@ typedef struct {
     struct xkb_context* xkb_ctx;
     struct xkb_keymap* xkb_keymap;
     struct xkb_state* xkb_state;
-    char* keymap_text;
+    int keymap_fd;
     uint32_t keymap_size;
 
     struct wl_list seat_resources;
@@ -192,6 +209,8 @@ typedef struct {
     struct wl_listener drag_source_destroy_listener;
 } WaylanddDataMgr;
 
+#define WAYLANDD_MAX_WAIT_HANDLES (WAYLANDD_MAX_INPUTS + 1U)
+
 struct WaylanddCompositor {
     struct wl_display* display;
     struct wl_event_loop* loop;
@@ -200,8 +219,8 @@ struct WaylanddCompositor {
 
     uint32_t display_handle;
     uint32_t display_generation;
-    uint32_t input_handles[4];
-    uint32_t input_events[4];
+    uint32_t input_handles[WAYLANDD_MAX_INPUTS];
+    uint32_t input_events[WAYLANDD_MAX_INPUTS];
     uint32_t input_count;
     uint32_t system_handle;
 
@@ -212,18 +231,32 @@ struct WaylanddCompositor {
     uint32_t input_stop;
     int input_thread_started;
     pthread_t input_thread;
+    uint32_t input_wait_handles[WAYLANDD_MAX_WAIT_HANDLES];
+    uint32_t input_wait_bits[WAYLANDD_MAX_WAIT_HANDLES];
+    uint32_t input_wait_count;
+    uint32_t input_event_mask;
+    uint32_t input_ready_mask;
+    uint32_t input_wake_pending;
 
     uint32_t width;
     uint32_t height;
     uint32_t stride;
     uint64_t fb_bytes;
     uint32_t* fb_pixels;
-    uint32_t* shadow_pixels;
+    uint32_t* cursor_pixels;
+    uint64_t cursor_bytes;
+    int hw_cursor_supported;
+    int hw_cursor_active;
     int fb_is_vmo;
     int is_virtio_gpu;
     int dirty;
     int full_damage;
-    WaylanddRect damage;
+    WaylanddRegion damage;
+
+    struct wl_event_source* repaint_timer;
+    uint64_t last_present_ns;
+    int repaint_scheduled;
+    struct wl_list active_frame_callbacks;
 
     struct wl_list surfaces;
     struct wl_list toplevels;
@@ -239,14 +272,19 @@ int waylandd_backend_start_input_wakeup(WaylanddCompositor* comp);
 void waylandd_backend_notify_ready(void);
 void waylandd_log(const char* msg);
 uint32_t waylandd_backend_uptime_ms(WaylanddCompositor* comp);
+uint64_t waylandd_backend_monotonic_ns(void);
 void waylandd_backend_flush(WaylanddCompositor* comp, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h);
+int waylandd_backend_update_cursor(WaylanddCompositor* comp, int enable,
+                                   int update_image, int32_t x, int32_t y,
+                                   uint32_t hot_x, uint32_t hot_y);
 void waylandd_backend_poll_inputs(WaylanddCompositor* comp);
-void waylandd_backend_poll_inputs_force(WaylanddCompositor* comp,
-                                        int skip_event_check);
+void waylandd_backend_poll_inputs_mask(WaylanddCompositor* comp, uint32_t mask,
+                                       int skip_event_check);
 void waylandd_backend_cleanup(WaylanddCompositor* comp);
 
 int waylandd_compositor_init(WaylanddCompositor* comp);
+void waylandd_compositor_cleanup(WaylanddCompositor* comp);
 void waylandd_damage_rect(WaylanddCompositor* comp, int32_t x, int32_t y,
                           int32_t w, int32_t h);
 void waylandd_damage_rect64(WaylanddCompositor* comp, int64_t x, int64_t y,
@@ -254,6 +292,9 @@ void waylandd_damage_rect64(WaylanddCompositor* comp, int64_t x, int64_t y,
 void waylandd_damage_full(WaylanddCompositor* comp);
 void waylandd_damage_toplevel(WaylanddCompositor* comp,
                               const WaylanddToplevel* tl);
+void waylandd_damage_toplevel_chrome(WaylanddCompositor* comp,
+                                     const WaylanddToplevel* tl);
+void waylandd_maybe_repaint(WaylanddCompositor* comp);
 void waylandd_repaint(WaylanddCompositor* comp);
 
 int waylandd_xdg_shell_init(WaylanddCompositor* comp);
@@ -276,13 +317,17 @@ void waylandd_seat_set_kbd_focus(WaylanddSeat* seat, WaylanddSurface* surface);
 void waylandd_seat_damage_cursor_at(WaylanddSeat* seat,
                                     int32_t px, int32_t py);
 void waylandd_seat_damage_cursor(WaylanddSeat* seat);
+void waylandd_seat_sync_hw_cursor(WaylanddSeat* seat, int update_image);
 void waylandd_seat_reset_cursor(WaylanddSeat* seat);
 void waylandd_seat_cancel_grab(WaylanddSeat* seat, WaylanddToplevel* tl);
 void waylandd_seat_start_move(WaylanddSeat* seat, WaylanddToplevel* tl);
 void waylandd_seat_start_resize(WaylanddSeat* seat, WaylanddToplevel* tl,
                                 uint32_t edges);
 void waylandd_seat_handle_event(WaylanddSeat* seat, uint16_t type,
-                                uint16_t code, int32_t value);
+                                uint16_t code, int32_t value,
+                                uint32_t time_ms);
+void waylandd_seat_handle_rel_motion(WaylanddSeat* seat, int32_t dx,
+                                     int32_t dy, uint32_t time_ms);
 void waylandd_seat_cleanup(WaylanddSeat* seat);
 
 int waylandd_data_device_init(WaylanddCompositor* comp);
