@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -165,22 +166,107 @@ def _select_latest_port_packages(ports_repo: Path, skip_names: set[str]) -> list
     return [(fn, path) for _, fn, path in sorted(latest.values(), key=lambda item: item[1])]
 
 
+def _derive_ed25519_pubkey_line(key_path: Path) -> str:
+    proc = subprocess.run(
+        ["openssl", "pkey", "-in", str(key_path), "-pubout", "-outform", "DER"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) != 44:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"Failed deriving Ed25519 public key from {key_path}: {err}")
+    pub_b64 = base64.b64encode(proc.stdout[-32:]).decode("ascii")
+    return f"ed25519:{pub_b64}"
+
+
+def _resolve_signing_key(signing_key: Path | None, silt_source: Path, allow_dev_key: bool) -> Path:
+    if signing_key is None:
+        raise SystemExit(
+            "ERROR: production signing key is required. Pass --signing-key /path/to/offline-prod-key.pem "
+            "or set SILT_PROD_SIGNING_KEY (publish_repo.py never defaults to tests/pkg/dev-signing-key.pem)."
+        )
+    resolved_key = signing_key.expanduser().resolve()
+    resolved_src = silt_source.expanduser().resolve()
+    dev_key = (resolved_src / "tests/pkg/dev-signing-key.pem").resolve()
+
+    is_in_repo = resolved_key == dev_key or resolved_key.is_relative_to(resolved_src)
+    is_dev_named = "dev-signing-key" in resolved_key.name
+    if (is_in_repo or is_dev_named) and not allow_dev_key:
+        raise SystemExit(
+            f"ERROR: refusing to publish with in-repo or dev signing key: {resolved_key}\n"
+            "Store the production Ed25519 private key offline outside the git repository and pass it via "
+            "--signing-key or SILT_PROD_SIGNING_KEY (use --allow-dev-key ONLY for local testing)."
+        )
+    if not resolved_key.is_file():
+        raise FileNotFoundError(f"Signing key not found: {resolved_key}")
+    return resolved_key
+
+
 def main() -> None:
+    default_source = Path(__file__).resolve().parent.parent
+    env_key = os.environ.get("SILT_PROD_SIGNING_KEY", "").strip()
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--silt-source", type=Path, default=Path("/home/cv2/CLionProjects/silt-os"))
-    parser.add_argument("--silt-build", type=Path, default=Path("/home/cv2/CLionProjects/silt-os/build"))
+    parser.add_argument("--silt-source", type=Path, default=default_source)
+    parser.add_argument("--silt-build", type=Path, default=None)
     parser.add_argument("--ports-repo", type=Path, default=None)
     parser.add_argument("--no-ports", action="store_true")
-    parser.add_argument("--host", default="cv2@192.168.1.100")
-    parser.add_argument("--remote-dir", default="/srv/silt-repo/public")
+    parser.add_argument(
+        "--signing-key",
+        type=Path,
+        default=Path(env_key) if env_key else None,
+        help="Offline Ed25519 private signing key PEM (or set SILT_PROD_SIGNING_KEY)",
+    )
+    parser.add_argument(
+        "--pub-key",
+        type=Path,
+        default=None,
+        help="Public keys file to verify against and publish as keys.pub (default: <silt-source>/rootfs/etc/pkg/keys.pub)",
+    )
+    parser.add_argument(
+        "--allow-dev-key",
+        action="store_true",
+        help="Explicitly allow an in-repo/dev signing key (local testing ONLY)",
+    )
+    parser.add_argument("--serial", type=int, default=None, help="Explicit monotonic repo index serial")
+    parser.add_argument("--expires-days", type=int, default=30, help="Repo index validity in days (default: 30)")
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("SILT_REPO_HOST", ""),
+        help="SSH rsync destination user@host (or set SILT_REPO_HOST)",
+    )
+    parser.add_argument(
+        "--remote-dir",
+        default=os.environ.get("SILT_REPO_REMOTE_DIR", "/srv/silt-repo/public"),
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    mkpkg = args.silt_source / "tools/mkpkg.py"
-    key = args.silt_source / "tests/pkg/dev-signing-key.pem"
-    pub = args.silt_source / "rootfs/etc/pkg/keys.pub"
-    web_dir = args.silt_source / "web/silt-repo"
-    ports_repo = None if args.no_ports else (args.ports_repo or (args.silt_build / "ports-repo"))
+    silt_source = args.silt_source.expanduser().resolve()
+    silt_build = (args.silt_build or (silt_source / "build")).expanduser().resolve()
+    if not args.host:
+        raise SystemExit("ERROR: --host (or SILT_REPO_HOST) is required.")
+
+    mkpkg = silt_source / "tools/mkpkg.py"
+    key = _resolve_signing_key(args.signing_key, silt_source, args.allow_dev_key)
+    pub = (args.pub_key or (silt_source / "rootfs/etc/pkg/keys.pub")).expanduser().resolve()
+    if not pub.is_file():
+        raise FileNotFoundError(f"Public key file not found: {pub}")
+    derived_pub = _derive_ed25519_pubkey_line(key)
+    pub_lines = {
+        line.strip()
+        for line in pub.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    if derived_pub not in pub_lines:
+        raise SystemExit(
+            f"ERROR: signing key public key ({derived_pub}) does not match any entry in {pub}.\n"
+            "Update rootfs/etc/pkg/keys.pub (or pass --pub-key) so clients trust this signing key."
+        )
+
+    web_dir = silt_source / "web/silt-repo"
+    ports_repo = None if args.no_ports else (args.ports_repo or (silt_build / "ports-repo"))
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -196,7 +282,7 @@ def main() -> None:
         for pkg in PACKAGES:
             pkg_root = td_path / f"root-{pkg['name']}"
             for src_rel, dst_rel, mode in pkg["files"]:
-                src = args.silt_build / src_rel
+                src = silt_build / src_rel
                 if not src.is_file():
                     raise FileNotFoundError(f"Missing built binary: {src}")
                 dst = pkg_root / dst_rel
@@ -244,10 +330,20 @@ def main() -> None:
             for filename, src_spkg in _select_latest_port_packages(ports_repo, base_names):
                 shutil.copy2(src_spkg, arch_dir / filename)
 
-        subprocess.run(
-            [sys.executable, str(mkpkg), "repo", "--dir", str(arch_dir), "--key", str(key)],
-            check=True,
-        )
+        repo_cmd = [
+            sys.executable,
+            str(mkpkg),
+            "repo",
+            "--dir",
+            str(arch_dir),
+            "--key",
+            str(key),
+            "--expires-days",
+            str(args.expires_days),
+        ]
+        if args.serial is not None:
+            repo_cmd.extend(["--serial", str(args.serial)])
+        subprocess.run(repo_cmd, check=True)
 
         subprocess.run(
             [

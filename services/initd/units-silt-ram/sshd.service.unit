@@ -25,6 +25,6 @@ Credential=factory=session.factory|rpc+admin|move
 Root=empty
 PrivateTmp=yes
 ReadOnly=/bin,/lib,/etc/passwd,/etc/group,/etc/os-release,/etc/motd,/etc/profile,/etc/hosts,/etc/services
-ReadOnlyNoExec=/var/lib/shell
+ReadOnlyNoExec=/var/lib/shell,/etc/resolv.conf,/etc/ssl
 ReadWrite=/etc/ssh
 Directory=/etc,/var,/var/lib

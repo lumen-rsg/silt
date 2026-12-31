@@ -184,7 +184,7 @@ static int copy_file_contents_buf(const char* src,
         close(in_fd);
         return -1;
     }
-    mode_t want_mode = mode & 0777U;
+    mode_t want_mode = (mode_t)(mode & 0777U);
     mode_t old_um = umask(0);
     int created_fresh = 1;
     int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, want_mode);
@@ -197,8 +197,8 @@ static int copy_file_contents_buf(const char* src,
         close(in_fd);
         return -1;
     }
-    if (!created_fresh || (mode & 07000U) != 0) {
-        (void)fchmod(out_fd, mode & 0777U);
+    if (!created_fresh) {
+        (void)fchmod(out_fd, want_mode);
     }
 
     uint8_t* heap_buf = NULL;
@@ -267,6 +267,105 @@ static int ensure_parent_dir_cached(const char* file_path, char* last_parent, si
     return 0;
 }
 
+static void pkgd_fsync_barrier(const char* path) {
+    /* SYS_sync is a no-op on Silt; fsync() on a writable NevFS file issues
+     * REMOTE_FILE_RPC_SYNC to flush pending filesystem journal state. */
+    int synced = 0;
+    if (path && path[0] != '\0') {
+        int fd = open(path, O_RDWR | O_NOFOLLOW);
+        if (fd >= 0) {
+            if (fsync(fd) == 0) synced = 1;
+            close(fd);
+        }
+    }
+    if (!synced && (!path || strcmp(path, PKGD_DB_PATH) != 0)) {
+        int fd = open(PKGD_DB_PATH, O_RDWR | O_NOFOLLOW);
+        if (fd >= 0) {
+            (void)fsync(fd);
+            close(fd);
+        }
+    }
+    sync();
+}
+
+static int copy_symlink_backup(const char* src, const char* dst) {
+    char target[512];
+    ssize_t rlen = readlink(src, target, sizeof(target) - 1);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(target)) return -1;
+    target[rlen] = '\0';
+    unlink(dst);
+    return symlink(target, dst) == 0 ? 0 : -1;
+}
+
+static int restore_symlink_atomic(const char* bk_path,
+                                  const char* dst,
+                                  char* last_parent,
+                                  size_t last_parent_sz) {
+    if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
+    struct stat dst_st;
+    if (lstat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        return -1;
+    }
+    char target[512];
+    ssize_t rlen = readlink(bk_path, target, sizeof(target) - 1);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(target)) return -1;
+    target[rlen] = '\0';
+
+    char tmp_dst[576];
+    int tn = snprintf(tmp_dst, sizeof(tmp_dst), "%s.pkgtmp", dst);
+    if (tn > 0 && (size_t)tn < sizeof(tmp_dst)) {
+        unlink(tmp_dst);
+        if (symlink(target, tmp_dst) == 0) {
+            if (rename(tmp_dst, dst) == 0) {
+                if (last_parent && last_parent_sz > 0) last_parent[0] = '\0';
+                return 0;
+            }
+            unlink(dst);
+            if (rename(tmp_dst, dst) == 0) {
+                if (last_parent && last_parent_sz > 0) last_parent[0] = '\0';
+                return 0;
+            }
+            unlink(tmp_dst);
+        }
+    }
+    unlink(dst);
+    if (symlink(target, dst) == 0) {
+        if (last_parent && last_parent_sz > 0) last_parent[0] = '\0';
+        return 0;
+    }
+    return -1;
+}
+
+static int copy_file_atomic_buf(const char* src,
+                                const char* dst,
+                                uint32_t mode,
+                                char* last_parent,
+                                size_t last_parent_sz,
+                                uint8_t* scratch,
+                                size_t scratch_sz) {
+    if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
+    struct stat dst_st;
+    if (lstat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        return -1;
+    }
+    char tmp_dst[576];
+    int tn = snprintf(tmp_dst, sizeof(tmp_dst), "%s.pkgtmp", dst);
+    if (tn > 0 && (size_t)tn < sizeof(tmp_dst)) {
+        unlink(tmp_dst);
+        if (copy_file_contents_buf(src, tmp_dst, mode, 1, scratch, scratch_sz) == 0) {
+            if (rename(tmp_dst, dst) == 0) {
+                return 0;
+            }
+            unlink(dst);
+            if (rename(tmp_dst, dst) == 0) {
+                return 0;
+            }
+            unlink(tmp_dst);
+        }
+    }
+    return copy_file_contents_buf(src, dst, mode, 1, scratch, scratch_sz);
+}
+
 static int move_or_copy_file_buf(const char* src,
                                  const char* dst,
                                  uint32_t mode,
@@ -283,6 +382,7 @@ static int move_or_copy_file_buf(const char* src,
         }
     }
     if (rename(src, dst) == 0) {
+        (void)chmod(dst, (mode_t)(mode & 0777U));
         return 0;
     }
     int rerr = errno;
@@ -290,6 +390,7 @@ static int move_or_copy_file_buf(const char* src,
         if (rerr == EEXIST || rerr == EPERM || rerr == EACCES || rerr == ENOTEMPTY) {
             unlink(dst);
             if (rename(src, dst) == 0) {
+                (void)chmod(dst, (mode_t)(mode & 0777U));
                 return 0;
             }
             rerr = errno;
@@ -321,14 +422,8 @@ static int move_or_copy_file_buf(const char* src,
     return -1;
 }
 
-static int write_file_cached(const char* dst,
-                             const uint8_t* data,
-                             uint64_t len,
-                             uint32_t mode,
-                             char* last_parent,
-                             size_t last_parent_sz) {
-    if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
-    mode_t want_mode = mode & 0777U;
+static int write_file_direct(const char* dst, const uint8_t* data, uint64_t len, uint32_t mode) {
+    mode_t want_mode = (mode_t)(mode & 0777U);
     mode_t old_um = umask(0);
     int created_fresh = 1;
     int fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, want_mode);
@@ -338,7 +433,7 @@ static int write_file_cached(const char* dst,
     }
     umask(old_um);
     if (fd < 0) return -1;
-    if (!created_fresh || (mode & 07000U) != 0) {
+    if (!created_fresh) {
         (void)fchmod(fd, want_mode);
     }
     uint64_t off = 0;
@@ -358,6 +453,35 @@ static int write_file_cached(const char* dst,
     }
     close(fd);
     return 0;
+}
+
+static int write_file_cached(const char* dst,
+                             const uint8_t* data,
+                             uint64_t len,
+                             uint32_t mode,
+                             char* last_parent,
+                             size_t last_parent_sz) {
+    if (ensure_parent_dir_cached(dst, last_parent, last_parent_sz) != 0) return -1;
+    struct stat dst_st;
+    if (lstat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+        return -1;
+    }
+    char tmp_dst[576];
+    int tn = snprintf(tmp_dst, sizeof(tmp_dst), "%s.pkgtmp", dst);
+    if (tn > 0 && (size_t)tn < sizeof(tmp_dst)) {
+        unlink(tmp_dst);
+        if (write_file_direct(tmp_dst, data, len, mode) == 0) {
+            if (rename(tmp_dst, dst) == 0) {
+                return 0;
+            }
+            unlink(dst);
+            if (rename(tmp_dst, dst) == 0) {
+                return 0;
+            }
+            unlink(tmp_dst);
+        }
+    }
+    return write_file_direct(dst, data, len, mode);
 }
 
 static int write_staged_file(const char* dst, const uint8_t* data, uint64_t len, uint32_t mode) {
@@ -429,11 +553,14 @@ static char* serialize_pkg_meta_json(const PkgPackage* pkg) {
     return b;
 }
 
-static int pkg_in_steps(const PkgdTxStep* steps, size_t step_count, const char* pkg_name) {
+static ssize_t find_step_index(const PkgdTxStep* steps, size_t step_count, const char* pkg_name) {
+    if (!pkg_name) return -1;
     for (size_t i = 0; i < step_count; i++) {
-        if (strcmp(steps[i].pkg_name, pkg_name) == 0) return 1;
+        if (steps[i].pkg_name && strcmp(steps[i].pkg_name, pkg_name) == 0) {
+            return (ssize_t)i;
+        }
     }
-    return 0;
+    return -1;
 }
 
 static int rollback_tx_files(sqlite3* db, int64_t tx_id) {
@@ -466,10 +593,22 @@ static int rollback_tx_files(sqlite3* db, int64_t tx_id) {
                 failed = 1;
             }
         } else if (backup_path) {
-            if (move_or_copy_file_buf(backup_path, sys_path, old_mode ? old_mode : 0644U,
-                                      0, last_parent, sizeof(last_parent),
-                                      copy_buf, copy_buf ? PKGD_TX_COPY_BUF_SZ : 0) != 0) {
-                failed = 1;
+            struct stat bst;
+            int is_symlink_bk = S_ISLNK(old_mode) ||
+                                (lstat(backup_path, &bst) == 0 && S_ISLNK(bst.st_mode));
+            if (is_symlink_bk) {
+                if (restore_symlink_atomic(backup_path, sys_path, last_parent, sizeof(last_parent)) != 0) {
+                    failed = 1;
+                }
+            } else {
+                /* Copy backups atomically without deleting backup_path so interrupted
+                 * recovery/undo remains idempotent until the caller removes undo_dir. */
+                uint32_t perm = (old_mode & 0777U) ? (old_mode & 0777U) : 0644U;
+                if (copy_file_atomic_buf(backup_path, sys_path, perm,
+                                         last_parent, sizeof(last_parent),
+                                         copy_buf, copy_buf ? PKGD_TX_COPY_BUF_SZ : 0) != 0) {
+                    failed = 1;
+                }
             }
         } else {
             failed = 1;
@@ -818,38 +957,37 @@ static void refresh_touched_icon_caches(const PkgdTxStep* steps, size_t step_cou
     }
 }
 
-/* Compact 16-byte rollback record (64.5x smaller than 1,032-byte path copies) */
 typedef struct {
-    const char* pkg_path;
-    uint32_t backup_idx;
-    uint32_t mode : 31;
-    uint32_t moved : 1;
-} TxMemBackup;
+    const char* path;
+    size_t step_idx;
+} TxPathClaim;
 
-static int restore_mem_backups(const char* undo_dir,
-                               const TxMemBackup* backups,
-                               size_t count,
-                               uint8_t* copy_buf,
-                               size_t copy_buf_sz) {
-    char last_parent[512] = {0};
-    int ok = 1;
-    for (size_t i = count; i > 0; i--) {
-        const TxMemBackup* b = &backups[i - 1];
-        if (!b->moved) continue;
-        char sys_path[512];
-        char bk_path[512];
-        if (pkgd_sysroot_path(b->pkg_path, sys_path, sizeof(sys_path)) != 0) {
-            ok = 0;
-            continue;
-        }
-        snprintf(bk_path, sizeof(bk_path), "%s/b%u", undo_dir, b->backup_idx);
-        if (move_or_copy_file_buf(bk_path, sys_path, b->mode ? b->mode : 0644U,
-                                  0, last_parent, sizeof(last_parent),
-                                  copy_buf, copy_buf_sz) != 0) {
-            ok = 0;
-        }
+static int cmp_tx_path_claim(const void* a, const void* b) {
+    const TxPathClaim* ca = (const TxPathClaim*)a;
+    const TxPathClaim* cb = (const TxPathClaim*)b;
+    int c = strcmp(ca->path, cb->path);
+    if (c != 0) return c;
+    if (ca->step_idx < cb->step_idx) return -1;
+    if (ca->step_idx > cb->step_idx) return 1;
+    return 0;
+}
+
+static void free_step_indexes(PkgFileIndex* old_idxs, PkgFileIndex* new_idxs, size_t step_count) {
+    for (size_t i = 0; i < step_count; i++) {
+        if (old_idxs) pkg_file_index_free(&old_idxs[i]);
+        if (new_idxs) pkg_file_index_free(&new_idxs[i]);
     }
-    return ok ? 0 : -1;
+    free(old_idxs);
+    free(new_idxs);
+}
+
+static PkgFileEntry* find_file_in_indexes(const PkgFileIndex* idxs, size_t step_count, const char* path) {
+    if (!idxs || !path) return NULL;
+    for (size_t i = 0; i < step_count; i++) {
+        PkgFileEntry* fe = pkg_file_index_find(&idxs[i], path);
+        if (fe) return fe;
+    }
+    return NULL;
 }
 
 int pkgd_execute_tx_ex(sqlite3* db,
@@ -868,57 +1006,143 @@ int pkgd_execute_tx_ex(sqlite3* db,
         return -1;
     }
 
-    /* Validate paths, symlink targets, and check file ownership conflicts */
+    PkgFileIndex* old_idxs = calloc(step_count, sizeof(PkgFileIndex));
+    PkgFileIndex* new_idxs = calloc(step_count, sizeof(PkgFileIndex));
+    if (!old_idxs || !new_idxs) {
+        free_step_indexes(old_idxs, new_idxs, step_count);
+        snprintf(err, err_sz, "out of memory");
+        return -1;
+    }
+    size_t total_new_files = 0;
+    for (size_t i = 0; i < step_count; i++) {
+        pkg_file_index_init(&old_idxs[i], steps[i].old_pkg);
+        pkg_file_index_init(&new_idxs[i], steps[i].new_pkg);
+        if (steps[i].new_pkg) total_new_files += steps[i].new_pkg->files_count;
+    }
+
+    TxPathClaim* claims = NULL;
+    size_t claim_count = 0;
+    if (total_new_files > 0) {
+        claims = malloc(total_new_files * sizeof(TxPathClaim));
+        if (!claims) {
+            free_step_indexes(old_idxs, new_idxs, step_count);
+            snprintf(err, err_sz, "out of memory");
+            return -1;
+        }
+    }
+
+    /* Validate paths, mode bits, symlink targets, and check file ownership conflicts:
+     * (a) intra-transaction / intra-package collisions,
+     * (b) conflicts with installed or co-upgraded packages that still own a path,
+     * (c) untracked pre-existing files or directories on /sysroot. */
     sqlite3_stmt* owner_st = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT pkg_name FROM pkg_files WHERE path = ?1 LIMIT 1", -1, &owner_st, NULL) !=
+    if (sqlite3_prepare_v2(db, "SELECT pkg_name FROM pkg_files WHERE path = ?1", -1, &owner_st, NULL) !=
         SQLITE_OK) {
+        free(claims);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         snprintf(err, err_sz, "database error preparing file conflict query");
         return -1;
     }
     for (size_t i = 0; i < step_count; i++) {
         PkgPackage* np = steps[i].new_pkg;
-        if (np) {
-            for (size_t f = 0; f < np->files_count; f++) {
-                PkgFileEntry* fe = &np->files[f];
-                fe->save_pkgnew = 0;
-                char sys_path[512];
-                if (pkgd_sysroot_path(fe->path, sys_path, sizeof(sys_path)) != 0) {
-                    sqlite3_finalize(owner_st);
-                    snprintf(err, err_sz, "disallowed package file path: %s", fe->path ? fe->path : "(null)");
-                    return -1;
+        if (!np) continue;
+        for (size_t f = 0; f < np->files_count; f++) {
+            PkgFileEntry* fe = &np->files[f];
+            fe->save_pkgnew = 0;
+            char sys_path[512];
+            if (pkgd_sysroot_path(fe->path, sys_path, sizeof(sys_path)) != 0) {
+                snprintf(err, err_sz, "disallowed package file path: %s", fe->path ? fe->path : "(null)");
+                goto fail_preflight;
+            }
+            if ((fe->mode & 07000U) != 0) {
+                snprintf(err, err_sz, "disallowed special mode bits (0%o) on %s",
+                         (unsigned)(fe->mode & 07777U), fe->path);
+                goto fail_preflight;
+            }
+            if (S_ISLNK(fe->mode)) {
+                if (validate_symlink_target(fe->path, fe->data, fe->size) != 0) {
+                    snprintf(err, err_sz, "disallowed symlink target for %s", fe->path);
+                    goto fail_preflight;
                 }
-                if (S_ISLNK(fe->mode)) {
-                    if (validate_symlink_target(fe->path, fe->data, fe->size) != 0) {
-                        sqlite3_finalize(owner_st);
-                        snprintf(err, err_sz, "disallowed symlink target for %s", fe->path);
-                        return -1;
-                    }
+            }
+            claims[claim_count].path = fe->path;
+            claims[claim_count].step_idx = i;
+            claim_count++;
+
+            sqlite3_reset(owner_st);
+            sqlite3_clear_bindings(owner_st);
+            sqlite3_bind_text(owner_st, 1, fe->path, -1, SQLITE_STATIC);
+            int owned_by_self = 0;
+            int owned_by_released = 0;
+            int sstep = SQLITE_DONE;
+            while ((sstep = sqlite3_step(owner_st)) == SQLITE_ROW) {
+                const char* owner = (const char*)sqlite3_column_text(owner_st, 0);
+                if (!owner) continue;
+                if (strcmp(owner, steps[i].pkg_name) == 0) {
+                    owned_by_self = 1;
+                    continue;
                 }
-                sqlite3_reset(owner_st);
-                sqlite3_clear_bindings(owner_st);
-                sqlite3_bind_text(owner_st, 1, fe->path, -1, SQLITE_STATIC);
-                int sstep = sqlite3_step(owner_st);
-                if (sstep != SQLITE_ROW && sstep != SQLITE_DONE) {
-                    sqlite3_finalize(owner_st);
-                    snprintf(err, err_sz, "database error checking file conflict");
-                    return -1;
+                ssize_t oidx = find_step_index(steps, step_count, owner);
+                if (oidx < 0) {
+                    char owner_copy[128];
+                    snprintf(owner_copy, sizeof(owner_copy), "%s", owner);
+                    snprintf(err, err_sz, "file %s conflicts with installed package %s", fe->path, owner_copy);
+                    goto fail_preflight;
                 }
-                if (sstep == SQLITE_ROW) {
-                    const char* owner = (const char*)sqlite3_column_text(owner_st, 0);
-                    if (owner && !pkg_in_steps(steps, step_count, owner)) {
-                        char owner_copy[128];
-                        snprintf(owner_copy, sizeof(owner_copy), "%s", owner);
-                        sqlite3_finalize(owner_st);
-                        snprintf(err, err_sz, "file %s conflicts with installed package %s", fe->path, owner_copy);
-                        return -1;
-                    }
+                if (steps[oidx].new_pkg != NULL &&
+                    pkg_file_index_find(&new_idxs[oidx], fe->path) != NULL) {
+                    char owner_copy[128];
+                    snprintf(owner_copy, sizeof(owner_copy), "%s", owner);
+                    snprintf(err, err_sz, "file %s conflicts with co-upgraded package %s", fe->path, owner_copy);
+                    goto fail_preflight;
+                }
+                owned_by_released = 1;
+            }
+            if (sstep != SQLITE_DONE) {
+                snprintf(err, err_sz, "database error checking file conflict");
+                goto fail_preflight;
+            }
+
+            struct stat live_st;
+            if (lstat(sys_path, &live_st) == 0) {
+                if (S_ISDIR(live_st.st_mode)) {
+                    snprintf(err, err_sz, "file %s conflicts with existing directory", fe->path);
+                    goto fail_preflight;
+                }
+                if (!owned_by_self && !owned_by_released) {
+                    snprintf(err, err_sz,
+                             "file %s already exists on filesystem and is not owned by any tracked package",
+                             fe->path);
+                    goto fail_preflight;
                 }
             }
         }
     }
     sqlite3_finalize(owner_st);
+    owner_st = NULL;
+
+    if (claim_count > 1) {
+        qsort(claims, claim_count, sizeof(TxPathClaim), cmp_tx_path_claim);
+        for (size_t k = 0; k + 1 < claim_count; k++) {
+            if (strcmp(claims[k].path, claims[k + 1].path) == 0) {
+                if (claims[k].step_idx == claims[k + 1].step_idx) {
+                    snprintf(err, err_sz, "package %s contains duplicate file path %s",
+                             steps[claims[k].step_idx].pkg_name, claims[k].path);
+                } else {
+                    snprintf(err, err_sz, "file %s conflicts between packages %s and %s in transaction",
+                             claims[k].path,
+                             steps[claims[k].step_idx].pkg_name,
+                             steps[claims[k + 1].step_idx].pkg_name);
+                }
+                goto fail_preflight;
+            }
+        }
+    }
+    free(claims);
+    claims = NULL;
 
     if (!skip_space_check && pkgd_check_disk_space(steps, step_count, NULL, err, err_sz) != 0) {
+        free_step_indexes(old_idxs, new_idxs, step_count);
         return -1;
     }
 
@@ -940,6 +1164,7 @@ int pkgd_execute_tx_ex(sqlite3* db,
     if (!old_jsons || !new_jsons) {
         free(old_jsons);
         free(new_jsons);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         snprintf(err, err_sz, "out of memory");
         return -1;
     }
@@ -957,6 +1182,7 @@ int pkgd_execute_tx_ex(sqlite3* db,
     free(old_jsons);
     free(new_jsons);
     if (brc_tx != 0) {
+        free_step_indexes(old_idxs, new_idxs, step_count);
         snprintf(err, err_sz, "failed to create transaction record");
         return -1;
     }
@@ -965,30 +1191,20 @@ int pkgd_execute_tx_ex(sqlite3* db,
     snprintf(undo_dir, sizeof(undo_dir), "%s/%lld", PKGD_UNDO_DIR, (long long)tx_id);
     if (pkgd_ensure_dir(undo_dir) != 0) {
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
+        free_step_indexes(old_idxs, new_idxs, step_count);
         snprintf(err, err_sz, "failed to create undo directory");
         return -1;
     }
 
-    /* Reusable 256 KiB copy scratch buffer & O(log F) file indexes for the whole tx */
+    /* Reusable 256 KiB copy scratch buffer */
     uint8_t* copy_buf = malloc(PKGD_TX_COPY_BUF_SZ);
     size_t copy_buf_sz = copy_buf ? PKGD_TX_COPY_BUF_SZ : 0;
-    PkgFileIndex* old_idxs = calloc(step_count, sizeof(PkgFileIndex));
-    PkgFileIndex* new_idxs = calloc(step_count, sizeof(PkgFileIndex));
-    if (old_idxs && new_idxs) {
-        for (size_t i = 0; i < step_count; i++) {
-            pkg_file_index_init(&old_idxs[i], steps[i].old_pkg);
-            pkg_file_index_init(&new_idxs[i], steps[i].new_pkg);
-        }
-    }
 
-    /* Commit 2: Backup affected existing files AND transition state to APPLYING in one DB tx */
+    /* Commit 2: COPY (never move/unlink) affected existing live files into undo/<tx_id>/
+     * and transition state to APPLYING in one DB tx. Live /sysroot remains untouched until
+     * Commit 2 commits durably, so a crash in STAGING never loses live files. */
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
-        for (size_t i = 0; i < step_count; i++) {
-            if (old_idxs) pkg_file_index_free(&old_idxs[i]);
-            if (new_idxs) pkg_file_index_free(&new_idxs[i]);
-        }
-        free(old_idxs);
-        free(new_idxs);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         free(copy_buf);
         remove_dir_recursive(undo_dir, NULL, NULL);
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
@@ -996,6 +1212,7 @@ int pkgd_execute_tx_ex(sqlite3* db,
         return -1;
     }
     sqlite3_stmt* bk_st = NULL;
+    sqlite3_stmt* bk_chk_st = NULL;
     if (sqlite3_prepare_v2(
             db,
             "INSERT OR IGNORE INTO tx_file_backups "
@@ -1003,14 +1220,17 @@ int pkgd_execute_tx_ex(sqlite3* db,
             "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             -1,
             &bk_st,
+            NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(
+            db,
+            "SELECT 1 FROM tx_file_backups WHERE tx_id = ?1 AND path = ?2 LIMIT 1",
+            -1,
+            &bk_chk_st,
             NULL) != SQLITE_OK) {
+        if (bk_st) sqlite3_finalize(bk_st);
+        if (bk_chk_st) sqlite3_finalize(bk_chk_st);
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        for (size_t i = 0; i < step_count; i++) {
-            if (old_idxs) pkg_file_index_free(&old_idxs[i]);
-            if (new_idxs) pkg_file_index_free(&new_idxs[i]);
-        }
-        free(old_idxs);
-        free(new_idxs);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         free(copy_buf);
         remove_dir_recursive(undo_dir, NULL, NULL);
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
@@ -1018,13 +1238,9 @@ int pkgd_execute_tx_ex(sqlite3* db,
         return -1;
     }
 
-    TxMemBackup* mem_backups = NULL;
-    size_t mem_bk_cnt = 0;
-    size_t mem_bk_cap = 0;
     uint32_t backup_idx = 0;
     int backup_err = 0;
-    char bk_last_parent[512];
-    snprintf(bk_last_parent, sizeof(bk_last_parent), "%s", undo_dir);
+    char last_bk_path[512] = {0};
 
     for (size_t i = 0; i < step_count && !backup_err; i++) {
         const PkgPackage* pkgs[2] = {steps[i].old_pkg, steps[i].new_pkg};
@@ -1034,9 +1250,23 @@ int pkgd_execute_tx_ex(sqlite3* db,
             for (size_t f = 0; f < pkg->files_count && !backup_err; f++) {
                 const char* pkg_path = pkg->files[f].path;
                 if (p == 1 && steps[i].old_pkg &&
-                    (old_idxs ? pkg_file_index_find(&old_idxs[i], pkg_path) != NULL : 0)) {
+                    pkg_file_index_find(&old_idxs[i], pkg_path) != NULL) {
                     continue;
                 }
+                sqlite3_reset(bk_chk_st);
+                sqlite3_clear_bindings(bk_chk_st);
+                sqlite3_bind_int64(bk_chk_st, 1, tx_id);
+                sqlite3_bind_text(bk_chk_st, 2, pkg_path, -1, SQLITE_STATIC);
+                int chk_rc = sqlite3_step(bk_chk_st);
+                if (chk_rc == SQLITE_ROW) {
+                    continue;
+                }
+                if (chk_rc != SQLITE_DONE) {
+                    snprintf(err, err_sz, "database error checking backup record for %s", pkg_path);
+                    backup_err = 1;
+                    break;
+                }
+
                 char sys_path[512];
                 if (pkgd_sysroot_path(pkg_path, sys_path, sizeof(sys_path)) != 0) continue;
                 struct stat st;
@@ -1044,63 +1274,33 @@ int pkgd_execute_tx_ex(sqlite3* db,
                     uint32_t cur_bk_idx = backup_idx++;
                     char bk_path[512];
                     snprintf(bk_path, sizeof(bk_path), "%s/b%u", undo_dir, cur_bk_idx);
-                    PkgFileEntry* old_fe = old_idxs ? pkg_file_index_find(&old_idxs[i], pkg_path) : NULL;
-                    PkgFileEntry* new_fe = new_idxs ? pkg_file_index_find(&new_idxs[i], pkg_path) : NULL;
-                    int keep_live_cfg = 0;
+                    PkgFileEntry* old_fe = find_file_in_indexes(old_idxs, step_count, pkg_path);
+                    PkgFileEntry* new_fe = find_file_in_indexes(new_idxs, step_count, pkg_path);
                     if (new_fe && new_fe->is_config && S_ISREG(st.st_mode)) {
                         char live_hex[65];
                         uint64_t fsz = 0;
                         if (sha256_hex_file(sys_path, live_hex, &fsz) == 0) {
                             int mod = (!old_fe || strcmp(live_hex, old_fe->sha256_hex) != 0);
                             if (mod && strcmp(live_hex, new_fe->sha256_hex) != 0) {
-                                keep_live_cfg = 1;
                                 new_fe->save_pkgnew = 1;
                             }
                         }
-                    } else if (!new_fe && old_fe && old_fe->is_config && S_ISREG(st.st_mode)) {
-                        char live_hex[65];
-                        uint64_t fsz = 0;
-                        if (sha256_hex_file(sys_path, live_hex, &fsz) == 0 &&
-                            strcmp(live_hex, old_fe->sha256_hex) != 0) {
-                            char save_path[544];
-                            snprintf(save_path, sizeof(save_path), "%s.pkgsave", sys_path);
-                            if (copy_file_contents_buf(sys_path, save_path, (uint32_t)st.st_mode,
-                                                       1, copy_buf, copy_buf_sz) == 0) {
-                                char wmsg[512];
-                                snprintf(wmsg, sizeof(wmsg), "warning: %s saved as %s.pkgsave\n",
-                                         pkg_path, pkg_path);
-                                append_note(notes, notes_sz, wmsg);
-                            }
-                        }
                     }
-                    /* Ensure in-memory rollback slot BEFORE moving live file */
-                    if (mem_bk_cnt == mem_bk_cap) {
-                        size_t ncap = (mem_bk_cap == 0) ? 16 : (mem_bk_cap * 2);
-                        TxMemBackup* nb = realloc(mem_backups, ncap * sizeof(TxMemBackup));
-                        if (!nb) {
-                            snprintf(err, err_sz, "out of memory tracking backups");
+                    if (S_ISLNK(st.st_mode)) {
+                        if (copy_symlink_backup(sys_path, bk_path) != 0) {
+                            snprintf(err, err_sz, "failed backing up symlink %s", pkg_path);
                             backup_err = 1;
                             break;
                         }
-                        mem_backups = nb;
-                        mem_bk_cap = ncap;
+                    } else {
+                        if (copy_file_contents_buf(sys_path, bk_path, (uint32_t)st.st_mode,
+                                                   1, copy_buf, copy_buf_sz) != 0) {
+                            snprintf(err, err_sz, "failed backing up %s", pkg_path);
+                            backup_err = 1;
+                            break;
+                        }
+                        snprintf(last_bk_path, sizeof(last_bk_path), "%s", bk_path);
                     }
-                    int brc = keep_live_cfg
-                        ? copy_file_contents_buf(sys_path, bk_path, (uint32_t)st.st_mode,
-                                                 1, copy_buf, copy_buf_sz)
-                        : move_or_copy_file_buf(sys_path, bk_path, (uint32_t)st.st_mode,
-                                                1, bk_last_parent, sizeof(bk_last_parent),
-                                                copy_buf, copy_buf_sz);
-                    if (brc != 0) {
-                        snprintf(err, err_sz, "failed backing up %s", pkg_path);
-                        backup_err = 1;
-                        break;
-                    }
-                    TxMemBackup* rec = &mem_backups[mem_bk_cnt++];
-                    rec->pkg_path = pkg_path;
-                    rec->backup_idx = cur_bk_idx;
-                    rec->mode = (uint32_t)st.st_mode & 0x7FFFFFFFU;
-                    rec->moved = keep_live_cfg ? 0U : 1U;
 
                     sqlite3_reset(bk_st);
                     sqlite3_clear_bindings(bk_st);
@@ -1108,9 +1308,10 @@ int pkgd_execute_tx_ex(sqlite3* db,
                     sqlite3_bind_text(bk_st, 2, pkg_path, -1, SQLITE_STATIC);
                     sqlite3_bind_int(bk_st, 3, 1);
                     sqlite3_bind_text(bk_st, 4, bk_path, -1, SQLITE_STATIC);
-                    sqlite3_bind_int64(bk_st, 5, (sqlite3_int64)(uint32_t)st.st_mode);
+                    sqlite3_bind_int64(bk_st, 5, (sqlite3_int64)(uint32_t)(st.st_mode & (S_IFMT | 0777U)));
                     sqlite3_bind_int64(bk_st, 6, (sqlite3_int64)(uint64_t)st.st_size);
-                    sqlite3_bind_text(bk_st, 7, pkg->files[f].sha256_hex, -1, SQLITE_STATIC);
+                    sqlite3_bind_text(bk_st, 7, old_fe ? old_fe->sha256_hex : pkg->files[f].sha256_hex,
+                                      -1, SQLITE_STATIC);
                     if (sqlite3_step(bk_st) != SQLITE_DONE) {
                         snprintf(err, err_sz, "failed recording backup for %s", pkg_path);
                         backup_err = 1;
@@ -1135,11 +1336,12 @@ int pkgd_execute_tx_ex(sqlite3* db,
             }
         }
     }
+    sqlite3_finalize(bk_chk_st);
     sqlite3_finalize(bk_st);
 
     if (!backup_err) {
-        /* Phase-level durability barrier for all backup files before committing APPLYING */
-        sync();
+        /* Flush backup copies before committing APPLYING to SQLite */
+        pkgd_fsync_barrier(last_bk_path[0] ? last_bk_path : PKGD_DB_PATH);
         if (pkgd_db_set_tx_state(db, tx_id, "APPLYING") != 0) {
             snprintf(err, err_sz, "failed transitioning transaction to APPLYING");
             backup_err = 1;
@@ -1149,25 +1351,17 @@ int pkgd_execute_tx_ex(sqlite3* db,
     if (backup_err || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         if (!backup_err) snprintf(err, err_sz, "failed committing backup transaction");
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        int restore_rc = restore_mem_backups(undo_dir, mem_backups, mem_bk_cnt, copy_buf, copy_buf_sz);
-        free(mem_backups);
-        for (size_t i = 0; i < step_count; i++) {
-            if (old_idxs) pkg_file_index_free(&old_idxs[i]);
-            if (new_idxs) pkg_file_index_free(&new_idxs[i]);
-        }
-        free(old_idxs);
-        free(new_idxs);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         free(copy_buf);
-        if (restore_rc == 0) {
-            remove_dir_recursive(undo_dir, NULL, NULL);
-        }
+        /* Safe to remove undo_dir: live /sysroot files were only copied, never moved. */
+        remove_dir_recursive(undo_dir, NULL, NULL);
         pkgd_db_set_tx_state(db, tx_id, "ROLLED_BACK");
         return -1;
     }
-    free(mem_backups);
 
-    /* Install files directly from in-memory or dl-tmp staged path into /sysroot */
+    /* Install files from in-memory or dl-tmp staged path into /sysroot */
     char last_parent[512] = {0};
+    char last_sys_path[544] = {0};
     int apply_failed = 0;
     for (size_t i = 0; i < step_count && !apply_failed; i++) {
         const PkgPackage* np = steps[i].new_pkg;
@@ -1221,6 +1415,44 @@ int pkgd_execute_tx_ex(sqlite3* db,
                     apply_failed = 1;
                     break;
                 }
+                snprintf(last_sys_path, sizeof(last_sys_path), "%s", dst_path);
+            }
+        }
+    }
+
+    /* Remove obsolete files from erased or upgraded packages only AFTER Commit 2 committed */
+    for (size_t i = 0; i < step_count && !apply_failed; i++) {
+        const PkgPackage* op = steps[i].old_pkg;
+        if (!op) continue;
+        for (size_t f = 0; f < op->files_count; f++) {
+            const PkgFileEntry* old_fe = &op->files[f];
+            if (find_file_in_indexes(new_idxs, step_count, old_fe->path) != NULL) {
+                continue;
+            }
+            char sys_path[512];
+            if (pkgd_sysroot_path(old_fe->path, sys_path, sizeof(sys_path)) != 0) continue;
+            struct stat st;
+            if (lstat(sys_path, &st) != 0) continue;
+            if (old_fe->is_config && S_ISREG(st.st_mode)) {
+                char live_hex[65];
+                uint64_t fsz = 0;
+                if (sha256_hex_file(sys_path, live_hex, &fsz) == 0 &&
+                    strcmp(live_hex, old_fe->sha256_hex) != 0) {
+                    char save_path[544];
+                    snprintf(save_path, sizeof(save_path), "%s.pkgsave", sys_path);
+                    if (copy_file_contents_buf(sys_path, save_path, (uint32_t)st.st_mode,
+                                               1, copy_buf, copy_buf_sz) == 0) {
+                        char wmsg[512];
+                        snprintf(wmsg, sizeof(wmsg), "warning: %s saved as %s.pkgsave\n",
+                                 old_fe->path, old_fe->path);
+                        append_note(notes, notes_sz, wmsg);
+                    }
+                }
+            }
+            if (unlink(sys_path) != 0 && errno != ENOENT) {
+                snprintf(err, err_sz, "failed removing obsolete file %s", old_fe->path);
+                apply_failed = 1;
+                break;
             }
         }
     }
@@ -1228,12 +1460,7 @@ int pkgd_execute_tx_ex(sqlite3* db,
     free(copy_buf);
 
     if (apply_failed) {
-        for (size_t i = 0; i < step_count; i++) {
-            if (old_idxs) pkg_file_index_free(&old_idxs[i]);
-            if (new_idxs) pkg_file_index_free(&new_idxs[i]);
-        }
-        free(old_idxs);
-        free(new_idxs);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         if (rollback_tx_files(db, tx_id) == 0) {
             remove_dir_recursive(undo_dir, NULL, NULL);
         }
@@ -1242,16 +1469,11 @@ int pkgd_execute_tx_ex(sqlite3* db,
     }
 
     /* Phase-level durability barrier for installed sysroot files before DB COMMIT */
-    sync();
+    pkgd_fsync_barrier(last_sys_path[0] ? last_sys_path : PKGD_DB_PATH);
 
     /* Commit 3: Atomically commit package metadata AND transactions.state = 'COMMITTED' */
     if (pkgd_db_apply_pkg_changes_and_commit_tx(db, tx_id, steps, step_count) != 0) {
-        for (size_t i = 0; i < step_count; i++) {
-            if (old_idxs) pkg_file_index_free(&old_idxs[i]);
-            if (new_idxs) pkg_file_index_free(&new_idxs[i]);
-        }
-        free(old_idxs);
-        free(new_idxs);
+        free_step_indexes(old_idxs, new_idxs, step_count);
         if (rollback_tx_files(db, tx_id) == 0) {
             remove_dir_recursive(undo_dir, NULL, NULL);
         }
@@ -1264,8 +1486,7 @@ int pkgd_execute_tx_ex(sqlite3* db,
     for (size_t i = 0; i < step_count; i++) {
         if (!steps[i].old_pkg) continue;
         for (size_t f = 0; f < steps[i].old_pkg->files_count; f++) {
-            if (steps[i].new_pkg &&
-                (new_idxs ? pkg_file_index_find(&new_idxs[i], steps[i].old_pkg->files[f].path) != NULL : 0)) {
+            if (find_file_in_indexes(new_idxs, step_count, steps[i].old_pkg->files[f].path) != NULL) {
                 continue;
             }
             char sys_path[512];
@@ -1274,17 +1495,18 @@ int pkgd_execute_tx_ex(sqlite3* db,
             }
         }
     }
-    for (size_t i = 0; i < step_count; i++) {
-        if (old_idxs) pkg_file_index_free(&old_idxs[i]);
-        if (new_idxs) pkg_file_index_free(&new_idxs[i]);
-    }
-    free(old_idxs);
-    free(new_idxs);
+    free_step_indexes(old_idxs, new_idxs, step_count);
 
     refresh_touched_icon_caches(steps, step_count);
     prune_old_undo_dirs(db, PKGD_UNDO_KEEP, NULL, NULL);
     if (out_tx_id) *out_tx_id = tx_id;
     return 0;
+
+fail_preflight:
+    if (owner_st) sqlite3_finalize(owner_st);
+    free(claims);
+    free_step_indexes(old_idxs, new_idxs, step_count);
+    return -1;
 }
 
 int pkgd_execute_tx(sqlite3* db,
@@ -1383,7 +1605,8 @@ int pkgd_undo_tx(sqlite3* db, int64_t target_tx_id, char* err, size_t err_sz) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             int existed = sqlite3_column_int(st, 0);
             const char* bpath = (const char*)sqlite3_column_text(st, 1);
-            if (existed && (!bpath || access(bpath, F_OK) != 0)) {
+            struct stat bst;
+            if (existed && (!bpath || lstat(bpath, &bst) != 0)) {
                 missing = 1;
                 break;
             }
@@ -1480,8 +1703,14 @@ int pkgd_undo_tx(sqlite3* db, int64_t target_tx_id, char* err, size_t err_sz) {
         return -1;
     }
 
-    if (rollback_tx_files(db, target_tx_id) != 0 ||
-        pkgd_db_apply_undo_changes(db, target_tx_id, new_tx_id, inv_steps, inv_count) != 0) {
+    if (rollback_tx_files(db, target_tx_id) != 0) {
+        pkgd_db_set_tx_state(db, new_tx_id, "ROLLED_BACK");
+        free_inv_steps(inv_steps, inv_count);
+        snprintf(err, err_sz, "failed restoring files for undo");
+        return -1;
+    }
+    pkgd_fsync_barrier(PKGD_DB_PATH);
+    if (pkgd_db_apply_undo_changes(db, target_tx_id, new_tx_id, inv_steps, inv_count) != 0) {
         pkgd_db_set_tx_state(db, new_tx_id, "ROLLED_BACK");
         free_inv_steps(inv_steps, inv_count);
         snprintf(err, err_sz, "failed applying undo");

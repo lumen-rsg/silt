@@ -1261,6 +1261,75 @@ static int http_get_once(const char* url,
     return 0;
 }
 
+static int http_ascii_eq_ci_n(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+int pkgd_valid_repo_url(const char* url) {
+    if (!url) return 0;
+    int is_https = (strncmp(url, "https://", 8) == 0);
+    int is_http = (strncmp(url, "http://", 7) == 0);
+    if (!is_https && !is_http) return 0;
+    size_t len = strlen(url);
+    if (len < 10 || len >= 1024) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c <= 0x20U || c == 0x7fU) return 0;
+    }
+    const char* host = url + (is_https ? 8 : 7);
+    const char* auth_end = host;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+        if (*auth_end == '@') return 0; /* Reject userinfo@host authority confusion */
+        auth_end++;
+    }
+    if (auth_end == host) return 0;
+    const char* colon = NULL;
+    size_t host_len = 0;
+    if (host[0] == '[') {
+        const char* rb = memchr(host, ']', (size_t)(auth_end - host));
+        if (!rb || rb == host + 1) return 0;
+        host_len = (size_t)(rb - host + 1);
+        if (rb + 1 < auth_end) {
+            if (rb[1] != ':') return 0;
+            colon = rb + 1;
+        }
+    } else {
+        for (const char* p = host; p < auth_end; p++) {
+            if (*p == ':') {
+                if (colon != NULL) return 0;
+                colon = p;
+            }
+        }
+        host_len = colon ? (size_t)(colon - host) : (size_t)(auth_end - host);
+    }
+    if (host_len == 0) return 0;
+    if (colon) {
+        const char* port = colon + 1;
+        size_t port_len = (size_t)(auth_end - port);
+        if (port_len == 0 || port_len > 5) return 0;
+        unsigned long pval = 0;
+        for (size_t i = 0; i < port_len; i++) {
+            if (port[i] < '0' || port[i] > '9') return 0;
+            pval = pval * 10UL + (unsigned long)(port[i] - '0');
+        }
+        if (pval == 0UL || pval > 65535UL) return 0;
+    }
+    if (is_http) {
+        int is_local = (host_len == 9 && memcmp(host, "127.0.0.1", 9) == 0) ||
+                       (host_len == 8 && memcmp(host, "10.0.2.2", 8) == 0) ||
+                       (host_len == 9 && http_ascii_eq_ci_n(host, "localhost", 9));
+        if (!is_local) return 0;
+    }
+    return 1;
+}
+
 int pkgd_http_get_conditional(const char* url,
                               const char* if_none_match,
                               int accept_gzip,
@@ -1277,6 +1346,12 @@ int pkgd_http_get_conditional(const char* url,
         snprintf(err, err_sz, "URL too long");
         return -1;
     }
+    if (!pkgd_valid_repo_url(cur)) {
+        snprintf(err, err_sz,
+                 "refusing disallowed URL: plaintext http:// is only allowed for "
+                 "localhost, 127.0.0.1, or 10.0.2.2 (use https://)");
+        return -1;
+    }
     for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
         char next_url[1024];
         int was_https = 0;
@@ -1286,6 +1361,12 @@ int pkgd_http_get_conditional(const char* url,
         if (rc <= 0) return rc;
         if (was_https && strncmp(next_url, "http://", 7) == 0) {
             snprintf(err, err_sz, "refusing HTTPS-to-HTTP downgrade redirect");
+            return -1;
+        }
+        if (!pkgd_valid_repo_url(next_url)) {
+            snprintf(err, err_sz,
+                     "refusing redirect to disallowed URL: plaintext http:// is only allowed for "
+                     "localhost, 127.0.0.1, or 10.0.2.2 (use https://)");
             return -1;
         }
         snprintf(cur, sizeof(cur), "%s", next_url);
@@ -1702,6 +1783,12 @@ int pkgd_http_get_to_file_ex(const char* url,
         snprintf(err, err_sz, "URL too long");
         return -1;
     }
+    if (!pkgd_valid_repo_url(cur)) {
+        snprintf(err, err_sz,
+                 "refusing disallowed URL: plaintext http:// is only allowed for "
+                 "localhost, 127.0.0.1, or 10.0.2.2 (use https://)");
+        return -1;
+    }
     for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
         char next_url[1024];
         int was_https = 0;
@@ -1710,6 +1797,12 @@ int pkgd_http_get_to_file_ex(const char* url,
         if (rc <= 0) return rc;
         if (was_https && strncmp(next_url, "http://", 7) == 0) {
             snprintf(err, err_sz, "refusing HTTPS-to-HTTP downgrade redirect");
+            return -1;
+        }
+        if (!pkgd_valid_repo_url(next_url)) {
+            snprintf(err, err_sz,
+                     "refusing redirect to disallowed URL: plaintext http:// is only allowed for "
+                     "localhost, 127.0.0.1, or 10.0.2.2 (use https://)");
             return -1;
         }
         snprintf(cur, sizeof(cur), "%s", next_url);

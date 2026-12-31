@@ -12,6 +12,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -166,8 +167,40 @@ def cmd_repo(args: argparse.Namespace) -> None:
         manifest["raw_size"] = raw_size
         packages.append(manifest)
 
-    index_bytes = json.dumps({"packages": packages}, indent=2, sort_keys=True).encode("utf-8")
+    now = int(time.time())
     index_path = repo_dir / "index.json"
+    prev_serial = 0
+    if index_path.is_file():
+        try:
+            prev_obj = json.loads(index_path.read_text(encoding="utf-8"))
+            prev_ser = prev_obj.get("serial") if isinstance(prev_obj, dict) else None
+            if isinstance(prev_ser, int) and not isinstance(prev_ser, bool):
+                prev_serial = prev_ser
+        except (OSError, ValueError):
+            prev_serial = 0
+
+    if args.serial is not None:
+        if args.serial <= 0:
+            raise ValueError("--serial must be a positive integer")
+        serial = args.serial
+    else:
+        serial = max(now, prev_serial + 1)
+
+    if args.expires_at is not None:
+        if args.expires_at <= 0:
+            raise ValueError("--expires-at must be a positive Unix timestamp")
+        expires_at = args.expires_at
+    else:
+        if args.expires_days <= 0:
+            raise ValueError("--expires-days must be a positive integer")
+        expires_at = now + args.expires_days * 86400
+
+    index_obj = {
+        "expires_at": expires_at,
+        "packages": packages,
+        "serial": serial,
+    }
+    index_bytes = json.dumps(index_obj, indent=2, sort_keys=True).encode("utf-8")
     index_path.write_bytes(index_bytes)
     sig = _sign_ed25519(Path(args.key), index_bytes)
     (repo_dir / "index.json.sig").write_bytes(sig)
@@ -193,6 +226,24 @@ def main() -> None:
     p_repo = sub.add_parser("repo", help="Generate signed repo index.json")
     p_repo.add_argument("--dir", required=True)
     p_repo.add_argument("--key", required=True)
+    p_repo.add_argument(
+        "--serial",
+        type=int,
+        default=None,
+        help="Monotonic positive repo serial (default: max(unix_now, prev_serial + 1))",
+    )
+    p_repo.add_argument(
+        "--expires-days",
+        type=int,
+        default=30,
+        help="Signed metadata validity period in days (default: 30)",
+    )
+    p_repo.add_argument(
+        "--expires-at",
+        type=int,
+        default=None,
+        help="Explicit Unix epoch expiry timestamp (overrides --expires-days)",
+    )
     p_repo.set_defaults(func=cmd_repo)
 
     args = parser.parse_args()

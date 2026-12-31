@@ -301,7 +301,8 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
         time_t now_ts = time(NULL);
         int same_url = (prev_url[0] != '\0' && strcmp(prev_url, repos[i].url) == 0);
         int can_cond = same_url && prev_etag[0] != '\0' && prev_sig_etag[0] != '\0' &&
-                       (prev_expires_at == 0 || (now_ts > 0 && (int64_t)now_ts <= prev_expires_at));
+                       prev_serial > 0 && prev_expires_at > 0 &&
+                       now_ts > 0 && (int64_t)now_ts <= prev_expires_at;
 
         uint8_t *idx_buf = NULL, *sig_buf = NULL;
         size_t idx_len = 0, sig_len = 0;
@@ -393,9 +394,23 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
         }
         free(idx_buf);
 
-        if (meta.has_expires_at) {
+        if (!meta.has_serial || meta.serial <= 0) {
+            pkgd_cached_entries_free(entries, entry_cnt);
+            free(out);
+            pkgd_repos_free(repos, repo_cnt);
+            snprintf(err, err_sz, "repository '%s' metadata missing valid 'serial'", repos[i].name);
+            return -1;
+        }
+        if (!meta.has_expires_at || meta.expires_at <= 0) {
+            pkgd_cached_entries_free(entries, entry_cnt);
+            free(out);
+            pkgd_repos_free(repos, repo_cnt);
+            snprintf(err, err_sz, "repository '%s' metadata missing valid 'expires_at'", repos[i].name);
+            return -1;
+        }
+        {
             time_t now = time(NULL);
-            if (meta.expires_at <= 0 || (now > 0 && (int64_t)now > meta.expires_at)) {
+            if (now <= 0 || (int64_t)now > meta.expires_at) {
                 pkgd_cached_entries_free(entries, entry_cnt);
                 free(out);
                 pkgd_repos_free(repos, repo_cnt);
@@ -403,22 +418,20 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
                 return -1;
             }
         }
-        if (meta.has_serial) {
-            if (prev_serial > 0 && meta.serial < prev_serial) {
-                pkgd_cached_entries_free(entries, entry_cnt);
-                free(out);
-                pkgd_repos_free(repos, repo_cnt);
-                snprintf(err, err_sz,
-                         "repository '%s' metadata rollback detected (serial %lld < %lld)",
-                         repos[i].name, (long long)meta.serial, (long long)prev_serial);
-                return -1;
-            }
+        if (prev_serial > 0 && meta.serial < prev_serial) {
+            pkgd_cached_entries_free(entries, entry_cnt);
+            free(out);
+            pkgd_repos_free(repos, repo_cnt);
+            snprintf(err, err_sz,
+                     "repository '%s' metadata rollback detected (serial %lld < %lld)",
+                     repos[i].name, (long long)meta.serial, (long long)prev_serial);
+            return -1;
         }
 
-        if (same_url && meta.has_serial && prev_serial > 0 && meta.serial == prev_serial) {
+        if (same_url && prev_serial > 0 && meta.serial == prev_serial) {
             /* Signed serial unchanged on same URL: skip full repo_cache rewrite */
             if (pkgd_db_touch_repo_sync(db, repos[i].name, repos[i].url,
-                                        meta.serial, meta.has_expires_at ? meta.expires_at : 0,
+                                        meta.serial, meta.expires_at,
                                         new_etag, new_sig_etag, NULL) != 0) {
                 pkgd_cached_entries_free(entries, entry_cnt);
                 free(out);
@@ -427,8 +440,7 @@ int pkgd_repo_update_all(sqlite3* db, char** out_text, char* err, size_t err_sz)
                 return -1;
             }
         } else if (pkgd_db_replace_repo_cache_ex(db, repos[i].name, repos[i].url, entries, entry_cnt,
-                                                 meta.has_serial ? meta.serial : 0,
-                                                 meta.has_expires_at ? meta.expires_at : 0,
+                                                 meta.serial, meta.expires_at,
                                                  new_etag, new_sig_etag) != 0) {
             pkgd_cached_entries_free(entries, entry_cnt);
             free(out);

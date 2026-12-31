@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import urllib.request
 
@@ -14,25 +15,39 @@ import urllib.request
 VALA_URL = "https://download.gnome.org/sources/vala/0.56/vala-0.56.19.tar.xz"
 VALA_SHA256 = "5ad7cbbfcc0de61b403d6797c9ef60455bfbebd8e162aec33b5b0b097adfb9d5"
 
+# Each entry: (rpm_filename, (primary_url, ...fallback_urls), pinned_sha256, wanted_vapi_files)
 RPM_VAPIS = [
     (
         "libadwaita-devel-1.10.0-2.fc45.aarch64.rpm",
-        "https://kojipkgs.fedoraproject.org/packages/libadwaita/1.10.0/2.fc45/aarch64/libadwaita-devel-1.10.0-2.fc45.aarch64.rpm",
+        (
+            "https://kojipkgs.fedoraproject.org/packages/libadwaita/1.10.0/2.fc45/aarch64/libadwaita-devel-1.10.0-2.fc45.aarch64.rpm",
+        ),
+        "e203c1967ff7482d1fb493ff4e44bd8278c09a2267f505bc63fdf3303e835f3b",
         ("libadwaita-1.vapi", "libadwaita-1.deps"),
     ),
     (
         "libgweather-devel-4.6.0-6.fc45.aarch64.rpm",
-        "https://kojipkgs.fedoraproject.org/packages/libgweather/4.6.0/6.fc45/aarch64/libgweather-devel-4.6.0-6.fc45.aarch64.rpm",
+        (
+            "https://kojipkgs.fedoraproject.org/packages/libgweather/4.6.0/6.fc45/aarch64/libgweather-devel-4.6.0-6.fc45.aarch64.rpm",
+        ),
+        "b89d805cc0d8bfa1a635a70c33e561bd3249d530ec4a0a0325b18909658a478a",
         ("gweather4.vapi", "gweather4.deps"),
     ),
     (
         "gtksourceview5-devel-5.22.0-1.fc46.aarch64.rpm",
-        "https://dl.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/aarch64/os/Packages/g/gtksourceview5-devel-5.22.0-1.fc46.aarch64.rpm",
+        (
+            "https://kojipkgs.fedoraproject.org/packages/gtksourceview5/5.22.0/1.fc46/aarch64/gtksourceview5-devel-5.22.0-1.fc46.aarch64.rpm",
+            "https://dl.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/aarch64/os/Packages/g/gtksourceview5-devel-5.22.0-1.fc46.aarch64.rpm",
+        ),
+        "d7ff0883899a22fc9fb92054e9a15436027aa179bb7be4e0b665666e27ee55e9",
         ("gtksourceview-5.vapi", "gtksourceview-5.deps"),
     ),
     (
         "libsoup3-devel-3.6.6-8.fc45.aarch64.rpm",
-        "https://kojipkgs.fedoraproject.org/packages/libsoup3/3.6.6/8.fc45/aarch64/libsoup3-devel-3.6.6-8.fc45.aarch64.rpm",
+        (
+            "https://kojipkgs.fedoraproject.org/packages/libsoup3/3.6.6/8.fc45/aarch64/libsoup3-devel-3.6.6-8.fc45.aarch64.rpm",
+        ),
+        "f1cc225547fd543449c2f10c2b5c02a1cb930e02c81a9f1fd5fe7b578518c6aa",
         ("libsoup-3.0.vapi", "libsoup-3.0.deps"),
     ),
 ]
@@ -41,22 +56,67 @@ BLUEPRINT_URL = "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v0.
 BLUEPRINT_SHA256 = "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6"
 
 
-def _download_checked(url: str, dst: Path, expected_sha256: str = "") -> None:
+def _download_checked(
+    url: str | tuple[str, ...],
+    dst: Path,
+    expected_sha256: str = "",
+    *,
+    allow_unverified: bool = False,
+) -> None:
+    urls = (url,) if isinstance(url, str) else tuple(url)
+    if not urls:
+        raise ValueError(f"No download URLs supplied for {dst}")
+    expected = expected_sha256.strip().lower()
+    allow_unv = allow_unverified or os.environ.get("SILT_ALLOW_UNVERIFIED_DOWNLOADS") == "1"
+    if not expected:
+        if not allow_unv:
+            raise RuntimeError(
+                f"Refusing unverified download without pinned SHA-256 for {dst.name}: {urls[0]} "
+                "(pin expected SHA-256 or set SILT_ALLOW_UNVERIFIED_DOWNLOADS=1)"
+            )
+        print(
+            f"[silt_vala] WARNING: downloading {dst.name} without SHA-256 verification from {urls[0]}",
+            file=sys.stderr,
+        )
+
     if dst.is_file():
-        if not expected_sha256 or hashlib.sha256(dst.read_bytes()).hexdigest() == expected_sha256:
+        actual_cached = hashlib.sha256(dst.read_bytes()).hexdigest()
+        if not expected or actual_cached == expected:
             return
+        print(
+            f"[silt_vala] WARNING: cached {dst.name} SHA-256 mismatch ({actual_cached} != {expected}); re-downloading",
+            file=sys.stderr,
+        )
+
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_suffix(f"{dst.suffix}.part.{os.getpid()}")
-    try:
-        urllib.request.urlretrieve(url, part)
-    except Exception:
-        subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "-o", str(part), url], check=True)
-    if expected_sha256:
-        actual = hashlib.sha256(part.read_bytes()).hexdigest()
-        if actual != expected_sha256:
+    last_err: Exception | None = None
+    for candidate in urls:
+        if "/development/rawhide/" in candidate:
+            print(
+                f"[silt_vala] WARNING: fetching {dst.name} from mutable Rawhide URL {candidate}; "
+                "verifying pinned SHA-256",
+                file=sys.stderr,
+            )
+        try:
+            try:
+                urllib.request.urlretrieve(candidate, part)
+            except Exception:
+                subprocess.run(
+                    ["curl", "-4", "-fsSL", "--retry", "3", "-o", str(part), candidate],
+                    check=True,
+                )
+            if expected:
+                actual = hashlib.sha256(part.read_bytes()).hexdigest()
+                if actual != expected:
+                    part.unlink(missing_ok=True)
+                    raise RuntimeError(f"sha256 mismatch for {candidate}: {actual} != {expected}")
+            part.replace(dst)
+            return
+        except Exception as exc:
             part.unlink(missing_ok=True)
-            raise RuntimeError(f"sha256 mismatch for {url}: {actual} != {expected_sha256}")
-    part.replace(dst)
+            last_err = exc
+    raise RuntimeError(f"Failed downloading {dst.name} from {urls}: {last_err}")
 
 
 def ensure_host_vala(silt_source: Path, silt_build: Path) -> tuple[Path, Path]:
@@ -110,11 +170,11 @@ def ensure_host_vala(silt_source: Path, silt_build: Path) -> tuple[Path, Path]:
 
     extra_vapi_dir.mkdir(parents=True, exist_ok=True)
     rpm_dir = silt_build / "ports" / "gir-rpms"
-    for rpm_name, rpm_url, want_files in RPM_VAPIS:
+    for rpm_name, rpm_urls, rpm_sha256, want_files in RPM_VAPIS:
         if all((extra_vapi_dir / fn).is_file() for fn in want_files):
             continue
         rpm_path = rpm_dir / rpm_name
-        _download_checked(rpm_url, rpm_path)
+        _download_checked(rpm_urls, rpm_path, rpm_sha256)
         unpack = extra_vapi_dir / ".unpack"
         if unpack.exists():
             shutil.rmtree(unpack)

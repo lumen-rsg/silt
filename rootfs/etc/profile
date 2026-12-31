@@ -29,7 +29,9 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null && chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 fi
 WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
-export PATH HOME SHELL USER LOGNAME LANG LC_ALL PS1 XDG_RUNTIME_DIR WAYLAND_DISPLAY
+SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+SSL_CERT_DIR="${SSL_CERT_DIR:-/etc/ssl/certs}"
+export PATH HOME SHELL USER LOGNAME LANG LC_ALL PS1 XDG_RUNTIME_DIR WAYLAND_DISPLAY SSL_CERT_FILE SSL_CERT_DIR
 unset _silt_uid
 umask 022
 cd "$HOME" || cd / || return 1

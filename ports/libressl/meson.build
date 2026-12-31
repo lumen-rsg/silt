@@ -394,7 +394,6 @@ libressl_crypto_sources = files(
   '../../vendor/libressl-4.4.1/crypto/x509/x509_cpols.c',
   '../../vendor/libressl-4.4.1/crypto/x509/x509_crld.c',
   '../../vendor/libressl-4.4.1/crypto/x509/x509_d2.c',
-  '../../vendor/libressl-4.4.1/crypto/x509/x509_def.c',
   '../../vendor/libressl-4.4.1/crypto/x509/x509_err.c',
   '../../vendor/libressl-4.4.1/crypto/x509/x509_ext.c',
   '../../vendor/libressl-4.4.1/crypto/x509/x509_extku.c',
@@ -508,9 +507,34 @@ libressl_c_args = silt_arm64_cpu_args + [
   '-fdebug-prefix-map=' + source_root + '=.',
 ] + musl_gcc_inc_flags
 
+# LibreSSL crypto_local.h defines X509_CERT_FILE unconditionally as
+# OPENSSLDIR "/cert.pem", whereas Silt's single CA trust store lives at
+# /etc/ssl/certs/ca-certificates.crt. Generate a build-local x509_def_silt.c
+# so SSL_CTX_set_default_verify_paths() / X509_get_default_cert_file() use
+# Silt's CA bundle directly without duplicating 187 KiB in rootfs.
+libressl_x509_def_c = custom_target(
+  'libressl-x509-def-c',
+  input: '../../vendor/libressl-4.4.1/crypto/x509/x509_def.c',
+  output: 'x509_def_silt.c',
+  command: [
+    python,
+    '-c',
+    '''import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+old = "return X509_CERT_FILE;"
+new = 'return "/etc/ssl/certs/ca-certificates.crt";'
+if old not in src:
+    raise SystemExit("x509_def.c missing expected X509_CERT_FILE return")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new, 1), encoding="utf-8")
+''',
+    '@INPUT@',
+    '@OUTPUT@',
+  ],
+)
+
 silt_crypto = static_library(
   'silt-crypto',
-  [libressl_crypto_sources, musl_gen_headers],
+  [libressl_crypto_sources, libressl_x509_def_c, musl_gen_headers],
   include_directories: libressl_includes,
   c_args: libressl_c_args,
   install: false,

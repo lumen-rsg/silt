@@ -272,8 +272,8 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
         if (db) sqlite3_close(db);
         return -1;
     }
-    /* Prefer WAL + synchronous=NORMAL; fall back cleanly to EXCLUSIVE + TRUNCATE
-     * + synchronous=NORMAL if SQLite was built with SQLITE_OMIT_WAL=1. */
+    /* Prefer WAL + synchronous=FULL; fall back cleanly to EXCLUSIVE + TRUNCATE
+     * + synchronous=FULL if SQLite was built with SQLITE_OMIT_WAL=1. */
     int wal_ok = 0;
     sqlite3_stmt* wal_st = NULL;
     if (sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL;", -1, &wal_st, NULL) == SQLITE_OK) {
@@ -287,13 +287,13 @@ int pkgd_db_open(sqlite3** out_db, char* err, size_t err_sz) {
     }
     __atomic_store_n(&g_wal_mode, wal_ok, __ATOMIC_RELEASE);
     const char* pragma_sql = wal_ok
-        ? "PRAGMA synchronous=NORMAL;"
+        ? "PRAGMA synchronous=FULL;"
           "PRAGMA busy_timeout=5000;"
           "PRAGMA cache_size=-8192;"
           "PRAGMA temp_store=MEMORY;"
         : "PRAGMA locking_mode=EXCLUSIVE;"
           "PRAGMA journal_mode=TRUNCATE;"
-          "PRAGMA synchronous=NORMAL;"
+          "PRAGMA synchronous=FULL;"
           "PRAGMA busy_timeout=5000;"
           "PRAGMA cache_size=-8192;"
           "PRAGMA temp_store=MEMORY;";

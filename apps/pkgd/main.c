@@ -451,16 +451,7 @@ static int valid_repo_name(const char* name) {
 }
 
 static int valid_repo_url(const char* url) {
-    if (!url || (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0)) {
-        return 0;
-    }
-    size_t len = strlen(url);
-    if (len < 10 || len >= 512) return 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)url[i];
-        if (c <= 0x20U || c == 0x7fU) return 0;
-    }
-    return 1;
+    return url && strlen(url) < 512 && pkgd_valid_repo_url(url);
 }
 
 static int split_newline_names(const char* arg, char** out_buf, char*** out_names, size_t* out_count) {
@@ -714,8 +705,15 @@ static void handle_client(sqlite3* rw_db, int cfd, int allow_concurrent_ro) {
         *sp++ = '\0';
         while (*sp == ' ') sp++;
         if (!valid_repo_name(copy) || !valid_repo_url(sp)) {
+            int rejected_http = (strncmp(sp, "http://", 7) == 0);
             free(copy);
-            send_resp(cfd, -1, "invalid repository name or URL\n");
+            if (rejected_http) {
+                send_resp(cfd, -1,
+                          "invalid repository URL: plaintext http:// is only allowed for "
+                          "localhost, 127.0.0.1, or 10.0.2.2 (use https://)\n");
+            } else {
+                send_resp(cfd, -1, "invalid repository name or URL\n");
+            }
             break;
         }
         if (pkgd_db_repo_add(db, copy, sp) != 0) {

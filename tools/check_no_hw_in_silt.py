@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 import sys
 
-SCAN_DIRS = ("apps", "services", "tests/apps")
+SCAN_DIRS = ("apps", "services", "tests/apps", "libs", "libc", "ldso", "include", "shells", "rootfs")
+STRICT_EXTRA_SCAN_DIRS = ("tests", "ports")
 
 INCLUDE_DEVICE_ABI_RE = re.compile(r'^\s*#\s*include\s*["<]device_abi\.h[">]')
 FORBIDDEN_C_TOKENS_RE = re.compile(
@@ -103,9 +104,11 @@ def strip_comments_and_literals(source: str) -> str:
     return "".join(out)
 
 
-def check_tree(root: Path) -> list[str]:
+def check_tree(root: Path, *, strict: bool = False) -> list[str]:
     violations: list[str] = []
-    for rel_dir in SCAN_DIRS:
+    scan_dirs = SCAN_DIRS + (STRICT_EXTRA_SCAN_DIRS if strict else ())
+    seen: set[str] = set()
+    for rel_dir in scan_dirs:
         base = root / rel_dir
         if not base.is_dir():
             continue
@@ -113,6 +116,10 @@ def check_tree(root: Path) -> list[str]:
             if not path.is_file():
                 continue
             rel = path.relative_to(root)
+            rel_posix = rel.as_posix()
+            if rel_posix in seen:
+                continue
+            seen.add(rel_posix)
             if path.suffix == ".unit":
                 text = path.read_text(encoding="utf-8")
                 for lineno, line in enumerate(text.splitlines(), start=1):
@@ -121,7 +128,8 @@ def check_tree(root: Path) -> list[str]:
                             f"{rel}:{lineno}: bootstrap.devices is forbidden in {rel_dir}/"
                         )
                 continue
-            if path.suffix not in (".c", ".h"):
+            allowed_suffixes = (".c", ".h", ".S", ".s") if strict else (".c", ".h")
+            if path.suffix not in allowed_suffixes:
                 continue
             raw = path.read_text(encoding="utf-8")
             no_comments = strip_comments(raw)
@@ -144,9 +152,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--stamp", type=Path)
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Also scan tests/, ports/, and assembly sources for raw hardware ABI leaks",
+    )
     args = parser.parse_args()
 
-    violations = check_tree(args.root)
+    violations = check_tree(args.root, strict=args.strict)
     if violations:
         for item in violations:
             print(item, file=sys.stderr)

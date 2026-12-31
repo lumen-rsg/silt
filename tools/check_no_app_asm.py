@@ -9,7 +9,29 @@ import re
 import sys
 
 ASM_PATTERN = re.compile(r"\b(?:__asm__|__asm|asm)\b")
-SCAN_DIRS = ("apps", "services", "tests/apps")
+SCAN_DIRS = ("apps", "services", "tests/apps", "include", "shells", "libs", "libc", "ldso")
+STRICT_EXTRA_SCAN_DIRS = ("tests", "ports")
+
+# Explicit, audited allowlists strictly for arch/runtime glue outside apps/services/tests/apps.
+# apps/, services/, tests/apps/, include/, and shells/ have ZERO allowlist.
+ALLOWLISTED_ASM_PREFIXES = (
+    "libs/libsilt/arch/",
+    "libc/arch/",
+    "ldso/arch/",
+)
+ALLOWLISTED_ASM_FILES = frozenset({
+    "ldso/util.c",  # AArch64 guarded `yield` spin-wait hint
+})
+STRICT_ALLOWLISTED_ASM_PREFIXES = (
+    "tests/arch/",
+    "ports/musl/arch/",
+    "ports/tcc/",
+)
+STRICT_ALLOWLISTED_ASM_FILES = frozenset({
+    "ports/libffi/silt_tramp.S",
+    "ports/musl/silt_sys/silt_ext.c",       # AArch64 guarded `yield` spin-wait hint
+    "ports/musl/silt_sys/sys_time_misc.c",  # AArch64 guarded cntfrq_el0/cntpct_el0 clock read
+})
 
 
 def strip_comments_and_literals(source: str) -> str:
@@ -54,9 +76,24 @@ def strip_comments_and_literals(source: str) -> str:
     return "".join(out)
 
 
-def check_tree(root: Path) -> list[str]:
+def _is_allowlisted(rel_posix: str, strict: bool) -> bool:
+    if rel_posix in ALLOWLISTED_ASM_FILES or any(
+        rel_posix.startswith(prefix) for prefix in ALLOWLISTED_ASM_PREFIXES
+    ):
+        return True
+    if strict and (
+        rel_posix in STRICT_ALLOWLISTED_ASM_FILES
+        or any(rel_posix.startswith(prefix) for prefix in STRICT_ALLOWLISTED_ASM_PREFIXES)
+    ):
+        return True
+    return False
+
+
+def check_tree(root: Path, *, strict: bool = False) -> list[str]:
     violations: list[str] = []
-    for rel_dir in SCAN_DIRS:
+    scan_dirs = SCAN_DIRS + (STRICT_EXTRA_SCAN_DIRS if strict else ())
+    seen: set[str] = set()
+    for rel_dir in scan_dirs:
         base = root / rel_dir
         if not base.is_dir():
             continue
@@ -64,6 +101,12 @@ def check_tree(root: Path) -> list[str]:
             if not path.is_file():
                 continue
             rel = path.relative_to(root)
+            rel_posix = rel.as_posix()
+            if rel_posix in seen:
+                continue
+            seen.add(rel_posix)
+            if _is_allowlisted(rel_posix, strict):
+                continue
             if path.suffix in (".S", ".s"):
                 violations.append(f"{rel}: assembly file is forbidden in {rel_dir}/")
                 continue
@@ -82,9 +125,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--stamp", type=Path)
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Also scan tests/ and ports/ against the audited arch/runtime glue allowlist",
+    )
     args = parser.parse_args()
 
-    violations = check_tree(args.root)
+    violations = check_tree(args.root, strict=args.strict)
     if violations:
         for item in violations:
             print(item, file=sys.stderr)

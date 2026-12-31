@@ -274,6 +274,7 @@ void pkgd_cached_entry_free(PkgCachedEntry* entry);
 void pkgd_cached_entries_free(PkgCachedEntry* entries, size_t count);
 
 /* pkgd_http.c */
+int pkgd_valid_repo_url(const char* url);
 int pkgd_http_get(const char* url, uint8_t** out_buf, size_t* out_len, char* err, size_t err_sz);
 int pkgd_http_get_conditional(const char* url,
                               const char* if_none_match,
