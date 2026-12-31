@@ -70,12 +70,18 @@ int silt_sys_resolve_at_path(int dirfd, const char* path,
     if (path[0] == '/' || dirfd == AT_FDCWD) {
         return silt_sys_normalize_path(path, out);
     }
-    SiltSysDesc* d = silt_sys_fd_get(dirfd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(dirfd, &di, NULL);
     if (!d) return -EBADF;
     if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR
          && d->kind != SILT_SYS_ROOT_DIR)
-        || !d->path[0]) return -ENOTDIR;
-    return normalize_from(d->path, path, out);
+        || !d->path[0]) {
+        silt_sys_fd_release(di);
+        return -ENOTDIR;
+    }
+    int rc = normalize_from(d->path, path, out);
+    silt_sys_fd_release(di);
+    return rc;
 }
 
 NevaServiceResult silt_sys_resolve_path(const char* path, uint32_t flags,
@@ -450,16 +456,16 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
 
 long silt_sys_fstat(int fd, struct stat* st) {
     if (!st) return -EFAULT;
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
+    long ret = 0;
     if (d->kind == SILT_SYS_NULL || d->kind == SILT_SYS_ZERO
         || d->kind == SILT_SYS_URANDOM) {
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFCHR | 0666;
         st->st_nlink = 1;
-        return 0;
-    }
-    if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE
+    } else if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE
         || d->kind == SILT_SYS_PTY_MASTER) {
         NevaTtyMetadataV1 meta = { 0 };
         NevaServiceResult res = silt_sys_service_call(
@@ -467,11 +473,9 @@ long silt_sys_fstat(int fd, struct stat* st) {
             d->kind == SILT_SYS_PTY_MASTER ? PTY_MASTER_RPC_GET_METADATA
                 : PTY_SLAVE_RPC_GET_METADATA,
             (uint64_t)(uintptr_t)&meta, 0, 0, sizeof(meta), NEVA_DEADLINE_INFINITE);
-        if (res.status != NEVA_STATUS_OK) return -EIO;
-        silt_sys_fill_terminal_stat(&meta, st);
-        return 0;
-    }
-    if (d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE
+        if (res.status != NEVA_STATUS_OK) ret = -EIO;
+        else silt_sys_fill_terminal_stat(&meta, st);
+    } else if (d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE
         || d->kind == SILT_SYS_SOCKET || d->kind == SILT_SYS_SOCKETPAIR
         || d->kind == SILT_SYS_UNIX_UNBOUND || d->kind == SILT_SYS_UNIX_LISTEN
         || d->kind == SILT_SYS_EVENTFD || d->kind == SILT_SYS_TIMERFD
@@ -480,9 +484,7 @@ long silt_sys_fstat(int fd, struct stat* st) {
         st->st_mode = (d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE)
             ? (S_IFIFO | 0600) : (S_IFSOCK | 0600);
         st->st_nlink = 1;
-        return 0;
-    }
-    if (d->kind == SILT_SYS_SHM) {
+    } else if (d->kind == SILT_SYS_SHM) {
         NevaVmObjectInfoV1 vinfo = { 0 };
         if (d->handle
             && (int64_t)sys_rpc(d->handle, VM_OBJECT_RPC_QUERY,
@@ -501,57 +503,55 @@ long silt_sys_fstat(int fd, struct stat* st) {
         st->st_size = (off_t)d->aux_value;
         st->st_blksize = 4096;
         st->st_blocks = (blkcnt_t)((d->aux_value + 511U) / 512U);
-        return 0;
-    }
-    if (d->kind == SILT_SYS_DIRECTORY) {
+    } else if (d->kind == SILT_SYS_DIRECTORY) {
         NevaDirectoryInfoV1 dinfo = { 0 };
         int qrc = query_dir(d->handle, &dinfo);
-        if (qrc < 0) return qrc;
-        int writable = 0;
-        if ((dinfo.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE) == 0) {
-            if (d->dir_writable == 2U) {
-                d->dir_writable = d->path[0] ? detect_dir_writable(d->path) : 0U;
+        if (qrc < 0) {
+            ret = qrc;
+        } else {
+            int writable = 0;
+            if ((dinfo.flags & NEVA_DIRECTORY_INFO_FLAG_HAS_MODE) == 0) {
+                if (d->dir_writable == 2U) {
+                    d->dir_writable = d->path[0] ? detect_dir_writable(d->path) : 0U;
+                }
+                writable = (int)d->dir_writable;
             }
-            writable = (int)d->dir_writable;
+            fill_dir_stat(&dinfo, writable, st);
         }
-        fill_dir_stat(&dinfo, writable, st);
-        return 0;
-    }
-    if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR) {
-        return silt_sys_proc_fstat(d, st);
-    }
-    if (d->kind == SILT_SYS_DRM || d->kind == SILT_SYS_DRM_DIR
+    } else if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR) {
+        ret = silt_sys_proc_fstat(d, st);
+    } else if (d->kind == SILT_SYS_DRM || d->kind == SILT_SYS_DRM_DIR
         || d->kind == SILT_SYS_DRM_PRIME || d->kind == SILT_SYS_SYSFS_DIR
         || d->kind == SILT_SYS_SYSFS_FILE) {
-        return silt_sys_drm_fstat(d, st);
-    }
-    if (d->kind == SILT_SYS_SND_DSP || d->kind == SILT_SYS_SND_MIXER
+        ret = silt_sys_drm_fstat(d, st);
+    } else if (d->kind == SILT_SYS_SND_DSP || d->kind == SILT_SYS_SND_MIXER
         || d->kind == SILT_SYS_SND_STAT) {
-        return silt_sys_snd_fstat(d, st);
-    }
-    if (d->kind == SILT_SYS_ROOT_DIR) {
+        ret = silt_sys_snd_fstat(d, st);
+    } else if (d->kind == SILT_SYS_ROOT_DIR) {
         memset(st, 0, sizeof(*st));
         st->st_ino = 1;
         st->st_mode = S_IFDIR | 0555;
         st->st_nlink = 1;
         st->st_blksize = 4096;
-        return 0;
-    }
-    if (d->kind == SILT_SYS_PROC_STATM) {
+    } else if (d->kind == SILT_SYS_PROC_STATM) {
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFREG | 0444;
         st->st_nlink = 1;
         st->st_blksize = 4096;
-        return 0;
+    } else {
+        NevaRemoteFileInfoV1 info = { 0 };
+        int rc = silt_sys_query_file(d->handle, &info);
+        if (rc < 0) {
+            ret = rc;
+        } else {
+            d->cached_size = info.byte_size;
+            d->cached_change_gen = info.change_generation;
+            d->meta_cached = 1;
+            fill_file_stat(&info, st);
+        }
     }
-    NevaRemoteFileInfoV1 info = { 0 };
-    int rc = silt_sys_query_file(d->handle, &info);
-    if (rc < 0) return rc;
-    d->cached_size = info.byte_size;
-    d->cached_change_gen = info.change_generation;
-    d->meta_cached = 1;
-    fill_file_stat(&info, st);
-    return 0;
+    silt_sys_fd_release(di);
+    return ret;
 }
 
 long silt_sys_newfstatat(int dirfd, const char* path, struct stat* st, int flags) {
@@ -921,10 +921,12 @@ long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) 
             tfd_ul = tfd_ul * 10UL + (unsigned long)(*p - '0');
             if (tfd_ul >= SILT_SYS_FD_MAX) return -ENOENT;
         }
-        SiltSysDesc* d = silt_sys_fd_get((int)tfd_ul, NULL);
+        int di = -1;
+        SiltSysDesc* d = silt_sys_fd_acquire((int)tfd_ul, &di, NULL);
         if (!d) return -ENOENT;
 
         char target[NEVA_FS_PATH_MAX + 1U];
+        int ok = 1;
         if (d->kind == SILT_SYS_PTY_SLAVE) {
             uint64_t tid = d->aux_value;
             if (tid == 0) {
@@ -936,26 +938,31 @@ long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) 
                     tid = meta.terminal_id;
                 }
             }
-            if (tid == 0) return -ENOENT;
-            silt_sys_pty_record_identity(tid);
-            memcpy(target, "/dev/pts/", 9U);
-            char rev[24];
-            size_t rlen = 0;
-            uint64_t v = tid;
-            do {
-                rev[rlen++] = (char)('0' + (v % 10ULL));
-                v /= 10ULL;
-            } while (v != 0 && rlen < sizeof(rev));
-            size_t pos = 9U;
-            while (rlen > 0) target[pos++] = rev[--rlen];
-            target[pos] = '\0';
+            if (tid == 0) {
+                ok = 0;
+            } else {
+                silt_sys_pty_record_identity(tid);
+                memcpy(target, "/dev/pts/", 9U);
+                char rev[24];
+                size_t rlen = 0;
+                uint64_t v = tid;
+                do {
+                    rev[rlen++] = (char)('0' + (v % 10ULL));
+                    v /= 10ULL;
+                } while (v != 0 && rlen < sizeof(rev));
+                size_t pos = 9U;
+                while (rlen > 0) target[pos++] = rev[--rlen];
+                target[pos] = '\0';
+            }
         } else if (d->kind == SILT_SYS_TTY) {
             strcpy(target, "/dev/tty");
         } else if (d->path[0] != '\0') {
             strcpy(target, d->path);
         } else {
-            return -ENOENT;
+            ok = 0;
         }
+        silt_sys_fd_release(di);
+        if (!ok) return -ENOENT;
         size_t len = strlen(target);
         size_t n = len < bufsiz ? len : bufsiz;
         memcpy(buf, target, n);
@@ -995,16 +1002,29 @@ static long set_file_mode(uint32_t handle, mode_t mode) {
 
 long silt_sys_fchmod(int fd, mode_t mode) {
     if ((mode & (S_ISUID | S_ISGID | S_ISVTX)) != 0) return -EPERM;
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
-    if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY) return -EINVAL;
+    if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY) {
+        silt_sys_fd_release(di);
+        return -EINVAL;
+    }
     if (d->kind == SILT_SYS_FILE && (d->rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
         long r = set_file_mode(d->handle, mode);
-        if (r == 0 || !d->path[0]) return r;
+        if (r == 0 || !d->path[0]) {
+            silt_sys_fd_release(di);
+            return r;
+        }
     }
-    if (d->path[0]) return silt_sys_fchmodat(AT_FDCWD, d->path, mode, 0);
-    if (d->kind == SILT_SYS_FILE) return set_file_mode(d->handle, mode);
-    return -EINVAL;
+    if (d->path[0]) {
+        char path[NEVA_FS_PATH_MAX + 1U];
+        memcpy(path, d->path, sizeof(path));
+        silt_sys_fd_release(di);
+        return silt_sys_fchmodat(AT_FDCWD, path, mode, 0);
+    }
+    long r = (d->kind == SILT_SYS_FILE) ? set_file_mode(d->handle, mode) : -EINVAL;
+    silt_sys_fd_release(di);
+    return r;
 }
 
 long silt_sys_fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
@@ -1082,16 +1102,29 @@ static long set_file_owner(uint32_t handle, uid_t owner, gid_t group) {
 }
 
 long silt_sys_fchown(int fd, uid_t owner, gid_t group) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
-    if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY) return -EINVAL;
+    if (d->kind != SILT_SYS_FILE && d->kind != SILT_SYS_DIRECTORY) {
+        silt_sys_fd_release(di);
+        return -EINVAL;
+    }
     if (d->kind == SILT_SYS_FILE && (d->rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
         long r = set_file_owner(d->handle, owner, group);
-        if (r == 0 || !d->path[0]) return r;
+        if (r == 0 || !d->path[0]) {
+            silt_sys_fd_release(di);
+            return r;
+        }
     }
-    if (d->path[0]) return silt_sys_fchownat(AT_FDCWD, d->path, owner, group, 0);
-    if (d->kind == SILT_SYS_FILE) return set_file_owner(d->handle, owner, group);
-    return -EINVAL;
+    if (d->path[0]) {
+        char path[NEVA_FS_PATH_MAX + 1U];
+        memcpy(path, d->path, sizeof(path));
+        silt_sys_fd_release(di);
+        return silt_sys_fchownat(AT_FDCWD, path, owner, group, 0);
+    }
+    long r = (d->kind == SILT_SYS_FILE) ? set_file_owner(d->handle, owner, group) : -EINVAL;
+    silt_sys_fd_release(di);
+    return r;
 }
 
 long silt_sys_fchownat(int dirfd, const char* path, uid_t owner, gid_t group,
@@ -1155,13 +1188,20 @@ long silt_sys_fchownat(int dirfd, const char* path, uid_t owner, gid_t group,
 
 long silt_sys_ftruncate(int fd, off_t length) {
     if (length < 0) return -EINVAL;
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
-    if (d->kind == SILT_SYS_SHM) return silt_sys_shm_ftruncate(d, length);
-    if (d->kind != SILT_SYS_FILE) return -EINVAL;
-    if ((d->status_flags & O_ACCMODE) == O_RDONLY) return -EINVAL;
-    d->meta_cached = 0;
-    return resize_file(d->handle, (uint64_t)length);
+    long r;
+    if (d->kind == SILT_SYS_SHM) {
+        r = silt_sys_shm_ftruncate(d, length);
+    } else if (d->kind != SILT_SYS_FILE || (d->status_flags & O_ACCMODE) == O_RDONLY) {
+        r = -EINVAL;
+    } else {
+        d->meta_cached = 0;
+        r = resize_file(d->handle, (uint64_t)length);
+    }
+    silt_sys_fd_release(di);
+    return r;
 }
 
 long silt_sys_truncate(const char* path, off_t length) {
@@ -1182,44 +1222,56 @@ long silt_sys_truncate(const char* path, off_t length) {
 long silt_sys_fallocate(int fd, int mode, off_t offset, off_t len) {
     if (mode != 0) return -EOPNOTSUPP;
     if (offset < 0 || len <= 0) return -EINVAL;
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
+    long r = -EBADF;
     uint64_t need = (uint64_t)offset + (uint64_t)len;
     if (d->kind == SILT_SYS_SHM) {
-        if (need <= d->aux_value) return 0;
-        return silt_sys_shm_ftruncate(d, (off_t)need);
-    }
-    if (d->kind == SILT_SYS_FILE) {
+        r = (need <= d->aux_value) ? 0 : silt_sys_shm_ftruncate(d, (off_t)need);
+    } else if (d->kind == SILT_SYS_FILE) {
         NevaRemoteFileInfoV1 info = { 0 };
         int rc = silt_sys_query_file(d->handle, &info);
-        if (rc < 0) return rc;
-        if (need <= info.byte_size) return 0;
-        d->meta_cached = 0;
-        return resize_file_with_gen(d->handle, need, info.change_generation);
+        if (rc < 0) {
+            r = rc;
+        } else if (need <= info.byte_size) {
+            r = 0;
+        } else {
+            d->meta_cached = 0;
+            r = resize_file_with_gen(d->handle, need, info.change_generation);
+        }
     }
-    return -EBADF;
+    silt_sys_fd_release(di);
+    return r;
 }
 
 long silt_sys_fsync(int fd) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
+    long r = -EINVAL;
     if (d->kind == SILT_SYS_DIRECTORY) {
         NevaDirectoryInfoV1 dinfo = { 0 };
-        return query_dir(d->handle, &dinfo);
+        r = query_dir(d->handle, &dinfo);
+    } else if (d->kind == SILT_SYS_FILE) {
+        NevaServiceResult res = silt_sys_service_call(
+            d->handle, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
+        r = res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
     }
-    if (d->kind != SILT_SYS_FILE) return -EINVAL;
-    NevaServiceResult res = silt_sys_service_call(
-        d->handle, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
-    return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
+    silt_sys_fd_release(di);
+    return r;
 }
 
 long silt_sys_fstatfs(int fd, struct statfs* buf) {
     if (!buf) return -EFAULT;
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
+    int is_proc = (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR
+        || d->kind == SILT_SYS_PROC_STATM);
+    silt_sys_fd_release(di);
     memset(buf, 0, sizeof(*buf));
-    if (d->kind == SILT_SYS_PROC_FILE || d->kind == SILT_SYS_PROC_DIR
-        || d->kind == SILT_SYS_PROC_STATM) {
+    if (is_proc) {
         buf->f_type = 0x9fa0;
         buf->f_bsize = 4096;
         buf->f_namelen = 255;
@@ -1336,12 +1388,17 @@ long silt_sys_chdir(const char* path) {
 }
 
 long silt_sys_fchdir(int fd) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int di = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &di, NULL);
     if (!d) return -EBADF;
     if ((d->kind != SILT_SYS_DIRECTORY && d->kind != SILT_SYS_PROC_DIR
          && d->kind != SILT_SYS_ROOT_DIR)
-        || !d->path[0]) return -ENOTDIR;
+        || !d->path[0]) {
+        silt_sys_fd_release(di);
+        return -ENOTDIR;
+    }
     strcpy(g_silt_sys_cwd, d->path);
+    silt_sys_fd_release(di);
     return 0;
 }
 
@@ -1369,10 +1426,15 @@ long silt_sys_utimensat(int dirfd, const char* path,
 
     char norm[NEVA_FS_PATH_MAX + 1U];
     if (!path) {
-        SiltSysDesc* d = silt_sys_fd_get(dirfd, NULL);
+        int di = -1;
+        SiltSysDesc* d = silt_sys_fd_acquire(dirfd, &di, NULL);
         if (!d) return -EBADF;
-        if (!d->path[0]) return -EINVAL;
+        if (!d->path[0]) {
+            silt_sys_fd_release(di);
+            return -EINVAL;
+        }
         strcpy(norm, d->path);
+        silt_sys_fd_release(di);
     } else {
         int rc = silt_sys_resolve_at_path(dirfd, path, norm);
         if (rc < 0) return rc;

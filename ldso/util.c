@@ -278,6 +278,16 @@ void ldso_parse_auxv(LdsoState* state, const uintptr_t* auxv) {
     }
 }
 
+int ldso_is_secure_scrubbed_env(const char* entry, size_t len) {
+    if (!entry || len < 4U) return 0;
+    if (ld_strncmp(entry, "LD_", 3U) == 0) {
+        for (size_t i = 3U; i < len; i++) {
+            if (entry[i] == '=') return 1;
+        }
+    }
+    return 0;
+}
+
 static int path_has_dotdot(const char* path) {
     const char* p = path;
     while (*p) {

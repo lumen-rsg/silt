@@ -8,6 +8,24 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
+static inline int silt_uid_arg_exact(long arg, uint16_t* out) {
+    unsigned long raw = (unsigned long)arg;
+    if (raw > (unsigned long)UINT16_MAX) return -EINVAL;
+    *out = (uint16_t)raw;
+    return 0;
+}
+
+static inline int silt_uid_arg_optional(long arg, uid_t* out) {
+    unsigned long raw = (unsigned long)arg;
+    if (arg == -1L || raw == (unsigned long)(uid_t)-1) {
+        *out = (uid_t)-1;
+        return 0;
+    }
+    if (raw > (unsigned long)UINT16_MAX) return -EINVAL;
+    *out = (uid_t)raw;
+    return 0;
+}
+
 #ifdef SYS_statx
 typedef struct {
     uint32_t stx_mask;
@@ -503,18 +521,68 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_getgroups((int)a1, (gid_t*)(uintptr_t)a2);
         case SYS_setgroups:
             return silt_sys_setgroups((size_t)a1, (const gid_t*)(uintptr_t)a2);
-        case SYS_setuid:
-            return neva_setuid((uint32_t)a1) == NEVA_STATUS_OK ? 0 : -EPERM;
-        case SYS_setgid:
-            return neva_setgid((uint32_t)a1) == NEVA_STATUS_OK ? 0 : -EPERM;
-        case SYS_setreuid:
-            return silt_sys_setresuid((uid_t)a1, (uid_t)a2, (uid_t)-1);
-        case SYS_setregid:
-            return silt_sys_setresgid((gid_t)a1, (gid_t)a2, (gid_t)-1);
-        case SYS_setresuid:
-            return silt_sys_setresuid((uid_t)a1, (uid_t)a2, (uid_t)a3);
-        case SYS_setresgid:
-            return silt_sys_setresgid((gid_t)a1, (gid_t)a2, (gid_t)a3);
+        case SYS_setuid: {
+            uint16_t uid = 0;
+            if (silt_uid_arg_exact(a1, &uid) < 0) return -EINVAL;
+            NevaStatus st = neva_setuid(uid);
+            return st == NEVA_STATUS_OK ? 0
+                : (st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EPERM);
+        }
+        case SYS_setgid: {
+            uint16_t gid = 0;
+            if (silt_uid_arg_exact(a1, &gid) < 0) return -EINVAL;
+            NevaStatus st = neva_setgid(gid);
+            return st == NEVA_STATUS_OK ? 0
+                : (st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EPERM);
+        }
+        case SYS_setreuid: {
+            uid_t ruid = 0, euid = 0;
+            if (silt_uid_arg_optional(a1, &ruid) < 0
+                || silt_uid_arg_optional(a2, &euid) < 0) {
+                return -EINVAL;
+            }
+            return silt_sys_setresuid(ruid, euid, (uid_t)-1);
+        }
+        case SYS_setregid: {
+            gid_t rgid = 0, egid = 0;
+            if (silt_uid_arg_optional(a1, &rgid) < 0
+                || silt_uid_arg_optional(a2, &egid) < 0) {
+                return -EINVAL;
+            }
+            return silt_sys_setresgid(rgid, egid, (gid_t)-1);
+        }
+        case SYS_setresuid: {
+            uid_t ruid = 0, euid = 0, suid = 0;
+            if (silt_uid_arg_optional(a1, &ruid) < 0
+                || silt_uid_arg_optional(a2, &euid) < 0
+                || silt_uid_arg_optional(a3, &suid) < 0) {
+                return -EINVAL;
+            }
+            return silt_sys_setresuid(ruid, euid, suid);
+        }
+        case SYS_setresgid: {
+            gid_t rgid = 0, egid = 0, sgid = 0;
+            if (silt_uid_arg_optional(a1, &rgid) < 0
+                || silt_uid_arg_optional(a2, &egid) < 0
+                || silt_uid_arg_optional(a3, &sgid) < 0) {
+                return -EINVAL;
+            }
+            return silt_sys_setresgid(rgid, egid, sgid);
+        }
+#ifdef SYS_setfsuid
+        case SYS_setfsuid: {
+            uid_t fsuid = 0;
+            if (silt_uid_arg_optional(a1, &fsuid) < 0) return -EINVAL;
+            return -ENOSYS;
+        }
+#endif
+#ifdef SYS_setfsgid
+        case SYS_setfsgid: {
+            gid_t fsgid = 0;
+            if (silt_uid_arg_optional(a1, &fsgid) < 0) return -EINVAL;
+            return -ENOSYS;
+        }
+#endif
         case SYS_setpgid:
             return silt_sys_setpgid((pid_t)a1, (pid_t)a2);
         case SYS_getpgid:

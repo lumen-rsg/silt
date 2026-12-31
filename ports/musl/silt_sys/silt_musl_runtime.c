@@ -266,6 +266,15 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
     uintptr_t gid = neva_getgid();
     uintptr_t egid = neva_getegid();
     uintptr_t secure = (uid != euid || gid != egid) ? 1U : 0U;
+#ifdef SILT_EXEC_DYN_FLAG_SECURE
+    {
+        const SiltExecInfoV3* einfo = (const SiltExecInfoV3*)exec_info_addr;
+        if (silt_exec_info_v3_valid(einfo)
+            && (einfo->dyn_flags & SILT_EXEC_DYN_FLAG_SECURE) != 0U) {
+            secure = 1U;
+        }
+    }
+#endif
 
     envp_and_auxv[idx++] = AT_PAGESZ;  envp_and_auxv[idx++] = USER_PAGE_SIZE;
     envp_and_auxv[idx++] = AT_RANDOM;  envp_and_auxv[idx++] = (uintptr_t)rand_bytes;

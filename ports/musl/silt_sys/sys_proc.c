@@ -33,7 +33,12 @@ typedef struct {
 } SiltSysChild;
 
 static SiltSysChild g_children[SILT_CHILD_MAX];
-static sigset_t g_user_sigmask;
+#if defined(__mips__)
+// MIPS32 user_mips32.ld has no PT_TLS segment; avoid emitting STT_TLS symbols.
+static uint64_t t_user_sigmask;
+#else
+static _Thread_local uint64_t t_user_sigmask;
+#endif
 static uint32_t g_pipeline_group;
 static pid_t g_pipeline_leader;
 static int g_pipeline_active;
@@ -1334,8 +1339,8 @@ long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
 long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
                              size_t sigsetsize) {
     if (sigsetsize < sizeof(uint64_t)) return -EINVAL;
-    size_t copy_bytes = sigsetsize < sizeof(g_user_sigmask)
-        ? sigsetsize : sizeof(g_user_sigmask);
+    size_t copy_bytes = sigsetsize < sizeof(sigset_t)
+        ? sigsetsize : sizeof(sigset_t);
     uint64_t unblockable = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
     uint64_t watched = silt_sys_signalfd_watched_mask();
 
@@ -1344,14 +1349,13 @@ long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
         uint64_t incoming = 0;
         memcpy(&incoming, set, sizeof(incoming));
         incoming &= ~unblockable;
-        memcpy(&g_user_sigmask, &incoming, sizeof(incoming));
+        t_user_sigmask = incoming;
         uint32_t kernel_mask = silt_linux_to_neva_sigmask(incoming & ~watched);
         (void)sys_signal_mask(2 /* SIG_SETMASK */, kernel_mask);
         return 0;
     }
 
-    uint64_t u_mask = 0;
-    memcpy(&u_mask, &g_user_sigmask, sizeof(u_mask));
+    uint64_t u_mask = t_user_sigmask;
     uint32_t kmask = (uint32_t)sys_signal_mask(3, 0);
     uint64_t live_mask = (silt_neva_to_linux_sigmask(kmask) | (u_mask & watched))
                          & ~unblockable;
@@ -1371,7 +1375,7 @@ long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
         else if (how == SIG_SETMASK) cur = incoming;
         else return -EINVAL;
         cur &= ~unblockable;
-        memcpy(&g_user_sigmask, &cur, sizeof(cur));
+        t_user_sigmask = cur;
         uint32_t kernel_mask = silt_linux_to_neva_sigmask(cur & ~watched);
         (void)sys_signal_mask(2 /* SIG_SETMASK */, kernel_mask);
     }
@@ -1500,27 +1504,43 @@ long silt_sys_setgroups(size_t size, const gid_t list[]) {
 }
 
 long silt_sys_setresuid(uid_t ruid, uid_t euid, uid_t suid) {
-    (void)suid;
-    if (ruid != (uid_t)-1 && ruid != neva_getuid()
-        && neva_setuid(ruid) != NEVA_STATUS_OK) {
-        return -EPERM;
+    if ((ruid != (uid_t)-1 && ruid > UINT16_MAX)
+        || (euid != (uid_t)-1 && euid > UINT16_MAX)
+        || (suid != (uid_t)-1 && suid > UINT16_MAX)) {
+        return -EINVAL;
     }
-    if (euid != (uid_t)-1 && euid != neva_geteuid()
-        && neva_seteuid(euid) != NEVA_STATUS_OK) {
-        return -EPERM;
+    if (ruid != (uid_t)-1 && ruid != neva_getuid()) {
+        NevaStatus st = neva_setuid((uint16_t)ruid);
+        if (st != NEVA_STATUS_OK) {
+            return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EPERM;
+        }
+    }
+    if (euid != (uid_t)-1 && euid != neva_geteuid()) {
+        NevaStatus st = neva_seteuid((uint16_t)euid);
+        if (st != NEVA_STATUS_OK) {
+            return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EPERM;
+        }
     }
     return 0;
 }
 
 long silt_sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
-    (void)sgid;
-    if (rgid != (gid_t)-1 && rgid != neva_getgid()
-        && neva_setgid(rgid) != NEVA_STATUS_OK) {
-        return -EPERM;
+    if ((rgid != (gid_t)-1 && rgid > UINT16_MAX)
+        || (egid != (gid_t)-1 && egid > UINT16_MAX)
+        || (sgid != (gid_t)-1 && sgid > UINT16_MAX)) {
+        return -EINVAL;
     }
-    if (egid != (gid_t)-1 && egid != neva_getegid()
-        && neva_setegid(egid) != NEVA_STATUS_OK) {
-        return -EPERM;
+    if (rgid != (gid_t)-1 && rgid != neva_getgid()) {
+        NevaStatus st = neva_setgid((uint16_t)rgid);
+        if (st != NEVA_STATUS_OK) {
+            return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EPERM;
+        }
+    }
+    if (egid != (gid_t)-1 && egid != neva_getegid()) {
+        NevaStatus st = neva_setegid((uint16_t)egid);
+        if (st != NEVA_STATUS_OK) {
+            return st == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EPERM;
+        }
     }
     return 0;
 }

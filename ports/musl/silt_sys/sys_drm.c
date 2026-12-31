@@ -952,14 +952,19 @@ static long ioctl_prime_fd_to_handle(SiltDrmClient* c, void* user_arg,
     size_t sz = user_size < sizeof(req) ? user_size : sizeof(req);
     memcpy(&req, user_arg, sz);
 
-    SiltSysDesc* pd = silt_sys_fd_get(req.fd, NULL);
-    if (!pd || pd->kind != SILT_SYS_DRM_PRIME || !pd->handle) return -EINVAL;
+    int pd_idx = -1;
+    SiltSysDesc* pd = silt_sys_fd_acquire(req.fd, &pd_idx, NULL);
+    if (!pd || pd->kind != SILT_SYS_DRM_PRIME || !pd->handle) {
+        if (pd) silt_sys_fd_release(pd_idx);
+        return -EINVAL;
+    }
 
     uint32_t res_id = pd->aux_handle;
     uint32_t bo_size = (uint32_t)pd->aux_value;
     uint32_t bo_stride = (uint32_t)pd->cached_size;
     uint32_t dup_vmo = sys_handle_dup(
         pd->handle, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_TRANSFER);
+    silt_sys_fd_release(pd_idx);
     if (!dup_vmo) return -ENOMEM;
     (void)sys_handle_set_flags(dup_vmo, HANDLE_FLAG_CLOEXEC);
 

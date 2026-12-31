@@ -311,18 +311,34 @@ void int_to_str_buf(uint64_t val, char* buf, int bufsize) {
 
 __attribute__((visibility("default")))
 SiltCleanup* g_silt_cleanup_head;
+#if defined(__mips__)
+// MIPS32 user_mips32.ld has no PT_TLS segment; keep cleanup stack in regular
+// BSS so static links do not fail on STT_TLS symbols.
+static SiltCleanup* t_silt_cleanup_head;
+#else
+static _Thread_local SiltCleanup* t_silt_cleanup_head;
+#endif
+
+static inline void silt_cleanup_sync_legacy_global(SiltCleanup* head) {
+    // Keep the legacy exported symbol mirrored for single-threaded callers
+    // (e.g. setjmp_silt.S and check-cleanup) without racing across threads.
+    if (__builtin_expect(!silt_sys_is_multithreaded(), 1)) {
+        g_silt_cleanup_head = head;
+    }
+}
 
 __attribute__((visibility("default")))
 uint32_t silt_cleanup_begin(SiltCleanup* cleanup) {
     uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
-    *cleanup = (SiltCleanup){ .previous = g_silt_cleanup_head };
-    g_silt_cleanup_head = cleanup;
+    *cleanup = (SiltCleanup){ .previous = t_silt_cleanup_head };
+    t_silt_cleanup_head = cleanup;
+    silt_cleanup_sync_legacy_global(cleanup);
     return mask;
 }
 
 __attribute__((visibility("default")))
 uint32_t silt_cleanup_adopt(SiltCleanup* cleanup, uint32_t handle) {
-    if (g_silt_cleanup_head != cleanup || cleanup->handle) sys_exit(127);
+    if (t_silt_cleanup_head != cleanup || cleanup->handle) sys_exit(127);
     if (handle && sys_handle_set_flags(handle, HANDLE_FLAG_CLOEXEC) != NEVA_STATUS_OK) {
         (void)sys_handle_close(handle);
         handle = 0;
@@ -337,8 +353,9 @@ void silt_cleanup_ready(uint32_t mask) {
 }
 
 static void silt_cleanup_pop(void) {
-    SiltCleanup* cleanup = g_silt_cleanup_head;
-    g_silt_cleanup_head = cleanup->previous;
+    SiltCleanup* cleanup = t_silt_cleanup_head;
+    t_silt_cleanup_head = cleanup->previous;
+    silt_cleanup_sync_legacy_global(t_silt_cleanup_head);
     uint32_t handle = cleanup->handle;
     cleanup->handle = 0;
     if (handle) (void)sys_handle_close(handle);
@@ -347,7 +364,7 @@ static void silt_cleanup_pop(void) {
 __attribute__((visibility("default")))
 void silt_cleanup_end(SiltCleanup* cleanup) {
     uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
-    if (g_silt_cleanup_head != cleanup) sys_exit(127);
+    if (t_silt_cleanup_head != cleanup) sys_exit(127);
     silt_cleanup_pop();
     silt_cleanup_ready(mask);
 }
@@ -355,10 +372,15 @@ void silt_cleanup_end(SiltCleanup* cleanup) {
 __attribute__((visibility("default")))
 void silt_cleanup_unwind(SiltCleanup* checkpoint) {
     uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
-    SiltCleanup* cursor = g_silt_cleanup_head;
+    SiltCleanup* cursor = t_silt_cleanup_head;
     while (cursor && cursor != checkpoint) cursor = cursor->previous;
-    if (cursor != checkpoint) sys_exit(127);
-    while (g_silt_cleanup_head != checkpoint) silt_cleanup_pop();
+    if (cursor != checkpoint) {
+        if (!silt_sys_is_multithreaded()) sys_exit(127);
+        // When multithreaded, legacy setjmp_silt.S snapshots g_silt_cleanup_head
+        // rather than this thread's TLS head; unwind only this thread's guards.
+        checkpoint = NULL;
+    }
+    while (t_silt_cleanup_head != checkpoint) silt_cleanup_pop();
     silt_cleanup_ready(mask);
 }
 

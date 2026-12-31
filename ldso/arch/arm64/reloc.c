@@ -235,6 +235,27 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
             return -1;
         }
 
+#ifndef LDSO_HOST_TEST
+        if (!obj->is_ldso && sym_idx != 0U && sym_addr != 0U
+            && (type == R_AARCH64_JUMP_SLOT || type == R_AARCH64_GLOB_DAT
+                || (type == R_AARCH64_ABS64 && r->r_addend == 0))) {
+            if (ld_strcmp(sym_name, "__cxa_atexit") == 0 && def_obj != obj) {
+                if (!state->real_cxa_atexit) {
+                    state->real_cxa_atexit = (uintptr_t)sym_addr;
+                }
+                sym_addr = (uint64_t)(uintptr_t)&ldso_cxa_atexit_wrapper;
+            } else if (ld_strcmp(sym_name, "atexit") == 0 && def_obj != obj) {
+                if (!state->real_atexit) {
+                    state->real_atexit = (uintptr_t)sym_addr;
+                }
+                sym_addr = (uint64_t)(uintptr_t)&ldso_atexit_wrapper;
+            } else if (ld_strcmp(sym_name, "__cxa_thread_atexit") == 0
+                       || ld_strcmp(sym_name, "__cxa_thread_atexit_impl") == 0) {
+                obj->nodelete = 1;
+            }
+        }
+#endif
+
         switch (type) {
             case R_AARCH64_ABS64:
                 write_u64(target_addr, sym_addr + (uint64_t)r->r_addend);
@@ -288,16 +309,26 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
                               + (uint64_t)r->r_addend);
                 break;
             case R_AARCH64_TLSDESC:
-                if (def_obj->tls_no_static_offset) {
-                    ld_set_error(state, "static TLS surplus exhausted: ",
-                                 def_obj->soname);
-                    return -1;
+                if (!def_obj->tls_is_dynamic && !def_obj->tls_no_static_offset) {
+                    write_u64(target_addr,
+                              (uint64_t)(uintptr_t)&__ldso_tlsdesc_static);
+                    write_u64(target_addr + sizeof(uint64_t),
+                              (uint64_t)def_obj->tls_offset + tls_sym_val
+                                  + (uint64_t)r->r_addend);
+                } else {
+                    LdsoTlsDescArg* desc = ldso_tls_alloc_desc(
+                        obj, def_obj->tls_modid,
+                        (size_t)(tls_sym_val + (uint64_t)r->r_addend));
+                    if (!desc) {
+                        ld_set_error(state, "failed to allocate TLSDESC for ",
+                                     def_obj->soname);
+                        return -1;
+                    }
+                    write_u64(target_addr,
+                              (uint64_t)(uintptr_t)&__ldso_tlsdesc_dynamic);
+                    write_u64(target_addr + sizeof(uint64_t),
+                              (uint64_t)(uintptr_t)desc);
                 }
-                write_u64(target_addr,
-                          (uint64_t)(uintptr_t)&__ldso_tlsdesc_static);
-                write_u64(target_addr + sizeof(uint64_t),
-                          (uint64_t)def_obj->tls_offset + tls_sym_val
-                              + (uint64_t)r->r_addend);
                 break;
             default:
                 ld_set_error(state, "unsupported relocation in ", obj->soname);

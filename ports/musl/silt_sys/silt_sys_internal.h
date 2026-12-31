@@ -206,7 +206,9 @@ typedef struct {
     uint32_t aux_handle;
     uint32_t rights;
     uint32_t references;
+    uint32_t io_refs;
     int status_flags;
+    uint8_t closing;
     uint8_t dir_writable;
     uint8_t dir_eof;
     uint8_t meta_cached;
@@ -222,6 +224,8 @@ typedef struct {
     uint64_t cached_change_gen;
     uint64_t lock_vol_id;
     uint64_t lock_obj_id;
+    uint64_t rcv_timeo_us;
+    uint64_t snd_timeo_us;
     uint16_t shm_seals;
     char* proc_buf;
     size_t proc_len;
@@ -262,6 +266,8 @@ int silt_sys_desc_alloc(SiltSysKind kind, uint32_t handle, uint32_t rights,
 int silt_sys_fd_alloc_from(int desc_idx, int min_fd, int fd_flags);
 int silt_sys_fd_capacity(int required);
 SiltSysDesc* silt_sys_fd_get(int fd, int* err_out);
+SiltSysDesc* silt_sys_fd_acquire(int fd, int* desc_idx_out, int* err_out);
+void silt_sys_fd_release(int desc_idx);
 int silt_sys_fd_desc_index(int fd);
 void silt_sys_desc_release(int desc_idx);
 void silt_sys_fd_sync_cloexec(int desc_idx);
@@ -284,6 +290,8 @@ long silt_sys_ioctl(int fd, unsigned long req, long arg);
 long silt_sys_getdents64(int fd, void* dirp, unsigned int count);
 long silt_sys_stream_io(uint32_t handle, int status_flags, void* buf,
                         size_t count, int writing);
+long silt_sys_stream_io_timeout(uint32_t handle, int status_flags, void* buf,
+                                size_t count, int writing, uint64_t timeout_ns);
 
 // Filesystem helpers (sys_fs.c)
 uint32_t silt_sys_fs_root(void);
@@ -389,8 +397,13 @@ long silt_sys_shutdown(int fd, int how);
 void silt_sys_socket_addref(int sock_id);
 void silt_sys_socket_close_id(int sock_id);
 long silt_sys_socket_read_id(int sock_id, int status_flags, void* buf, size_t len);
+long silt_sys_socket_read_id_timeout(int sock_id, int status_flags, void* buf,
+                                     size_t len, uint64_t timeout_ns);
 long silt_sys_socket_write_id(int sock_id, int status_flags, const void* buf,
                               size_t len);
+long silt_sys_socket_write_id_timeout(int sock_id, int status_flags,
+                                      const void* buf, size_t len,
+                                      uint64_t timeout_ns);
 void silt_sys_unix_close_listener(SiltSysDesc* desc);
 int silt_sys_socket_poll_ready(int sock_id, short events, short* revents_out,
                                int* waitable_out);

@@ -961,7 +961,7 @@ static int generate_proc_dir(const ProcTarget* pt, ProcStrBuf* sb) {
     if (strcmp(pt->leaf, "fd") == 0) {
         if (pt->pid == (uint32_t)sys_getpid()) {
             for (int fd = 0; fd < SILT_SYS_FD_MAX; fd++) {
-                if (!silt_sys_fd_get(fd, NULL)) continue;
+                if (silt_sys_fd_desc_index(fd) < 0) continue;
                 if (dir_add_u32(sb, 400000ULL + (uint64_t)fd, DT_LNK,
                                 (uint32_t)fd) < 0) {
                     return -ENOMEM;
@@ -996,7 +996,8 @@ long silt_sys_proc_open(const char* norm, int flags) {
         if (pt.pid != (uint32_t)sys_getpid() || pt.tid >= SILT_SYS_FD_MAX) {
             return -ENOENT;
         }
-        SiltSysDesc* src = silt_sys_fd_get((int)pt.tid, NULL);
+        int src_idx = -1;
+        SiltSysDesc* src = silt_sys_fd_acquire((int)pt.tid, &src_idx, NULL);
         if (!src) return -ENOENT;
         SiltSysKind src_kind = src->kind;
         uint32_t src_handle = src->handle;
@@ -1008,11 +1009,13 @@ long silt_sys_proc_open(const char* norm, int flags) {
 
         if (src_kind == SILT_SYS_SHM && src_handle != 0) {
             if (acc != O_RDONLY && (src_rights & HANDLE_RIGHT_WRITE) == 0) {
+                silt_sys_fd_release(src_idx);
                 return -EACCES;
             }
             uint32_t new_rights = (acc == O_RDONLY)
                 ? (src_rights & ~(uint32_t)HANDLE_RIGHT_WRITE) : src_rights;
             uint32_t dup_h = sys_handle_dup(src_handle, new_rights);
+            silt_sys_fd_release(src_idx);
             if (!dup_h) return -ENOMEM;
             int status_flags = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
             int d = silt_sys_desc_alloc(
@@ -1032,6 +1035,7 @@ long silt_sys_proc_open(const char* norm, int flags) {
             silt_sys_fd_sync_cloexec(d);
             return fd;
         }
+        silt_sys_fd_release(src_idx);
         if (src_kind == SILT_SYS_FILE && src_path[0] != '\0') {
             return silt_sys_openat(AT_FDCWD, src_path, flags, 0);
         }

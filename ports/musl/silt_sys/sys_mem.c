@@ -735,10 +735,14 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         : ((flags & MAP_PRIVATE) ? VM_MAP_PRIVATE : 0);
     if (sharing == 0) return -EINVAL;
 
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int desc_idx = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &desc_idx, NULL);
     if (!d) return -EBADF;
+    long ret = -EACCES;
     if (d->kind == SILT_SYS_DRM) {
-        return silt_sys_drm_mmap(d, addr, len, prot, flags, offset);
+        ret = silt_sys_drm_mmap(d, addr, len, prot, flags, offset);
+        silt_sys_fd_release(desc_idx);
+        return ret;
     }
     if ((flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0) {
         anon_pool_detach_overlap((uintptr_t)addr, aligned);
@@ -752,6 +756,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         int64_t mapped = sys_mmap_raw(
             addr, aligned, vprot, sharing | VM_MAP_INHERIT | fixed_flag,
             d->handle, (uint64_t)offset);
+        silt_sys_fd_release(desc_idx);
         if (mapped < (int64_t)USER_MMAP_BASE) {
             if (mapped == NEVA_STATUS_ALREADY_EXISTS) return -EEXIST;
             return mapped == NEVA_STATUS_ACCESS_DENIED ? -EACCES : -ENOMEM;
@@ -761,8 +766,10 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
 
     if (d->kind == SILT_SYS_FILE && d->handle
         && sharing == VM_MAP_SHARED && (vprot & VM_PROT_WRITE) != 0) {
-        return mmap_shared_writable_file(
+        ret = mmap_shared_writable_file(
             fd, d, addr, aligned, vprot, fixed_flag, offset);
+        silt_sys_fd_release(desc_idx);
+        return ret;
     }
     if (d->kind == SILT_SYS_FILE && d->handle
         && (sharing == VM_MAP_PRIVATE || (vprot & VM_PROT_WRITE) == 0)) {
@@ -777,6 +784,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                         offset + (off_t)got);
                     if (r < 0) {
                         (void)silt_sys_munmap((void*)pooled, aligned);
+                        silt_sys_fd_release(desc_idx);
                         return r;
                     }
                     if (r == 0) break;
@@ -801,9 +809,11 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                     long prc = silt_sys_mprotect((void*)pooled, aligned, prot);
                     if (prc < 0) {
                         (void)silt_sys_munmap((void*)pooled, aligned);
+                        silt_sys_fd_release(desc_idx);
                         return prc;
                     }
                 }
+                silt_sys_fd_release(desc_idx);
                 return (long)pooled;
             }
         }
@@ -823,6 +833,7 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                         vmo.handle, (uint64_t)offset);
                     (void)sys_handle_close(vmo.handle);
                     if (mapped >= (int64_t)USER_MMAP_BASE) {
+                        silt_sys_fd_release(desc_idx);
                         return (long)mapped;
                     }
                 }
@@ -833,22 +844,27 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT | fixed_flag,
             NEVA_INVALID_HANDLE, 0);
         if (mapped < (int64_t)USER_MMAP_BASE) {
+            silt_sys_fd_release(desc_idx);
             return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
         }
         long r = silt_sys_pread64(fd, (void*)(uintptr_t)mapped, aligned, offset);
         if (r < 0) {
             (void)sys_munmap((void*)(uintptr_t)mapped, aligned);
+            silt_sys_fd_release(desc_idx);
             return r;
         }
         if (vprot != (VM_PROT_READ | VM_PROT_WRITE)) {
             if (sys_mprotect((void*)(uintptr_t)mapped, aligned, vprot) != NEVA_STATUS_OK) {
                 (void)sys_munmap((void*)(uintptr_t)mapped, aligned);
+                silt_sys_fd_release(desc_idx);
                 return -EACCES;
             }
         }
+        silt_sys_fd_release(desc_idx);
         return (long)mapped;
     }
-    return -EACCES;
+    silt_sys_fd_release(desc_idx);
+    return ret;
 }
 
 static SiltAnonChunk* find_anon_chunk_locked(uintptr_t uaddr, size_t aligned) {

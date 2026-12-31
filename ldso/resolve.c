@@ -233,6 +233,50 @@ int ldso_resolve_symbol(LdsoState* state, const LdsoObject* requester,
                                          def_obj_out);
 }
 
+void ldso_promote_global(LdsoState* state, LdsoObject* root) {
+    if (!state || !root || !root->used) return;
+    size_t root_idx = (size_t)(root - state->objects);
+    if (root_idx >= state->object_count) return;
+    uint8_t visited[LDSO_MAX_OBJECTS];
+    size_t queue[LDSO_MAX_OBJECTS];
+    ld_memset(visited, 0, sizeof(visited));
+    size_t head = 0;
+    size_t tail = 0;
+    visited[root_idx] = 1U;
+    queue[tail++] = root_idx;
+    int changed = 0;
+    while (head < tail) {
+        LdsoObject* cur = &state->objects[queue[head++]];
+        if (!cur->used) continue;
+        if (!cur->global) {
+            cur->global = 1;
+            changed = 1;
+        }
+        if (cur->dep_count > 0U) {
+            for (size_t i = 0; i < cur->dep_count; i++) {
+                size_t dep_idx = cur->dep_indices[i];
+                if (dep_idx < state->object_count
+                    && state->objects[dep_idx].used
+                    && !visited[dep_idx]) {
+                    visited[dep_idx] = 1U;
+                    queue[tail++] = dep_idx;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < cur->needed_count; i++) {
+                LdsoObject* dep = ldso_find_loaded(state, cur->needed[i]);
+                if (!dep) continue;
+                size_t dep_idx = (size_t)(dep - state->objects);
+                if (dep_idx < state->object_count && !visited[dep_idx]) {
+                    visited[dep_idx] = 1U;
+                    queue[tail++] = dep_idx;
+                }
+            }
+        }
+    }
+    if (changed) ldso_invalidate_resolve_cache(state);
+}
+
 #ifndef LDSO_HOST_TEST
 
 static int try_open_in_dirs(LdsoState* state, const char* dirs,
@@ -344,10 +388,7 @@ int ldso_load_library(LdsoState* state, const char* name,
     LdsoObject* existing = ldso_find_loaded(state, name);
     if (existing) {
         existing->ref_count++;
-        if (global && !existing->global) {
-            existing->global = 1;
-            ldso_invalidate_resolve_cache(state);
-        }
+        if (global) ldso_promote_global(state, existing);
         if (out) *out = existing;
         return 0;
     }
@@ -366,10 +407,7 @@ int ldso_load_library(LdsoState* state, const char* name,
     if (existing) {
         (void)sys_handle_close(vmo);
         existing->ref_count++;
-        if (global && !existing->global) {
-            existing->global = 1;
-            ldso_invalidate_resolve_cache(state);
-        }
+        if (global) ldso_promote_global(state, existing);
         if (out) *out = existing;
         return 0;
     }
@@ -391,6 +429,7 @@ int ldso_load_library(LdsoState* state, const char* name,
     state->objects[root_slot].ref_count = 1;
     state->objects[root_slot].global = global ? 1 : 0;
     state->objects[root_slot].dep_count = 0;
+    state->objects[root_slot].obj_gen = ++state->obj_gen_seq;
     state->dlpi_adds++;
     ldso_invalidate_resolve_cache(state);
 
@@ -413,10 +452,7 @@ int ldso_load_library(LdsoState* state, const char* name,
                     cur->dep_indices[cur->dep_count++] =
                         (uint16_t)(dep - state->objects);
                 }
-                if (global && !dep->global) {
-                    dep->global = 1;
-                    ldso_invalidate_resolve_cache(state);
-                }
+                if (global) ldso_promote_global(state, dep);
                 continue;
             }
             char dep_path[LDSO_PATH_MAX];
@@ -434,10 +470,7 @@ int ldso_load_library(LdsoState* state, const char* name,
                     cur->dep_indices[cur->dep_count++] =
                         (uint16_t)(dep - state->objects);
                 }
-                if (global && !dep->global) {
-                    dep->global = 1;
-                    ldso_invalidate_resolve_cache(state);
-                }
+                if (global) ldso_promote_global(state, dep);
                 continue;
             }
             size_t dep_slot = 0;
@@ -457,6 +490,7 @@ int ldso_load_library(LdsoState* state, const char* name,
             state->objects[dep_slot].ref_count = 1;
             state->objects[dep_slot].global = global ? 1 : 0;
             state->objects[dep_slot].dep_count = 0;
+            state->objects[dep_slot].obj_gen = ++state->obj_gen_seq;
             state->dlpi_adds++;
             if (cur->dep_count < LDSO_MAX_NEEDED) {
                 cur->dep_indices[cur->dep_count++] = (uint16_t)dep_slot;

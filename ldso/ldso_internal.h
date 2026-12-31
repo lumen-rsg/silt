@@ -259,6 +259,30 @@ typedef struct {
 } LdsoFastDtv;
 
 typedef struct {
+    size_t modid;
+    size_t offset;
+} LdsoTlsDescArg;
+
+#define LDSO_TLSDESC_CHUNK_CAP \
+    ((LDSO_PAGE_SIZE - 2U * sizeof(uintptr_t)) / sizeof(LdsoTlsDescArg))
+
+typedef struct LdsoTlsDescChunk {
+    struct LdsoTlsDescChunk* next;
+    size_t used;
+    LdsoTlsDescArg items[LDSO_TLSDESC_CHUNK_CAP];
+} LdsoTlsDescChunk;
+
+_Static_assert(sizeof(LdsoTlsDescChunk) <= LDSO_PAGE_SIZE,
+               "LdsoTlsDescChunk must fit in one page");
+
+struct LdsoAtexitChunk;
+
+typedef struct {
+    size_t idx;
+    uint64_t obj_gen;
+} LdsoInitRecord;
+
+typedef struct {
     uintptr_t tp;
     LdsoFastDtv* fast;
 } LdsoThreadDtv;
@@ -344,6 +368,8 @@ typedef struct {
     uint64_t tls_modid;
     uint64_t tls_generation;
     size_t tls_offset;
+    LdsoTlsDescChunk* tlsdesc_chunks;
+    uint64_t obj_gen;
 } LdsoObject;
 
 typedef struct {
@@ -388,6 +414,14 @@ typedef struct {
     size_t tls_dtv_map_size;
     uint64_t dlpi_adds;
     uint64_t dlpi_subs;
+    uint64_t obj_gen_seq;
+    int fini_registered;
+    LdsoInitRecord init_order[LDSO_MAX_OBJECTS];
+    size_t init_order_count;
+    uintptr_t real_cxa_atexit;
+    uintptr_t real_atexit;
+    struct LdsoAtexitChunk* atexit_chunks;
+    size_t atexit_count;
     uint32_t resolve_generation;
     const LdsoObject* closure_requester;
     uint32_t closure_generation;
@@ -414,6 +448,7 @@ int ldso_canonicalize_path(const char* path, char* out, size_t cap);
 int ldso_obj_range_valid(const LdsoObject* obj, uintptr_t addr, size_t len,
                          uint32_t req_prot);
 void ldso_parse_auxv(LdsoState* state, const uintptr_t* auxv);
+int ldso_is_secure_scrubbed_env(const char* entry, size_t len);
 int ldso_expand_rpath_entry(const char* entry, size_t entry_len,
                             const char* origin_path, int secure,
                             char* out, size_t cap);
@@ -479,19 +514,29 @@ int ldso_load_library(LdsoState* state, const char* name,
                       const LdsoObject* requester, int global,
                       LdsoObject** out);
 int ldso_relocate_and_protect_from(LdsoState* state, size_t first_index);
+void ldso_promote_global(LdsoState* state, LdsoObject* root);
 
 int ldso_tls_init(LdsoState* state);
 int ldso_tls_assign_object(LdsoState* state, LdsoObject* obj);
 void ldso_tls_invalidate_object(LdsoState* state, LdsoObject* obj);
+LdsoTlsDescArg* ldso_tls_alloc_desc(LdsoObject* obj, uint64_t modid,
+                                    size_t offset);
+void ldso_tls_free_object_descs(LdsoObject* obj);
 void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp, const size_t* v);
 void ldso_tls_destroy_thread(LdsoState* state, uintptr_t tp);
 void ldso_tls_destroy_all(LdsoState* state);
 void ldso_arch_set_tp(uintptr_t tp);
 uintptr_t ldso_arch_get_tp(void);
 void __ldso_tlsdesc_static(void);
+void __ldso_tlsdesc_dynamic(void);
 
 void ldso_run_init_arrays(LdsoState* state, size_t first_index);
 void ldso_run_fini_array(LdsoObject* obj);
 int ldso_dlclose_state(LdsoState* state, void* handle);
 void ldso_register_dlfcn_state(LdsoState* state);
 LdsoState* ldso_get_dlfcn_state(void);
+int ldso_cxa_atexit_wrapper(void (*func)(void*), void* arg, void* dso_handle);
+int ldso_atexit_wrapper(void (*func)(void));
+#ifdef LDSO_HOST_TEST
+void ldso_atexit_destroy_all(LdsoState* state);
+#endif

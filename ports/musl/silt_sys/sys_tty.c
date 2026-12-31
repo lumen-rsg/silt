@@ -802,13 +802,17 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
 
 __attribute__((visibility("default")))
 uint32_t silt_descriptor_tty(int descriptor) {
-    SiltSysDesc* d = silt_sys_fd_get(descriptor, NULL);
+    int desc_idx = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(descriptor, &desc_idx, NULL);
     if (!d) {
         errno = EBADF;
         return 0;
     }
-    if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE) {
-        return d->handle;
+    SiltSysKind kind = d->kind;
+    uint32_t handle = d->handle;
+    silt_sys_fd_release(desc_idx);
+    if (kind == SILT_SYS_TTY || kind == SILT_SYS_PTY_SLAVE) {
+        return handle;
     }
     errno = ENOTTY;
     return 0;
@@ -826,12 +830,14 @@ int posix_openpt(int flags) {
 
 __attribute__((visibility("default")))
 int grantpt(int fd) {
-    SiltSysDesc* d = silt_sys_fd_get(fd, NULL);
+    int desc_idx = -1;
+    SiltSysDesc* d = silt_sys_fd_acquire(fd, &desc_idx, NULL);
     if (!d) {
         errno = EBADF;
         return -1;
     }
     if (d->kind != SILT_SYS_PTY_MASTER || !d->handle) {
+        silt_sys_fd_release(desc_idx);
         errno = EINVAL;
         return -1;
     }
@@ -839,6 +845,7 @@ int grantpt(int fd) {
     uint32_t group = silt_sys_group_acquire_guarded(&cleanup, 0);
     if (!group) {
         silt_cleanup_end(&cleanup);
+        silt_sys_fd_release(desc_idx);
         errno = EACCES;
         return -1;
     }
@@ -846,6 +853,7 @@ int grantpt(int fd) {
         d->handle, PTY_MASTER_RPC_GRANT, 0, 0, group, 0,
         NEVA_DEADLINE_INFINITE).status;
     silt_cleanup_end(&cleanup);
+    silt_sys_fd_release(desc_idx);
     if (gst != NEVA_STATUS_OK) {
         errno = EACCES;
         return -1;

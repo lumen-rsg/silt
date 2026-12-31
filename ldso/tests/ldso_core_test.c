@@ -129,6 +129,7 @@ static LdsoElf64Sym g_mock_tls_sym = {
 };
 
 void __ldso_tlsdesc_static(void) {}
+void __ldso_tlsdesc_dynamic(void) {}
 
 static uintptr_t mock_ifunc_resolver(uint64_t hwcap) {
     (void)hwcap;
@@ -1015,8 +1016,8 @@ static int test_dynamic_tls_dtv(void) {
         ldso_tls_destroy_all(&state);
         return fail("assign >16KiB dynamic TLS");
     }
-    if (!small_obj->tls_is_dynamic || !big_obj->tls_is_dynamic
-        || !big_obj->tls_no_static_offset) {
+    if (!small_obj->tls_is_dynamic || !small_obj->tls_no_static_offset
+        || !big_obj->tls_is_dynamic || !big_obj->tls_no_static_offset) {
         ldso_tls_destroy_all(&state);
         return fail("dynamic TLS flags mismatch");
     }
@@ -1109,6 +1110,7 @@ static int test_dynamic_tls_dtv(void) {
         return fail("lazy generation mismatch replacement");
     }
 
+    ldso_atexit_destroy_all(&state);
     ldso_tls_destroy_all(&state);
     return 0;
 }
@@ -1343,6 +1345,243 @@ static int test_dlclose_deps_and_cleanup(void) {
     return 0;
 }
 
+typedef struct {
+    void (*fn)(void*);
+    void* arg;
+} MockAtexitSlot;
+
+static MockAtexitSlot g_mock_atexit_stack[16];
+static size_t g_mock_atexit_count = 0;
+static int g_cxa_log[16];
+static size_t g_cxa_log_len = 0;
+static uint8_t g_fake_plugin_seg[4096];
+static uint8_t g_fake_resident_seg[4096];
+
+static int mock_real_cxa_atexit(void (*fn)(void*), void* arg, void* dso) {
+    (void)dso;
+    if (g_mock_atexit_count >= 16U) return -1;
+    g_mock_atexit_stack[g_mock_atexit_count++] = (MockAtexitSlot){ fn, arg };
+    return 0;
+}
+
+static void mock_cxa_dtor(void* arg) {
+    if (g_cxa_log_len < 16U) {
+        g_cxa_log[g_cxa_log_len++] = (int)(uintptr_t)arg;
+    }
+}
+
+static void mock_plugin_fini(void) {
+    if (g_cxa_log_len < 16U) {
+        g_cxa_log[g_cxa_log_len++] = 999;
+    }
+}
+
+static LdsoObject* g_dyn_tls_resolve_target = NULL;
+static LdsoElf64Sym g_dyn_tls_resolve_sym = {
+    .st_info = (STB_GLOBAL << 4) | STT_TLS,
+    .st_shndx = 1,
+    .st_value = 0x40,
+    .st_size = 8,
+};
+
+static int mock_dyn_tls_resolve(LdsoState* state, const LdsoObject* requester,
+                                const char* name, const LdsoSymVersion* ver,
+                                int skip_copy_main,
+                                uint64_t* addr_out, const LdsoElf64Sym** sym_out,
+                                const LdsoObject** def_obj_out) {
+    (void)state;
+    (void)requester;
+    (void)ver;
+    (void)skip_copy_main;
+    if (strcmp(name, "dyn_tls_var") == 0 && g_dyn_tls_resolve_target) {
+        *addr_out = 0;
+        if (sym_out) *sym_out = &g_dyn_tls_resolve_sym;
+        if (def_obj_out) *def_obj_out = g_dyn_tls_resolve_target;
+        return 0;
+    }
+    return -1;
+}
+
+static int test_dynamic_tlsdesc_atexit_and_security(void) {
+    // 1. Dynamic R_AARCH64_TLSDESC on >16 KiB dlopen() module + worker thread.
+    static uint8_t big_tls_img[64];
+    for (size_t i = 0; i < sizeof(big_tls_img); i++) big_tls_img[i] = (uint8_t)(0x40U + i);
+
+    LdsoState state;
+    memset(&state, 0, sizeof(state));
+    state.objects[0].used = 1;
+    state.objects[0].is_main = 1;
+    state.objects[0].global = 1;
+    state.objects[0].nodelete = 1;
+    state.objects[0].ref_count = 1;
+    state.objects[0].obj_gen = ++state.obj_gen_seq;
+    state.object_count = 2;
+    if (ldso_tls_init(&state) < 0) return fail("dyn tlsdesc tls_init");
+
+    LdsoObject* dyn_obj = &state.objects[1];
+    dyn_obj->used = 1;
+    dyn_obj->ref_count = 1;
+    dyn_obj->obj_gen = ++state.obj_gen_seq;
+    dyn_obj->has_tls = 1;
+    dyn_obj->tls_init_image = (uintptr_t)big_tls_img;
+    dyn_obj->tls_filesz = sizeof(big_tls_img);
+    dyn_obj->tls_memsz = 32768U;
+    dyn_obj->tls_align = 64U;
+    if (ldso_tls_assign_object(&state, dyn_obj) < 0) {
+        ldso_tls_destroy_all(&state);
+        return fail("dyn tlsdesc assign");
+    }
+
+    static const char strtab[] = "\0dyn_tls_var";
+    static const LdsoElf64Sym syms[] = {
+        { .st_name = 0, .st_info = 0, .st_shndx = SHN_UNDEF, .st_value = 0 },
+        { .st_name = 1, .st_info = (STB_GLOBAL << 4) | STT_TLS, .st_shndx = SHN_UNDEF, .st_value = 0 },
+    };
+    uint64_t tlsdesc_slot[2] = { 0, 0 };
+    LdsoElf64Rela relas[1] = {
+        {
+            .r_offset = (uint64_t)(uintptr_t)tlsdesc_slot,
+            .r_info = ((uint64_t)1U << 32) | R_AARCH64_TLSDESC,
+            .r_addend = 8,
+        },
+    };
+    dyn_obj->strtab = strtab;
+    dyn_obj->strsz = sizeof(strtab);
+    dyn_obj->symtab = syms;
+    dyn_obj->sym_count = 2U;
+    dyn_obj->rela = relas;
+    dyn_obj->relasz = sizeof(relas);
+    dyn_obj->relaent = sizeof(LdsoElf64Rela);
+    add_seg(dyn_obj, tlsdesc_slot, sizeof(tlsdesc_slot),
+            LDSO_SEG_PROT_R | LDSO_SEG_PROT_W);
+    g_dyn_tls_resolve_target = dyn_obj;
+
+    if (ldso_relocate_object(&state, dyn_obj, mock_dyn_tls_resolve) < 0) {
+        ldso_tls_destroy_all(&state);
+        return fail("dynamic R_AARCH64_TLSDESC relocation failed");
+    }
+    if (tlsdesc_slot[0] != (uint64_t)(uintptr_t)&__ldso_tlsdesc_dynamic
+        || tlsdesc_slot[1] == 0U) {
+        ldso_tls_destroy_all(&state);
+        return fail("dynamic R_AARCH64_TLSDESC should bind __ldso_tlsdesc_dynamic");
+    }
+    const LdsoTlsDescArg* desc = (const LdsoTlsDescArg*)(uintptr_t)tlsdesc_slot[1];
+    if (desc->modid != (size_t)dyn_obj->tls_modid || desc->offset != 0x48U) {
+        ldso_tls_destroy_all(&state);
+        return fail("dynamic R_AARCH64_TLSDESC descriptor mismatch");
+    }
+    // Verify worker thread with a small 64-byte TLS block resolves safely into
+    // its own dynamic DTV block (never OOB inside fake_worker).
+    _Alignas(16) uint8_t fake_worker[64];
+    memset(fake_worker, 0, sizeof(fake_worker));
+    memset(fake_worker + 32, 0xCC, 32);
+    uintptr_t tp_worker = (uintptr_t)&fake_worker[16];
+    size_t pair[2] = { desc->modid, desc->offset };
+    uint8_t* worker_var = (uint8_t*)ldso_tls_get_addr_for_tp(&state, tp_worker, pair);
+    uint8_t* main_var = (uint8_t*)ldso_tls_get_addr_for_tp(&state, state.tls_tp, pair);
+    if (!worker_var || !main_var || worker_var == main_var
+        || (worker_var >= fake_worker && worker_var < fake_worker + sizeof(fake_worker))) {
+        ldso_tls_destroy_all(&state);
+        return fail("dynamic TLSDESC worker resolution unsafe or aliased");
+    }
+    *worker_var = 0x77U;
+    if (*main_var != 0U || fake_worker[32] != 0xCCU || fake_worker[63] != 0xCCU) {
+        ldso_tls_destroy_all(&state);
+        return fail("dynamic TLSDESC main/worker isolation or canary broken");
+    }
+
+    // 2. Per-DSO __cxa_atexit finalization on dlclose + exit trampoline no-op.
+    g_mock_atexit_count = 0;
+    g_cxa_log_len = 0;
+    state.real_cxa_atexit = (uintptr_t)&mock_real_cxa_atexit;
+    ldso_register_dlfcn_state(&state);
+
+    LdsoObject* plugin = &state.objects[2];
+    memset(plugin, 0, sizeof(*plugin));
+    plugin->used = 1;
+    plugin->initialized = 1;
+    plugin->ref_count = 1;
+    plugin->obj_gen = ++state.obj_gen_seq;
+    plugin->map_base = (uintptr_t)g_fake_plugin_seg;
+    plugin->map_end = (uintptr_t)g_fake_plugin_seg + sizeof(g_fake_plugin_seg);
+    plugin->fini_fn = (uintptr_t)mock_plugin_fini;
+    add_seg(plugin, g_fake_plugin_seg, sizeof(g_fake_plugin_seg),
+            LDSO_SEG_PROT_R | LDSO_SEG_PROT_W);
+
+    LdsoObject* kept = &state.objects[3];
+    memset(kept, 0, sizeof(*kept));
+    kept->used = 1;
+    kept->initialized = 1;
+    kept->ref_count = 1;
+    kept->obj_gen = ++state.obj_gen_seq;
+    add_seg(kept, g_fake_resident_seg, sizeof(g_fake_resident_seg),
+            LDSO_SEG_PROT_R | LDSO_SEG_PROT_W);
+    state.object_count = 4;
+
+    if (ldso_cxa_atexit_wrapper(mock_cxa_dtor, (void*)1, &g_fake_plugin_seg[16]) != 0
+        || ldso_cxa_atexit_wrapper(mock_cxa_dtor, (void*)2, &g_fake_plugin_seg[32]) != 0
+        || ldso_cxa_atexit_wrapper(mock_cxa_dtor, (void*)3, &g_fake_resident_seg[16]) != 0) {
+        ldso_register_dlfcn_state(NULL);
+        ldso_tls_destroy_all(&state);
+        return fail("ldso_cxa_atexit_wrapper registration failed");
+    }
+    if (ldso_dlclose_state(&state, plugin) != 0) {
+        ldso_register_dlfcn_state(NULL);
+        ldso_tls_destroy_all(&state);
+        return fail("plugin dlclose failed");
+    }
+    // Plugin destructors must run in LIFO order (2, 1) BEFORE DT_FINI (999).
+    if (g_cxa_log_len != 3
+        || g_cxa_log[0] != 2 || g_cxa_log[1] != 1 || g_cxa_log[2] != 999) {
+        ldso_register_dlfcn_state(NULL);
+        ldso_tls_destroy_all(&state);
+        return fail("dlclose __cxa_atexit LIFO/fini ordering mismatch");
+    }
+    // Simulate process exit() invoking every registered trampoline in LIFO order:
+    // closed plugin entries (2, 1) must be no-ops; kept DSO entry (3) must run once.
+    for (size_t i = g_mock_atexit_count; i-- > 0;) {
+        g_mock_atexit_stack[i].fn(g_mock_atexit_stack[i].arg);
+    }
+    if (g_cxa_log_len != 4 || g_cxa_log[3] != 3) {
+        ldso_register_dlfcn_state(NULL);
+        ldso_tls_destroy_all(&state);
+        return fail("exit trampoline must skip closed DSO and run live DSO once");
+    }
+    ldso_register_dlfcn_state(NULL);
+
+    // 3. Transitive RTLD_GLOBAL promotion.
+    LdsoObject* local_root = &state.objects[4];
+    LdsoObject* local_dep = &state.objects[5];
+    memset(local_root, 0, sizeof(*local_root));
+    memset(local_dep, 0, sizeof(*local_dep));
+    local_root->used = 1;
+    local_root->global = 0;
+    local_root->dep_indices[0] = 5;
+    local_root->dep_count = 1;
+    local_dep->used = 1;
+    local_dep->global = 0;
+    state.object_count = 6;
+    ldso_promote_global(&state, local_root);
+    if (!local_root->global || !local_dep->global) {
+        ldso_tls_destroy_all(&state);
+        return fail("ldso_promote_global must promote transitive deps");
+    }
+
+    // 4. Secure-mode LD_* environment variable scrubbing predicate.
+    if (!ldso_is_secure_scrubbed_env("LD_LIBRARY_PATH=/tmp", 20U)
+        || !ldso_is_secure_scrubbed_env("LD_PRELOAD=/tmp/evil.so", 23U)
+        || !ldso_is_secure_scrubbed_env("LD_AUDIT=libx.so", 16U)
+        || ldso_is_secure_scrubbed_env("PATH=/bin", 9U)
+        || ldso_is_secure_scrubbed_env("LD_NO_EQUALS", 12U)) {
+        ldso_tls_destroy_all(&state);
+        return fail("ldso_is_secure_scrubbed_env classification error");
+    }
+
+    ldso_atexit_destroy_all(&state);
+    ldso_tls_destroy_all(&state);
+    return 0;
+}
+
 int main(void) {
     if (test_hashes_and_lookup() != 0) return 1;
     if (test_relocations_and_dynamic() != 0) return 1;
@@ -1352,6 +1591,7 @@ int main(void) {
     if (test_symbol_versioning() != 0) return 1;
     if (test_dynamic_tls_dtv() != 0) return 1;
     if (test_dlclose_deps_and_cleanup() != 0) return 1;
+    if (test_dynamic_tlsdesc_atexit_and_security() != 0) return 1;
     puts("ldso_core_test: PASS");
     return 0;
 }

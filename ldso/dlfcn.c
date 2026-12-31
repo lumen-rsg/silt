@@ -1,13 +1,276 @@
 #include "ldso_internal.h"
 
-#ifndef LDSO_HOST_TEST
+#ifdef LDSO_HOST_TEST
+#include <stdlib.h>
+#else
+#include "libneva.h"
 #include <dlfcn.h>
 #endif
 
+#define LDSO_ATEXIT_MAX 4096U
+
+typedef struct {
+    void (*cxa_fn)(void*);
+    void (*plain_fn)(void);
+    void* arg;
+    size_t owner_idx;
+    uint64_t owner_gen;
+    int is_plain;
+    int called;
+} LdsoAtexitEntry;
+
+#define LDSO_ATEXIT_CHUNK_CAP \
+    ((LDSO_PAGE_SIZE - 2U * sizeof(uintptr_t)) / sizeof(LdsoAtexitEntry))
+
+typedef struct LdsoAtexitChunk {
+    struct LdsoAtexitChunk* next;
+    size_t used;
+    LdsoAtexitEntry items[LDSO_ATEXIT_CHUNK_CAP];
+} LdsoAtexitChunk;
+
+_Static_assert(sizeof(LdsoAtexitChunk) <= LDSO_PAGE_SIZE,
+               "LdsoAtexitChunk must fit in one page");
+
 static LdsoState* g_dlfcn_state;
 
-#ifndef LDSO_HOST_TEST
-static int object_contains_addr(const LdsoObject* obj, uintptr_t target);
+static int object_contains_addr(const LdsoObject* obj, uintptr_t target) {
+    if (!obj || !obj->used) return 0;
+    for (size_t s = 0; s < obj->segment_count; s++) {
+        uintptr_t start = obj->segments[s].start;
+        size_t len = obj->segments[s].len;
+        if (target >= start && target - start < len) return 1;
+    }
+    return 0;
+}
+
+static LdsoAtexitChunk* atexit_alloc_chunk(void) {
+#ifdef LDSO_HOST_TEST
+    return (LdsoAtexitChunk*)calloc(1U, sizeof(LdsoAtexitChunk));
+#else
+    int64_t mapped = sys_mmap_raw(
+        NULL, LDSO_PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+        NEVA_INVALID_HANDLE, 0);
+    if (mapped < (int64_t)USER_MMAP_BASE) return NULL;
+    return (LdsoAtexitChunk*)(uintptr_t)mapped;
+#endif
+}
+
+static void ldso_pin_nodelete_closure_locked(LdsoState* state, size_t root_idx) {
+    if (!state || root_idx >= state->object_count
+        || !state->objects[root_idx].used) {
+        return;
+    }
+    uint8_t visited[LDSO_MAX_OBJECTS];
+    size_t queue[LDSO_MAX_OBJECTS];
+    ld_memset(visited, 0, sizeof(visited));
+    size_t head = 0, tail = 0;
+    visited[root_idx] = 1U;
+    queue[tail++] = root_idx;
+    while (head < tail) {
+        LdsoObject* cur = &state->objects[queue[head++]];
+        if (!cur->used) continue;
+        cur->nodelete = 1;
+        for (size_t d = 0; d < cur->dep_count; d++) {
+            size_t dep_idx = cur->dep_indices[d];
+            if (dep_idx < state->object_count && state->objects[dep_idx].used
+                && !visited[dep_idx]) {
+                visited[dep_idx] = 1U;
+                queue[tail++] = dep_idx;
+            }
+        }
+    }
+}
+
+static LdsoObject* find_owner_object_locked(LdsoState* state, uintptr_t addr) {
+    if (!state || addr == 0U) return NULL;
+    for (size_t i = 0; i < state->object_count; i++) {
+        if (object_contains_addr(&state->objects[i], addr)) {
+            return &state->objects[i];
+        }
+    }
+    return NULL;
+}
+
+static void ldso_atexit_trampoline(void* raw) {
+    LdsoState* state = g_dlfcn_state;
+    LdsoAtexitEntry* entry = (LdsoAtexitEntry*)raw;
+    if (!state || !entry) return;
+    void (*cxa_fn)(void*) = NULL;
+    void (*plain_fn)(void) = NULL;
+    void* arg = NULL;
+    int is_plain = 0;
+    ldso_lock_acquire(&state->lock);
+    if (!entry->called) {
+        entry->called = 1;
+        cxa_fn = entry->cxa_fn;
+        plain_fn = entry->plain_fn;
+        arg = entry->arg;
+        is_plain = entry->is_plain;
+    }
+    ldso_lock_release(&state->lock);
+    if (is_plain) {
+        if (plain_fn) plain_fn();
+    } else {
+        if (cxa_fn) cxa_fn(arg);
+    }
+}
+
+static uintptr_t resolve_real_cxa_atexit_locked(LdsoState* state) {
+    if (state->real_cxa_atexit) return state->real_cxa_atexit;
+    uint64_t addr = 0;
+    if (ldso_resolve_symbol(state, &state->objects[0], "__cxa_atexit", 0,
+                            &addr, NULL, NULL) == 0 && addr != 0U) {
+        state->real_cxa_atexit = (uintptr_t)addr;
+    }
+    return state->real_cxa_atexit;
+}
+
+static uintptr_t resolve_real_atexit_locked(LdsoState* state) {
+    if (state->real_atexit) return state->real_atexit;
+    uint64_t addr = 0;
+    if (ldso_resolve_symbol(state, &state->objects[0], "atexit", 0,
+                            &addr, NULL, NULL) == 0 && addr != 0U) {
+        state->real_atexit = (uintptr_t)addr;
+    }
+    return state->real_atexit;
+}
+
+int ldso_cxa_atexit_wrapper(void (*func)(void*), void* arg, void* dso_handle) {
+    LdsoState* state = g_dlfcn_state;
+    if (!state || !func) return -1;
+    typedef int (*RealCxaAtexitFn)(void (*)(void*), void*, void*);
+
+    ldso_lock_acquire(&state->lock);
+    uintptr_t real_fn_addr = resolve_real_cxa_atexit_locked(state);
+    if (!real_fn_addr) {
+        ldso_lock_release(&state->lock);
+        return -1;
+    }
+    LdsoObject* owner = find_owner_object_locked(state, (uintptr_t)dso_handle);
+    if (!owner) {
+        owner = find_owner_object_locked(state, (uintptr_t)func);
+    }
+    if (!owner || owner->is_main || owner->is_ldso || owner->nodelete) {
+        ldso_lock_release(&state->lock);
+        return ((RealCxaAtexitFn)real_fn_addr)(func, arg, dso_handle);
+    }
+
+    size_t owner_idx = (size_t)(owner - state->objects);
+    uint64_t owner_gen = owner->obj_gen;
+    LdsoAtexitEntry* entry = NULL;
+    if (state->atexit_count < LDSO_ATEXIT_MAX) {
+        LdsoAtexitChunk* chunk = state->atexit_chunks;
+        if (!chunk || chunk->used >= LDSO_ATEXIT_CHUNK_CAP) {
+            chunk = atexit_alloc_chunk();
+            if (chunk) {
+                chunk->next = state->atexit_chunks;
+                chunk->used = 0U;
+                state->atexit_chunks = chunk;
+            }
+        }
+        if (chunk && chunk->used < LDSO_ATEXIT_CHUNK_CAP) {
+            entry = &chunk->items[chunk->used++];
+            entry->cxa_fn = func;
+            entry->plain_fn = NULL;
+            entry->arg = arg;
+            entry->owner_idx = owner_idx;
+            entry->owner_gen = owner_gen;
+            entry->is_plain = 0;
+            entry->called = 0;
+            state->atexit_count++;
+        }
+    }
+    if (!entry) {
+        // Pool exhausted or OOM: pin the DSO and its dependencies so exit()
+        // can never jump into unmapped memory.
+        ldso_pin_nodelete_closure_locked(state, owner_idx);
+        ldso_lock_release(&state->lock);
+        return ((RealCxaAtexitFn)real_fn_addr)(func, arg, dso_handle);
+    }
+    ldso_lock_release(&state->lock);
+
+    int rc = ((RealCxaAtexitFn)real_fn_addr)(
+        ldso_atexit_trampoline, entry, dso_handle);
+    if (rc != 0) {
+        ldso_lock_acquire(&state->lock);
+        entry->called = 1;
+        ldso_lock_release(&state->lock);
+    }
+    return rc;
+}
+
+int ldso_atexit_wrapper(void (*func)(void)) {
+    LdsoState* state = g_dlfcn_state;
+    if (!state || !func) return -1;
+    typedef int (*RealCxaAtexitFn)(void (*)(void*), void*, void*);
+    typedef int (*RealAtexitFn)(void (*)(void));
+
+    ldso_lock_acquire(&state->lock);
+    uintptr_t real_cxa_addr = resolve_real_cxa_atexit_locked(state);
+    uintptr_t real_at_addr = resolve_real_atexit_locked(state);
+    LdsoObject* owner = find_owner_object_locked(state, (uintptr_t)func);
+    if (!owner || owner->is_main || owner->is_ldso || owner->nodelete) {
+        ldso_lock_release(&state->lock);
+        if (real_at_addr) return ((RealAtexitFn)real_at_addr)(func);
+        return -1;
+    }
+
+    size_t owner_idx = (size_t)(owner - state->objects);
+    uint64_t owner_gen = owner->obj_gen;
+    LdsoAtexitEntry* entry = NULL;
+    if (real_cxa_addr && state->atexit_count < LDSO_ATEXIT_MAX) {
+        LdsoAtexitChunk* chunk = state->atexit_chunks;
+        if (!chunk || chunk->used >= LDSO_ATEXIT_CHUNK_CAP) {
+            chunk = atexit_alloc_chunk();
+            if (chunk) {
+                chunk->next = state->atexit_chunks;
+                chunk->used = 0U;
+                state->atexit_chunks = chunk;
+            }
+        }
+        if (chunk && chunk->used < LDSO_ATEXIT_CHUNK_CAP) {
+            entry = &chunk->items[chunk->used++];
+            entry->cxa_fn = NULL;
+            entry->plain_fn = func;
+            entry->arg = NULL;
+            entry->owner_idx = owner_idx;
+            entry->owner_gen = owner_gen;
+            entry->is_plain = 1;
+            entry->called = 0;
+            state->atexit_count++;
+        }
+    }
+    if (!entry) {
+        ldso_pin_nodelete_closure_locked(state, owner_idx);
+        ldso_lock_release(&state->lock);
+        if (real_at_addr) return ((RealAtexitFn)real_at_addr)(func);
+        return -1;
+    }
+    ldso_lock_release(&state->lock);
+
+    int rc = ((RealCxaAtexitFn)real_cxa_addr)(
+        ldso_atexit_trampoline, entry, NULL);
+    if (rc != 0) {
+        ldso_lock_acquire(&state->lock);
+        entry->called = 1;
+        ldso_lock_release(&state->lock);
+    }
+    return rc;
+}
+
+#ifdef LDSO_HOST_TEST
+void ldso_atexit_destroy_all(LdsoState* state) {
+    if (!state) return;
+    LdsoAtexitChunk* c = state->atexit_chunks;
+    state->atexit_chunks = NULL;
+    state->atexit_count = 0;
+    while (c) {
+        LdsoAtexitChunk* next = c->next;
+        free(c);
+        c = next;
+    }
+}
 #endif
 
 void ldso_register_dlfcn_state(LdsoState* state) {
@@ -123,6 +386,22 @@ void ldso_run_init_arrays(LdsoState* state, size_t first_index) {
             LdsoObject* obj = &state->objects[idx];
             if (obj->used && !obj->initialized && !obj->is_ldso) {
                 obj->initialized = 1;
+                if (state->init_order_count >= LDSO_MAX_OBJECTS) {
+                    size_t kept = 0;
+                    for (size_t j = 0; j < state->init_order_count; j++) {
+                        LdsoInitRecord rec = state->init_order[j];
+                        if (rec.idx < state->object_count
+                            && state->objects[rec.idx].used
+                            && state->objects[rec.idx].obj_gen == rec.obj_gen) {
+                            state->init_order[kept++] = rec;
+                        }
+                    }
+                    state->init_order_count = kept;
+                }
+                if (state->init_order_count < LDSO_MAX_OBJECTS) {
+                    state->init_order[state->init_order_count++] =
+                        (LdsoInitRecord){ .idx = idx, .obj_gen = obj->obj_gen };
+                }
                 init_fn = obj->init_fn;
                 init_array = obj->init_array;
                 init_arraysz = obj->init_arraysz;
@@ -138,9 +417,32 @@ void ldso_run_init_arrays(LdsoState* state, size_t first_index) {
 }
 
 #ifndef LDSO_HOST_TEST
+void _dl_fini(void);
+
+static void ldso_register_fini_atexit(LdsoState* state) {
+    if (!state) return;
+    typedef int (*RealAtexitFn)(void (*)(void));
+    ldso_lock_acquire(&state->lock);
+    if (state->fini_registered) {
+        ldso_lock_release(&state->lock);
+        return;
+    }
+    uintptr_t real_at_addr = resolve_real_atexit_locked(state);
+    if (real_at_addr) state->fini_registered = 1;
+    ldso_lock_release(&state->lock);
+    if (real_at_addr) {
+        // Register _dl_fini directly with musl's atexit before any user or
+        // DSO constructors run, so LIFO exit runs C++/user atexit handlers
+        // first, then _dl_fini runs DT_FINI_ARRAY/DT_FINI in reverse init order.
+        (void)((RealAtexitFn)real_at_addr)(_dl_fini);
+    }
+}
+
 __attribute__((visibility("default")))
 void _dl_run_init_arrays(void) {
-    if (g_dlfcn_state) ldso_run_init_arrays(g_dlfcn_state, 0);
+    if (!g_dlfcn_state) return;
+    ldso_register_fini_atexit(g_dlfcn_state);
+    ldso_run_init_arrays(g_dlfcn_state, 0);
 }
 #endif
 
@@ -154,11 +456,70 @@ void ldso_run_fini_array(LdsoObject* obj) {
 
 typedef struct {
     size_t idx;
+    uint64_t obj_gen;
     const uintptr_t* fini_array;
     size_t fini_arraysz;
     uintptr_t fini_fn;
     int run_fini;
 } LdsoPendingUnload;
+
+static int pending_contains_obj(const LdsoPendingUnload* pending,
+                                size_t pending_count,
+                                size_t idx, uint64_t obj_gen) {
+    for (size_t i = 0; i < pending_count; i++) {
+        if (pending[i].idx == idx && pending[i].obj_gen == obj_gen) return 1;
+    }
+    return 0;
+}
+
+static void ldso_run_atexit_for_unloading(LdsoState* state,
+                                          const LdsoPendingUnload* pending,
+                                          size_t pending_count) {
+    if (!state || pending_count == 0U) return;
+    for (size_t iter = 0; iter < LDSO_ATEXIT_MAX * 2U; iter++) {
+        void (*cxa_fn)(void*) = NULL;
+        void (*plain_fn)(void) = NULL;
+        void* arg = NULL;
+        int is_plain = 0;
+        int found = 0;
+
+        ldso_lock_acquire(&state->lock);
+        for (LdsoAtexitChunk* c = state->atexit_chunks; c && !found;
+             c = c->next) {
+            for (size_t k = c->used; k-- > 0;) {
+                LdsoAtexitEntry* e = &c->items[k];
+                if (e->called) continue;
+                if (pending_contains_obj(pending, pending_count,
+                                         e->owner_idx, e->owner_gen)) {
+                    e->called = 1;
+                    cxa_fn = e->cxa_fn;
+                    plain_fn = e->plain_fn;
+                    arg = e->arg;
+                    is_plain = e->is_plain;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        ldso_lock_release(&state->lock);
+        if (!found) return;
+        if (is_plain) {
+            if (plain_fn) plain_fn();
+        } else {
+            if (cxa_fn) cxa_fn(arg);
+        }
+    }
+    // Pathological self-re-registering destructor: keep DSOs mapped safely.
+    ldso_lock_acquire(&state->lock);
+    for (size_t i = 0; i < pending_count; i++) {
+        size_t idx = pending[i].idx;
+        if (idx < state->object_count && state->objects[idx].used
+            && state->objects[idx].obj_gen == pending[i].obj_gen) {
+            ldso_pin_nodelete_closure_locked(state, idx);
+        }
+    }
+    ldso_lock_release(&state->lock);
+}
 
 int ldso_dlclose_state(LdsoState* state, void* handle) {
     if (!state || !handle) return -1;
@@ -196,6 +557,7 @@ int ldso_dlclose_state(LdsoState* state, void* handle) {
                 if (should_fini) cur->fini_run = 1;
                 pending[pending_count++] = (LdsoPendingUnload){
                     .idx = cur_idx,
+                    .obj_gen = cur->obj_gen,
                     .fini_array = should_fini ? cur->fini_array : NULL,
                     .fini_arraysz = should_fini ? cur->fini_arraysz : 0U,
                     .fini_fn = should_fini ? cur->fini_fn : 0U,
@@ -226,6 +588,10 @@ int ldso_dlclose_state(LdsoState* state, void* handle) {
 
     if (pending_count == 0U) return 0;
 
+    // Run per-DSO __cxa_atexit / atexit destructors in reverse registration
+    // order before DT_FINI_ARRAY and before unmapping (Itanium __cxa_finalize).
+    ldso_run_atexit_for_unloading(state, pending, pending_count);
+
     // Run destructors outside state->lock so destructors can safely call
     // dlopen/dlsym/dlclose or access TLS without deadlocking.
     for (size_t i = 0; i < pending_count; i++) {
@@ -241,13 +607,15 @@ int ldso_dlclose_state(LdsoState* state, void* handle) {
         size_t idx = pending[i].idx;
         if (idx >= state->object_count) continue;
         LdsoObject* obj = &state->objects[idx];
-        if (!obj->used || obj->ref_count > 0U || obj->nodelete
+        if (!obj->used || obj->obj_gen != pending[i].obj_gen
+            || obj->ref_count > 0U || obj->nodelete
             || obj->is_main || obj->is_ldso) {
             continue;
         }
         if (obj->has_tls) {
             ldso_tls_invalidate_object(state, obj);
         }
+        ldso_tls_free_object_descs(obj);
         if (obj->map_base && obj->map_end > obj->map_base) {
             ldso_unmap_object(obj);
         }
@@ -279,6 +647,7 @@ static void rollback_dlopen_objects(
             if (state->objects[i].has_tls) {
                 ldso_tls_invalidate_object(state, &state->objects[i]);
             }
+            ldso_tls_free_object_descs(&state->objects[i]);
             ldso_unmap_object(&state->objects[i]);
             ld_memset(&state->objects[i], 0, sizeof(LdsoObject));
         } else if (was_used[i] && state->objects[i].used) {
@@ -323,9 +692,8 @@ void* dlopen(const char* filename, int flags) {
             return NULL;
         }
         existing->ref_count++;
-        if ((flags & RTLD_GLOBAL) != 0 && !existing->global) {
-            existing->global = 1;
-            ldso_invalidate_resolve_cache(state);
+        if ((flags & RTLD_GLOBAL) != 0) {
+            ldso_promote_global(state, existing);
         }
         if ((flags & RTLD_NODELETE) != 0) {
             existing->nodelete = 1;
@@ -339,9 +707,8 @@ void* dlopen(const char* filename, int flags) {
         LdsoObject* existing = ldso_find_loaded(state, filename);
         if (existing) {
             existing->ref_count++;
-            if ((flags & RTLD_GLOBAL) != 0 && !existing->global) {
-                existing->global = 1;
-                ldso_invalidate_resolve_cache(state);
+            if ((flags & RTLD_GLOBAL) != 0) {
+                ldso_promote_global(state, existing);
             }
             if ((flags & RTLD_NODELETE) != 0) {
                 existing->nodelete = 1;
@@ -404,6 +771,20 @@ void* dlopen(const char* filename, int flags) {
     return loaded;
 }
 
+static uint64_t intercept_dlsym_locked(LdsoState* state, const char* symbol,
+                                       uint64_t addr) {
+    if (addr == 0U) return 0U;
+    if (ld_strcmp(symbol, "__cxa_atexit") == 0) {
+        if (!state->real_cxa_atexit) state->real_cxa_atexit = (uintptr_t)addr;
+        return (uint64_t)(uintptr_t)&ldso_cxa_atexit_wrapper;
+    }
+    if (ld_strcmp(symbol, "atexit") == 0) {
+        if (!state->real_atexit) state->real_atexit = (uintptr_t)addr;
+        return (uint64_t)(uintptr_t)&ldso_atexit_wrapper;
+    }
+    return addr;
+}
+
 __attribute__((visibility("default")))
 void* dlsym(void* handle, const char* symbol) {
     LdsoState* state = g_dlfcn_state;
@@ -416,6 +797,7 @@ void* dlsym(void* handle, const char* symbol) {
     if (handle == RTLD_DEFAULT) {
         if (ldso_resolve_symbol(state, &state->objects[0], symbol, 0,
                                 &addr, NULL, NULL) == 0) {
+            addr = intercept_dlsym_locked(state, symbol, addr);
             ldso_lock_release(&state->lock);
             return (void*)(uintptr_t)addr;
         }
@@ -449,12 +831,14 @@ void* dlsym(void* handle, const char* symbol) {
                         weak_addr = addr;
                     }
                 } else {
+                    addr = intercept_dlsym_locked(state, symbol, addr);
                     ldso_lock_release(&state->lock);
                     return (void*)(uintptr_t)addr;
                 }
             }
         }
         if (found_weak) {
+            weak_addr = intercept_dlsym_locked(state, symbol, weak_addr);
             ldso_lock_release(&state->lock);
             return (void*)(uintptr_t)weak_addr;
         }
@@ -469,12 +853,25 @@ void* dlsym(void* handle, const char* symbol) {
         ldso_lock_release(&state->lock);
         return NULL;
     }
+    if (obj->is_main) {
+        // POSIX: dlopen(NULL, ...) returns a handle to the global symbol object,
+        // including all RTLD_GLOBAL shared libraries loaded at startup or later.
+        if (ldso_resolve_symbol(state, obj, symbol, 0, &addr, NULL, NULL) == 0) {
+            addr = intercept_dlsym_locked(state, symbol, addr);
+            ldso_lock_release(&state->lock);
+            return (void*)(uintptr_t)addr;
+        }
+        ld_set_error(state, "symbol not found: ", symbol);
+        ldso_lock_release(&state->lock);
+        return NULL;
+    }
     uint32_t gnu_hash = ldso_gnu_hash(symbol);
     int sysv_ready = 0;
     uint32_t sysv_hash = 0;
     if (ldso_lookup_in_object_hashed(obj, symbol, gnu_hash,
                                      &sysv_ready, &sysv_hash,
                                      &addr, NULL) == 0) {
+        addr = intercept_dlsym_locked(state, symbol, addr);
         ldso_lock_release(&state->lock);
         return (void*)(uintptr_t)addr;
     }
@@ -497,6 +894,7 @@ void* dlsym(void* handle, const char* symbol) {
                 if (ldso_lookup_in_object_hashed(dep, symbol, gnu_hash,
                                                  &sysv_ready, &sysv_hash,
                                                  &addr, NULL) == 0) {
+                    addr = intercept_dlsym_locked(state, symbol, addr);
                     ldso_lock_release(&state->lock);
                     return (void*)(uintptr_t)addr;
                 }
@@ -512,6 +910,7 @@ void* dlsym(void* handle, const char* symbol) {
                 if (ldso_lookup_in_object_hashed(dep, symbol, gnu_hash,
                                                  &sysv_ready, &sysv_hash,
                                                  &addr, NULL) == 0) {
+                    addr = intercept_dlsym_locked(state, symbol, addr);
                     ldso_lock_release(&state->lock);
                     return (void*)(uintptr_t)addr;
                 }
@@ -538,16 +937,6 @@ char* dlerror(void) {
     LdsoState* state = g_dlfcn_state;
     if (!state) return NULL;
     return ld_get_error(state);
-}
-
-static int object_contains_addr(const LdsoObject* obj, uintptr_t target) {
-    if (!obj || !obj->used) return 0;
-    for (size_t s = 0; s < obj->segment_count; s++) {
-        uintptr_t start = obj->segments[s].start;
-        size_t len = obj->segments[s].len;
-        if (target >= start && target - start < len) return 1;
-    }
-    return 0;
 }
 
 __attribute__((visibility("default")))
@@ -654,10 +1043,46 @@ void _dl_fini(void) {
     LdsoState* state = g_dlfcn_state;
     if (!state) return;
 
+    LdsoInitRecord order[LDSO_MAX_OBJECTS];
+    size_t order_count = 0;
     ldso_lock_acquire(&state->lock);
+    order_count = state->init_order_count;
+    if (order_count > LDSO_MAX_OBJECTS) order_count = LDSO_MAX_OBJECTS;
+    if (order_count > 0U) {
+        ld_memcpy(order, state->init_order, order_count * sizeof(LdsoInitRecord));
+    }
     size_t count = state->object_count;
     ldso_lock_release(&state->lock);
 
+    // Run destructors in reverse initialization order first.
+    for (size_t k = order_count; k-- > 0;) {
+        const uintptr_t* fini_array = NULL;
+        size_t fini_arraysz = 0;
+        uintptr_t fini_fn = 0;
+        int run_fini = 0;
+
+        ldso_lock_acquire(&state->lock);
+        size_t idx = order[k].idx;
+        if (idx < state->object_count) {
+            LdsoObject* obj = &state->objects[idx];
+            if (obj->used && obj->obj_gen == order[k].obj_gen
+                && obj->initialized && !obj->fini_run && !obj->is_ldso
+                && ld_strcmp(obj->soname, "libmusl_silt.so.1") != 0) {
+                obj->fini_run = 1;
+                fini_array = obj->fini_array;
+                fini_arraysz = obj->fini_arraysz;
+                fini_fn = obj->fini_fn;
+                run_fini = 1;
+            }
+        }
+        ldso_lock_release(&state->lock);
+
+        if (run_fini) {
+            invoke_fini_functions(fini_array, fini_arraysz, fini_fn);
+        }
+    }
+
+    // Fallback sweep for any remaining initialized objects not in init_order.
     for (size_t i = count; i-- > 0;) {
         const uintptr_t* fini_array = NULL;
         size_t fini_arraysz = 0;
@@ -667,7 +1092,8 @@ void _dl_fini(void) {
         ldso_lock_acquire(&state->lock);
         if (i < state->object_count) {
             LdsoObject* obj = &state->objects[i];
-            if (obj->used && obj->initialized && !obj->fini_run && !obj->is_ldso) {
+            if (obj->used && obj->initialized && !obj->fini_run && !obj->is_ldso
+                && ld_strcmp(obj->soname, "libmusl_silt.so.1") != 0) {
                 obj->fini_run = 1;
                 fini_array = obj->fini_array;
                 fini_arraysz = obj->fini_arraysz;

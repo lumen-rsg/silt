@@ -147,8 +147,8 @@ FFI_HIDDEN void *ffi_data_to_code_pointer(void *data) {
     return data;
 }
 
-/* Prevent libgcc.a's __aarch64_sync_cache_range (which executes trapped mrs ctr_el0) from linking. */
-FFI_HIDDEN void __aarch64_sync_cache_range(void *beg, void *end) {
-    (void)beg;
-    (void)end;
-}
+/* Neva enables SCTLR_EL1.{UCT,UCI} on all CPUs, permitting EL0 reads of
+ * CTR_EL0 and DC CVAU / IC IVAU cache maintenance. Do NOT override
+ * __aarch64_sync_cache_range here so libffi's __builtin___clear_cache calls
+ * link directly against libgcc.a's real AArch64 cache-maintenance routine
+ * (mrs ctr_el0 + dc cvau + dsb ish + ic ivau + dsb ish + isb). */

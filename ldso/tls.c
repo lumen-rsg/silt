@@ -317,25 +317,43 @@ int ldso_tls_assign_object(LdsoState* state, LdsoObject* obj) {
     }
     __atomic_store_n(&state->tls_generation, next_gen, __ATOMIC_RELEASE);
 
-    // Opportunistically place small dlopen() TLS objects in the main thread's
-    // static surplus as well so TLSDESC/initial-exec relocations work when they
-    // fit, while larger/overflowing modules seamlessly use dynamic DTV blocks.
-    size_t align = obj->tls_align < 16U ? 16U : obj->tls_align;
-    size_t offset = 0;
-    size_t next_used = 0;
-    if (tls_align_up_checked(state->tls_used_above_tp, align, &offset) == 0
-        && offset <= state->tls_cap_above_tp
-        && obj->tls_memsz <= state->tls_cap_above_tp - offset
-        && !__builtin_add_overflow(offset, obj->tls_memsz, &next_used)) {
-        obj->tls_offset = offset;
-        obj->tls_no_static_offset = 0;
-        state->tls_used_above_tp = next_used;
-        copy_tls_image(state->tls_tp, obj);
-    } else {
-        obj->tls_offset = 0;
-        obj->tls_no_static_offset = 1;
-    }
+    // Always place dlopen() TLS objects in per-thread dynamic DTV storage.
+    // Static offsets into main's LDSO_TLS_SURPLUS are unsafe for pre-existing
+    // worker threads whose TLS blocks omit dlopen() modules, and break >16 KiB
+    // modules under default AArch64 R_AARCH64_TLSDESC codegen.
+    obj->tls_offset = 0;
+    obj->tls_no_static_offset = 1;
     return 0;
+}
+
+LdsoTlsDescArg* ldso_tls_alloc_desc(LdsoObject* obj, uint64_t modid,
+                                    size_t offset) {
+    if (!obj || modid == 0U) return NULL;
+    LdsoTlsDescChunk* chunk = obj->tlsdesc_chunks;
+    if (!chunk || chunk->used >= LDSO_TLSDESC_CHUNK_CAP) {
+        size_t map_size = 0;
+        chunk = (LdsoTlsDescChunk*)tls_alloc_pages(
+            sizeof(LdsoTlsDescChunk), &map_size);
+        if (!chunk) return NULL;
+        chunk->next = obj->tlsdesc_chunks;
+        chunk->used = 0U;
+        obj->tlsdesc_chunks = chunk;
+    }
+    LdsoTlsDescArg* arg = &chunk->items[chunk->used++];
+    arg->modid = (size_t)modid;
+    arg->offset = offset;
+    return arg;
+}
+
+void ldso_tls_free_object_descs(LdsoObject* obj) {
+    if (!obj) return;
+    LdsoTlsDescChunk* chunk = obj->tlsdesc_chunks;
+    obj->tlsdesc_chunks = NULL;
+    while (chunk) {
+        LdsoTlsDescChunk* next = chunk->next;
+        tls_free_pages(chunk, LDSO_PAGE_SIZE);
+        chunk = next;
+    }
 }
 
 void ldso_tls_invalidate_object(LdsoState* state, LdsoObject* obj) {
@@ -396,6 +414,7 @@ void ldso_tls_invalidate_object(LdsoState* state, LdsoObject* obj) {
         state->tls_used_above_tp = max_end;
     }
 
+    ldso_tls_free_object_descs(obj);
     ldso_lock_release(&state->lock);
 }
 
@@ -555,6 +574,9 @@ void ldso_tls_destroy_all(LdsoState* state) {
         state->tls_dtv_cap = 0;
         state->tls_dtv_map_size = 0;
     }
+    for (size_t i = 0; i < state->object_count; i++) {
+        ldso_tls_free_object_descs(&state->objects[i]);
+    }
     if (state->tls_block_base && state->tls_block_size > 0U) {
         tls_free_pages((void*)state->tls_block_base, state->tls_block_size);
         state->tls_block_base = 0;
@@ -565,6 +587,24 @@ void ldso_tls_destroy_all(LdsoState* state) {
 }
 
 #ifndef LDSO_HOST_TEST
+__attribute__((used, visibility("hidden")))
+uintptr_t ldso_tlsdesc_dynamic_resolve(const LdsoTlsDescArg* desc) {
+    LdsoState* state = ldso_get_dlfcn_state();
+    if (!state || !desc || !state->tls_tp) {
+        ld_die(state && state->console ? state->console : 1U,
+               "invalid dynamic TLSDESC state");
+    }
+    uintptr_t tp = ldso_arch_get_tp();
+    if (!tp) tp = state->tls_tp;
+    size_t pair[2] = { desc->modid, desc->offset };
+    void* addr = ldso_tls_get_addr_for_tp(state, tp, pair);
+    if (!addr) {
+        ld_die(state->console ? state->console : 1U,
+               "failed to allocate dynamic TLS block");
+    }
+    return (uintptr_t)addr - tp;
+}
+
 __attribute__((visibility("default")))
 void* __tls_get_addr(const size_t* v) {
     LdsoState* state = ldso_get_dlfcn_state();
@@ -600,12 +640,13 @@ int _dl_tls_layout(size_t* above_tp_out, size_t* align_out, size_t* count_out) {
     size_t count = 0U;
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
-        if (obj->used && obj->has_tls && !obj->tls_no_static_offset) {
+        if (obj->used && obj->has_tls && !obj->tls_is_dynamic
+            && !obj->tls_no_static_offset) {
             if (obj->tls_align > max_align) max_align = obj->tls_align;
             count++;
         }
     }
-    if (above_tp_out) *above_tp_out = state->tls_used_above_tp;
+    if (above_tp_out) *above_tp_out = state->tls_bootstrap_used_above_tp;
     if (align_out) *align_out = max_align;
     if (count_out) *count_out = count;
     ldso_lock_release(&state->lock);
@@ -623,7 +664,10 @@ int _dl_tls_get_module(size_t index, void** image_out, size_t* filesz_out,
     size_t seen = 0U;
     for (size_t i = 0; i < state->object_count; i++) {
         const LdsoObject* obj = &state->objects[i];
-        if (!obj->used || !obj->has_tls || obj->tls_no_static_offset) continue;
+        if (!obj->used || !obj->has_tls || obj->tls_is_dynamic
+            || obj->tls_no_static_offset) {
+            continue;
+        }
         if (seen == index) {
             if (image_out) *image_out = (void*)(uintptr_t)obj->tls_init_image;
             if (filesz_out) *filesz_out = obj->tls_filesz;

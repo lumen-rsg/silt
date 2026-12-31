@@ -4,6 +4,7 @@
 #include "process_image.h"
 
 static LdsoState g_ldso;
+static SiltExecInfoV3 g_scrubbed_exec_info;
 
 __attribute__((used, visibility("hidden")))
 uintptr_t __stack_chk_guard = 0x595E9FBD94FDA766ULL;
@@ -44,7 +45,9 @@ static void extract_ld_library_path(const SiltExecInfoV3* info, int secure,
                                     char* out, size_t cap) {
     out[0] = '\0';
     if (!info || secure) return;
-    for (uint16_t i = 0; i < info->environment_count; i++) {
+    uint16_t count = info->environment_count;
+    if (count > SILT_EXEC_ENVIRONMENT_MAX) count = SILT_EXEC_ENVIRONMENT_MAX;
+    for (uint16_t i = 0; i < count; i++) {
         const SiltExecStringV2* s = &info->environment[i];
         if ((size_t)s->offset >= info->string_bytes
             || (size_t)s->length >= (size_t)info->string_bytes - (size_t)s->offset) {
@@ -56,6 +59,52 @@ static void extract_ld_library_path(const SiltExecInfoV3* info, int secure,
             return;
         }
     }
+}
+
+static const SiltExecInfoV3* scrub_secure_exec_info(const SiltExecInfoV3* info,
+                                                    int secure,
+                                                    uintptr_t* exec_info_slot) {
+    if (!info || !secure) return info;
+    if (info->environment_count == 0U
+        || info->environment_count > SILT_EXEC_ENVIRONMENT_MAX
+        || info->string_bytes > SILT_EXEC_STRING_BYTES) {
+        return info;
+    }
+    int needs_scrub = 0;
+    for (uint16_t i = 0; i < info->environment_count; i++) {
+        const SiltExecStringV2* s = &info->environment[i];
+        if ((size_t)s->offset >= info->string_bytes
+            || (size_t)s->length >= (size_t)info->string_bytes - (size_t)s->offset) {
+            continue;
+        }
+        if (ldso_is_secure_scrubbed_env(info->strings + s->offset, s->length)) {
+            needs_scrub = 1;
+            break;
+        }
+    }
+    if (!needs_scrub) return info;
+
+    ld_memcpy(&g_scrubbed_exec_info, info, sizeof(g_scrubbed_exec_info));
+    uint16_t kept = 0;
+    for (uint16_t i = 0; i < g_scrubbed_exec_info.environment_count; i++) {
+        SiltExecStringV2 s = g_scrubbed_exec_info.environment[i];
+        if ((size_t)s.offset < g_scrubbed_exec_info.string_bytes
+            && (size_t)s.length < (size_t)g_scrubbed_exec_info.string_bytes - (size_t)s.offset
+            && ldso_is_secure_scrubbed_env(g_scrubbed_exec_info.strings + s.offset,
+                                           s.length)) {
+            ld_memset(g_scrubbed_exec_info.strings + s.offset, 0, s.length);
+            continue;
+        }
+        g_scrubbed_exec_info.environment[kept++] = s;
+    }
+    for (uint16_t i = kept; i < g_scrubbed_exec_info.environment_count; i++) {
+        g_scrubbed_exec_info.environment[i] = (SiltExecStringV2){ 0, 0 };
+    }
+    g_scrubbed_exec_info.environment_count = kept;
+    if (exec_info_slot) {
+        *exec_info_slot = (uintptr_t)&g_scrubbed_exec_info;
+    }
+    return &g_scrubbed_exec_info;
 }
 
 static int populate_self_segments(LdsoObject* self, uintptr_t ldso_base,
@@ -118,7 +167,7 @@ static uintptr_t ldso_alloc_main_stack(void) {
 
 static __attribute__((noinline))
 LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
-                               uintptr_t ldso_base) {
+                               uintptr_t ldso_base, uintptr_t* exec_info_slot) {
     // g_ldso resides in demand-zero .bss; skip eager zeroing (~651 KiB / 163 faults).
     NevaStartupHandleV1 rec;
     if (neva_startup_find("console", &rec) == NEVA_STATUS_OK) {
@@ -138,7 +187,8 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     }
 
     // SR-SEC-08: Detect elevated/secure execution from real vs effective IDs
-    // (and any exec handoff secure flag) before inspecting environment paths.
+    // (and any exec handoff secure flag) before inspecting environment paths,
+    // and scrub LD_* variables from the handoff passed to the executable.
     if (neva_getuid() != neva_geteuid() || neva_getgid() != neva_getegid()) {
         g_ldso.secure = 1;
     }
@@ -147,6 +197,7 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
         g_ldso.secure = 1;
     }
 #endif
+    info = scrub_secure_exec_info(info, g_ldso.secure, exec_info_slot);
     extract_ld_library_path(
         info, g_ldso.secure,
         g_ldso.ld_library_path, sizeof(g_ldso.ld_library_path));
@@ -167,6 +218,7 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     g_ldso.objects[0].global = 1;
     g_ldso.objects[0].nodelete = 1;
     g_ldso.objects[0].ref_count = 1;
+    g_ldso.objects[0].obj_gen = ++g_ldso.obj_gen_seq;
 
     // Slot 1: ld-silt.so.1 itself (exports dlopen/dlsym/dlclose/dlerror).
     LdsoObject* self = &g_ldso.objects[1];
@@ -177,6 +229,7 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     self->relocated = 1;
     self->initialized = 1;
     self->ref_count = 1;
+    self->obj_gen = ++g_ldso.obj_gen_seq;
     g_ldso.dlpi_adds = 2U;
     self->has_soname = 1;
     self->load_bias = ldso_base;
@@ -231,8 +284,9 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
 
 __attribute__((used)) LDSO_NO_STACK_PROTECTOR
 LdsoStartTarget _dl_start(int argc, char** argv, uintptr_t exec_info_addr,
-                          uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn) {
+                          uintptr_t ldso_base, const LdsoElf64Dyn* ldso_dyn,
+                          uintptr_t* exec_info_slot) {
     ldso_self_relocate(ldso_base, ldso_dyn);
     ldso_init_stack_guard(ldso_base, exec_info_addr);
-    return _dl_start_main(argc, argv, exec_info_addr, ldso_base);
+    return _dl_start_main(argc, argv, exec_info_addr, ldso_base, exec_info_slot);
 }
