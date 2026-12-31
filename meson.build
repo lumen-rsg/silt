@@ -32,6 +32,16 @@ silt_arch_map = {
   'riscv64': 'riscv',
 }
 silt_arch = silt_arch_map[host_machine.cpu_family()]
+silt_cpu_profile = get_option('cpu_profile')
+if silt_cpu_profile == 'auto' or silt_cpu_profile == 'cortex-a72'
+  silt_arm64_cpu_args = ['-march=armv8-a', '-mtune=cortex-a72']
+elif silt_cpu_profile == 'armv8.2-lse'
+  silt_arm64_cpu_args = ['-march=armv8.2-a+lse+crypto', '-mtune=neoverse-n1']
+elif silt_cpu_profile == 'rk3588'
+  silt_arm64_cpu_args = ['-march=armv8.2-a+lse+crypto+dotprod', '-mtune=cortex-a76']
+else
+  error('unsupported cpu_profile: ' + silt_cpu_profile)
+endif
 dash_root = source_root / 'vendor/dash-0.5.13.5'
 dash_src = dash_root / 'src'
 neva_source_dir = get_option('neva_source_dir')
@@ -98,9 +108,7 @@ if host_machine.cpu_family() == 'mips'
   ]
 else
   neva_user_linker = neva_source_root / 'apps/user.ld'
-  silt_arch_c_args = [
-    '-march=armv8-a',
-    '-mtune=cortex-a72',
+  silt_arch_c_args = silt_arm64_cpu_args + [
     '-ffunction-sections',
     '-fdata-sections',
     '-fstack-protector-strong',
@@ -228,9 +236,7 @@ else
   silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
   silt_lib_names += ['ld-silt.so.1']
   subdir('ports/musl')
-  silt_musl_app_c_args = [
-    '-march=armv8-a',
-    '-mtune=cortex-a72',
+  silt_musl_app_c_args = silt_arm64_cpu_args + [
     '-ffunction-sections',
     '-fdata-sections',
     '-ffreestanding',

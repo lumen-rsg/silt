@@ -27,9 +27,7 @@ zlib_includes = include_directories(
   '../../vendor/zlib-1.3.1',
 )
 
-zlib_c_args = [
-  '-march=armv8-a',
-  '-mtune=cortex-a72',
+zlib_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',

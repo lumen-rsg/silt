@@ -51,8 +51,7 @@ pixman_sources = [
   musl_gen_headers,
 ]
 
-pixman_c_args = [
-  '-march=armv8-a',
+pixman_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',

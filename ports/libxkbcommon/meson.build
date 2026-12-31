@@ -63,8 +63,7 @@ xkbcommon_sources = [
   musl_gen_headers,
 ]
 
-xkbcommon_c_args = [
-  '-march=armv8-a',
+xkbcommon_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fno-builtin',

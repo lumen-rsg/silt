@@ -468,9 +468,7 @@ libressl_includes = include_directories(
   '../../vendor/libressl-4.4.1/crypto/arch/aarch64',
 )
 
-libressl_c_args = [
-  '-march=armv8-a',
-  '-mtune=cortex-a72',
+libressl_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',
@@ -611,9 +609,7 @@ libressl_ssl_includes = include_directories(
   '../../vendor/libressl-4.4.1/crypto/bio',
 )
 
-libressl_ssl_c_args = [
-  '-march=armv8-a',
-  '-mtune=cortex-a72',
+libressl_ssl_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',

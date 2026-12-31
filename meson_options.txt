@@ -19,3 +19,11 @@ option(
   value: 'full',
   description: 'Silt build profile (full GUI/dynamic or headless static)',
 )
+
+option(
+  'cpu_profile',
+  type: 'combo',
+  choices: ['auto', 'cortex-a72', 'armv8.2-lse', 'rk3588'],
+  value: 'auto',
+  description: 'Target ARM64 CPU/ISA tuning profile (auto selects cortex-a72)',
+)

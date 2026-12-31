@@ -80,8 +80,7 @@ if silt_headless
     depends: [dash_port_archive, silt_libc],
   )
 else
-  dash_c_args = [
-    '-march=armv8-a',
+  dash_c_args = silt_arm64_cpu_args + [
     '-ffreestanding',
     '-nostdlib',
     '-O2',

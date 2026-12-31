@@ -22,7 +22,7 @@ musl_arch_c_flags = musl_is_mips32 ? [
   '-ffunction-sections',
   '-fdata-sections',
   '-Wno-atomic-alignment',
-] : ['-fPIC', '-O2', '-mtune=cortex-a72', '-ffunction-sections', '-fdata-sections']
+] : (['-fPIC', '-O2'] + silt_arm64_cpu_args + ['-ffunction-sections', '-fdata-sections'])
 
 musl_gen_headers = custom_target(
   'musl-gen-headers',
@@ -73,7 +73,7 @@ musl_app_c_args = [
   '-D_GNU_SOURCE',
   '-ffile-prefix-map=' + meson.project_source_root() + '=.',
   '-fdebug-prefix-map=' + meson.project_source_root() + '=.',
-] + (musl_is_mips32 ? musl_arch_c_flags : ['-march=armv8-a', '-mtune=cortex-a72', '-ffunction-sections', '-fdata-sections', '-fstack-protector-strong']) + musl_gcc_inc_flags
+] + (musl_is_mips32 ? musl_arch_c_flags : (silt_arm64_cpu_args + ['-ffunction-sections', '-fdata-sections', '-fstack-protector-strong'])) + musl_gcc_inc_flags
 
 musl_core_cmd = [
   python3_prog,
@@ -90,6 +90,10 @@ musl_core_cmd = [
 ]
 if musl_is_mips32
   foreach f : musl_arch_c_flags
+    musl_core_cmd += ['--extra-cflag=' + f]
+  endforeach
+else
+  foreach f : silt_arm64_cpu_args
     musl_core_cmd += ['--extra-cflag=' + f]
   endforeach
 endif

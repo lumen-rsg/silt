@@ -37,8 +37,7 @@ wayland_includes = include_directories(
   '../../vendor/libffi-3.4.6/src/aarch64',
 )
 
-wayland_c_args = [
-  '-march=armv8-a',
+wayland_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',

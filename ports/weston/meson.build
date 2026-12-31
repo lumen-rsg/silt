@@ -100,8 +100,7 @@ weston_includes = include_directories(
   '../../vendor/pixman-0.44.2/pixman',
 )
 
-weston_c_args = [
-  '-march=armv8-a',
+weston_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fno-builtin',

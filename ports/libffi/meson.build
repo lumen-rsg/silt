@@ -22,8 +22,7 @@ libffi_sources = [
   musl_gen_headers,
 ]
 
-libffi_c_args = [
-  '-march=armv8-a',
+libffi_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',
@@ -45,7 +44,7 @@ libffi_asm_obj = custom_target(
   depfile: 'libffi_sysv.o.d',
   command: [
     cross_cc,
-    '-march=armv8-a',
+    silt_arm64_cpu_args[0],
     '-ffreestanding',
     '-nostdlib',
     '-fPIC',
@@ -65,7 +64,7 @@ libffi_tramp_obj = custom_target(
   depfile: 'libffi_silt_tramp.o.d',
   command: [
     cross_cc,
-    '-march=armv8-a',
+    silt_arm64_cpu_args[0],
     '-ffreestanding',
     '-nostdlib',
     '-fPIC',

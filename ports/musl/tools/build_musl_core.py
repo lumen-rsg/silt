@@ -151,6 +151,10 @@ def main() -> int:
 
     sources = collect_sources(musl, args.arch)
 
+    aarch64_defaults = ['-fPIC', '-ffunction-sections', '-fdata-sections']
+    if not any(f.startswith('-mtune=') for f in args.extra_cflag):
+        aarch64_defaults.append('-mtune=cortex-a72')
+
     common_flags = [
         args.clang,
         f'--target={args.target}',
@@ -178,7 +182,7 @@ def main() -> int:
         '-Wno-visibility',
         '-Wno-deprecated-non-prototype',
         '-Qunused-arguments',
-    ] + (['-fPIC', '-mtune=cortex-a72', '-ffunction-sections', '-fdata-sections'] if args.arch == 'aarch64' else []) + list(args.extra_cflag) + [
+    ] + (aarch64_defaults if args.arch == 'aarch64' else []) + list(args.extra_cflag) + [
         '-I', str(override_dir),
         '-I', str(gen_inc_dir),
         '-I', str(musl / 'arch' / args.arch),
@@ -188,7 +192,12 @@ def main() -> int:
         '-I', str(musl / 'include'),
     ]
 
-    script_mtime = Path(__file__).stat().st_mtime
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    flags_stamp = obj_dir / '.cflags'
+    flags_payload = '\n'.join(common_flags) + '\n'
+    if not flags_stamp.is_file() or flags_stamp.read_text(encoding='utf-8') != flags_payload:
+        flags_stamp.write_text(flags_payload, encoding='utf-8')
+    script_mtime = max(Path(__file__).stat().st_mtime, flags_stamp.stat().st_mtime)
     tasks: list[tuple[list[str], Path, Path, float]] = []
     objs: list[Path] = []
     for src in sources:

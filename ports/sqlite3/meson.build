@@ -9,9 +9,7 @@ sqlite3_includes = include_directories(
   '../../vendor/sqlite-amalgamation-3540100',
 )
 
-sqlite3_c_args = [
-  '-march=armv8-a',
-  '-mtune=cortex-a72',
+sqlite3_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',

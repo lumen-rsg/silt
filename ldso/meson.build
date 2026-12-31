@@ -1,6 +1,4 @@
-ldso_c_args = [
-  '-march=armv8-a',
-  '-mtune=cortex-a72',
+ldso_c_args = silt_arm64_cpu_args + [
   '-mno-outline-atomics',
   '-ffreestanding',
   '-nostdlib',
@@ -43,7 +41,7 @@ ldso_asm_obj = custom_target(
   depfile: 'ldso_start.o.d',
   command: [
     cross_cc,
-    '-march=armv8-a',
+    silt_arm64_cpu_args[0],
     '-ffreestanding',
     '-nostdlib',
     '-fPIC',
@@ -75,6 +73,7 @@ ld_silt_so = custom_target(
   output: 'ld-silt.so.1',
   command: [
     cross_cc,
+  ] + silt_arm64_cpu_args + [
     '-shared',
     '-nostdlib',
     '-flto=auto',

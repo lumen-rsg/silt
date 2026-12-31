@@ -42,7 +42,7 @@ test_cold_handler_object = custom_target(
   depfile: 'silt_test_cold_handler.o.d',
   command: [
     cross_cc,
-    '-march=armv8-a',
+    silt_arm64_cpu_args[0],
     '-ffreestanding',
     '-nostdlib',
     '-fPIC',
@@ -347,8 +347,7 @@ test(
 
 clang_tls = find_program('clang', native: true)
 
-dyn_c_args = [
-  '-march=armv8-a',
+dyn_c_args = silt_arm64_cpu_args + [
   '-ffreestanding',
   '-nostdlib',
   '-fPIC',

@@ -4,9 +4,7 @@ if not fs.is_file(coreutils_root / '.silt-prepared')
 endif
 coreutils_includes = include_directories('.', '../../vendor/coreutils-9.11/lib')
 coreutils_dedup_includes = include_directories('.', '../../vendor/coreutils-9.11/lib', '../../vendor/coreutils-9.11/src')
-coreutils_args = [
-  '-march=armv8-a',
-  '-mtune=cortex-a72',
+coreutils_args = silt_arm64_cpu_args + [
   '-ffunction-sections',
   '-fdata-sections',
   '-ffreestanding',
