@@ -710,12 +710,16 @@ long silt_sys_tty_ioctl(int fd, SiltSysDesc* d, unsigned long req, long arg) {
             const struct winsize* ws = (const struct winsize*)(uintptr_t)arg;
             if (!ws) return -EFAULT;
             uint64_t packed = ((uint64_t)ws->ws_row << 32) | ws->ws_col;
+            uint32_t method = (d->kind == SILT_SYS_PTY_MASTER)
+                ? (uint32_t)PTY_MASTER_RPC_SET_WINDOW
+                : (uint32_t)SILT_PTY_SLAVE_RPC_SET_WINDOW;
             NevaServiceResult res = sys_service_call(
-                tty, PTY_MASTER_RPC_SET_WINDOW, packed, 0, 0, 0,
+                tty, method, packed, 0, 0, 0,
                 NEVA_DEADLINE_INFINITE);
             if (res.status == NEVA_STATUS_OK) return 0;
             return res.status == NEVA_STATUS_INTERRUPTED ? -EINTR
-                : res.status == NEVA_STATUS_ACCESS_DENIED ? -EACCES : -EIO;
+                : res.status == NEVA_STATUS_ACCESS_DENIED ? -EACCES
+                : res.status == NEVA_STATUS_INVALID_ARGUMENT ? -EINVAL : -EIO;
         }
         case TIOCGPGRP: {
             pid_t* pgrp = (pid_t*)(uintptr_t)arg;

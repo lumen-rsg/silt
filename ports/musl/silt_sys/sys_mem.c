@@ -513,11 +513,73 @@ static SiltFileSharedVmo* find_file_shared_locked(uint64_t volume_id,
     return NULL;
 }
 
+static int64_t mmap_raw_with_fixed(void* addr, size_t aligned, VmProt vprot,
+                                   uint32_t base_flags, uint32_t handle,
+                                   uint64_t offset, int linux_flags) {
+    uint32_t fflag = 0;
+    if ((linux_flags & MAP_FIXED_NOREPLACE) != 0) {
+        fflag = VM_MAP_FIXED_NOREPLACE;
+    } else if ((linux_flags & MAP_FIXED) != 0) {
+        fflag = SILT_VM_MAP_FIXED;
+    }
+    int64_t mapped = sys_mmap_raw(
+        addr, aligned, vprot, base_flags | fflag, handle, offset);
+    if (mapped == NEVA_STATUS_INVALID_ARGUMENT
+        && fflag == SILT_VM_MAP_FIXED) {
+        // Fallback for kernels that have not yet merged atomic VM_MAP_FIXED.
+        (void)sys_munmap(addr, aligned);
+        mapped = sys_mmap_raw(
+            addr, aligned, vprot, base_flags | VM_MAP_FIXED_NOREPLACE,
+            handle, offset);
+    }
+    return mapped;
+}
+
+static long mmap_file_pager(uint32_t file_handle, void* addr, size_t aligned,
+                            VmProt vprot, uint32_t sharing, int linux_flags,
+                            off_t offset) {
+    NevaServiceResult pager = silt_sys_service_call(
+        file_handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    if (pager.status != NEVA_STATUS_OK || !pager.handle) {
+        if (pager.handle) (void)sys_handle_close(pager.handle);
+        return -ENOSYS;
+    }
+    NevaServiceResult vmo = silt_sys_service_call(
+        pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT, 0, 0, 0, 0,
+        NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(pager.handle);
+    if (vmo.status != NEVA_STATUS_OK || !vmo.handle) {
+        if (vmo.handle) (void)sys_handle_close(vmo.handle);
+        return -ENOSYS;
+    }
+    int64_t mapped = mmap_raw_with_fixed(
+        addr, aligned, vprot, sharing | VM_MAP_INHERIT,
+        vmo.handle, (uint64_t)offset, linux_flags);
+    (void)sys_handle_close(vmo.handle);
+    if (mapped >= (int64_t)USER_MMAP_BASE) return (long)mapped;
+    if (mapped == NEVA_STATUS_ALREADY_EXISTS) return -EEXIST;
+    if (mapped == NEVA_STATUS_ACCESS_DENIED
+        || mapped == NEVA_STATUS_NOT_SUPPORTED
+        || mapped == NEVA_STATUS_INVALID_ARGUMENT) {
+        return -ENOSYS;
+    }
+    return -ENOMEM;
+}
+
 static long mmap_shared_writable_file(int fd, SiltSysDesc* d, void* addr,
                                       size_t aligned, VmProt vprot,
-                                      uint32_t fixed_flag, off_t offset) {
+                                      int linux_flags, off_t offset) {
     if ((d->status_flags & O_ACCMODE) != O_RDWR) return -EACCES;
     if ((uint64_t)offset > SIZE_MAX - aligned) return -EINVAL;
+
+    // Primary path: real kernel pager-backed VM_MAP_SHARED for cross-process
+    // coherence and durable writeback via msync() (required for SQLite WAL).
+    long pager_rc = mmap_file_pager(
+        d->handle, addr, aligned, vprot, VM_MAP_SHARED, linux_flags, offset);
+    if (pager_rc != -ENOSYS) return pager_rc;
+
+    // Fallback for synthetic backends without pager support (e.g. /tmp).
     NevaRemoteFileInfoV1 finfo = { 0 };
     if (silt_sys_query_file(d->handle, &finfo) < 0) return -EACCES;
 
@@ -540,9 +602,9 @@ static long mmap_shared_writable_file(int fd, SiltSysDesc* d, void* addr,
         uint32_t dup_vmo = sys_handle_dup(existing->vmo_handle, SHM_VMO_DUP_RIGHTS);
         silt_sys_unlock(&g_file_shared_lock);
         if (!dup_vmo) return -ENOMEM;
-        int64_t mapped = sys_mmap_raw(
-            addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT | fixed_flag,
-            dup_vmo, (uint64_t)offset);
+        int64_t mapped = mmap_raw_with_fixed(
+            addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT,
+            dup_vmo, (uint64_t)offset, linux_flags);
         (void)sys_handle_close(dup_vmo);
         if (mapped >= (int64_t)USER_MMAP_BASE) return (long)mapped;
         return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
@@ -613,9 +675,9 @@ static long mmap_shared_writable_file(int fd, SiltSysDesc* d, void* addr,
     }
     if (!dup_vmo) return -ENOMEM;
 
-    int64_t mapped = sys_mmap_raw(
-        addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT | fixed_flag,
-        dup_vmo, (uint64_t)offset);
+    int64_t mapped = mmap_raw_with_fixed(
+        addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT,
+        dup_vmo, (uint64_t)offset, linux_flags);
     (void)sys_handle_close(dup_vmo);
     if (mapped >= (int64_t)USER_MMAP_BASE) return (long)mapped;
     return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
@@ -676,7 +738,6 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     if (prot & PROT_WRITE) vprot |= (VM_PROT_READ | VM_PROT_WRITE);
     if (prot & PROT_EXEC) vprot |= VM_PROT_EXEC;
 
-    uint32_t fixed_flag = (flags & MAP_FIXED_NOREPLACE) ? VM_MAP_FIXED_NOREPLACE : 0;
     if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0) {
         if (addr == NULL || ((uintptr_t)addr & (USER_PAGE_SIZE - 1U)) != 0) {
             return -EINVAL;
@@ -689,17 +750,15 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
             silt_sys_lock(&g_anon_pool_lock);
             anon_region_remove_locked((uintptr_t)addr, aligned);
             silt_sys_unlock(&g_anon_pool_lock);
-            (void)sys_munmap(addr, aligned);
-            fixed_flag = VM_MAP_FIXED_NOREPLACE;
         }
         if ((flags & MAP_SHARED) != 0) {
             int64_t vmo_res = sys_vmo_create_anonymous(
                 aligned, VM_PROT_READ | VM_PROT_WRITE, 0);
             if (vmo_res <= 0) return -ENOMEM;
             uint32_t vmo = (uint32_t)vmo_res;
-            int64_t mapped = sys_mmap_raw(
-                addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT | fixed_flag,
-                vmo, 0);
+            int64_t mapped = mmap_raw_with_fixed(
+                addr, aligned, vprot, VM_MAP_SHARED | VM_MAP_INHERIT,
+                vmo, 0, flags);
             (void)sys_handle_close(vmo);
             if (mapped < (int64_t)USER_MMAP_BASE) {
                 return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
@@ -716,10 +775,10 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
             uintptr_t pooled = anon_pool_alloc(aligned / USER_PAGE_SIZE);
             if (pooled) return (long)pooled;
         }
-        int64_t mapped = sys_mmap_raw(
+        int64_t mapped = mmap_raw_with_fixed(
             addr, aligned, vprot,
-            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT | fixed_flag,
-            NEVA_INVALID_HANDLE, 0);
+            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+            NEVA_INVALID_HANDLE, 0, flags);
         if (mapped < (int64_t)USER_MMAP_BASE) {
             return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
         }
@@ -749,13 +808,11 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
         silt_sys_lock(&g_anon_pool_lock);
         anon_region_remove_locked((uintptr_t)addr, aligned);
         silt_sys_unlock(&g_anon_pool_lock);
-        (void)sys_munmap(addr, aligned);
-        fixed_flag = VM_MAP_FIXED_NOREPLACE;
     }
     if ((d->kind == SILT_SYS_SHM || d->kind == SILT_SYS_DRM_PRIME) && d->handle) {
-        int64_t mapped = sys_mmap_raw(
-            addr, aligned, vprot, sharing | VM_MAP_INHERIT | fixed_flag,
-            d->handle, (uint64_t)offset);
+        int64_t mapped = mmap_raw_with_fixed(
+            addr, aligned, vprot, sharing | VM_MAP_INHERIT,
+            d->handle, (uint64_t)offset, flags);
         silt_sys_fd_release(desc_idx);
         if (mapped < (int64_t)USER_MMAP_BASE) {
             if (mapped == NEVA_STATUS_ALREADY_EXISTS) return -EEXIST;
@@ -767,13 +824,22 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
     if (d->kind == SILT_SYS_FILE && d->handle
         && sharing == VM_MAP_SHARED && (vprot & VM_PROT_WRITE) != 0) {
         ret = mmap_shared_writable_file(
-            fd, d, addr, aligned, vprot, fixed_flag, offset);
+            fd, d, addr, aligned, vprot, flags, offset);
         silt_sys_fd_release(desc_idx);
         return ret;
     }
     if (d->kind == SILT_SYS_FILE && d->handle
         && (sharing == VM_MAP_PRIVATE || (vprot & VM_PROT_WRITE) == 0)) {
-        if (addr == NULL && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == 0
+        if (sharing == VM_MAP_SHARED) {
+            long pager_rc = mmap_file_pager(
+                d->handle, addr, aligned, vprot, VM_MAP_SHARED, flags, offset);
+            if (pager_rc != -ENOSYS) {
+                silt_sys_fd_release(desc_idx);
+                return pager_rc;
+            }
+        }
+        if (sharing == VM_MAP_PRIVATE
+            && addr == NULL && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == 0
             && (vprot & VM_PROT_EXEC) == 0 && aligned <= 128U * 1024U) {
             uintptr_t pooled = anon_pool_alloc(aligned / USER_PAGE_SIZE);
             if (pooled) {
@@ -817,32 +883,18 @@ long silt_sys_mmap(void* addr, size_t len, int prot, int flags, int fd,
                 return (long)pooled;
             }
         }
-        if ((vprot & VM_PROT_WRITE) == 0) {
-            NevaServiceResult pager = silt_sys_service_call(
-                d->handle, REMOTE_FILE_RPC_OPEN_PAGER, 0, 0, 0, 0,
-                NEVA_DEADLINE_INFINITE);
-            if (pager.status == NEVA_STATUS_OK && pager.handle) {
-                NevaServiceResult vmo = silt_sys_service_call(
-                    pager.handle, PAGER_FILE_RPC_CREATE_VM_OBJECT, 0, 0, 0, 0,
-                    NEVA_DEADLINE_INFINITE);
-                (void)sys_handle_close(pager.handle);
-                if (vmo.status == NEVA_STATUS_OK && vmo.handle) {
-                    int64_t mapped = sys_mmap_raw(
-                        addr, aligned, vprot,
-                        VM_MAP_PRIVATE | VM_MAP_INHERIT | fixed_flag,
-                        vmo.handle, (uint64_t)offset);
-                    (void)sys_handle_close(vmo.handle);
-                    if (mapped >= (int64_t)USER_MMAP_BASE) {
-                        silt_sys_fd_release(desc_idx);
-                        return (long)mapped;
-                    }
-                }
+        if (sharing == VM_MAP_PRIVATE && (vprot & VM_PROT_WRITE) == 0) {
+            long pager_rc = mmap_file_pager(
+                d->handle, addr, aligned, vprot, VM_MAP_PRIVATE, flags, offset);
+            if (pager_rc != -ENOSYS) {
+                silt_sys_fd_release(desc_idx);
+                return pager_rc;
             }
         }
-        int64_t mapped = sys_mmap_raw(
+        int64_t mapped = mmap_raw_with_fixed(
             addr, aligned, VM_PROT_READ | VM_PROT_WRITE,
-            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT | fixed_flag,
-            NEVA_INVALID_HANDLE, 0);
+            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_INHERIT,
+            NEVA_INVALID_HANDLE, 0, flags);
         if (mapped < (int64_t)USER_MMAP_BASE) {
             silt_sys_fd_release(desc_idx);
             return mapped == NEVA_STATUS_ALREADY_EXISTS ? -EEXIST : -ENOMEM;
@@ -1213,6 +1265,13 @@ long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
                                 fallback_prot);
     }
 
+    if ((flags & MREMAP_FIXED) != 0) {
+        anon_pool_detach_overlap((uintptr_t)new_addr, new_aligned);
+        silt_sys_lock(&g_anon_pool_lock);
+        anon_region_remove_locked((uintptr_t)new_addr, new_aligned);
+        silt_sys_unlock(&g_anon_pool_lock);
+    }
+
     uint32_t kflags = ((flags & MREMAP_MAYMOVE) ? NEVA_MREMAP_MAYMOVE : 0U)
         | ((flags & MREMAP_FIXED) ? NEVA_MREMAP_FIXED : 0U);
     int64_t kres = sys_mremap_raw(
@@ -1241,11 +1300,50 @@ long silt_sys_mremap(void* old_addr, size_t old_size, size_t new_size,
 }
 
 long silt_sys_msync(void* addr, size_t len, int flags) {
-    (void)flags;
-    if (!addr || len == 0) return -EINVAL;
-    NevaStatus st = sys_msync(addr, len, 0, NEVA_DEADLINE_INFINITE);
-    return (st == NEVA_STATUS_INVALID_ARGUMENT || st == NEVA_STATUS_FAULT)
-        ? -EINVAL : 0;
+    uintptr_t uaddr = (uintptr_t)addr;
+    if ((uaddr & (USER_PAGE_SIZE - 1U)) != 0) return -EINVAL;
+    if ((flags & ~(MS_ASYNC | MS_SYNC | MS_INVALIDATE)) != 0) return -EINVAL;
+    if ((flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0) return -EINVAL;
+    if (len == 0U) return 0;
+    if (!addr || len > SIZE_MAX - (USER_PAGE_SIZE - 1U)) return -ENOMEM;
+    size_t aligned = page_align(len);
+    if (aligned > UINTPTR_MAX - uaddr) return -ENOMEM;
+
+    // Neva kernel enforces strict flag/deadline pairing:
+    //   NEVA_MSYNC_ASYNC requires deadline_ns == 0 and cannot be combined with
+    //   NEVA_MSYNC_INVALIDATE; synchronous writeback / invalidate use
+    //   NEVA_DEADLINE_INFINITE.
+    uint32_t neva_flags = 0U;
+    uint64_t deadline = NEVA_DEADLINE_INFINITE;
+    if ((flags & MS_INVALIDATE) != 0) {
+        neva_flags = NEVA_MSYNC_INVALIDATE;
+    } else if ((flags & MS_ASYNC) != 0) {
+        neva_flags = NEVA_MSYNC_ASYNC;
+        deadline = 0ULL;
+    }
+
+    NevaStatus st = sys_msync((void*)uaddr, aligned, neva_flags, deadline);
+    if (st == NEVA_STATUS_INVALID_ARGUMENT
+        && aligned > (size_t)NEVA_MSYNC_MAX_PAGES * USER_PAGE_SIZE) {
+        // Chunk into NEVA_MSYNC_MAX_PAGES batches for pre-wave kernels.
+        size_t chunk_max = (size_t)NEVA_MSYNC_MAX_PAGES * USER_PAGE_SIZE;
+        size_t off = 0;
+        st = NEVA_STATUS_OK;
+        while (off < aligned) {
+            size_t step = aligned - off;
+            if (step > chunk_max) step = chunk_max;
+            st = sys_msync((void*)(uaddr + off), step, neva_flags, deadline);
+            if (st != NEVA_STATUS_OK) break;
+            off += step;
+        }
+    }
+    if (st == NEVA_STATUS_OK) return 0;
+    if (st == NEVA_STATUS_IO) return -EIO;
+    if (st == NEVA_STATUS_BUSY) return -EBUSY;
+    if (st == NEVA_STATUS_INTERRUPTED) return -EINTR;
+    if (st == NEVA_STATUS_FAULT) return -ENOMEM;
+    // Non-pager mappings (private/anonymous or /tmp fallback VMOs) succeed per POSIX.
+    return 0;
 }
 
 static void zero_anon_range(uintptr_t start, size_t bytes, int prot) {

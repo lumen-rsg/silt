@@ -1,5 +1,6 @@
 #include "silt_sys_internal.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -253,7 +254,14 @@ static void fill_file_stat(const NevaRemoteFileInfoV1* info, struct stat* st) {
     st->st_size = (off_t)info->byte_size;
     st->st_blksize = 4096;
     st->st_blocks = (blkcnt_t)((info->byte_size + 511U) / 512U);
-    st->st_mode = (mode_t)(S_IFREG | (info->mode & 07777U));
+    mode_t ftype = S_IFREG;
+    if ((info->flags & NEVA_FILE_FLAG_SYMLINK) != 0U
+        || (info->mode & S_IFMT) == S_IFLNK) {
+        ftype = S_IFLNK;
+    } else if ((info->mode & S_IFMT) != 0U) {
+        ftype = (mode_t)(info->mode & S_IFMT);
+    }
+    st->st_mode = (mode_t)(ftype | (info->mode & 07777U));
     st->st_atim.tv_sec = (time_t)info->mtime_sec;
     st->st_mtim.tv_sec = (time_t)info->mtime_sec;
     st->st_ctim.tv_sec = (time_t)info->mtime_sec;
@@ -342,8 +350,10 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
     if (access_mode == O_RDONLY && (flags & O_TRUNC) != 0) return -EINVAL;
 
     if (flags & O_DIRECTORY) {
+        uint32_t dflags = NEVA_RESOLVE_FLAG_DIRECTORY
+            | ((flags & O_NOFOLLOW) ? NEVA_RESOLVE_FLAG_NOFOLLOW : 0U);
         NevaServiceResult res = silt_sys_resolve_path(
-            norm, NEVA_RESOLVE_FLAG_DIRECTORY,
+            norm, dflags,
             HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_METADATA_READ);
         if (res.status != NEVA_STATUS_OK || !res.handle) {
             return -silt_sys_status_errno(res.status);
@@ -377,6 +387,9 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
             if (created.handle) (void)sys_handle_close(created.handle);
             if (created.status != NEVA_STATUS_ALREADY_EXISTS) {
                 return -silt_sys_status_errno(created.status);
+            }
+            if ((flags & O_EXCL) != 0) {
+                return -EEXIST;
             }
             resolved = silt_sys_resolve_path(norm, resolve_flags, rights);
         }
@@ -436,6 +449,15 @@ long silt_sys_openat(int dirfd, const char* path, int flags, mode_t mode) {
         (void)sys_handle_close(resolved.handle);
         return -EIO;
     }
+    if ((flags & O_NOFOLLOW) != 0
+#ifdef O_PATH
+        && (flags & O_PATH) == 0
+#endif
+        && ((info.flags & NEVA_FILE_FLAG_SYMLINK) != 0U
+            || (info.mode & S_IFMT) == S_IFLNK)) {
+        (void)sys_handle_close(resolved.handle);
+        return -ELOOP;
+    }
     if ((flags & O_TRUNC) != 0) {
         int trc = resize_file_with_gen(resolved.handle, 0, info.change_generation);
         if (trc < 0) { (void)sys_handle_close(resolved.handle); return trc; }
@@ -478,6 +500,7 @@ long silt_sys_fstat(int fd, struct stat* st) {
     } else if (d->kind == SILT_SYS_PIPE_READ || d->kind == SILT_SYS_PIPE_WRITE
         || d->kind == SILT_SYS_SOCKET || d->kind == SILT_SYS_SOCKETPAIR
         || d->kind == SILT_SYS_UNIX_UNBOUND || d->kind == SILT_SYS_UNIX_LISTEN
+        || d->kind == SILT_SYS_UNIX_DGRAM || d->kind == SILT_SYS_NETLINK
         || d->kind == SILT_SYS_EVENTFD || d->kind == SILT_SYS_TIMERFD
         || d->kind == SILT_SYS_EPOLL || d->kind == SILT_SYS_SIGNALFD) {
         memset(st, 0, sizeof(*st));
@@ -699,8 +722,8 @@ long silt_sys_unlinkat(int dirfd, const char* path, int flags) {
     if ((flags & AT_REMOVEDIR) && !S_ISDIR(st.st_mode)) return -ENOTDIR;
     if (!(flags & AT_REMOVEDIR) && S_ISDIR(st.st_mode)) return -EISDIR;
 
-    uint32_t kind = (flags & AT_REMOVEDIR)
-        ? NEVA_FS_KIND_DIRECTORY : NEVA_FS_KIND_FILE;
+    uint32_t kind = (flags & AT_REMOVEDIR) ? NEVA_FS_KIND_DIRECTORY
+        : (S_ISLNK(st.st_mode) ? NEVA_FS_KIND_SYMLINK : NEVA_FS_KIND_FILE);
     NevaServiceResult res = mutate_path(
         norm, HANDLE_RIGHT_METADATA_READ, 0, kind, DIRECTORY_RPC_REMOVE);
     if (res.handle) (void)sys_handle_close(res.handle);
@@ -904,12 +927,77 @@ long silt_sys_linkat(int olddirfd, const char* oldpath,
 }
 
 long silt_sys_symlinkat(const char* target, int newdirfd, const char* linkpath) {
-    (void)target; (void)newdirfd; (void)linkpath;
-    return -ENOSYS;
+    if (!target || !linkpath) return -EFAULT;
+    if (!*target || !*linkpath) return -ENOENT;
+    size_t tlen = strlen(target);
+    if (tlen > NEVA_FS_PATH_MAX) return -ENAMETOOLONG;
+
+    char norm[NEVA_FS_PATH_MAX + 1U];
+    int rc = silt_sys_resolve_at_path(newdirfd, linkpath, norm);
+    if (rc < 0) return rc;
+    if (strcmp(norm, "/") == 0) return -EEXIST;
+
+    char parent[NEVA_FS_PATH_MAX + 1U];
+    char leaf[NEVA_FS_COMPONENT_MAX + 1U];
+    if (split_parent_leaf(norm, parent, leaf) < 0) return -EINVAL;
+    if (strcmp(parent, "/") == 0) return -EACCES;
+
+    NevaServiceResult dir = silt_sys_resolve_path(
+        parent, NEVA_RESOLVE_FLAG_DIRECTORY,
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_CREATE);
+    if (dir.status != NEVA_STATUS_OK || !dir.handle) {
+        if (dir.handle) (void)sys_handle_close(dir.handle);
+        return -silt_sys_status_errno(dir.status);
+    }
+
+    NevaDirectoryInfoV1 dinfo = { 0 };
+    if (query_dir(dir.handle, &dinfo) < 0) {
+        (void)sys_handle_close(dir.handle);
+        return -EIO;
+    }
+
+    uint16_t llen = (uint16_t)strlen(leaf);
+    size_t total_len = sizeof(NevaFsMutationV1) + (size_t)llen + tlen;
+    if (total_len > NEVA_SERVICE_PAYLOAD_MAX) {
+        (void)sys_handle_close(dir.handle);
+        return -ENAMETOOLONG;
+    }
+
+    _Alignas(8) uint8_t payload[sizeof(NevaFsMutationV1) + NEVA_FS_COMPONENT_MAX
+                                + NEVA_FS_PATH_MAX];
+    memset(payload, 0, sizeof(NevaFsMutationV1));
+    NevaFsMutationV1* req = (NevaFsMutationV1*)payload;
+    *req = (NevaFsMutationV1){
+        .magic = NEVA_MUTATION_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*req),
+        .name_offset = (uint32_t)sizeof(*req),
+        .name_length = llen,
+        .kind = NEVA_FS_KIND_SYMLINK,
+        .flags = NEVA_MUTATION_FLAG_SET_OWNER,
+        .requested_rights = HANDLE_RIGHT_METADATA_READ,
+        .mode = 0777U,
+        .expected_directory_generation = dinfo.directory_generation,
+        .owner_uid = (uint16_t)neva_geteuid(),
+        .owner_gid = (uint16_t)neva_getegid(),
+        .reserved = {
+            (uint32_t)(sizeof(*req) + (size_t)llen),
+            (uint32_t)tlen,
+        },
+    };
+    memcpy(payload + sizeof(*req), leaf, llen);
+    memcpy(payload + sizeof(*req) + llen, target, tlen);
+
+    NevaServiceResult res = sys_service_call(
+        dir.handle, SILT_DIRECTORY_RPC_SYMLINK, (uint64_t)(uintptr_t)payload,
+        0, 0, (uint32_t)total_len, NEVA_DEADLINE_INFINITE);
+    if (res.handle) (void)sys_handle_close(res.handle);
+    (void)sys_handle_close(dir.handle);
+    return res.status == NEVA_STATUS_OK ? 0 : -silt_sys_status_errno(res.status);
 }
 
 long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) {
-    if (!path || !buf) return -EFAULT;
+    if (!path || (!buf && bufsiz > 0)) return -EFAULT;
     char norm[NEVA_FS_PATH_MAX + 1U];
     int nrc = silt_sys_resolve_at_path(dirfd, path, norm);
     if (nrc < 0) return nrc;
@@ -965,7 +1053,7 @@ long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) 
         if (!ok) return -ENOENT;
         size_t len = strlen(target);
         size_t n = len < bufsiz ? len : bufsiz;
-        memcpy(buf, target, n);
+        if (n > 0) memcpy(buf, target, n);
         return (long)n;
     }
 
@@ -975,11 +1063,50 @@ long silt_sys_readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz) 
     if (silt_sys_proc_is_path(norm)) {
         return silt_sys_proc_readlink(norm, buf, bufsiz);
     }
+    if (strcmp(norm, "/") == 0) return -EINVAL;
 
-    struct stat st;
-    int rc = (int)silt_sys_newfstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW);
-    if (rc < 0) return rc;
-    return -EINVAL;
+    NevaServiceResult res = silt_sys_resolve_path(
+        norm, NEVA_RESOLVE_FLAG_NOFOLLOW,
+        HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA);
+    if (res.status == NEVA_STATUS_ACCESS_DENIED) {
+        if (res.handle) (void)sys_handle_close(res.handle);
+        res = silt_sys_resolve_path(
+            norm, NEVA_RESOLVE_FLAG_NOFOLLOW, HANDLE_RIGHT_METADATA_READ);
+    }
+    if (res.status != NEVA_STATUS_OK || !res.handle) {
+        if (res.handle) (void)sys_handle_close(res.handle);
+        return -silt_sys_status_errno(res.status);
+    }
+
+    // Verify the resolved node is actually a symlink before invoking method 10
+    // (REMOTE_FILE_RPC_READLINK shares method number 10 with DIRECTORY_RPC_SYNC).
+    NevaRemoteFileInfoV1 info = { 0 };
+    if (silt_sys_query_file(res.handle, &info) < 0
+        || ((info.flags & NEVA_FILE_FLAG_SYMLINK) == 0U
+            && (info.mode & S_IFMT) != S_IFLNK)) {
+        (void)sys_handle_close(res.handle);
+        return -EINVAL;
+    }
+
+    char target[NEVA_FS_PATH_MAX + 1U];
+    memset(target, 0, sizeof(target));
+    NevaServiceResult rl = silt_sys_service_call(
+        res.handle, SILT_REMOTE_FILE_RPC_READLINK, (uint64_t)(uintptr_t)target,
+        0, 0, NEVA_FS_PATH_MAX, NEVA_DEADLINE_INFINITE);
+    (void)sys_handle_close(res.handle);
+    if ((int64_t)rl.status < 0) {
+        if (rl.status == NEVA_STATUS_NOT_SUPPORTED
+            || rl.status == NEVA_STATUS_INVALID_ARGUMENT) {
+            return -EINVAL;
+        }
+        return -silt_sys_status_errno(rl.status);
+    }
+    size_t tlen = rl.value <= NEVA_FS_PATH_MAX
+        ? (size_t)rl.value : NEVA_FS_PATH_MAX;
+    if (tlen == 0U) tlen = strnlen(target, NEVA_FS_PATH_MAX);
+    size_t copy = tlen < bufsiz ? tlen : bufsiz;
+    if (copy > 0U) memcpy(buf, target, copy);
+    return (long)copy;
 }
 
 static long set_file_mode(uint32_t handle, mode_t mode) {
@@ -1251,8 +1378,20 @@ long silt_sys_fsync(int fd) {
     if (!d) return -EBADF;
     long r = -EINVAL;
     if (d->kind == SILT_SYS_DIRECTORY) {
-        NevaDirectoryInfoV1 dinfo = { 0 };
-        r = query_dir(d->handle, &dinfo);
+        NevaServiceResult res = silt_sys_service_call(
+            d->handle, SILT_DIRECTORY_RPC_SYNC, 0, 0, 0, 0,
+            NEVA_DEADLINE_INFINITE);
+        if (res.status == NEVA_STATUS_OK) {
+            r = 0;
+        } else if (res.status == NEVA_STATUS_NOT_SUPPORTED) {
+            NevaDirectoryInfoV1 dinfo = { 0 };
+            r = query_dir(d->handle, &dinfo);
+        } else {
+            r = -silt_sys_status_errno(res.status);
+        }
+    } else if (d->kind == SILT_SYS_ROOT_DIR) {
+        silt_sys_fd_release(di);
+        return silt_sys_sync();
     } else if (d->kind == SILT_SYS_FILE) {
         NevaServiceResult res = silt_sys_service_call(
             d->handle, REMOTE_FILE_RPC_SYNC, 0, 0, 0, 0, NEVA_DEADLINE_INFINITE);
@@ -1260,6 +1399,227 @@ long silt_sys_fsync(int fd) {
     }
     silt_sys_fd_release(di);
     return r;
+}
+
+long silt_sys_sync(void) {
+    static const char* const candidates[] = {
+        "/var", "/etc", "/home", "/usr", "/bin", "/root",
+    };
+    const uint32_t rights =
+        HANDLE_RIGHT_LOOKUP | HANDLE_RIGHT_ENUMERATE | HANDLE_RIGHT_METADATA_READ;
+    if (g_silt_sys_cwd[0] == '/' && g_silt_sys_cwd[1] != '\0'
+        && strncmp(g_silt_sys_cwd, "/tmp", 4U) != 0
+        && strncmp(g_silt_sys_cwd, "/proc", 5U) != 0
+        && strncmp(g_silt_sys_cwd, "/dev", 4U) != 0
+        && strncmp(g_silt_sys_cwd, "/sys", 4U) != 0) {
+        NevaServiceResult dir = silt_sys_resolve_path(
+            g_silt_sys_cwd, NEVA_RESOLVE_FLAG_DIRECTORY, rights);
+        if (dir.status == NEVA_STATUS_OK && dir.handle) {
+            NevaServiceResult res = silt_sys_service_call(
+                dir.handle, SILT_DIRECTORY_RPC_SYNC, 0, 0, 0, 0,
+                NEVA_DEADLINE_INFINITE);
+            (void)sys_handle_close(dir.handle);
+            if (res.status == NEVA_STATUS_OK) return 0;
+        } else if (dir.handle) {
+            (void)sys_handle_close(dir.handle);
+        }
+    }
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        NevaServiceResult dir = silt_sys_resolve_path(
+            candidates[i], NEVA_RESOLVE_FLAG_DIRECTORY, rights);
+        if (dir.status == NEVA_STATUS_OK && dir.handle) {
+            NevaServiceResult res = silt_sys_service_call(
+                dir.handle, SILT_DIRECTORY_RPC_SYNC, 0, 0, 0, 0,
+                NEVA_DEADLINE_INFINITE);
+            (void)sys_handle_close(dir.handle);
+            if (res.status == NEVA_STATUS_OK) return 0;
+        } else if (dir.handle) {
+            (void)sys_handle_close(dir.handle);
+        }
+    }
+    return 0;
+}
+
+static int kind_is_dir(SiltSysKind k) {
+    return k == SILT_SYS_DIRECTORY || k == SILT_SYS_PROC_DIR
+        || k == SILT_SYS_ROOT_DIR || k == SILT_SYS_DRM_DIR
+        || k == SILT_SYS_SYSFS_DIR;
+}
+
+static int kind_is_seekable_file(SiltSysKind k) {
+    return k == SILT_SYS_FILE || k == SILT_SYS_SHM;
+}
+
+long silt_sys_sendfile(int out_fd, int in_fd, off_t* offset, size_t count) {
+    int in_di = -1, out_di = -1;
+    SiltSysDesc* in_d = silt_sys_fd_acquire(in_fd, &in_di, NULL);
+    if (!in_d) return -EBADF;
+    SiltSysKind in_kind = in_d->kind;
+    int in_flags = in_d->status_flags;
+    silt_sys_fd_release(in_di);
+
+    SiltSysDesc* out_d = silt_sys_fd_acquire(out_fd, &out_di, NULL);
+    if (!out_d) return -EBADF;
+    SiltSysKind out_kind = out_d->kind;
+    int out_flags = out_d->status_flags;
+    silt_sys_fd_release(out_di);
+
+    if ((in_flags & O_ACCMODE) == O_WRONLY || (out_flags & O_ACCMODE) == O_RDONLY) {
+        return -EBADF;
+    }
+    if (kind_is_dir(in_kind) || kind_is_dir(out_kind)) return -EINVAL;
+    int in_seekable = kind_is_seekable_file(in_kind);
+    off_t cur_off = 0;
+    if (offset) {
+        if (!in_seekable) return -ESPIPE;
+        cur_off = *offset;
+        if (cur_off < 0) return -EINVAL;
+    }
+    if (count == 0U) return 0;
+    if (count > 0x7FFFF000U) count = 0x7FFFF000U;
+
+    uint8_t stack_buf[4096];
+    size_t buf_cap = sizeof(stack_buf);
+    uint8_t* heap_buf = NULL;
+    if (count > sizeof(stack_buf)) {
+        size_t want_cap = count < 65536U ? count : 65536U;
+        heap_buf = (uint8_t*)malloc(want_cap);
+        if (heap_buf) buf_cap = want_cap;
+    }
+    uint8_t* buf = heap_buf ? heap_buf : stack_buf;
+
+    size_t total = 0;
+    long err = 0;
+    while (total < count) {
+        size_t want = count - total;
+        if (want > buf_cap) want = buf_cap;
+        long nread = offset
+            ? silt_sys_pread64(in_fd, buf, want, cur_off)
+            : silt_sys_read(in_fd, buf, want);
+        if (nread < 0) {
+            err = nread;
+            break;
+        }
+        if (nread == 0) break;
+
+        size_t written = 0;
+        while (written < (size_t)nread) {
+            long nw = silt_sys_write(out_fd, buf + written, (size_t)nread - written);
+            if (nw < 0) {
+                err = nw;
+                break;
+            }
+            if (nw == 0) break;
+            written += (size_t)nw;
+            total += (size_t)nw;
+            if (offset) cur_off += (off_t)nw;
+        }
+        if (written < (size_t)nread) {
+            if (!offset && in_seekable) {
+                (void)silt_sys_lseek(in_fd, -(off_t)((size_t)nread - written), SEEK_CUR);
+            }
+            break;
+        }
+        if ((size_t)nread < want) break;
+    }
+    free(heap_buf);
+    if (offset) *offset = cur_off;
+    return total > 0U ? (long)total : err;
+}
+
+long silt_sys_copy_file_range(int fd_in, off_t* off_in, int fd_out,
+                              off_t* off_out, size_t len, unsigned int flags) {
+    if (flags != 0U) return -EINVAL;
+
+    int in_di = -1, out_di = -1;
+    SiltSysDesc* in_d = silt_sys_fd_acquire(fd_in, &in_di, NULL);
+    if (!in_d) return -EBADF;
+    SiltSysKind in_kind = in_d->kind;
+    int in_flags = in_d->status_flags;
+    off_t in_cur_pos = (off_t)in_d->offset;
+    silt_sys_fd_release(in_di);
+
+    SiltSysDesc* out_d = silt_sys_fd_acquire(fd_out, &out_di, NULL);
+    if (!out_d) return -EBADF;
+    SiltSysKind out_kind = out_d->kind;
+    int out_flags = out_d->status_flags;
+    off_t out_cur_pos = (off_t)out_d->offset;
+    silt_sys_fd_release(out_di);
+
+    if (kind_is_dir(in_kind) || kind_is_dir(out_kind)) return -EISDIR;
+    if ((in_flags & O_ACCMODE) == O_WRONLY || (out_flags & O_ACCMODE) == O_RDONLY
+        || (out_flags & O_APPEND) != 0) {
+        return -EBADF;
+    }
+    if (!kind_is_seekable_file(in_kind) || !kind_is_seekable_file(out_kind)) {
+        return -EINVAL;
+    }
+
+    off_t cur_in = off_in ? *off_in : in_cur_pos;
+    off_t cur_out = off_out ? *off_out : out_cur_pos;
+    if (cur_in < 0 || cur_out < 0) return -EINVAL;
+    if (len == 0U) return 0;
+    if (len > 0x7FFFF000U) len = 0x7FFFF000U;
+
+    if (in_di == out_di) {
+        uint64_t a0 = (uint64_t)cur_in;
+        uint64_t a1 = a0 + (uint64_t)len;
+        uint64_t b0 = (uint64_t)cur_out;
+        uint64_t b1 = b0 + (uint64_t)len;
+        if (a0 < b1 && b0 < a1) return -EINVAL;
+    }
+
+    uint8_t stack_buf[4096];
+    size_t buf_cap = sizeof(stack_buf);
+    uint8_t* heap_buf = NULL;
+    if (len > sizeof(stack_buf)) {
+        size_t want_cap = len < 65536U ? len : 65536U;
+        heap_buf = (uint8_t*)malloc(want_cap);
+        if (heap_buf) buf_cap = want_cap;
+    }
+    uint8_t* buf = heap_buf ? heap_buf : stack_buf;
+
+    size_t total = 0;
+    long err = 0;
+    while (total < len) {
+        size_t want = len - total;
+        if (want > buf_cap) want = buf_cap;
+        long nread = off_in
+            ? silt_sys_pread64(fd_in, buf, want, cur_in)
+            : silt_sys_read(fd_in, buf, want);
+        if (nread < 0) {
+            err = nread;
+            break;
+        }
+        if (nread == 0) break;
+
+        size_t written = 0;
+        while (written < (size_t)nread) {
+            long nw = off_out
+                ? silt_sys_pwrite64(fd_out, buf + written, (size_t)nread - written, cur_out)
+                : silt_sys_write(fd_out, buf + written, (size_t)nread - written);
+            if (nw < 0) {
+                err = nw;
+                break;
+            }
+            if (nw == 0) break;
+            written += (size_t)nw;
+            total += (size_t)nw;
+            if (off_in) cur_in += (off_t)nw;
+            if (off_out) cur_out += (off_t)nw;
+        }
+        if (written < (size_t)nread) {
+            if (!off_in) {
+                (void)silt_sys_lseek(fd_in, -(off_t)((size_t)nread - written), SEEK_CUR);
+            }
+            break;
+        }
+        if ((size_t)nread < want) break;
+    }
+    free(heap_buf);
+    if (off_in) *off_in = cur_in;
+    if (off_out) *off_out = cur_out;
+    return total > 0U ? (long)total : err;
 }
 
 long silt_sys_fstatfs(int fd, struct statfs* buf) {

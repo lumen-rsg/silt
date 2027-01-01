@@ -6,6 +6,26 @@
 #include <sys/resource.h>
 
 static uint32_t g_sys_handle;
+static SiltSysLock g_rt_lock;
+static int g_rt_synced;
+static uint64_t g_rt_base_ns;
+static uint64_t g_rt_base_mono_ns;
+static uint64_t g_rt_last_probe_mono_ns;
+static volatile uint32_t g_sleep_event;
+
+static SiltSysLock g_itimer_lock;
+static int g_itimer_armed;
+static uint64_t g_itimer_deadline_ns;
+static uint64_t g_itimer_interval_ns;
+static uint32_t g_itimer_wake_ev;
+static int g_itimer_thread_started;
+
+#define SILT_RT_FALLBACK_EPOCH_NS (1796601600ULL * 1000000000ULL)
+#define SILT_RT_REFRESH_SYNCED_NS 1000000000ULL
+#define SILT_RT_REFRESH_RETRY_NS  250000000ULL
+#define SILT_RLIMIT_STACK_DEFAULT (4U * 1024U * 1024U)
+#define SILT_RLIMIT_STACK_MAX     (8U * 1024U * 1024U)
+static rlim_t g_rlimit_stack_cur = SILT_RLIMIT_STACK_DEFAULT;
 
 static uint32_t system_handle(void) {
     if (g_sys_handle) return g_sys_handle;
@@ -105,38 +125,41 @@ long silt_sys_clock_gettime(clockid_t clk_id, struct timespec* tp) {
     uint64_t mono = now_ns_mode(coarse);
     uint64_t ns = mono;
     if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
-        static int g_rt_init;
-        static uint64_t g_rt_base_ns;
-        static uint64_t g_rt_base_mono_ns;
-        if (__builtin_expect(__atomic_load_n(&g_rt_init, __ATOMIC_ACQUIRE) != 2, 0)) {
-            uint64_t base_rt = 0;
-            uint64_t base_mono = 0;
+        silt_sys_lock(&g_rt_lock);
+        uint64_t base_rt = g_rt_base_ns;
+        uint64_t base_mono = g_rt_base_mono_ns;
+        uint64_t last_probe = g_rt_last_probe_mono_ns;
+        int synced = g_rt_synced;
+        silt_sys_unlock(&g_rt_lock);
+
+        uint64_t interval = synced ? SILT_RT_REFRESH_SYNCED_NS : SILT_RT_REFRESH_RETRY_NS;
+        int need_refresh = (base_rt == 0ULL)
+            || (mono >= last_probe && (mono - last_probe) >= interval);
+        if (need_refresh) {
+            uint64_t fresh_rt = 0;
             uint32_t sys_h = system_handle();
             if (sys_h) {
                 uint64_t rt = sys_rpc(sys_h, SYSTEM_RPC_REALTIME_NS, 0, 0);
-                if ((int64_t)rt > 0) {
-                    base_rt = rt;
-                    base_mono = mono;
-                }
+                if ((int64_t)rt > 0) fresh_rt = rt;
             }
-            if (base_rt == 0) {
-                base_rt = 1796601600ULL * 1000000000ULL;
-                base_mono = 0;
+            uint64_t sample_mono = now_ns_mode(0);
+            silt_sys_lock(&g_rt_lock);
+            g_rt_last_probe_mono_ns = sample_mono;
+            if (fresh_rt > 0ULL) {
+                g_rt_base_ns = fresh_rt;
+                g_rt_base_mono_ns = sample_mono;
+                g_rt_synced = 1;
+            } else if (g_rt_base_ns == 0ULL) {
+                g_rt_base_ns = SILT_RT_FALLBACK_EPOCH_NS;
+                g_rt_base_mono_ns = 0ULL;
             }
-            int expected = 0;
-            if (__atomic_compare_exchange_n(&g_rt_init, &expected, 1, 0,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                g_rt_base_ns = base_rt;
-                g_rt_base_mono_ns = base_mono;
-                __atomic_store_n(&g_rt_init, 2, __ATOMIC_RELEASE);
-            } else {
-                while (__atomic_load_n(&g_rt_init, __ATOMIC_ACQUIRE) != 2) {
-                    sys_yield();
-                }
-            }
+            base_rt = g_rt_base_ns;
+            base_mono = g_rt_base_mono_ns;
+            silt_sys_unlock(&g_rt_lock);
+            mono = sample_mono;
         }
-        uint64_t delta = mono >= g_rt_base_mono_ns ? (mono - g_rt_base_mono_ns) : 0;
-        ns = g_rt_base_ns + delta;
+        uint64_t delta = mono >= base_mono ? (mono - base_mono) : 0ULL;
+        ns = base_rt + delta;
     }
     tp->tv_sec = (time_t)(ns / 1000000000ULL);
     tp->tv_nsec = (long)(ns % 1000000000ULL);
@@ -160,15 +183,60 @@ long silt_sys_clock_getres(clockid_t clk_id, struct timespec* res) {
     return 0;
 }
 
+static uint32_t sleep_event_handle(void) {
+    uint32_t ev = __atomic_load_n(&g_sleep_event, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(ev != NEVA_INVALID_HANDLE, 1)) return ev;
+    int64_t created = sys_event_create(0, UINT64_MAX);
+    if (created <= 0 || created > UINT32_MAX) return NEVA_INVALID_HANDLE;
+    uint32_t fresh = (uint32_t)created;
+    (void)sys_handle_set_flags(fresh, HANDLE_FLAG_CLOEXEC);
+    uint32_t expected = NEVA_INVALID_HANDLE;
+    if (!__atomic_compare_exchange_n(&g_sleep_event, &expected, fresh, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        (void)sys_handle_close(fresh);
+        return expected;
+    }
+    return fresh;
+}
+
 long silt_sys_nanosleep(const struct timespec* req, struct timespec* rem) {
     if (!req) return -EFAULT;
     if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
         return -EINVAL;
     }
-    uint64_t ms = (uint64_t)req->tv_sec * 1000ULL
-        + ((uint64_t)req->tv_nsec + 999999ULL) / 1000000ULL;
-    if (ms == 0 && (req->tv_sec > 0 || req->tv_nsec > 0)) ms = 1;
-    if (ms > 0) sys_sleep((uint32_t)(ms > UINT32_MAX ? UINT32_MAX : ms));
+    if (req->tv_sec == 0 && req->tv_nsec == 0) {
+        if (rem) {
+            rem->tv_sec = 0;
+            rem->tv_nsec = 0;
+        }
+        return 0;
+    }
+    uint64_t dur_ns;
+    if ((uint64_t)req->tv_sec >= (UINT64_MAX - 1000000000ULL) / 1000000000ULL) {
+        dur_ns = UINT64_MAX - 1ULL;
+    } else {
+        dur_ns = (uint64_t)req->tv_sec * 1000000000ULL + (uint64_t)req->tv_nsec;
+    }
+    uint64_t epoch = sys_signal_epoch();
+    uint64_t now = silt_sys_now_ns();
+    uint64_t deadline = (UINT64_MAX - now < dur_ns) ? UINT64_MAX : (now + dur_ns);
+    uint32_t ev = sleep_event_handle();
+    if (ev != NEVA_INVALID_HANDLE) {
+        NevaStatus st = sys_event_wait_epoch(ev, deadline, epoch);
+        if (st == NEVA_STATUS_INTERRUPTED || sys_signal_epoch() != epoch) {
+            if (rem) {
+                uint64_t after = silt_sys_now_ns();
+                uint64_t left = (deadline != UINT64_MAX && deadline > after)
+                    ? (deadline - after) : 0ULL;
+                rem->tv_sec = (time_t)(left / 1000000000ULL);
+                rem->tv_nsec = (long)(left % 1000000000ULL);
+            }
+            return -EINTR;
+        }
+    } else {
+        uint64_t ms = (dur_ns + 999999ULL) / 1000000ULL;
+        if (ms > 0ULL) sys_sleep((uint32_t)(ms > UINT32_MAX ? UINT32_MAX : ms));
+    }
     if (rem) {
         rem->tv_sec = 0;
         rem->tv_nsec = 0;
@@ -212,15 +280,201 @@ long silt_sys_gettimeofday(struct timeval* tv, void* tz) {
     return 0;
 }
 
-long silt_sys_setitimer(int which, const struct itimerval* new_v,
-                        struct itimerval* old_v) {
-    (void)which;
-    (void)new_v;
-    if (old_v) {
-        size_t sz = sizeof(time_t) > sizeof(long)
-            ? (4U * sizeof(long)) : sizeof(*old_v);
-        memset(old_v, 0, sz);
+static void read_itimerval_abi(const void* src, int64_t* isec, int64_t* iusec,
+                               int64_t* vsec, int64_t* vusec) {
+    if (sizeof(time_t) > sizeof(long)) {
+        long raw[4];
+        memcpy(raw, src, sizeof(raw));
+        *isec = (int64_t)raw[0];
+        *iusec = (int64_t)raw[1];
+        *vsec = (int64_t)raw[2];
+        *vusec = (int64_t)raw[3];
+    } else {
+        struct itimerval iv;
+        memcpy(&iv, src, sizeof(iv));
+        *isec = (int64_t)iv.it_interval.tv_sec;
+        *iusec = (int64_t)iv.it_interval.tv_usec;
+        *vsec = (int64_t)iv.it_value.tv_sec;
+        *vusec = (int64_t)iv.it_value.tv_usec;
     }
+}
+
+static void write_itimerval_abi(void* dst, uint64_t interval_ns, uint64_t rem_ns) {
+    uint64_t isec = interval_ns / 1000000000ULL;
+    uint64_t iusec = (interval_ns % 1000000000ULL) / 1000ULL;
+    uint64_t vsec = rem_ns / 1000000000ULL;
+    uint64_t vusec = (rem_ns % 1000000000ULL + 999ULL) / 1000ULL;
+    if (vusec >= 1000000ULL) {
+        vsec++;
+        vusec -= 1000000ULL;
+    }
+    if (sizeof(time_t) > sizeof(long)) {
+        long raw[4] = {
+            (long)isec, (long)iusec, (long)vsec, (long)vusec,
+        };
+        memcpy(dst, raw, sizeof(raw));
+    } else {
+        struct itimerval iv;
+        iv.it_interval.tv_sec = (time_t)isec;
+        iv.it_interval.tv_usec = (suseconds_t)iusec;
+        iv.it_value.tv_sec = (time_t)vsec;
+        iv.it_value.tv_usec = (suseconds_t)vusec;
+        memcpy(dst, &iv, sizeof(iv));
+    }
+}
+
+static void __attribute__((noreturn)) itimer_watcher_entry(void* arg) {
+    (void)arg;
+    // Block all signals on this internal daemon thread so SIGALRM and user
+    // signals are always delivered to application threads with full musl TLS.
+    (void)silt_neva_signal_mask(0 /* SIG_BLOCK */, ~0ULL);
+    for (;;) {
+        silt_sys_lock(&g_itimer_lock);
+        uint32_t wake_ev = g_itimer_wake_ev;
+        silt_sys_unlock(&g_itimer_lock);
+        if (!wake_ev) sys_thread_exit(0, 0, 0);
+
+        while (sys_event_wait(wake_ev, 0, EVENT_WAIT_NONBLOCK) == NEVA_STATUS_OK) {}
+
+        silt_sys_lock(&g_itimer_lock);
+        int armed = g_itimer_armed;
+        uint64_t deadline = g_itimer_deadline_ns;
+        int fire = 0;
+        if (armed) {
+            uint64_t now = silt_sys_now_ns();
+            if (now >= deadline) {
+                fire = 1;
+                if (g_itimer_interval_ns > 0ULL) {
+                    uint64_t next_dl = deadline + g_itimer_interval_ns;
+                    if (next_dl <= now) next_dl = now + g_itimer_interval_ns;
+                    g_itimer_deadline_ns = next_dl;
+                } else {
+                    g_itimer_armed = 0;
+                    g_itimer_deadline_ns = 0ULL;
+                }
+            }
+        }
+        silt_sys_unlock(&g_itimer_lock);
+
+        if (fire) {
+            (void)silt_sys_kill((pid_t)sys_getpid(), SIGALRM);
+            continue;
+        }
+        (void)sys_event_wait(
+            wake_ev, armed ? deadline : NEVA_DEADLINE_INFINITE, 0);
+    }
+}
+
+static int itimer_ensure_watcher_locked(void) {
+    if (g_itimer_thread_started) return 0;
+    if (!g_itimer_wake_ev) {
+        int64_t ev = sys_event_create(0, UINT64_MAX);
+        if (ev <= 0 || ev > UINT32_MAX) return -ENOMEM;
+        g_itimer_wake_ev = (uint32_t)ev;
+        (void)sys_handle_set_flags(g_itimer_wake_ev, HANDLE_FLAG_CLOEXEC);
+    }
+    const size_t stack_bytes = 4U * USER_PAGE_SIZE;
+    int64_t stack_map = sys_mmap_raw(
+        NULL, stack_bytes, VM_PROT_READ | VM_PROT_WRITE,
+        VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
+        NEVA_INVALID_HANDLE, 0);
+    if (stack_map < (int64_t)USER_MMAP_BASE) return -ENOMEM;
+    uintptr_t sp = ((uintptr_t)stack_map + stack_bytes) & ~(uintptr_t)15U;
+    NevaThreadCreateV1 req = {
+        .magic = NEVA_THREAD_CREATE_MAGIC,
+        .version = NEVA_THREAD_CREATE_VERSION,
+        .size = sizeof(req),
+        .flags = 0,
+        .entry = (uintptr_t)itimer_watcher_entry,
+        .stack = sp,
+        .arg = 0,
+        .tls_base = 0,
+        .parent_tid_va = 0,
+        .clear_tid_va = 0,
+    };
+    int64_t tid = sys_thread_create(&req);
+    if (tid <= 0) {
+        (void)sys_munmap((void*)(uintptr_t)stack_map, stack_bytes);
+        return -EAGAIN;
+    }
+    g_itimer_thread_started = 1;
+    return 0;
+}
+
+long silt_sys_getitimer(int which, void* old_v) {
+    if (which != ITIMER_REAL && which != ITIMER_VIRTUAL && which != ITIMER_PROF) {
+        return -EINVAL;
+    }
+    if (!old_v) return -EFAULT;
+    if (which != ITIMER_REAL) {
+        write_itimerval_abi(old_v, 0ULL, 0ULL);
+        return 0;
+    }
+    silt_sys_lock(&g_itimer_lock);
+    int armed = g_itimer_armed;
+    uint64_t deadline = g_itimer_deadline_ns;
+    uint64_t interval = g_itimer_interval_ns;
+    silt_sys_unlock(&g_itimer_lock);
+
+    uint64_t rem = 0ULL;
+    if (armed) {
+        uint64_t now = silt_sys_now_ns();
+        rem = deadline > now ? (deadline - now) : 1000ULL;
+    }
+    write_itimerval_abi(old_v, interval, rem);
+    return 0;
+}
+
+long silt_sys_setitimer(int which, const void* new_v, void* old_v) {
+    if (which != ITIMER_REAL && which != ITIMER_VIRTUAL && which != ITIMER_PROF) {
+        return -EINVAL;
+    }
+    int64_t isec = 0, iusec = 0, vsec = 0, vusec = 0;
+    if (new_v) {
+        read_itimerval_abi(new_v, &isec, &iusec, &vsec, &vusec);
+        if (isec < 0 || vsec < 0
+            || iusec < 0 || iusec >= 1000000
+            || vusec < 0 || vusec >= 1000000) {
+            return -EINVAL;
+        }
+    }
+    if (which != ITIMER_REAL) {
+        if (old_v) write_itimerval_abi(old_v, 0ULL, 0ULL);
+        return 0;
+    }
+
+    uint64_t now = silt_sys_now_ns();
+    uint64_t new_val_ns = (uint64_t)vsec * 1000000000ULL + (uint64_t)vusec * 1000ULL;
+    uint64_t new_int_ns = (uint64_t)isec * 1000000000ULL + (uint64_t)iusec * 1000ULL;
+
+    silt_sys_lock(&g_itimer_lock);
+    uint64_t prev_interval = g_itimer_interval_ns;
+    uint64_t prev_rem = 0ULL;
+    if (g_itimer_armed) {
+        prev_rem = g_itimer_deadline_ns > now ? (g_itimer_deadline_ns - now) : 1000ULL;
+    }
+    int start_rc = 0;
+    if (new_v) {
+        if (new_val_ns > 0ULL) {
+            start_rc = itimer_ensure_watcher_locked();
+            if (start_rc == 0) {
+                g_itimer_armed = 1;
+                g_itimer_deadline_ns = (UINT64_MAX - now < new_val_ns)
+                    ? UINT64_MAX : (now + new_val_ns);
+                g_itimer_interval_ns = new_int_ns;
+            }
+        } else {
+            g_itimer_armed = 0;
+            g_itimer_deadline_ns = 0ULL;
+            g_itimer_interval_ns = 0ULL;
+        }
+    }
+    uint32_t wake_ev = g_itimer_wake_ev;
+    silt_sys_unlock(&g_itimer_lock);
+
+    if (start_rc < 0) return start_rc;
+    if (wake_ev) (void)sys_event_signal(wake_ev, 1);
+    if (old_v) write_itimerval_abi(old_v, prev_interval, prev_rem);
     return 0;
 }
 
@@ -274,6 +528,20 @@ static volatile uint32_t g_cached_cpu_count;
 
 void silt_sys_time_after_fork_child(void) {
     silt_sys_lock_reset(&g_hostname_lock);
+    silt_sys_lock_reset(&g_rt_lock);
+    silt_sys_lock_reset(&g_itimer_lock);
+    // POSIX: interval timers are NOT inherited across fork().
+    g_itimer_armed = 0;
+    g_itimer_deadline_ns = 0ULL;
+    g_itimer_interval_ns = 0ULL;
+    g_itimer_thread_started = 0;
+    if (g_itimer_wake_ev) {
+        (void)sys_handle_close(g_itimer_wake_ev);
+        g_itimer_wake_ev = NEVA_INVALID_HANDLE;
+    }
+    uint32_t sev = __atomic_exchange_n(
+        &g_sleep_event, NEVA_INVALID_HANDLE, __ATOMIC_ACQ_REL);
+    if (sev != NEVA_INVALID_HANDLE) (void)sys_handle_close(sev);
 }
 
 uint32_t silt_sys_cached_cpu_count(void) {
@@ -380,17 +648,24 @@ long silt_sys_uname(struct utsname* buf) {
 long silt_sys_prlimit64(pid_t pid, unsigned int resource, const void* new_rlim,
                         void* old_rlim) {
     (void)pid;
-    (void)new_rlim;
     if (old_rlim) {
         struct rlimit r = { .rlim_cur = RLIM_INFINITY, .rlim_max = RLIM_INFINITY };
         if (resource == RLIMIT_NOFILE) {
             r.rlim_cur = SILT_SYS_FD_MAX;
             r.rlim_max = SILT_SYS_FD_MAX;
         } else if (resource == RLIMIT_STACK) {
-            r.rlim_cur = 1024U * 1024U;
-            r.rlim_max = 1024U * 1024U;
+            r.rlim_cur = g_rlimit_stack_cur;
+            r.rlim_max = SILT_RLIMIT_STACK_MAX;
         }
         memcpy(old_rlim, &r, sizeof(r));
+    }
+    if (new_rlim && resource == RLIMIT_STACK) {
+        struct rlimit nr;
+        memcpy(&nr, new_rlim, sizeof(nr));
+        if (nr.rlim_cur > nr.rlim_max) return -EINVAL;
+        if (nr.rlim_cur != RLIM_INFINITY && nr.rlim_cur <= SILT_RLIMIT_STACK_MAX) {
+            g_rlimit_stack_cur = nr.rlim_cur;
+        }
     }
     return 0;
 }

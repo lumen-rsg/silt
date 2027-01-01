@@ -705,6 +705,10 @@ static void desc_close_detached(SiltSysDesc* d) {
         silt_sys_socket_close_id((int)d->handle);
     } else if (d->kind == SILT_SYS_UNIX_LISTEN) {
         silt_sys_unix_close_listener(d);
+    } else if (d->kind == SILT_SYS_UNIX_DGRAM) {
+        silt_sys_unix_close_dgram(d);
+    } else if (d->kind == SILT_SYS_NETLINK) {
+        silt_sys_netlink_close(d);
     } else if (d->kind == SILT_SYS_TIMERFD) {
         silt_sys_timerfd_release(d->handle);
     } else if (d->kind == SILT_SYS_EPOLL) {
@@ -2016,6 +2020,7 @@ static long fd_read_desc(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov)
     int status_flags = d->status_flags;
     SiltSysKind kind = d->kind;
     uint32_t handle = d->handle;
+    uint8_t sock_type = d->sock_type;
     uint64_t rcv_timeo_us = d->rcv_timeo_us;
     silt_sys_unlock(&g_silt_fd_lock);
 
@@ -2035,9 +2040,16 @@ static long fd_read_desc(SiltSysDesc* d, void* buf, size_t count, off_t* off_ov)
         case SILT_SYS_PIPE_READ:
             return silt_sys_stream_io(handle, status_flags, buf, count, 0);
         case SILT_SYS_SOCKETPAIR:
+            if (sock_type != 0 && sock_type != SOCK_STREAM) {
+                return silt_sys_unix_seqpacket_io(d, buf, count, 0);
+            }
             return silt_sys_stream_io_timeout(
                 handle, status_flags, buf, count, 0,
                 fd_timeo_us_to_ns(rcv_timeo_us));
+        case SILT_SYS_UNIX_DGRAM:
+            return silt_sys_unix_dgram_io(d, buf, count, 0);
+        case SILT_SYS_NETLINK:
+            return silt_sys_netlink_read(d, buf, count);
         case SILT_SYS_SOCKET:
             return silt_sys_socket_read_id_timeout(
                 (int)handle, status_flags, buf, count,
@@ -2078,12 +2090,16 @@ static long fd_write_desc(SiltSysDesc* d, const void* buf, size_t count, off_t* 
     SiltSysKind kind = d->kind;
     uint32_t handle = d->handle;
     uint32_t aux_handle = d->aux_handle;
+    uint8_t sock_type = d->sock_type;
     uint64_t snd_timeo_us = d->snd_timeo_us;
     silt_sys_unlock(&g_silt_fd_lock);
 
     if ((status_flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (!buf && count > 0) return -EFAULT;
-    if (count == 0) return 0;
+    if (count == 0 && kind != SILT_SYS_UNIX_DGRAM
+        && !(kind == SILT_SYS_SOCKETPAIR && sock_type != 0 && sock_type != SOCK_STREAM)) {
+        return 0;
+    }
 
     switch (kind) {
         case SILT_SYS_NULL:
@@ -2100,9 +2116,17 @@ static long fd_write_desc(SiltSysDesc* d, const void* buf, size_t count, off_t* 
             return silt_sys_stream_io(handle, status_flags,
                                       (void*)(uintptr_t)buf, count, 1);
         case SILT_SYS_SOCKETPAIR:
+            if (sock_type != 0 && sock_type != SOCK_STREAM) {
+                return silt_sys_unix_seqpacket_io(
+                    d, (void*)(uintptr_t)buf, count, 1);
+            }
             return silt_sys_stream_io_timeout(
                 aux_handle, status_flags, (void*)(uintptr_t)buf, count, 1,
                 fd_timeo_us_to_ns(snd_timeo_us));
+        case SILT_SYS_UNIX_DGRAM:
+            return silt_sys_unix_dgram_io(d, (void*)(uintptr_t)buf, count, 1);
+        case SILT_SYS_NETLINK:
+            return silt_sys_netlink_write(d, buf, count);
         case SILT_SYS_SOCKET:
             return silt_sys_socket_write_id_timeout(
                 (int)handle, status_flags, buf, count,
@@ -2412,6 +2436,10 @@ long silt_sys_ioctl(int fd, unsigned long req, long arg) {
     else if (d->kind == SILT_SYS_SND_DSP || d->kind == SILT_SYS_SND_MIXER
              || d->kind == SILT_SYS_SND_STAT) {
         rc = silt_sys_snd_ioctl(d, req, arg);
+    } else if (d->kind == SILT_SYS_SOCKET || d->kind == SILT_SYS_UNIX_UNBOUND
+               || d->kind == SILT_SYS_UNIX_LISTEN || d->kind == SILT_SYS_SOCKETPAIR
+               || d->kind == SILT_SYS_UNIX_DGRAM || d->kind == SILT_SYS_NETLINK) {
+        rc = silt_sys_net_ioctl(d, req, arg);
     } else {
         rc = silt_sys_tty_ioctl(fd, d, req, arg);
     }

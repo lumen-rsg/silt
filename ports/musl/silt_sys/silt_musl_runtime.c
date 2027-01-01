@@ -22,7 +22,9 @@ extern int _dl_tls_get_module(size_t index, void** image_out,
                               size_t* align_out, size_t* offset_out);
 extern void _dl_tls_destroy_thread(uintptr_t tp);
 extern void _dl_run_init_arrays(void);
+extern const uintptr_t* _dl_get_auxv(void) __attribute__((__weak__));
 extern void __init_libc(char** envp, char* pn);
+extern hidden long __cancel(void) __attribute__((__weak__));
 
 static uintptr_t g_static_dtv[65] = { 1, 0 };
 static struct tls_module g_silt_tls_mods[64];
@@ -231,7 +233,9 @@ hidden const char __cp_cancel[1] = { 0 };
 
 hidden long __syscall_cp_asm(volatile void* cancel, long nr,
                              long u, long v, long w, long x, long y, long z) {
-    if (cancel && *(const volatile int*)cancel) return -ECANCELED;
+    if (cancel && *(const volatile int*)cancel) {
+        return __cancel ? __cancel() : -ECANCELED;
+    }
     return __silt_syscall(nr, u, v, w, x, y, z);
 }
 
@@ -251,7 +255,7 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
     silt_sys_startup_init(exec_info_addr, &envp, &envc);
 
     // Build contiguous [envp[0..envc-1], NULL, auxv...] for __init_libc().
-    static uintptr_t envp_and_auxv[65 + 24];
+    static uintptr_t envp_and_auxv[65 + 64];
     size_t idx = 0;
     for (size_t i = 0; i < envc && i < 64U; i++) {
         envp_and_auxv[idx++] = (uintptr_t)envp[i];
@@ -276,14 +280,45 @@ void __silt_musl_init_runtime(int argc, char* argv[], uintptr_t exec_info_addr,
     }
 #endif
 
-    envp_and_auxv[idx++] = AT_PAGESZ;  envp_and_auxv[idx++] = USER_PAGE_SIZE;
-    envp_and_auxv[idx++] = AT_RANDOM;  envp_and_auxv[idx++] = (uintptr_t)rand_bytes;
-    envp_and_auxv[idx++] = AT_UID;     envp_and_auxv[idx++] = uid;
-    envp_and_auxv[idx++] = AT_EUID;    envp_and_auxv[idx++] = euid;
-    envp_and_auxv[idx++] = AT_GID;     envp_and_auxv[idx++] = gid;
-    envp_and_auxv[idx++] = AT_EGID;    envp_and_auxv[idx++] = egid;
-    envp_and_auxv[idx++] = AT_SECURE;  envp_and_auxv[idx++] = secure;
-    envp_and_auxv[idx++] = AT_NULL;    envp_and_auxv[idx++] = 0;
+    const uintptr_t* dl_auxv = _dl_get_auxv ? _dl_get_auxv() : NULL;
+    int has_pagesz = 0, has_random = 0, has_uid = 0, has_euid = 0;
+    int has_gid = 0, has_egid = 0, has_secure = 0;
+    if (dl_auxv) {
+        size_t cap = sizeof(envp_and_auxv) / sizeof(envp_and_auxv[0]);
+        size_t max_pairs = (cap > idx + 16U) ? ((cap - idx - 16U) / 2U) : 0U;
+        for (size_t p = 0; p < max_pairs && dl_auxv[p * 2U] != AT_NULL; p++) {
+            uintptr_t tag = dl_auxv[p * 2U];
+            uintptr_t val = dl_auxv[p * 2U + 1U];
+            if (tag == AT_PAGESZ) {
+                has_pagesz = 1;
+                if (!val) val = USER_PAGE_SIZE;
+            } else if (tag == AT_RANDOM) {
+                has_random = 1;
+                if (!val) val = (uintptr_t)rand_bytes;
+            } else if (tag == AT_UID) {
+                has_uid = 1;
+            } else if (tag == AT_EUID) {
+                has_euid = 1;
+            } else if (tag == AT_GID) {
+                has_gid = 1;
+            } else if (tag == AT_EGID) {
+                has_egid = 1;
+            } else if (tag == AT_SECURE) {
+                has_secure = 1;
+                val |= secure;
+            }
+            envp_and_auxv[idx++] = tag;
+            envp_and_auxv[idx++] = val;
+        }
+    }
+    if (!has_pagesz) { envp_and_auxv[idx++] = AT_PAGESZ; envp_and_auxv[idx++] = USER_PAGE_SIZE; }
+    if (!has_random) { envp_and_auxv[idx++] = AT_RANDOM; envp_and_auxv[idx++] = (uintptr_t)rand_bytes; }
+    if (!has_uid)    { envp_and_auxv[idx++] = AT_UID;    envp_and_auxv[idx++] = uid; }
+    if (!has_euid)   { envp_and_auxv[idx++] = AT_EUID;   envp_and_auxv[idx++] = euid; }
+    if (!has_gid)    { envp_and_auxv[idx++] = AT_GID;    envp_and_auxv[idx++] = gid; }
+    if (!has_egid)   { envp_and_auxv[idx++] = AT_EGID;   envp_and_auxv[idx++] = egid; }
+    if (!has_secure) { envp_and_auxv[idx++] = AT_SECURE; envp_and_auxv[idx++] = secure; }
+    envp_and_auxv[idx++] = AT_NULL; envp_and_auxv[idx++] = 0;
 
     char* prog = (argc > 0 && argv && argv[0]) ? argv[0] : (char*)"";
     __init_libc((char**)envp_and_auxv, prog);

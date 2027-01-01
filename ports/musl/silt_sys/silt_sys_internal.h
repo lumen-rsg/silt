@@ -76,6 +76,81 @@ static inline int64_t sys_waitset_wait(uint32_t waitset,
 }
 #endif
 
+#ifndef SYS_TGKILL
+#define SYS_TGKILL          86
+#define SYS_SIGNAL_PENDING  87
+#define SYS_SIGNAL_ALTSTACK 88
+
+#ifndef NEVA_SIGALTSTACK_MAGIC
+#define NEVA_SIGALTSTACK_MAGIC   0x3153414EU // "NAS1"
+#define NEVA_SIGALTSTACK_VERSION 1U
+#define NEVA_SS_ONSTACK          (1U << 0)
+#define NEVA_SS_DISABLE          (1U << 1)
+#define NEVA_MINSIGSTKSZ         4096U
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t sp;
+    uint64_t size_bytes;
+    uint32_t flags;
+    uint32_t reserved;
+} NevaSignalAltStackV1;
+#endif
+
+static inline NevaStatus neva_tgkill(uint32_t tgid, uint32_t tid, int sig) {
+    return (NevaStatus)(int64_t)neva_arch_syscall3(
+        SYS_TGKILL, (uint64_t)tgid, (uint64_t)tid, (uint64_t)(int64_t)sig);
+}
+
+static inline uint64_t neva_signal_pending(void) {
+    return neva_arch_syscall1(SYS_SIGNAL_PENDING, 0ULL);
+}
+
+static inline NevaStatus neva_signal_altstack(const NevaSignalAltStackV1* next,
+                                              NevaSignalAltStackV1* prev) {
+    return (NevaStatus)(int64_t)neva_arch_syscall2(
+        SYS_SIGNAL_ALTSTACK, (uint64_t)(uintptr_t)next,
+        (uint64_t)(uintptr_t)prev);
+}
+
+static inline uint64_t neva_signal_action(int sig, uint64_t handler,
+                                          uint64_t mask, int update,
+                                          uint64_t* old_mask) {
+    NevaArchSyscallRet2 ret = neva_arch_syscall_ret2_4(
+        SYS_SIGNAL_ACTION, (uint64_t)(int64_t)sig, handler, mask,
+        (uint64_t)(int64_t)update);
+    if (old_mask) *old_mask = ret.r1;
+    return ret.r0;
+}
+
+static inline uint64_t silt_neva_signal_mask(uint32_t op, uint64_t mask) {
+    return neva_arch_syscall2(SYS_SIGNAL_MASK, op, mask);
+}
+
+static inline NevaStatus silt_neva_signal_suspend(uint64_t mask) {
+    return (NevaStatus)(int64_t)neva_arch_syscall1(SYS_SIGNAL_SUSPEND, mask);
+}
+#else
+static inline uint64_t silt_neva_signal_mask(uint32_t op, uint64_t mask) {
+    return sys_signal_mask(op, mask);
+}
+
+static inline NevaStatus silt_neva_signal_suspend(uint64_t mask) {
+    return sys_signal_suspend(mask);
+}
+#endif
+
+#ifndef NEVA_FILE_FLAG_SYMLINK
+#define NEVA_FILE_FLAG_SYMLINK (1U << 2)
+#endif
+
+#define SILT_VM_MAP_FIXED              (1U << 6)
+#define SILT_DIRECTORY_RPC_SYMLINK     9U
+#define SILT_DIRECTORY_RPC_SYNC        10U
+#define SILT_REMOTE_FILE_RPC_READLINK  10U
+#define SILT_PTY_SLAVE_RPC_SET_WINDOW  18U
+
 // Capture Neva's native signal numbers before undefining so musl's <signal.h>
 // defines Linux architecture signal numbers without macro redefinition warnings.
 enum {
@@ -102,9 +177,14 @@ enum {
 #undef SIGINT
 #undef SIGQUIT
 #undef SIGILL
+#undef SIGTRAP
+#undef SIGABRT
 #undef SIGBUS
+#undef SIGFPE
 #undef SIGKILL
 #undef SIGSEGV
+#undef SIGPIPE
+#undef SIGALRM
 #undef SIGTERM
 #undef SIGUSR1
 #undef SIGUSR2
@@ -114,6 +194,17 @@ enum {
 #undef SIGTSTP
 #undef SIGTTIN
 #undef SIGTTOU
+#undef SIGXCPU
+#undef SIGXFSZ
+#undef SIGVTALRM
+#undef SIGPROF
+#undef SIGWINCH
+#undef SIGIO
+#undef SIGPWR
+#undef SIGSYS
+#undef SIGRTMIN
+#undef SIGRTMAX
+#undef NSIG
 #undef SIG_DFL
 #undef SIG_IGN
 #undef SIG_ERR
@@ -198,7 +289,14 @@ typedef enum {
     SILT_SYS_SND_DSP,
     SILT_SYS_SND_MIXER,
     SILT_SYS_SND_STAT,
+    SILT_SYS_UNIX_DGRAM,
+    SILT_SYS_NETLINK,
 } SiltSysKind;
+
+#define SILT_SOCK_OPT_REUSEADDR (1U << 0)
+#define SILT_SOCK_OPT_NODELAY   (1U << 1)
+#define SILT_SOCK_OPT_REUSEPORT (1U << 2)
+#define SILT_SOCK_OPT_ABSTRACT  (1U << 3)
 
 typedef struct {
     SiltSysKind kind;
@@ -215,6 +313,10 @@ typedef struct {
     uint8_t lock_id_valid;
     uint8_t handle_cloexec;
     uint8_t no_inline;
+    uint8_t sock_type;
+    uint8_t sock_opts;
+    uint16_t path_len;
+    int32_t last_sock_err;
     uint32_t wait_event;
     uint32_t aux_wait_event;
     uint64_t dir_cookie;
@@ -323,6 +425,10 @@ long silt_sys_ftruncate(int fd, off_t length);
 long silt_sys_truncate(const char* path, off_t length);
 long silt_sys_fallocate(int fd, int mode, off_t offset, off_t len);
 long silt_sys_fsync(int fd);
+long silt_sys_sync(void);
+long silt_sys_sendfile(int out_fd, int in_fd, off_t* offset, size_t count);
+long silt_sys_copy_file_range(int fd_in, off_t* off_in, int fd_out,
+                              off_t* off_out, size_t len, unsigned int flags);
 long silt_sys_fstatfs(int fd, struct statfs* buf);
 long silt_sys_statfs(const char* path, struct statfs* buf);
 long silt_sys_getcwd(char* buf, size_t size);
@@ -405,6 +511,17 @@ long silt_sys_socket_write_id_timeout(int sock_id, int status_flags,
                                       const void* buf, size_t len,
                                       uint64_t timeout_ns);
 void silt_sys_unix_close_listener(SiltSysDesc* desc);
+void silt_sys_unix_close_dgram(SiltSysDesc* desc);
+void silt_sys_netlink_close(SiltSysDesc* desc);
+long silt_sys_unix_dgram_io(SiltSysDesc* desc, void* buf, size_t len, int writing);
+long silt_sys_unix_seqpacket_io(SiltSysDesc* desc, void* buf, size_t len, int writing);
+long silt_sys_netlink_read(SiltSysDesc* desc, void* buf, size_t len);
+long silt_sys_netlink_write(SiltSysDesc* desc, const void* buf, size_t len);
+long silt_sys_net_ioctl(SiltSysDesc* desc, unsigned long req, long arg);
+int silt_sys_unix_dgram_poll_ready(SiltSysDesc* desc, short events,
+                                   short* revents_out, int* waitable_out);
+int silt_sys_netlink_poll_ready(SiltSysDesc* desc, short events,
+                                short* revents_out, int* waitable_out);
 int silt_sys_socket_poll_ready(int sock_id, short events, short* revents_out,
                                int* waitable_out);
 uint32_t silt_sys_socket_dup_wait_event(void);
@@ -445,7 +562,7 @@ uint64_t silt_sys_signalfd_watched_mask(void);
 // Signal number translation (sys_proc.c)
 int silt_linux_to_neva_sig(int linux_sig);
 int silt_neva_to_linux_sig(int neva_sig);
-uint32_t silt_linux_to_neva_sigmask(uint64_t linux_mask);
+uint64_t silt_linux_to_neva_sigmask(uint64_t linux_mask);
 
 // Process & signal syscalls (sys_proc.c)
 long silt_sys_getppid(void);
@@ -462,11 +579,14 @@ long silt_sys_wait4(pid_t pid, int* wstatus, int options, void* rusage);
 long silt_sys_waitid(int which, pid_t upid, siginfo_t* infop,
                      int options, void* rusage);
 long silt_sys_kill(pid_t pid, int sig);
+long silt_sys_tgkill(pid_t tgid, pid_t tid, int sig);
 long silt_sys_rt_sigaction(int sig, const void* act, void* oldact,
                            size_t sigsetsize);
 long silt_sys_rt_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
                              size_t sigsetsize);
 long silt_sys_rt_sigsuspend(const sigset_t* mask, size_t sigsetsize);
+long silt_sys_rt_sigpending(sigset_t* set, size_t sigsetsize);
+long silt_sys_sigaltstack(const stack_t* ss, stack_t* old_ss);
 long silt_sys_setpgid(pid_t pid, pid_t pgid);
 long silt_sys_getpgid(pid_t pid);
 long silt_sys_setsid(void);
@@ -504,8 +624,8 @@ long silt_sys_clock_nanosleep(clockid_t clk_id, int flags,
                               const struct timespec* req, struct timespec* rem);
 long silt_sys_nanosleep(const struct timespec* req, struct timespec* rem);
 long silt_sys_gettimeofday(struct timeval* tv, void* tz);
-long silt_sys_setitimer(int which, const struct itimerval* new_v,
-                        struct itimerval* old_v);
+long silt_sys_setitimer(int which, const void* new_v, void* old_v);
+long silt_sys_getitimer(int which, void* old_v);
 long silt_sys_getrandom(void* buf, size_t buflen, unsigned int flags);
 long silt_sys_uname(struct utsname* buf);
 long silt_sys_sethostname(const char* name, size_t len);

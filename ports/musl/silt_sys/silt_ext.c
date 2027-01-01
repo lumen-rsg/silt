@@ -329,7 +329,7 @@ static inline void silt_cleanup_sync_legacy_global(SiltCleanup* head) {
 
 __attribute__((visibility("default")))
 uint32_t silt_cleanup_begin(SiltCleanup* cleanup) {
-    uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
+    uint32_t mask = (uint32_t)silt_neva_signal_mask(0, UINT32_MAX);
     *cleanup = (SiltCleanup){ .previous = t_silt_cleanup_head };
     t_silt_cleanup_head = cleanup;
     silt_cleanup_sync_legacy_global(cleanup);
@@ -349,7 +349,10 @@ uint32_t silt_cleanup_adopt(SiltCleanup* cleanup, uint32_t handle) {
 
 __attribute__((visibility("default")))
 void silt_cleanup_ready(uint32_t mask) {
-    (void)sys_signal_mask(2, mask);
+    // Preserve blocked real-time signal bits 32..63 while restoring legacy
+    // 32-bit cleanup masks.
+    uint64_t hi = silt_neva_signal_mask(3, 0) & ~0xFFFFFFFFULL;
+    (void)silt_neva_signal_mask(2, hi | (uint64_t)mask);
 }
 
 static void silt_cleanup_pop(void) {
@@ -363,15 +366,15 @@ static void silt_cleanup_pop(void) {
 
 __attribute__((visibility("default")))
 void silt_cleanup_end(SiltCleanup* cleanup) {
-    uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
+    uint64_t mask = silt_neva_signal_mask(0, ~0ULL);
     if (t_silt_cleanup_head != cleanup) sys_exit(127);
     silt_cleanup_pop();
-    silt_cleanup_ready(mask);
+    (void)silt_neva_signal_mask(2, mask);
 }
 
 __attribute__((visibility("default")))
 void silt_cleanup_unwind(SiltCleanup* checkpoint) {
-    uint32_t mask = (uint32_t)sys_signal_mask(0, UINT32_MAX);
+    uint64_t mask = silt_neva_signal_mask(0, ~0ULL);
     SiltCleanup* cursor = t_silt_cleanup_head;
     while (cursor && cursor != checkpoint) cursor = cursor->previous;
     if (cursor != checkpoint) {
@@ -381,7 +384,7 @@ void silt_cleanup_unwind(SiltCleanup* checkpoint) {
         checkpoint = NULL;
     }
     while (t_silt_cleanup_head != checkpoint) silt_cleanup_pop();
-    silt_cleanup_ready(mask);
+    (void)silt_neva_signal_mask(2, mask);
 }
 
 __attribute__((visibility("default")))

@@ -15,12 +15,15 @@ typedef struct {
     int fd;
     int desc_idx;
     uint32_t events;
+    uint32_t last_revents;
     epoll_data_t data;
     int16_t ws_slot;
     int16_t ws_aux_slot;
     uint8_t is_timerfd;
     uint8_t untracked;
     uint8_t need_check;
+    uint8_t et_suppressed;
+    uint8_t oneshot_disabled;
     uint32_t wake_gen;
 } SiltEpollEntry;
 
@@ -64,15 +67,60 @@ static volatile uint32_t g_epoll_active_count;
 static SiltTimerInst g_timers[SILT_TIMER_MAX];
 static SiltSfdInst g_sfds[SILT_SFD_MAX];
 static volatile uint32_t g_sfd_active_count;
-static volatile uint64_t g_sfd_pending;
+// Split into two 32-bit atomic words so MIPS32 links without 64-bit
+// __atomic_fetch_{or,and}_8 helpers and signal-handler delivery stays lock-free.
+static volatile uint32_t g_sfd_pending_lo;
+static volatile uint32_t g_sfd_pending_hi;
 static SiltSysLock g_event_lock;
+
+static inline uint64_t sfd_pending_load(void) {
+    uint32_t lo = __atomic_load_n(&g_sfd_pending_lo, __ATOMIC_ACQUIRE);
+    uint32_t hi = __atomic_load_n(&g_sfd_pending_hi, __ATOMIC_ACQUIRE);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline void sfd_pending_set_sig(int sig) {
+    unsigned int idx = (unsigned int)(sig - 1);
+    if (idx < 32U) {
+        (void)__atomic_fetch_or(&g_sfd_pending_lo, 1U << idx, __ATOMIC_RELEASE);
+    } else if (idx < 64U) {
+        (void)__atomic_fetch_or(
+            &g_sfd_pending_hi, 1U << (idx - 32U), __ATOMIC_RELEASE);
+    }
+}
+
+static inline void sfd_pending_clear_sig(int sig) {
+    unsigned int idx = (unsigned int)(sig - 1);
+    if (idx < 32U) {
+        (void)__atomic_fetch_and(&g_sfd_pending_lo, ~(1U << idx), __ATOMIC_ACQ_REL);
+    } else if (idx < 64U) {
+        (void)__atomic_fetch_and(
+            &g_sfd_pending_hi, ~(1U << (idx - 32U)), __ATOMIC_ACQ_REL);
+    }
+}
 
 static short epoll_to_poll_events(uint32_t ev) {
     short pev = 0;
     if (ev & EPOLLIN) pev |= POLLIN;
     if (ev & EPOLLOUT) pev |= POLLOUT;
     if (ev & EPOLLPRI) pev |= POLLPRI;
+#ifdef EPOLLRDHUP
+    if (ev & EPOLLRDHUP) pev |= POLLRDHUP;
+#endif
     return pev;
+}
+
+static uint32_t poll_to_epoll_events(short pev) {
+    uint32_t rev = 0;
+    if (pev & POLLIN) rev |= EPOLLIN;
+    if (pev & POLLOUT) rev |= EPOLLOUT;
+    if (pev & POLLPRI) rev |= EPOLLPRI;
+#ifdef EPOLLRDHUP
+    if (pev & POLLRDHUP) rev |= EPOLLRDHUP;
+#endif
+    if (pev & POLLHUP) rev |= EPOLLHUP;
+    if (pev & POLLERR) rev |= EPOLLERR;
+    return rev;
 }
 
 static int16_t epoll_ws_attach_locked(SiltEpollInst* inst, uint32_t src_ev,
@@ -164,12 +212,15 @@ static void epoll_entry_add_locked(SiltEpollInst* inst, int fd, int desc_idx,
         .fd = fd,
         .desc_idx = desc_idx,
         .events = events,
+        .last_revents = 0U,
         .data = data,
         .ws_slot = ws_slot,
         .ws_aux_slot = ws_aux_slot,
         .is_timerfd = is_timerfd,
         .untracked = untracked,
         .need_check = 1U,
+        .et_suppressed = 0U,
+        .oneshot_disabled = 0U,
         .wake_gen = inst->wake_gen,
     };
 }
@@ -207,7 +258,7 @@ static void sfd_signal_catcher(int neva_sig) {
     int sig = silt_neva_to_linux_sig(neva_sig);
     if (sig <= 0 || sig >= 64) return;
     uint64_t bit = 1ULL << (unsigned int)(sig - 1);
-    g_sfd_pending |= bit;
+    sfd_pending_set_sig(sig);
     for (uint32_t i = 0; i < SILT_SFD_MAX; i++) {
         if (g_sfds[i].active && (g_sfds[i].mask_bits & bit) != 0
             && g_sfds[i].event_handle) {
@@ -624,14 +675,16 @@ long silt_sys_signalfd4(int fd, const sigset_t* mask, size_t sigsetsize,
         silt_sys_unlock(&g_event_lock);
     }
 
-    for (int sig = 1; sig < 32; sig++) {
+    for (int sig = 1; sig < 64; sig++) {
         if ((m & (1ULL << (unsigned int)(sig - 1))) != 0) {
-            (void)sys_signal_action(
-                silt_linux_to_neva_sig(sig),
-                (sighandler_t)(uintptr_t)sfd_signal_catcher, 0, 1, NULL);
+            int ns = silt_linux_to_neva_sig(sig);
+            if (ns > 0 && ns < 64) {
+                (void)neva_signal_action(
+                    ns, (uint64_t)(uintptr_t)sfd_signal_catcher, 0, 1, NULL);
+            }
         }
     }
-    if ((g_sfd_pending & m) != 0 && ev_handle) {
+    if ((sfd_pending_load() & m) != 0 && ev_handle) {
         (void)sys_event_signal(ev_handle, 1);
     }
     if (pinned_di >= 0) silt_sys_fd_release(pinned_di);
@@ -651,25 +704,26 @@ long silt_sys_signalfd_read(SiltSysDesc* d, void* buf, size_t len) {
     uint32_t ev_handle = g_sfds[d->handle - 1U].event_handle;
     silt_sys_unlock(&g_event_lock);
 
-    uint64_t avail = g_sfd_pending & mask_bits;
+    uint64_t avail = sfd_pending_load() & mask_bits;
     if (avail == 0) {
         if (d->status_flags & O_NONBLOCK) return -EAGAIN;
-        while ((g_sfd_pending & mask_bits) == 0) {
+        while ((sfd_pending_load() & mask_bits) == 0) {
             if (ev_handle) {
                 (void)sys_event_wait(ev_handle, NEVA_DEADLINE_INFINITE, 0);
             } else {
                 sys_sleep(5);
             }
         }
-        avail = g_sfd_pending & mask_bits;
+        avail = sfd_pending_load() & mask_bits;
     }
 
     int sig = 1;
-    while (sig < 32 && (avail & (1ULL << (unsigned int)(sig - 1))) == 0) sig++;
-    if (sig >= 32) return -EAGAIN;
+    while (sig < 64 && (avail & (1ULL << (unsigned int)(sig - 1))) == 0) sig++;
+    if (sig >= 64) return -EAGAIN;
 
-    g_sfd_pending &= ~(1ULL << (unsigned int)(sig - 1));
-    if ((g_sfd_pending & mask_bits) == 0 && ev_handle) {
+    sfd_pending_clear_sig(sig);
+    if ((sfd_pending_load() & mask_bits) == 0
+        && ev_handle) {
         while (sys_event_wait(ev_handle, 0, EVENT_WAIT_NONBLOCK) == NEVA_STATUS_OK) {}
     }
 
@@ -689,11 +743,11 @@ static size_t snapshot_epoll_children(uint32_t ep_handle,
     if (inst && inst->active) {
         for (uint16_t k = 0; k < inst->active_count; k++) {
             int i = (int)inst->active_fds[k];
-            if (!inst->entries[i].in_use || inst->entries[i].events == 0) continue;
-            short pev = 0;
-            if (inst->entries[i].events & EPOLLIN) pev |= POLLIN;
-            if (inst->entries[i].events & EPOLLOUT) pev |= POLLOUT;
-            if (inst->entries[i].events & EPOLLPRI) pev |= POLLPRI;
+            if (!inst->entries[i].in_use || inst->entries[i].oneshot_disabled
+                || inst->entries[i].events == 0) {
+                continue;
+            }
+            short pev = epoll_to_poll_events(inst->entries[i].events);
             if (pev != 0) {
                 out[n++] = (struct pollfd){ .fd = inst->entries[i].fd, .events = pev };
             }
@@ -731,7 +785,12 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
             else {
                 if ((events & POLLIN) && (res.value & NEVA_TTY_READY_READABLE)) rev |= POLLIN;
                 if ((events & POLLOUT) && (res.value & NEVA_TTY_READY_WRITABLE)) rev |= POLLOUT;
-                if (res.value & NEVA_TTY_READY_HUNG_UP) rev |= POLLHUP;
+                if (res.value & NEVA_TTY_READY_HUNG_UP) {
+                    rev |= POLLHUP;
+#ifdef POLLRDHUP
+                    if (events & POLLRDHUP) rev |= POLLRDHUP;
+#endif
+                }
             }
             waitable = 1;
             break;
@@ -744,7 +803,12 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
             else {
                 if ((events & POLLIN) && (res.value & NEVA_TTY_READY_READABLE)) rev |= POLLIN;
                 if ((events & POLLOUT) && (res.value & NEVA_TTY_READY_WRITABLE)) rev |= POLLOUT;
-                if (res.value & NEVA_TTY_READY_HUNG_UP) rev |= POLLHUP;
+                if (res.value & NEVA_TTY_READY_HUNG_UP) {
+                    rev |= POLLHUP;
+#ifdef POLLRDHUP
+                    if (events & POLLRDHUP) rev |= POLLRDHUP;
+#endif
+                }
             }
             waitable = 1;
             break;
@@ -758,22 +822,35 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
                 if ((events & POLLIN) && (r & NEVA_BYTE_STREAM_READABLE)) rev |= POLLIN;
                 if ((events & POLLOUT) && (r & NEVA_BYTE_STREAM_WRITABLE)) rev |= POLLOUT;
                 if (r & NEVA_BYTE_STREAM_PEER_CLOSED) {
-                    rev |= (d->kind == SILT_SYS_PIPE_WRITE) ? POLLERR : POLLHUP;
+                    if (d->kind == SILT_SYS_PIPE_WRITE) {
+                        rev |= POLLERR;
+                    } else {
+                        rev |= POLLHUP;
+#ifdef POLLRDHUP
+                        if (events & POLLRDHUP) rev |= POLLRDHUP;
+#endif
+                    }
                 }
             }
             waitable = 1;
             break;
         }
         case SILT_SYS_SOCKETPAIR: {
-            if (events & POLLIN) {
-                if (!d->handle) {
-                    rev |= POLLHUP;
-                } else {
-                    int64_t r = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
-                    if (r < 0) rev |= POLLERR;
-                    else {
-                        if (r & NEVA_BYTE_STREAM_READABLE) rev |= POLLIN;
-                        if (r & NEVA_BYTE_STREAM_PEER_CLOSED) rev |= POLLHUP;
+            if (!d->handle) {
+                rev |= POLLHUP;
+#ifdef POLLRDHUP
+                if (events & POLLRDHUP) rev |= POLLRDHUP;
+#endif
+            } else {
+                int64_t r = (int64_t)sys_rpc(d->handle, BYTE_STREAM_RPC_QUERY, 0, 0);
+                if (r < 0) rev |= POLLERR;
+                else {
+                    if ((events & POLLIN) && (r & NEVA_BYTE_STREAM_READABLE)) rev |= POLLIN;
+                    if (r & NEVA_BYTE_STREAM_PEER_CLOSED) {
+                        rev |= POLLHUP;
+#ifdef POLLRDHUP
+                        if (events & POLLRDHUP) rev |= POLLRDHUP;
+#endif
                     }
                 }
             }
@@ -795,6 +872,12 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
             break;
         case SILT_SYS_UNIX_LISTEN:
             (void)silt_sys_unix_listen_poll_ready(d, events, &rev, &waitable);
+            break;
+        case SILT_SYS_UNIX_DGRAM:
+            (void)silt_sys_unix_dgram_poll_ready(d, events, &rev, &waitable);
+            break;
+        case SILT_SYS_NETLINK:
+            (void)silt_sys_netlink_poll_ready(d, events, &rev, &waitable);
             break;
         case SILT_SYS_EVENTFD: {
             if ((events & (POLLIN | POLLRDNORM)) != 0 && d->handle) {
@@ -829,7 +912,7 @@ static int desc_poll_ready_depth(int fd, short events, short* revents_out,
                 silt_sys_lock(&g_event_lock);
                 uint64_t mask_bits = g_sfds[d->handle - 1U].mask_bits;
                 silt_sys_unlock(&g_event_lock);
-                if ((events & POLLIN) && (g_sfd_pending & mask_bits) != 0) {
+                if ((events & POLLIN) && (sfd_pending_load() & mask_bits) != 0) {
                     rev |= POLLIN;
                 }
             }
@@ -897,7 +980,7 @@ uint32_t silt_sys_desc_dup_wait_event(int fd, short events) {
                 h, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
             if (ev > 0 && ev <= UINT32_MAX) out = (uint32_t)ev;
         }
-    } else if (d->kind == SILT_SYS_UNIX_LISTEN) {
+    } else if (d->kind == SILT_SYS_UNIX_LISTEN || d->kind == SILT_SYS_UNIX_DGRAM) {
         if (d->handle) {
             int64_t ev = (int64_t)sys_rpc(
                 d->handle, BYTE_STREAM_RPC_DUP_CHANGE_EVENT, 0, 0);
@@ -934,7 +1017,8 @@ static uint32_t desc_get_wait_event(SiltSysDesc* d, short events,
     if (d->kind == SILT_SYS_TTY || d->kind == SILT_SYS_PTY_SLAVE
         || d->kind == SILT_SYS_PTY_MASTER || d->kind == SILT_SYS_PIPE_READ
         || d->kind == SILT_SYS_PIPE_WRITE || d->kind == SILT_SYS_UNIX_LISTEN
-        || d->kind == SILT_SYS_SOCKETPAIR || d->kind == SILT_SYS_EVENTFD) {
+        || d->kind == SILT_SYS_UNIX_DGRAM || d->kind == SILT_SYS_SOCKETPAIR
+        || d->kind == SILT_SYS_EVENTFD) {
         // Only SILT_SYS_SOCKETPAIR has two distinct ByteStreams; SILT_SYS_EVENTFD
         // shares one ByteStream (d->handle / d->aux_handle) with one change event.
         int use_aux = (d->kind == SILT_SYS_SOCKETPAIR)
@@ -1552,12 +1636,15 @@ long silt_sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
             }
             ent->desc_idx = cur_desc;
             ent->events = ev->events;
+            ent->last_revents = 0U;
             ent->data = ev->data;
             ent->ws_slot = s1;
             ent->ws_aux_slot = s2;
             ent->is_timerfd = is_timerfd;
             ent->untracked = untracked;
             ent->need_check = 1U;
+            ent->et_suppressed = 0U;
+            ent->oneshot_disabled = 0U;
             ent->wake_gen = ++inst->wake_gen;
             if (is_timerfd) inst->timerfd_count++;
             if (untracked) inst->untracked_count++;
@@ -1628,7 +1715,7 @@ static long epoll_pwait_waitset(uint32_t ep_handle, struct epoll_event* events,
         for (uint16_t k = 0; k < inst->active_count; k++) {
             int i = (int)inst->active_fds[k];
             const SiltEpollEntry* e = &inst->entries[i];
-            if (!e->in_use || e->events == 0U) continue;
+            if (!e->in_use || e->oneshot_disabled || e->events == 0U) continue;
             if (e->is_timerfd && timer_n < SILT_TIMER_MAX) {
                 timer_fd[timer_n] = (int16_t)e->fd;
                 timer_ev[timer_n++] = epoll_to_poll_events(e->events);
@@ -1651,10 +1738,6 @@ static long epoll_pwait_waitset(uint32_t ep_handle, struct epoll_event* events,
                 continue;
             }
             short pev = epoll_to_poll_events(cand_ev[i]);
-            if (pev == 0) {
-                cand_rev[i] = 0;
-                continue;
-            }
             short rev = 0;
             (void)silt_sys_desc_poll_ready(cfd, pev, &rev, NULL);
             cand_rev[i] = rev;
@@ -1668,30 +1751,50 @@ static long epoll_pwait_waitset(uint32_t ep_handle, struct epoll_event* events,
                 for (nfds_t i = 0; i < cand_n; i++) {
                     int sfd = (int)cand_fd[i];
                     SiltEpollEntry* e = &inst->entries[sfd];
-                    if (!e->in_use || e->desc_idx != (int)cand_desc[i]) continue;
+                    if (!e->in_use || e->desc_idx != (int)cand_desc[i]
+                        || e->oneshot_disabled) {
+                        continue;
+                    }
                     if ((cand_rev[i] & POLLNVAL) != 0) {
                         epoll_entry_remove_locked(inst, sfd);
                         continue;
                     }
-                    uint32_t rev = 0;
-                    if (cand_rev[i] & POLLIN) rev |= EPOLLIN;
-                    if (cand_rev[i] & POLLOUT) rev |= EPOLLOUT;
-                    if (cand_rev[i] & POLLPRI) rev |= EPOLLPRI;
-                    if (cand_rev[i] & POLLHUP) rev |= EPOLLHUP;
-                    if (cand_rev[i] & POLLERR) rev |= EPOLLERR;
+                    uint32_t rev = poll_to_epoll_events(cand_rev[i]);
+                    int is_et = (e->events & EPOLLET) != 0U;
                     if (rev != 0U) {
-                        // Keep need_check = 1 for level-triggered semantics
-                        // (caller may partially drain or maxevents may truncate).
-                        e->need_check = 1U;
+                        int should_deliver = !is_et || !e->et_suppressed
+                            || ((rev & ~e->last_revents) != 0U);
+                        if (!should_deliver) {
+                            if (e->wake_gen == cand_gen[i]) e->need_check = 0U;
+                            continue;
+                        }
                         if (out < maxevents) {
                             events[out++] = (struct epoll_event){
                                 .events = rev,
                                 .data = e->data,
                             };
-                            if ((e->events & EPOLLONESHOT) != 0U) e->events = 0U;
+                            e->last_revents = rev;
+                            if ((e->events & EPOLLONESHOT) != 0U) {
+                                e->oneshot_disabled = 1U;
+                                e->need_check = 0U;
+                            } else if (is_et) {
+                                // Edge-triggered: suppress further delivery
+                                // until WaitSet notifies a new state edge or
+                                // EPOLL_CTL_MOD re-arms this entry.
+                                e->et_suppressed = 1U;
+                                if (e->wake_gen == cand_gen[i]) e->need_check = 0U;
+                            } else {
+                                // Level-triggered: keep checking until drained.
+                                e->need_check = 1U;
+                            }
+                        } else {
+                            // Output truncated by maxevents: keep pending.
+                            e->need_check = 1U;
                         }
                     } else if (e->wake_gen == cand_gen[i]) {
                         e->need_check = 0U;
+                        e->et_suppressed = 0U;
+                        e->last_revents = 0U;
                     }
                 }
             }
@@ -1752,7 +1855,7 @@ static long epoll_pwait_waitset(uint32_t ep_handle, struct epoll_event* events,
                 uint32_t wgen = ++inst->wake_gen;
                 for (uint16_t k = 0; k < inst->active_count; k++) {
                     SiltEpollEntry* e = &inst->entries[inst->active_fds[k]];
-                    if (!e->in_use || e->events == 0U) continue;
+                    if (!e->in_use || e->oneshot_disabled || e->events == 0U) continue;
                     int hit = 0;
                     if (e->ws_slot >= 0) {
                         uint64_t w = (e->ws_slot < 64) ? woke_lo : woke_hi;
@@ -1768,6 +1871,7 @@ static long epoll_pwait_waitset(uint32_t ep_handle, struct epoll_event* events,
                     }
                     if (hit) {
                         e->need_check = 1U;
+                        e->et_suppressed = 0U;
                         e->wake_gen = wgen;
                     }
                 }
@@ -1845,7 +1949,10 @@ long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
         }
         for (uint16_t k = 0; k < inst->active_count; k++) {
             int i = (int)inst->active_fds[k];
-            if (!inst->entries[i].in_use || inst->entries[i].events == 0) continue;
+            if (!inst->entries[i].in_use || inst->entries[i].oneshot_disabled
+                || inst->entries[i].events == 0) {
+                continue;
+            }
             snap_fd[snap_n] = inst->entries[i].fd;
             snap_desc[snap_n] = inst->entries[i].desc_idx;
             snap_ev[snap_n] = inst->entries[i].events;
@@ -1859,6 +1966,7 @@ long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
         int stale_desc[SILT_SYS_FD_MAX];
         nfds_t count = 0;
         nfds_t stale_count = 0;
+        int suppressed_et_count = 0;
         for (nfds_t i = 0; i < snap_n; i++) {
             int cur_desc = silt_sys_fd_desc_index(snap_fd[i]);
             if (cur_desc < 0 || cur_desc != snap_desc[i]) {
@@ -1866,11 +1974,39 @@ long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
                 stale_desc[stale_count++] = snap_desc[i];
                 continue;
             }
-            short pev = 0;
-            if (snap_ev[i] & EPOLLIN) pev |= POLLIN;
-            if (snap_ev[i] & EPOLLOUT) pev |= POLLOUT;
-            if (snap_ev[i] & EPOLLPRI) pev |= POLLPRI;
-            if (pev == 0) continue;
+            short pev = epoll_to_poll_events(snap_ev[i]);
+            if ((snap_ev[i] & EPOLLET) != 0U) {
+                silt_sys_lock(&g_event_lock);
+                inst = g_epolls[ep_handle - 1U];
+                uint8_t et_sup = (inst && inst->active
+                    && inst->entries[snap_fd[i]].in_use
+                    && inst->entries[snap_fd[i]].desc_idx == snap_desc[i])
+                    ? inst->entries[snap_fd[i]].et_suppressed : 0U;
+                uint32_t last_rev = (inst && inst->active)
+                    ? inst->entries[snap_fd[i]].last_revents : 0U;
+                silt_sys_unlock(&g_event_lock);
+                if (et_sup) {
+                    short probe_rev = 0;
+                    (void)silt_sys_desc_poll_ready(snap_fd[i], pev, &probe_rev, NULL);
+                    uint32_t cur_rev = poll_to_epoll_events(probe_rev);
+                    if (cur_rev == 0U) {
+                        // Level dropped back to 0: re-arm ET entry so next rise triggers.
+                        silt_sys_lock(&g_event_lock);
+                        inst = g_epolls[ep_handle - 1U];
+                        if (inst && inst->active && inst->entries[snap_fd[i]].in_use
+                            && inst->entries[snap_fd[i]].desc_idx == snap_desc[i]) {
+                            inst->entries[snap_fd[i]].et_suppressed = 0U;
+                            inst->entries[snap_fd[i]].last_revents = 0U;
+                        }
+                        silt_sys_unlock(&g_event_lock);
+                    } else if ((cur_rev & ~last_rev) == 0U) {
+                        // Level still asserted without any new event bit: omit from
+                        // blocking ppoll so we don't busy-loop on unchanged ET level.
+                        suppressed_et_count++;
+                        continue;
+                    }
+                }
+            }
             pfds[count] = (struct pollfd){ .fd = snap_fd[i], .events = pev };
             entry_desc[count++] = snap_desc[i];
         }
@@ -1897,13 +2033,31 @@ long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
         } else if (timeout > 0) {
             uint64_t now = silt_sys_now_ns();
             uint64_t rem = deadline_ns > now ? deadline_ns - now : 0ULL;
+            if (suppressed_et_count > 0 && rem > 2000000ULL) rem = 2000000ULL;
             ts.tv_sec = (time_t)(rem / 1000000000ULL);
             ts.tv_nsec = (long)(rem % 1000000000ULL);
             tsp = &ts;
+        } else if (suppressed_et_count > 0) {
+            ts.tv_sec = 0;
+            ts.tv_nsec = 2000000L;
+            tsp = &ts;
         }
         long rc = silt_sys_ppoll(pfds, count, tsp, sigmask, sigsetsize);
-        if (rc <= 0) {
+        if (rc < 0) {
             ret = rc;
+            break;
+        }
+        if (rc == 0) {
+            if (timeout == 0) {
+                ret = 0;
+                break;
+            }
+            if (timeout > 0 && silt_sys_now_ns() >= deadline_ns) {
+                ret = 0;
+                break;
+            }
+            if (suppressed_et_count > 0) continue;
+            ret = 0;
             break;
         }
 
@@ -1912,26 +2066,33 @@ long silt_sys_epoll_pwait(int epfd, struct epoll_event* events, int maxevents,
         inst = g_epolls[ep_handle - 1U];
         if (inst && inst->active) {
             for (nfds_t i = 0; i < count; i++) {
-                if (pfds[i].revents == 0) continue;
                 int sfd = pfds[i].fd;
                 SiltEpollEntry* e = &inst->entries[sfd];
-                if (!e->in_use || e->desc_idx != entry_desc[i]) {
+                if (!e->in_use || e->desc_idx != entry_desc[i]
+                    || e->oneshot_disabled) {
                     continue;
                 }
                 if ((pfds[i].revents & POLLNVAL) != 0) {
                     epoll_entry_remove_locked(inst, sfd);
                     continue;
                 }
+                uint32_t rev = poll_to_epoll_events(pfds[i].revents);
+                if (rev == 0U) {
+                    e->et_suppressed = 0U;
+                    e->last_revents = 0U;
+                    continue;
+                }
                 if (out >= maxevents) continue;
-                uint32_t rev = 0;
-                if (pfds[i].revents & POLLIN) rev |= EPOLLIN;
-                if (pfds[i].revents & POLLOUT) rev |= EPOLLOUT;
-                if (pfds[i].revents & POLLPRI) rev |= EPOLLPRI;
-                if (pfds[i].revents & POLLHUP) rev |= EPOLLHUP;
-                if (pfds[i].revents & POLLERR) rev |= EPOLLERR;
-                if (rev != 0) {
-                    events[out++] = (struct epoll_event){ .events = rev, .data = e->data };
-                    if ((e->events & EPOLLONESHOT) != 0) e->events = 0;
+                int is_et = (e->events & EPOLLET) != 0U;
+                if (is_et && e->et_suppressed && (rev & ~e->last_revents) == 0U) {
+                    continue;
+                }
+                events[out++] = (struct epoll_event){ .events = rev, .data = e->data };
+                e->last_revents = rev;
+                if ((e->events & EPOLLONESHOT) != 0U) {
+                    e->oneshot_disabled = 1U;
+                } else if (is_et) {
+                    e->et_suppressed = 1U;
                 }
             }
         }

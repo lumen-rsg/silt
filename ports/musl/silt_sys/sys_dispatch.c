@@ -277,7 +277,28 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
         case SYS_fdatasync:
             return silt_sys_fsync((int)a1);
         case SYS_sync:
-            return 0;
+            return silt_sys_sync();
+#ifdef SYS_syncfs
+        case SYS_syncfs:
+            if (silt_sys_fd_desc_index((int)a1) < 0) return -EBADF;
+            return silt_sys_sync();
+#endif
+#ifdef SYS_sendfile
+        case SYS_sendfile:
+            return silt_sys_sendfile((int)a1, (int)a2,
+                                     (off_t*)(uintptr_t)a3, (size_t)a4);
+#endif
+#if defined(SYS_sendfile64) && (!defined(SYS_sendfile) || SYS_sendfile64 != SYS_sendfile)
+        case SYS_sendfile64:
+            return silt_sys_sendfile((int)a1, (int)a2,
+                                     (off_t*)(uintptr_t)a3, (size_t)a4);
+#endif
+#ifdef SYS_copy_file_range
+        case SYS_copy_file_range:
+            return silt_sys_copy_file_range(
+                (int)a1, (off_t*)(uintptr_t)a2, (int)a3,
+                (off_t*)(uintptr_t)a4, (size_t)a5, (unsigned int)a6);
+#endif
         case SYS_fstatfs:
             return silt_sys_fstatfs((int)a1, (struct statfs*)(uintptr_t)a2);
         case SYS_statfs:
@@ -616,10 +637,11 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             silt_sys_fd_exit();
             sys_exit((int)a1);
         case SYS_kill:
-        case SYS_tkill:
             return silt_sys_kill((pid_t)a1, (int)a2);
+        case SYS_tkill:
+            return silt_sys_tgkill(0, (pid_t)a1, (int)a2);
         case SYS_tgkill:
-            return silt_sys_kill((pid_t)a2, (int)a3);
+            return silt_sys_tgkill((pid_t)a1, (pid_t)a2, (int)a3);
         case SYS_rt_sigaction:
             return silt_sys_rt_sigaction((int)a1, (const void*)(uintptr_t)a2,
                                          (void*)(uintptr_t)a3, (size_t)a4);
@@ -630,22 +652,21 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
             return silt_sys_rt_sigsuspend((const sigset_t*)(uintptr_t)a1, (size_t)a2);
 #ifdef SYS_rt_sigpending
         case SYS_rt_sigpending:
-            if (a1 && a2) memset((void*)(uintptr_t)a1, 0, (size_t)a2);
-            return 0;
+            return silt_sys_rt_sigpending((sigset_t*)(uintptr_t)a1, (size_t)a2);
 #endif
 #ifdef SYS_sigaltstack
         case SYS_sigaltstack:
-            if (a2) {
-                stack_t* old_ss = (stack_t*)(uintptr_t)a2;
-                memset(old_ss, 0, sizeof(*old_ss));
-                old_ss->ss_flags = SS_DISABLE;
-            }
-            return 0;
+            return silt_sys_sigaltstack((const stack_t*)(uintptr_t)a1,
+                                        (stack_t*)(uintptr_t)a2);
 #endif
 #ifdef SYS_pause
-        case SYS_pause:
-            sys_sleep(1000);
-            return -EINTR;
+        case SYS_pause: {
+            sigset_t cur;
+            memset(&cur, 0, sizeof(cur));
+            (void)silt_sys_rt_sigprocmask(
+                SIG_SETMASK, NULL, &cur, sizeof(uint64_t));
+            return silt_sys_rt_sigsuspend(&cur, sizeof(uint64_t));
+        }
 #endif
         case SYS_set_tid_address:
             return (long)sys_set_tid_address((uintptr_t)a1);
@@ -716,16 +737,27 @@ long __silt_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6
                                          (void*)(uintptr_t)a2);
 #endif
         case SYS_setitimer:
-            return silt_sys_setitimer((int)a1, (const struct itimerval*)(uintptr_t)a2,
-                                      (struct itimerval*)(uintptr_t)a3);
+            return silt_sys_setitimer((int)a1, (const void*)(uintptr_t)a2,
+                                      (void*)(uintptr_t)a3);
 #ifdef SYS_getitimer
         case SYS_getitimer:
-            if (a2) {
-                size_t sz = sizeof(time_t) > sizeof(long)
-                    ? (4U * sizeof(long)) : sizeof(struct itimerval);
-                memset((void*)(uintptr_t)a2, 0, sz);
+            return silt_sys_getitimer((int)a1, (void*)(uintptr_t)a2);
+#endif
+#ifdef SYS_alarm
+        case SYS_alarm: {
+            struct itimerval nv = { 0 }, ov = { 0 };
+            nv.it_value.tv_sec = (time_t)(unsigned int)a1;
+            if (sizeof(time_t) > sizeof(long)) {
+                long nv32[4] = { 0, 0, (long)(unsigned int)a1, 0 };
+                long ov32[4] = { 0, 0, 0, 0 };
+                (void)silt_sys_setitimer(ITIMER_REAL, nv32, ov32);
+                long rem = ov32[2] + (ov32[3] ? 1L : 0L);
+                return rem > 0 ? rem : 0;
             }
-            return 0;
+            (void)silt_sys_setitimer(ITIMER_REAL, &nv, &ov);
+            time_t rem = ov.it_value.tv_sec + (ov.it_value.tv_usec ? 1 : 0);
+            return rem > 0 ? (long)rem : 0;
+        }
 #endif
         case SYS_getrandom:
             return silt_sys_getrandom((void*)(uintptr_t)a1, (size_t)a2,
