@@ -11,7 +11,7 @@ foreach source_name : ['jobs', 'self_tests', 'exec', 'dyn_exec', 'main']
         cross_cc,
       ] + neva_service_c_args + [
         '-I' + source_root / 'libs/libsilt',
-        '-I' + source_root / 'libc',
+        '-I' + source_root / 'include/silt',
         '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
         '-c', '@INPUT@', '-o', '@OUTPUT@',
       ],

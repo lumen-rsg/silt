@@ -76,7 +76,7 @@ if host_machine.cpu_family() == 'mips'
   clang_builtin_inc = run_command(
     cross_cc, '--target=mipsel-none-elf', '-print-file-name=include', check: true,
   ).stdout().strip()
-  silt_arch_c_args = [
+  silt_musl_base_c_args = [
     '--target=mipsel-none-elf',
     '-march=mips32',
     '-mabi=32',
@@ -89,7 +89,8 @@ if host_machine.cpu_family() == 'mips'
     '-fdata-sections',
     '-fno-stack-protector',
     '-Wno-atomic-alignment',
-    '-D__DEFINED_sigset_t',
+  ]
+  silt_arch_c_args = silt_musl_base_c_args + [
     '-D_POSIX_C_SOURCE=200809L',
     '-nostdinc',
     '-isystem', mips_sysinc_dir,
@@ -108,11 +109,12 @@ if host_machine.cpu_family() == 'mips'
   ]
 else
   neva_user_linker = neva_source_root / 'apps/user.ld'
-  silt_arch_c_args = silt_arm64_cpu_args + [
+  silt_musl_base_c_args = silt_arm64_cpu_args + [
     '-ffunction-sections',
     '-fdata-sections',
     '-fstack-protector-strong',
   ]
+  silt_arch_c_args = silt_musl_base_c_args
   silt_link_arch_args = [
     '-z', 'max-page-size=4096',
     '-T', neva_user_linker,
@@ -173,22 +175,6 @@ neva_service_c_args = silt_arch_c_args + [
 ]
 neva_service_link_args = silt_link_arch_args
 
-silt_app_c_args = silt_arch_c_args + [
-  '-ffreestanding',
-  '-nostdlib',
-  silt_headless ? '-Os' : '-O2',
-  '-Wall',
-  '-Wextra',
-  '-Wpedantic',
-  '-Werror',
-  '-std=c2x',
-  '-ffile-prefix-map=' + source_root + '=.',
-  '-fdebug-prefix-map=' + source_root + '=.',
-  '-I' + source_root / 'include/silt',
-  '-I' + source_root / 'include/posix',
-  '-I' + neva_source_root / 'apps',
-  '-I' + neva_source_root / 'ports',
-]
 silt_app_strip_flag = silt_headless ? '-s' : '-S'
 silt_app_link_args = [silt_app_strip_flag, '--gc-sections'] + silt_link_arch_args
 silt_dyn_so_link_args = [
@@ -222,41 +208,39 @@ silt_unique_app_targets = {}
 silt_lib_targets = {}
 silt_lib_names = []
 
+if not silt_headless
+  subdir('ldso')
+  silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
+  silt_lib_names += ['ld-silt.so.1']
+endif
+subdir('ports/musl')
+silt_musl_app_c_args = silt_musl_base_c_args + [
+  '-ffreestanding',
+  '-nostdlib',
+  silt_headless ? '-Os' : '-O2',
+  '-Wall',
+  '-Wextra',
+  '-Wpedantic',
+  '-Werror',
+  '-std=c2x',
+  '-D_GNU_SOURCE',
+  '-ffile-prefix-map=' + source_root + '=.',
+  '-fdebug-prefix-map=' + source_root + '=.',
+] + musl_gcc_inc_flags + [
+  '-I' + source_root / 'include',
+  '-I' + source_root / 'include/silt',
+  '-idirafter', neva_source_root / 'apps',
+  '-idirafter', neva_source_root / 'ports',
+]
+subdir('libs/libsilt')
+
 if silt_headless
-  subdir('libc')
-  subdir('libs/libsilt')
   subdir('ports/dash')
   if silt_arch == 'mips32'
-    subdir('ports/musl')
     subdir('ports/zsh-static')
   endif
   subdir('apps')
 else
-  subdir('ldso')
-  silt_lib_targets += {'ld-silt.so.1': ld_silt_so}
-  silt_lib_names += ['ld-silt.so.1']
-  subdir('ports/musl')
-  silt_musl_app_c_args = silt_arm64_cpu_args + [
-    '-ffunction-sections',
-    '-fdata-sections',
-    '-ffreestanding',
-    '-nostdlib',
-    '-O2',
-    '-Wall',
-    '-Wextra',
-    '-Wpedantic',
-    '-Werror',
-    '-std=c2x',
-    '-D_GNU_SOURCE',
-    '-fstack-protector-strong',
-    '-ffile-prefix-map=' + source_root + '=.',
-    '-fdebug-prefix-map=' + source_root + '=.',
-  ] + musl_gcc_inc_flags + [
-    '-I' + source_root / 'include/silt',
-    '-idirafter', neva_source_root / 'apps',
-    '-idirafter', neva_source_root / 'ports',
-  ]
-  subdir('libs/libsilt')
   subdir('ports/zlib')
   subdir('ports/sqlite3')
   subdir('ports/libsolv')
@@ -275,7 +259,11 @@ else
 endif
 
 if silt_headless
-  rootfs_manifest = files('rootfs/manifest-headless.json')
+  if silt_arch == 'mips32'
+    rootfs_manifest = files('rootfs/manifest-headless.json')
+  else
+    rootfs_manifest = files('rootfs/manifest-headless-arm64.json')
+  endif
   rootfs_sources = files(
     'rootfs/boot/session.sh',
     'rootfs/etc/conf.d/zsh/zshenv',

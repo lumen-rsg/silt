@@ -83,6 +83,25 @@ def build_https_test_disk(silt_source: Path, neva_source: Path, silt_build: Path
             "--output", str(out_img),
             "--size-mib", "48",
         ]
+        skip_dirs = {"sdk", "ports-build", "ports-work", "ports-stage", "ports-sysroot", "ports-repo", "ports-src"}
+
+        def is_fresh(path: Path) -> bool:
+            if not path.is_file():
+                return False
+            parts = path.relative_to(silt_build).parts
+            return not any(part in skip_dirs or part.endswith("-frozen") for part in parts)
+
+        def find_artifact(target: str, preferred_roots: tuple[Path, ...]) -> Path | None:
+            for root in preferred_roots:
+                if not root.is_dir():
+                    continue
+                hits = sorted(m for m in root.rglob(target) if is_fresh(m))
+                if hits:
+                    return hits[0]
+            hits = sorted(m for m in silt_build.rglob(target) if is_fresh(m))
+            return hits[0] if hits else None
+
+        app_roots = (silt_build / "apps", silt_build / "ports", silt_build / "tests/apps")
         for name in sorted(manifest["applications"]):
             if name == "dash":
                 elf = silt_build / "ports/dash/dash.elf"
@@ -92,20 +111,25 @@ def build_https_test_disk(silt_source: Path, neva_source: Path, silt_build: Path
                 elf = silt_build / "ports/weston/weston.elf"
             elif name in ("ssh", "sshd", "ssh-keygen", "sshd-auth", "sshd-session"):
                 elf = silt_build / f"ports/openssh/{name}.elf"
-            elif name in ("coreutils", "fileutils"):
-                elf = silt_build / f"ports/coreutils/{name}.elf"
+            elif name == "coreutils":
+                elf = silt_build / "ports/coreutils/coreutils.elf"
+            elif name == "fileutils":
+                elf = silt_build / "apps/fileutils/fileutils.elf"
             elif name.startswith("check-"):
                 elf = silt_build / f"tests/apps/{name}.elf"
             else:
                 elf = silt_build / f"apps/{name}/{name}.elf"
             if not elf.is_file():
-                matches = [m for m in silt_build.rglob(f"{name}.elf") if m.is_file()]
-                if not matches:
-                    matches = [m for m in silt_build.rglob(name) if m.is_file()]
-                elf = matches[0]
+                found = find_artifact(f"{name}.elf", app_roots) or find_artifact(name, app_roots)
+                if found is None:
+                    raise FileNotFoundError(f"missing app {name}")
+                elf = found
             cmd.extend(["--app", name, str(elf)])
+        lib_roots = (silt_build / "ldso", silt_build / "ports", silt_build / "tests/apps")
         for lib in sorted(manifest["libraries"]):
-            so = next(c for c in silt_build.rglob(lib) if c.is_file())
+            so = find_artifact(lib, lib_roots)
+            if so is None:
+                raise FileNotFoundError(f"missing lib {lib}")
             cmd.extend(["--lib", lib, str(so)])
         subprocess.run(cmd, check=True)
 

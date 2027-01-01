@@ -46,6 +46,24 @@ def build_48mib_disk(silt_source: Path, neva_source: Path,
         '--output', str(out_img),
         '--size-mib', '48',
     ]
+    skip_dirs = {'sdk', 'ports-build', 'ports-work', 'ports-stage', 'ports-sysroot', 'ports-repo', 'ports-src'}
+
+    def is_fresh(path: Path) -> bool:
+        if not path.is_file():
+            return False
+        parts = path.relative_to(silt_build).parts
+        return not any(part in skip_dirs or part.endswith('-frozen') for part in parts)
+
+    def find_artifact(name: str, preferred_roots: tuple[Path, ...]) -> Path | None:
+        for root in preferred_roots:
+            if not root.is_dir():
+                continue
+            hits = sorted(m for m in root.rglob(name) if is_fresh(m))
+            if hits:
+                return hits[0]
+        hits = sorted(m for m in silt_build.rglob(name) if is_fresh(m))
+        return hits[0] if hits else None
+
     for app in manifest['applications']:
         if app == 'dash':
             p = silt_build / 'ports' / 'dash' / 'dash.elf'
@@ -58,7 +76,7 @@ def build_48mib_disk(silt_source: Path, neva_source: Path,
         elif app == 'coreutils':
             p = silt_build / 'ports' / 'coreutils' / 'coreutils.elf'
         elif app == 'fileutils':
-            p = silt_build / 'ports' / 'coreutils' / 'fileutils.elf'
+            p = silt_build / 'apps' / 'fileutils' / 'fileutils.elf'
         elif app.startswith('check-'):
             p = silt_build / 'tests' / 'apps' / f'{app}.elf'
         else:
@@ -66,27 +84,17 @@ def build_48mib_disk(silt_source: Path, neva_source: Path,
             if not p.is_file():
                 p = silt_build / 'apps' / app / app
         if not p.is_file():
-            # Search build tree for any app not in standard subdirs (skip stale staging under ports-build)
-            matches = [
-                m for m in silt_build.rglob(f'{app}.elf')
-                if m.is_file() and 'ports-build' not in m.parts
-            ]
-            if not matches:
-                matches = [
-                    m for m in silt_build.rglob(app)
-                    if m.is_file() and 'ports-build' not in m.parts
-                ]
-            assert matches, f'missing {app}.elf in {silt_build}'
-            p = matches[0]
+            preferred = (silt_build / 'apps', silt_build / 'ports', silt_build / 'tests' / 'apps')
+            found = find_artifact(f'{app}.elf', preferred) or find_artifact(app, preferred)
+            assert found is not None, f'missing {app}.elf in {silt_build}'
+            p = found
         cmd.extend(['--app', app, str(p)])
 
+    lib_roots = (silt_build / 'ldso', silt_build / 'ports', silt_build / 'tests' / 'apps')
     for lib in manifest['libraries']:
-        matches = [
-            m for m in silt_build.rglob(lib)
-            if m.is_file() and 'ports-build' not in m.parts
-        ]
-        assert matches, f'missing {lib} in {silt_build}'
-        cmd.extend(['--lib', lib, str(matches[0])])
+        found = find_artifact(lib, lib_roots)
+        assert found is not None, f'missing {lib} in {silt_build}'
+        cmd.extend(['--lib', lib, str(found)])
 
     subprocess.run(cmd, check=True)
 

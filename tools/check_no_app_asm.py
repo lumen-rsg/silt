@@ -9,14 +9,13 @@ import re
 import sys
 
 ASM_PATTERN = re.compile(r"\b(?:__asm__|__asm|asm)\b")
-SCAN_DIRS = ("apps", "services", "tests/apps", "include", "shells", "libs", "libc", "ldso")
+SCAN_DIRS = ("apps", "services", "tests/apps", "include", "shells", "libs", "ldso")
 STRICT_EXTRA_SCAN_DIRS = ("tests", "ports")
 
 # Explicit, audited allowlists strictly for arch/runtime glue outside apps/services/tests/apps.
 # apps/, services/, tests/apps/, include/, and shells/ have ZERO allowlist.
 ALLOWLISTED_ASM_PREFIXES = (
     "libs/libsilt/arch/",
-    "libc/arch/",
     "ldso/arch/",
 )
 ALLOWLISTED_ASM_FILES = frozenset({

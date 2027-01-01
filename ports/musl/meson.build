@@ -7,22 +7,34 @@ musl_gen_inc_dir = meson.current_build_dir() / 'gen_inc'
 musl_override_dir = meson.current_source_dir() / 'override'
 musl_obj_dir = meson.current_build_dir() / 'objs'
 
-musl_is_mips32 = silt_headless and silt_arch == 'mips32'
+musl_is_mips32 = silt_arch == 'mips32'
 musl_arch_name = musl_is_mips32 ? 'mips' : 'aarch64'
 musl_target_triple = musl_is_mips32 ? 'mipsel-none-elf' : 'aarch64-linux-musl'
-musl_arch_c_flags = musl_is_mips32 ? [
-  '-march=mips32',
-  '-mabi=32',
-  '-msoft-float',
-  '-mno-abicalls',
-  '-G', '0',
-  '-fno-pic',
-  '-fno-pie',
-  '-Os',
-  '-ffunction-sections',
-  '-fdata-sections',
-  '-Wno-atomic-alignment',
-] : (['-fPIC', '-O2'] + silt_arm64_cpu_args + ['-ffunction-sections', '-fdata-sections'])
+if musl_is_mips32
+  musl_arch_c_flags = [
+    '-march=mips32',
+    '-mabi=32',
+    '-msoft-float',
+    '-mno-abicalls',
+    '-G', '0',
+    '-fno-pic',
+    '-fno-pie',
+    '-Os',
+    '-ffunction-sections',
+    '-fdata-sections',
+    '-Wno-atomic-alignment',
+  ]
+  musl_crt_arch_flags = musl_arch_c_flags
+  musl_setjmp_arch_flags = musl_arch_c_flags
+elif silt_headless
+  musl_arch_c_flags = ['-Os'] + silt_arm64_cpu_args + ['-ffunction-sections', '-fdata-sections']
+  musl_crt_arch_flags = silt_arm64_cpu_args + ['-ffunction-sections', '-fdata-sections']
+  musl_setjmp_arch_flags = silt_arm64_cpu_args
+else
+  musl_arch_c_flags = ['-fPIC', '-O2'] + silt_arm64_cpu_args + ['-ffunction-sections', '-fdata-sections']
+  musl_crt_arch_flags = ['-fPIE']
+  musl_setjmp_arch_flags = ['-fPIC']
+endif
 
 musl_gen_headers = custom_target(
   'musl-gen-headers',
@@ -96,6 +108,9 @@ else
   foreach f : silt_arm64_cpu_args
     musl_core_cmd += ['--extra-cflag=' + f]
   endforeach
+  if silt_headless
+    musl_core_cmd += ['--extra-cflag=-Os']
+  endif
 endif
 
 musl_core_lib = custom_target(
@@ -145,7 +160,7 @@ silt_musl_sys_cflags = [
   '-isystem', musl_vendor_dir / 'include',
   '-I', musl_override_dir,
   '-I', meson.current_source_dir() / 'silt_sys',
-  '-idirafter', meson.project_source_root() / 'libc',
+  '-I', meson.project_source_root() / 'include/silt',
   '-idirafter', neva_source_root / 'apps',
   '-idirafter', neva_source_root / 'ports',
 ] + musl_arch_c_flags
@@ -178,7 +193,7 @@ silt_musl_setjmp_obj = custom_target(
     clang_musl,
     '--target=' + musl_target_triple,
     '-Wa,--noexecstack',
-  ] + (musl_is_mips32 ? musl_arch_c_flags : ['-fPIC']) + [
+  ] + musl_setjmp_arch_flags + [
     '-c', '@INPUT@',
     '-o', '@OUTPUT@',
   ],
@@ -192,7 +207,7 @@ silt_musl_crt0_obj = custom_target(
   command: [
     clang_musl,
     '--target=' + musl_target_triple,
-  ] + (musl_is_mips32 ? musl_arch_c_flags : ['-fPIE']) + [
+  ] + musl_crt_arch_flags + [
     '-c', '@INPUT@',
     '-o', '@OUTPUT@',
   ],
@@ -213,7 +228,7 @@ silt_musl_start_obj = custom_target(
     '-Wall',
     '-Wextra',
     '-Werror',
-  ] + (musl_is_mips32 ? musl_arch_c_flags : ['-fPIE']) + musl_public_inc_flags + [
+  ] + musl_crt_arch_flags + musl_public_inc_flags + [
     '-c', '@INPUT0@',
     '-o', '@OUTPUT@',
   ],
@@ -222,10 +237,13 @@ silt_musl_start_obj = custom_target(
 
 silt_musl_crt_objs = [silt_musl_crt0_obj, silt_musl_start_obj]
 
-if musl_is_mips32
+if silt_headless
   silt_musl_static_dl_obj = custom_target(
     'silt-musl-static-dl',
-    input: ['arch/mips32/static_dl_stubs.c', musl_gen_headers],
+    input: [
+      musl_is_mips32 ? 'arch/mips32/static_dl_stubs.c' : 'arch/arm64/static_dl_stubs.c',
+      musl_gen_headers,
+    ],
     output: 'static_dl_stubs.o',
     command: [
       clang_musl,
@@ -243,37 +261,62 @@ if musl_is_mips32
     build_by_default: true,
   )
 
-  silt_musl_softfloat_obj = custom_target(
-    'silt-musl-softfloat',
-    input: ['../../libc/arch/mips32/softfloat.c', musl_gen_headers],
-    output: 'musl_softfloat.o',
-    command: [
-      clang_musl,
-      '--target=' + musl_target_triple,
-      '-std=gnu11',
-      '-ffreestanding',
-      '-nostdinc',
-      '-Wall',
-      '-Wextra',
-      '-Werror',
-    ] + musl_arch_c_flags + musl_public_inc_flags + [
-      '-c', '@INPUT0@',
-      '-o', '@OUTPUT@',
-    ],
-    build_by_default: true,
-  )
+  silt_musl_sys_lib_objs = silt_musl_sys_objs + [
+    silt_musl_setjmp_obj,
+    silt_musl_static_dl_obj,
+  ]
+
+  if musl_is_mips32
+    silt_musl_softfloat_obj = custom_target(
+      'silt-musl-softfloat',
+      input: ['arch/mips32/softfloat.c', musl_gen_headers],
+      output: 'musl_softfloat.o',
+      command: [
+        clang_musl,
+        '--target=' + musl_target_triple,
+        '-std=gnu11',
+        '-ffreestanding',
+        '-nostdinc',
+        '-Wall',
+        '-Wextra',
+        '-Werror',
+      ] + musl_arch_c_flags + musl_public_inc_flags + [
+        '-c', '@INPUT0@',
+        '-o', '@OUTPUT@',
+      ],
+      build_by_default: true,
+    )
+    silt_musl_sys_lib_objs += [silt_musl_softfloat_obj]
+  endif
 
   silt_musl_sys_lib = custom_target(
     'silt-musl-sys-lib',
-    input: silt_musl_sys_objs + [
-      silt_musl_setjmp_obj,
-      silt_musl_static_dl_obj,
-      silt_musl_softfloat_obj,
-    ],
+    input: silt_musl_sys_lib_objs,
     output: 'libsilt_musl_sys.a',
     command: [cross_ar, 'rcs', '@OUTPUT@', '@INPUT@'],
     build_by_default: true,
   )
+
+  silt_musl_static_lib = custom_target(
+    'libmusl_silt.a',
+    input: [silt_musl_sys_lib, musl_core_lib],
+    depend_files: files('tools/merge_ar.py'),
+    output: 'libmusl_silt.a',
+    command: [
+      python3_prog,
+      meson.current_source_dir() / 'tools/merge_ar.py',
+      '--ar', cross_ar.full_path(),
+      '--output', '@OUTPUT@',
+      '@INPUT0@',
+      '@INPUT1@',
+    ],
+    build_by_default: true,
+  )
+
+  silt_musl_static_link_libs = [silt_musl_static_lib, neva_libneva]
+  if libgcc_path != ''
+    silt_musl_static_link_libs += [libgcc_path]
+  endif
 else
   silt_musl_so = custom_target(
     'libmusl_silt.so.1',

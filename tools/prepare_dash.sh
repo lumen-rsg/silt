@@ -58,7 +58,7 @@ patch -d "${temporary}" -p1 \
 (
     cd "${temporary}"
     ./configure --without-libedit --disable-tee --disable-memfd-create
-    cp "${project_root}/include/posix/silt_pipeline.h" src/silt_pipeline.h
+    cp "${project_root}/include/silt/silt_pipeline.h" src/silt_pipeline.h
     make CPPFLAGS="-DSILT_PIPELINE_PREPARE_HOST" -j4
     cc -E -x c \
         -include "${project_root}/ports/dash/config.silt.h" \

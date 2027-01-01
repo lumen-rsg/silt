@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-SCAN_DIRS = ("apps", "services", "tests/apps", "libs", "libc", "ldso", "include", "shells", "rootfs")
+SCAN_DIRS = ("apps", "services", "tests/apps", "libs", "ldso", "include", "shells", "rootfs")
 STRICT_EXTRA_SCAN_DIRS = ("tests", "ports")
 
 INCLUDE_DEVICE_ABI_RE = re.compile(r'^\s*#\s*include\s*["<]device_abi\.h[">]')

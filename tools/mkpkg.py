@@ -37,22 +37,129 @@ def _run_openssl(args: list[str], input_bytes: bytes | None = None) -> bytes:
     return proc.stdout
 
 
+def _derive_ed25519_pubkey(priv_pem: bytes) -> tuple[str, str]:
+    spki_der = _run_openssl(["pkey", "-pubout", "-outform", "DER"], input_bytes=priv_pem)
+    # Ed25519 SubjectPublicKeyInfo DER is 44 bytes: 12-byte ASN.1 header + 32-byte raw public key.
+    ed25519_spki_prefix = bytes.fromhex("302a300506032b6570032100")
+    if len(spki_der) != 44 or spki_der[:12] != ed25519_spki_prefix:
+        raise RuntimeError(f"Unexpected Ed25519 SPKI DER payload (length={len(spki_der)})")
+    raw_pub = spki_der[12:]
+    pub_b64 = base64.b64encode(raw_pub).decode("ascii")
+    pub_str = f"ed25519:{pub_b64}"
+    fingerprint = hashlib.sha256(raw_pub).hexdigest()
+    return pub_str, fingerprint
+
+
+def _write_file_atomic(path: Path, data: bytes, mode: int, *, force: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not force:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(path), flags, mode)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file: {path} (pass --force to overwrite)"
+            ) from exc
+        try:
+            os.fchmod(fd, mode)
+            fh = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            with fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        return
+
+    tmp_path: Path | None = None
+    for _ in range(16):
+        candidate = path.parent / f".{path.name}.tmp.{os.urandom(8).hex()}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(candidate), flags, mode)
+            tmp_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_path is None:
+        raise RuntimeError(f"Failed to allocate temporary file in {path.parent}")
+    try:
+        os.fchmod(fd, mode)
+        fh = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        with fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def cmd_keygen(args: argparse.Namespace) -> None:
     priv_path = Path(args.priv)
     pub_path = Path(args.pub)
-    priv_path.parent.mkdir(parents=True, exist_ok=True)
-    pub_path.parent.mkdir(parents=True, exist_ok=True)
+    if not args.force:
+        existing = [p for p in (priv_path, pub_path) if p.exists() or p.is_symlink()]
+        if existing:
+            joined = ", ".join(str(p) for p in existing)
+            raise SystemExit(
+                f"error: refusing to overwrite existing key file(s): {joined} (pass --force to overwrite)"
+            )
 
-    _run_openssl(["genpkey", "-algorithm", "Ed25519", "-out", str(priv_path)])
-    os.chmod(priv_path, 0o600)
+    priv_pem = _run_openssl(["genpkey", "-algorithm", "Ed25519"])
+    pub_str, fingerprint = _derive_ed25519_pubkey(priv_pem)
 
-    spki_der = _run_openssl(["pkey", "-in", str(priv_path), "-pubout", "-outform", "DER"])
-    # Ed25519 SubjectPublicKeyInfo DER is 44 bytes; the last 32 bytes are the raw public key.
-    if len(spki_der) != 44:
-        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(spki_der)}")
-    raw_pub = spki_der[-32:]
-    pub_b64 = base64.b64encode(raw_pub).decode("ascii")
-    pub_path.write_text(f"ed25519:{pub_b64}\n", encoding="utf-8")
+    _write_file_atomic(priv_path, priv_pem, 0o600, force=args.force)
+    try:
+        _write_file_atomic(pub_path, f"{pub_str}\n".encode("utf-8"), 0o644, force=args.force)
+    except BaseException:
+        if not args.force:
+            try:
+                priv_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    print(f"Public key: {pub_str}")
+    print(f"SHA-256 fingerprint: {fingerprint}")
+
+
+def cmd_pubkey(args: argparse.Namespace) -> None:
+    priv_path = Path(args.priv)
+    if not priv_path.is_file():
+        raise SystemExit(f"error: private key file not found: {priv_path}")
+    priv_pem = priv_path.read_bytes()
+    pub_str, fingerprint = _derive_ed25519_pubkey(priv_pem)
+    print(f"Public key: {pub_str}")
+    print(f"SHA-256 fingerprint: {fingerprint}")
 
 
 def _sign_ed25519(priv_path: Path, message: bytes) -> bytes:
@@ -213,7 +320,16 @@ def main() -> None:
     p_kg = sub.add_parser("keygen", help="Generate Ed25519 signing keypair")
     p_kg.add_argument("--priv", required=True)
     p_kg.add_argument("--pub", required=True)
+    p_kg.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing private/public key files",
+    )
     p_kg.set_defaults(func=cmd_keygen)
+
+    p_pk = sub.add_parser("pubkey", help="Derive Ed25519 public key and fingerprint from a private key")
+    p_pk.add_argument("--priv", required=True)
+    p_pk.set_defaults(func=cmd_pubkey)
 
     p_bld = sub.add_parser("build", help="Build and sign a .spkg package")
     p_bld.add_argument("--manifest", required=True)

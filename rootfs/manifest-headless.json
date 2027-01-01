@@ -1,6 +1,6 @@
 {
   "format": "nevfs-v1",
-  "size_mib": 6,
+  "size_mib": 10,
   "applications": [
     "dash",
     "false",

@@ -1,6 +1,6 @@
 #include "runtime.h"
 #include "test_arch.h"
-#include "../../libc/cleanup.h"
+#include "silt/cleanup.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>

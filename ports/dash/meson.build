@@ -41,30 +41,25 @@ dash_includes = include_directories(
 )
 
 if silt_headless
-  dash_c_args = silt_arch_c_args + [
+  dash_c_args = silt_musl_base_c_args + [
     '-ffreestanding',
     '-nostdlib',
-    '-fno-builtin',
     '-Os',
     '-DBSD=1',
     '-DSHELL=1',
     '-include', 'stdbool.h',
     '-include', source_root / 'ports/dash/config.silt.h',
-    '-I' + source_root / 'include/posix',
-    '-I' + neva_source_root / 'apps',
-    '-I' + neva_source_root / 'ports',
     '-Wno-unused-parameter',
     '-Wno-sign-compare',
     '-Wno-ignored-qualifiers',
-    '-Wno-implicit-function-declaration',
-    '-Wno-error',
-  ]
+  ] + musl_gcc_inc_flags
 
   dash_port_archive = static_library(
     'silt-dash-port',
     dash_sources,
     include_directories: dash_includes,
     c_args: dash_c_args,
+    dependencies: [musl_headers_dep],
     install: false,
   )
 
@@ -72,12 +67,13 @@ if silt_headless
     'silt-dash-app',
     output: 'dash.elf',
     command: [cross_ld] + silt_app_link_args + [
+      silt_musl_crt_objs,
       '--start-group',
-      dash_port_archive, silt_libc, neva_libneva,
+      dash_port_archive, silt_musl_static_link_libs,
       '--end-group',
       '-o', '@OUTPUT@',
     ],
-    depends: [dash_port_archive, silt_libc],
+    depends: [silt_musl_crt_objs, dash_port_archive, silt_musl_static_lib],
   )
 else
   dash_c_args = silt_arm64_cpu_args + [

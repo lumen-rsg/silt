@@ -1,12 +1,12 @@
 if silt_headless
   app_object = custom_target(
     'silt-sysinfo-object',
-    input: ['sysinfo.c'],
+    input: ['sysinfo.c', musl_gen_headers],
     output: 'silt_sysinfo.o',
     depfile: 'silt_sysinfo.o.d',
     command: [
       cross_cc,
-    ] + silt_app_c_args + [
+    ] + silt_musl_app_c_args + [
       '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
       '-c', '@INPUT0@', '-o', '@OUTPUT@',
     ],
@@ -18,9 +18,14 @@ if silt_headless
     command: [
       cross_ld,
     ] + silt_app_link_args + [
-      '@INPUT@', silt_libc, neva_libneva, '-o', '@OUTPUT@',
+      silt_musl_crt_objs,
+      '@INPUT@',
+      '--start-group',
+      silt_musl_static_link_libs,
+      '--end-group',
+      '-o', '@OUTPUT@',
     ],
-    depends: [silt_libc],
+    depends: [silt_musl_crt_objs, silt_musl_static_lib],
   )
 else
   app_object = custom_target(

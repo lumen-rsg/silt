@@ -1,13 +1,13 @@
 silt_true_object = custom_target(
   'silt-true-object',
-  input: 'true.c',
+  input: ['true.c', musl_gen_headers],
   output: 'silt_true.o',
   depfile: 'silt_true.o.d',
   command: [
     cross_cc,
-  ] + silt_app_c_args + [
+  ] + silt_musl_app_c_args + [
     '-MMD', '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-    '-c', '@INPUT@', '-o', '@OUTPUT@',
+    '-c', '@INPUT0@', '-o', '@OUTPUT@',
   ],
 )
 # /bin/true is also Neva's bounded two-page PagerFile execution fixture.

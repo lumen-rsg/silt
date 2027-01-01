@@ -60,16 +60,14 @@ run_target(
   depends: silt_rootfs,
 )
 
-foreach fixture : ['stdio', 'format', 'env', 'strtod', 'random', 'time', 'exit', 'integer', 'read', 'cwd']
-  fixture_app = executable(
-    'coreutils-' + fixture + '-test',
-    'coreutils_' + fixture + '.c',
-    native: true,
-    c_args: ['-Wall', '-Wextra', '-Werror', '-fno-builtin'],
-    install: false,
-  )
-  test('coreutils-' + fixture, fixture_app)
-endforeach
+coreutils_read_test = executable(
+  'coreutils-read-test',
+  'coreutils_read.c',
+  native: true,
+  c_args: ['-Wall', '-Wextra', '-Werror', '-fno-builtin'],
+  install: false,
+)
+test('coreutils-read', coreutils_read_test)
 
 test(
   'coreutils-image',
@@ -116,15 +114,6 @@ coreutils_environment_reference = executable(
   install: false,
 )
 
-coreutils_path_test = executable(
-  'coreutils-path-test',
-  'coreutils_path.c',
-  native: true,
-  c_args: ['-Wall', '-Wextra', '-Werror', '-I' + neva_source_root / 'ports'],
-  install: false,
-)
-test('coreutils-path', coreutils_path_test)
-
 m3a_csprng_test = executable(
   'm3a-csprng-test',
   'm3a_csprng.c',
@@ -133,25 +122,6 @@ m3a_csprng_test = executable(
   install: false,
 )
 test('m3a-csprng', m3a_csprng_test)
-
-m3a_select_macros_test = executable(
-  'm3a-select-macros-test',
-  'm3a_select_macros.c',
-  native: true,
-  include_directories: include_directories('../include/posix'),
-  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'],
-  install: false,
-)
-test('m3a-select-macros', m3a_select_macros_test)
-
-m3b_net_helpers_test = executable(
-  'm3b-net-helpers-test',
-  'm3b_net_helpers.c',
-  native: true,
-  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-std=c2x'],
-  install: false,
-)
-test('m3b-net-helpers', m3b_net_helpers_test)
 
 m4a_zlib_vectors_test = executable(
   'm4a-zlib-vectors-test',
