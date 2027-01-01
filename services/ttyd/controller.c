@@ -101,7 +101,7 @@ static uint32_t mint_remote(uint32_t type, uint64_t interface_id,
 uint32_t ttyd_mint_slave(uint64_t object_id, int client, uint32_t access) {
     uint32_t methods = 0;
     for (uint32_t method = PTY_SLAVE_RPC_QUERY;
-         method <= PTY_SLAVE_RPC_GET_METADATA; method++) {
+         method <= PTY_SLAVE_RPC_SET_WINDOW; method++) {
         methods |= neva_tty_method_mask(method);
     }
     if (client) methods &= ~(neva_tty_method_mask(PTY_SLAVE_RPC_SET_FOREGROUND)
@@ -178,14 +178,14 @@ NevaStatus ttyd_caller_group(const NevaServiceInvocation* call, NevaProcessGroup
     NevaStatus status = (NevaStatus)(int64_t)sys_rpc(call->handle, PROCESS_GROUP_RPC_QUERY,
         (uintptr_t)info, sizeof(*info));
     return status == NEVA_STATUS_OK ? (NevaStatus)(int64_t)sys_rpc(call->handle,
-        PROCESS_GROUP_RPC_CONTAINS_PROCESS, call->caller_pid, info->generation) : status;
+        PROCESS_GROUP_RPC_CONTAINS_PROCESS, ttyd_caller_tgid(call), info->generation) : status;
 }
 
 NevaStatus ttyd_caller_identity(const NevaServiceInvocation* call, NevaProcessInfoV1* info) {
     NevaProcessGroupInfoV1 group;
     NevaStatus status = ttyd_caller_group(call, &group);
     int64_t process = status == NEVA_STATUS_OK ? (int64_t)sys_rpc(call->handle,
-        PROCESS_GROUP_RPC_DUP_MEMBER_PROCESS, call->caller_pid, 0) : status;
+        PROCESS_GROUP_RPC_DUP_MEMBER_PROCESS, ttyd_caller_tgid(call), 0) : status;
     if (process <= 0 || process > UINT32_MAX) return (NevaStatus)process;
     status = (NevaStatus)(int64_t)sys_rpc((uint32_t)process, PROCESS_RPC_QUERY,
         (uintptr_t)info, sizeof(*info));
@@ -226,7 +226,7 @@ static void open_posix_slave(const NevaServiceInvocation* call, TtyState* tty, u
             leader = (uint32_t)handle;
             status = (NevaStatus)(int64_t)sys_rpc(leader, PROCESS_RPC_QUERY,
                 (uintptr_t)&leader_info, sizeof(leader_info));
-            if (status == NEVA_STATUS_OK && leader_info.process_id != call->caller_pid) {
+            if (status == NEVA_STATUS_OK && leader_info.process_id != ttyd_caller_tgid(call)) {
                 (void)sys_handle_close(leader); leader = 0;
             }
             if (status == NEVA_STATUS_OK && leader) {

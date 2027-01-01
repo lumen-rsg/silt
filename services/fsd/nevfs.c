@@ -48,6 +48,11 @@ static int nevfs_is_journal_block(const FsdState* state, uint32_t block) {
 }
 
 void fsd_nevfs_cache_reset(void) {
+    uint32_t dropped = __atomic_load_n(&g_cache_dirty_count, __ATOMIC_ACQUIRE);
+    if (dropped > 0U) {
+        neva_log_u64(NEVA_LOG_WARN,
+                     "FSD_BCACHE: reset discarding dirty blocks=", dropped);
+    }
     // O(1) generation-stamped invalidation avoids dirty-faulting 8 MiB .bss.
     g_cache_gen++;
     if (g_cache_gen == 0U) {
@@ -58,6 +63,38 @@ void fsd_nevfs_cache_reset(void) {
     __atomic_store_n(&g_cache_dirty_count, 0U, __ATOMIC_RELEASE);
     g_ra_valid = 0U;
     g_ra_streak = 0U;
+}
+
+void fsd_nevfs_cache_on_reconnect(FsdState* state) {
+    uint32_t dirty = __atomic_load_n(&g_cache_dirty_count, __ATOMIC_ACQUIRE);
+    if (dirty == 0U) {
+        fsd_nevfs_cache_reset();
+        return;
+    }
+    // Preserve unflushed dirty blocks across block-queue reconnects (and keep
+    // their exact cache slots intact for any in-flight flush retry), while
+    // dropping clean entries that could be stale after a backend restart.
+    neva_log_u64(NEVA_LOG_WARN,
+                 "FSD_BCACHE: reconnect preserving dirty blocks=", dirty);
+    uint32_t gen = g_cache_gen;
+    uint32_t live_dirty = 0U;
+    for (uint32_t s = 0U; s < FSD_NEVFS_CACHE_SETS; s++) {
+        for (uint32_t w = 0U; w < FSD_NEVFS_CACHE_WAYS; w++) {
+            if (g_cache_meta[s][w].gen != gen) continue;
+            if (g_cache_meta[s][w].dirty) {
+                live_dirty++;
+            } else {
+                g_cache_meta[s][w].gen = 0U;
+            }
+        }
+    }
+    __atomic_store_n(&g_cache_dirty_count, live_dirty, __ATOMIC_RELEASE);
+    g_ra_valid = 0U;
+    g_ra_streak = 0U;
+    if (state && state->nevfs_native && live_dirty > 0U) {
+        state->nevfs.gc_data_dirty = 1U;
+        state->nevfs.dirty_write_seq++;
+    }
 }
 
 int fsd_bcache_has_dirty(void) {
@@ -705,21 +742,10 @@ int fsd_nevfs_sync_unlocked(FsdState* state) {
     if (!state || !state->nevfs_native) return NEVFS_OK;
     fsd_lock(state);
     state->wb_passthrough = 1U;
-    int rc = nevfs_flush_pending(&state->nevfs, 0);
+    int rc = nevfs_flush_pending(&state->nevfs, 1);
     state->wb_passthrough = 0U;
-    uint64_t seq = state->nevfs.dirty_write_seq;
-    int need_disk_flush = (rc == NEVFS_OK)
-        && (state->nevfs.flushed_seq < seq || state->nevfs.unflushed_tx > 0U);
     fsd_unlock(state);
-
-    if (rc != NEVFS_OK) return rc;
-    if (need_disk_flush) {
-        if (fsd_journal_flush(state) < 0) return NEVFS_ERR_IO;
-        fsd_lock(state);
-        nevfs_mark_flushed(&state->nevfs, seq);
-        fsd_unlock(state);
-    }
-    return NEVFS_OK;
+    return rc;
 }
 
 static uint64_t nevfs_io_now_sec(void* ctx) {
@@ -751,6 +777,13 @@ uint64_t fsd_nevfs_object_id(uint64_t tag, uint32_t ino, uint32_t gen) {
         | ((uint64_t)ino & 0xFFFFFFULL);
 }
 
+uint64_t fsd_nevfs_object_id_caps(uint64_t tag, uint32_t ino, uint32_t gen,
+                                  uint64_t caps) {
+    return tag | (caps & FSD_NEVFS_CAP_MASK)
+        | (((uint64_t)gen & 0xFFFFFFFFULL) << 24)
+        | ((uint64_t)ino & 0xFFFFFFULL);
+}
+
 uint64_t fsd_nevfs_dir_object_id(uint32_t ino, uint32_t gen, uint64_t caps) {
     return FSD_NEVFS_DIR_TAG | (caps & FSD_NEVFS_CAP_MASK)
         | (((uint64_t)gen & 0xFFFFFFFFULL) << 24)
@@ -762,7 +795,11 @@ int fsd_nevfs_decode_id_caps(uint64_t object_id, uint64_t expected_tag,
                              uint64_t* caps_out) {
     if ((object_id & FSD_NEVFS_TAG_MASK) != expected_tag) return -1;
     uint64_t caps = object_id & FSD_NEVFS_CAP_MASK;
-    if (expected_tag != FSD_NEVFS_DIR_TAG && caps != 0) return -1;
+    if (expected_tag == FSD_NEVFS_FILE_TAG || expected_tag == FSD_NEVFS_PAGER_TAG) {
+        if ((caps & ~FSD_DIR_CAP_WRITE) != 0) return -1;
+    } else if (expected_tag != FSD_NEVFS_DIR_TAG && caps != 0) {
+        return -1;
+    }
     uint32_t ino = (uint32_t)(object_id & 0xFFFFFFULL);
     uint32_t gen = (uint32_t)((object_id >> 24) & 0xFFFFFFFFULL);
     if (ino < NEVFS_ROOT_INO || gen == 0) return -1;

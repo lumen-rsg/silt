@@ -41,20 +41,24 @@ static uint32_t uint_decimal_len(uint32_t value) {
     return digits;
 }
 
-NevaStatus vfsd_serve_synthetic_file(const NevaServiceInvocation* call) {
+int64_t vfsd_serve_synthetic_file(const NevaServiceInvocation* call) {
     int is_null = call->object_id == VFSD_SYNTH_DEV_NULL;
     int is_self = call->object_id == VFSD_SYNTH_PROC_SELF;
     int is_statm = call->object_id == VFSD_SYNTH_PROC_STATM;
     if (!is_null && !is_self && !is_statm) return NEVA_STATUS_STALE;
 
+    if (call->method == REMOTE_FILE_RPC_READLINK) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     if (call->method == REMOTE_FILE_RPC_SYNC && call->payload_length == 0) {
         return NEVA_STATUS_OK;
     }
+    uint32_t caller_tgid = vfsd_caller_tgid(call);
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         static const char statm_line[] = "8192 4096 256 128 0 3840 0\n";
         uint32_t content_length = is_null ? 0U
-            : is_self ? (5U + uint_decimal_len(call->caller_pid))
+            : is_self ? (5U + uint_decimal_len(caller_tgid))
                       : (uint32_t)(sizeof(statm_line) - 1U);
         NevaRemoteFileInfoV1* info =
             (NevaRemoteFileInfoV1*)(uintptr_t)call->arg0;
@@ -69,7 +73,7 @@ NevaStatus vfsd_serve_synthetic_file(const NevaServiceInvocation* call) {
                 | (is_null ? HANDLE_RIGHT_WRITE_DATA : 0),
             .byte_size = content_length,
             .change_generation = 1,
-            .mode = is_null ? 0666 : 0444,
+            .mode = is_null ? (0020000U | 0666U) : (0100000U | 0444U),
         };
         return NEVA_STATUS_OK;
     }
@@ -109,7 +113,7 @@ NevaStatus vfsd_serve_synthetic_file(const NevaServiceInvocation* call) {
         }
         char content[48];
         uint32_t content_length = format_synthetic_content(
-            is_self, is_statm, call->caller_pid, content);
+            is_self, is_statm, caller_tgid, content);
         if (io->offset > content_length
             || io->data_length > content_length - io->offset) {
             return NEVA_STATUS_INVALID_ARGUMENT;

@@ -272,18 +272,41 @@ static void tty_echo_batched(TtyState* tty, TtyInputBatch* batch,
     }
 }
 
+static uint16_t utf8_prev_char_pos(const uint8_t* buf, uint16_t len) {
+    if (len == 0U) return 0U;
+    uint16_t pos = (uint16_t)(len - 1U);
+    if ((buf[pos] & 0xC0U) != 0x80U) {
+        return pos;
+    }
+    uint16_t scan = pos;
+    uint32_t cont = 0U;
+    while (scan > 0U && (buf[scan] & 0xC0U) == 0x80U && cont < 3U) {
+        scan--;
+        cont++;
+    }
+    if ((buf[scan] & 0xC0U) == 0xC0U) {
+        return scan;
+    }
+    return pos;
+}
+
 static void tty_clear_edit(TtyState* tty, int echo, TtyInputBatch* batch) {
     static const uint8_t erase_sequence[] = { '\b', ' ', '\b' };
-    uint16_t n = tty->edit_length;
+    uint16_t cols = 0U;
+    uint16_t len = tty->edit_length;
+    while (len > 0U) {
+        len = utf8_prev_char_pos(tty->edit, len);
+        cols++;
+    }
     tty->edit_length = 0;
-    if (!echo || n == 0 || (tty->flags & NEVA_TTY_FLAG_ECHO) == 0) return;
+    if (!echo || cols == 0U || (tty->flags & NEVA_TTY_FLAG_ECHO) == 0) return;
     if (batch) {
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint16_t i = 0; i < cols; i++) {
             batch_echo_raw(tty, batch, erase_sequence, sizeof(erase_sequence));
         }
     } else {
         TtyInputBatch local = { .echo_len = 0, .state_dirty = 0 };
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint16_t i = 0; i < cols; i++) {
             batch_echo_raw(tty, &local, erase_sequence, sizeof(erase_sequence));
         }
         batch_echo_flush(tty, &local);
@@ -364,7 +387,7 @@ static NevaStatus input_byte_batched(TtyState* tty, uint8_t byte,
     if (tty->attributes.erase && byte == tty->attributes.erase) {
         if (tty->edit_length > 0) {
             static const uint8_t erase_sequence[] = { '\b', ' ', '\b' };
-            tty->edit_length--;
+            tty->edit_length = utf8_prev_char_pos(tty->edit, tty->edit_length);
             if ((!owner->extended && !owner->posix) || (tty->flags & NEVA_TTY_FLAG_ECHO_ERASE)) {
                 tty_echo_batched(tty, batch, erase_sequence, sizeof(erase_sequence));
             } else tty_echo_batched(tty, batch, &byte, 1);

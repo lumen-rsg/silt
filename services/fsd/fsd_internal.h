@@ -36,10 +36,11 @@
 #define FSD_EXT4_GDT_CACHE_MAX 256U
 #define FSD_DELEGATED_CRED_MAGIC 0x56435244ULL
 #define FSD_BATCH_LOOKUP_MAGIC 0x56424C4BULL
+#define FSD_BATCH_HIT_SYMLINK 2U
 #define FSD_LOOKUP_META_MAGIC16 0x4D44ULL
 #define FSD_EPOCH_REQ_MAGIC 0x56455043ULL
 #define FSD_EPOCH_MAGIC 0x31504546U
-#define FSD_FILE_RPC_LOCK 9U
+#define FSD_FILE_RPC_LOCK REMOTE_FILE_RPC_LOCK
 #define FSD_FILE_LOCK_MAGIC 0x314B4C46U
 #define FSD_FILE_LOCK_SHARED 1U
 #define FSD_FILE_LOCK_EXCLUSIVE 2U
@@ -160,6 +161,9 @@ typedef struct {
     uint8_t writeback_error_injected;
     uint8_t writeback_delay_injected;
     uint8_t async_batch_delay_injected;
+    uint8_t writable;
+    uint8_t executable;
+    uint8_t retired;
 } FsdPagerBinding;
 
 typedef struct {
@@ -320,6 +324,11 @@ typedef struct {
     uint8_t nevfs_native;
     uint8_t wb_passthrough;
 } FsdState;
+
+static inline uint32_t fsd_caller_tgid(const NevaServiceInvocation* call) {
+    return (call && call->caller_tgid != 0U) ? call->caller_tgid
+                                             : (call ? call->caller_pid : 0U);
+}
 
 static inline uint32_t fsd_self_slot(const FsdState* state) {
     uint8_t stack_probe = 0;
@@ -513,8 +522,8 @@ uint64_t fsd_fat32_root_object_id(const FsdState* state);
 NevaStatus fsd_fat32_serve_directory(FsdState* state, uint32_t port,
                                      const NevaServiceInvocation* call,
                                      uint32_t* reply_handle);
-NevaStatus fsd_fat32_serve_file(FsdState* state,
-                                const NevaServiceInvocation* call);
+int64_t fsd_fat32_serve_file(FsdState* state,
+                             const NevaServiceInvocation* call);
 
 // ext4.c
 int fsd_parse_ext4(FsdState* state);
@@ -523,11 +532,12 @@ uint64_t fsd_ext4_root_object_id(const FsdState* state);
 NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
                                     const NevaServiceInvocation* call,
                                     uint32_t* reply_handle);
-NevaStatus fsd_ext4_serve_file(FsdState* state,
-                               const NevaServiceInvocation* call);
+int64_t fsd_ext4_serve_file(FsdState* state,
+                            const NevaServiceInvocation* call);
 
 // nevfs.c
 void fsd_nevfs_cache_reset(void);
+void fsd_nevfs_cache_on_reconnect(FsdState* state);
 const uint8_t* fsd_bcache_get_ro(FsdState* state, uint32_t block4k);
 const uint8_t* fsd_bcache_get_sector(FsdState* state, uint64_t sector);
 int fsd_bcache_has_dirty(void);
@@ -536,6 +546,8 @@ int fsd_parse_nevfs(FsdState* state);
 int fsd_init_nevfs_nodes(FsdState* state);
 NevaStatus fsd_nevfs_status(int rc);
 uint64_t fsd_nevfs_object_id(uint64_t tag, uint32_t ino, uint32_t gen);
+uint64_t fsd_nevfs_object_id_caps(uint64_t tag, uint32_t ino, uint32_t gen,
+                                  uint64_t caps);
 uint64_t fsd_nevfs_dir_object_id(uint32_t ino, uint32_t gen, uint64_t caps);
 int fsd_nevfs_decode_id(uint64_t object_id, uint64_t expected_tag,
                         uint32_t* ino_out, uint32_t* gen_out);
@@ -614,9 +626,9 @@ NevaStatus fsd_serve_directory(FsdState* state, uint32_t port,
 
 // file.c
 void fsd_file_locks_clear_inode(FsdState* state, uint32_t ino);
-NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
-                          const NevaServiceInvocation* call,
-                          uint32_t* reply_handle);
+int64_t fsd_serve_file(FsdState* state, uint32_t port,
+                       const NevaServiceInvocation* call,
+                       uint32_t* reply_handle);
 
 // pager.c
 void fsd_pager_invalidate_inode(FsdState* state, uint32_t ino);
@@ -624,6 +636,9 @@ void fsd_pager_invalidate_range(FsdState* state, uint32_t ino,
                                 uint64_t offset, uint64_t length,
                                 uint64_t new_size_bytes,
                                 uint64_t new_backing_gen);
+void fsd_pager_resize_inode(FsdState* state, uint32_t ino,
+                            uint64_t new_size_bytes,
+                            uint64_t new_backing_gen);
 int fsd_initialize_pager_administration(FsdState* state, uint32_t port);
 NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
                            const NevaServiceInvocation* call,

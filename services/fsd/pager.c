@@ -244,7 +244,7 @@ static FsdPagerBinding* pager_binding_find(FsdState* state,
 
 static FsdPagerBinding* pager_binding_find_reusable(
         FsdState* state, uint32_t node, uint64_t backing_generation,
-        uint64_t size_bytes) {
+        uint64_t size_bytes, int want_writable, int want_exec) {
     if (!state || backing_generation == 0 || size_bytes == 0) return NULL;
     pager_hash_init(state);
     int16_t idx = state->pager_node_hash[pager_node_bucket(node)];
@@ -252,9 +252,11 @@ static FsdPagerBinding* pager_binding_find_reusable(
         uint32_t slot = (uint32_t)idx;
         FsdPagerBinding* binding = &state->pager_bindings[slot];
         idx = binding->next_node_slot;
-        if (!binding->vmo_control || binding->node != node
+        if (!binding->vmo_control || binding->retired || binding->node != node
             || binding->backing_generation != backing_generation
-            || binding->size_bytes != size_bytes) {
+            || binding->size_bytes != size_bytes
+            || (int)binding->writable != want_writable
+            || (int)binding->executable != want_exec) {
             continue;
         }
         NevaVmObjectInfoV1 info = { 0 };
@@ -278,10 +280,11 @@ static FsdPagerBinding* pager_binding_find_reusable(
 }
 
 static uint32_t pager_vmo_rights(const FsdState* state, uint32_t node,
-                                 int is_exec) {
+                                 int is_exec, int can_write) {
     uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_RPC
         | HANDLE_RIGHT_TRANSFER | HANDLE_RIGHT_INSPECT | HANDLE_RIGHT_ADMIN;
-    if (!state->nevfs_native && node == FSD_OVERLAY_NODE) {
+    if ((!state->nevfs_native && node == FSD_OVERLAY_NODE)
+        || (state->nevfs_native && can_write)) {
         rights |= HANDLE_RIGHT_WRITE;
     }
     if (is_exec) {
@@ -320,6 +323,125 @@ void fsd_pager_invalidate_inode(FsdState* state, uint32_t ino) {
     }
 }
 
+static void pager_clear_page_cache_range(FsdState* state,
+                                         FsdPagerBinding* binding,
+                                         uint64_t p_first, uint64_t p_last) {
+    if (!state || !binding || state->page_cache_count == 0U
+        || binding->cached_pages == 0U) {
+        return;
+    }
+    uint32_t limit = page_cache_limit(state);
+    for (uint32_t c = 0U; c < limit; c++) {
+        FsdPageCacheEntry* ce = &state->page_cache[c];
+        if (ce->valid && ce->vmo_object_id == binding->object_id
+            && ce->page_index >= p_first && ce->page_index < p_last) {
+            *ce = (FsdPageCacheEntry){ 0 };
+            if (state->page_cache_count > 0U) state->page_cache_count--;
+            if (binding->cached_pages > 0U) binding->cached_pages--;
+        }
+    }
+}
+
+static void pager_refresh_binding_info(FsdPagerBinding* binding) {
+    if (!binding || !binding->vmo_control) return;
+    NevaVmObjectInfoV1 info = { 0 };
+    if ((NevaStatus)(int64_t)sys_rpc(
+            binding->vmo_control, VM_OBJECT_RPC_QUERY,
+            (uint64_t)(uintptr_t)&info, sizeof(info)) == NEVA_STATUS_OK
+        && info.object_id == binding->object_id && info.generation != 0) {
+        binding->object_generation = info.generation;
+        binding->size_bytes = info.size_bytes;
+    }
+}
+
+void fsd_pager_resize_inode(FsdState* state, uint32_t ino,
+                            uint64_t new_size_bytes,
+                            uint64_t new_backing_gen) {
+    if (!state || !state->pager_hash_ready) return;
+    int16_t idx = state->pager_node_hash[pager_node_bucket(ino)];
+    if (idx < 0) return;
+
+    uint64_t new_rounded = (new_size_bytes + USER_PAGE_SIZE - 1U)
+        & ~(uint64_t)(USER_PAGE_SIZE - 1U);
+
+    while (idx >= 0) {
+        uint32_t slot = (uint32_t)idx;
+        FsdPagerBinding* binding = &state->pager_bindings[slot];
+        int16_t next_idx = binding->next_node_slot;
+        if (binding->object_id == 0 || binding->node != ino) {
+            idx = next_idx;
+            continue;
+        }
+        if (binding->vmo_control == 0 || new_rounded == 0ULL) {
+            if (binding->writable) {
+                binding->retired = 1U;
+            } else {
+                pager_teardown_binding(state, slot);
+            }
+            idx = next_idx;
+            continue;
+        }
+        if (new_rounded > binding->size_bytes) {
+            NevaStatus rrc = (NevaStatus)(int64_t)sys_rpc(
+                binding->vmo_control, VM_OBJECT_RPC_RESIZE, new_rounded, 0);
+            if (rrc == NEVA_STATUS_OK) {
+                binding->size_bytes = new_rounded;
+                pager_refresh_binding_info(binding);
+                binding->backing_generation = new_backing_gen;
+            } else if (binding->writable) {
+                binding->retired = 1U;
+            } else {
+                pager_teardown_binding(state, slot);
+            }
+            idx = next_idx;
+            continue;
+        }
+        if (new_rounded < binding->size_bytes) {
+            NevaStatus trc = sys_vmo_invalidate(
+                binding->vmo_control, new_rounded,
+                binding->size_bytes - new_rounded, new_rounded,
+                binding->object_generation, PAGER_INVALIDATE_TRUNCATE);
+            if (trc == NEVA_STATUS_OK) {
+                pager_clear_page_cache_range(
+                    state, binding, new_rounded / USER_PAGE_SIZE, UINT64_MAX);
+                binding->size_bytes = new_rounded;
+                pager_refresh_binding_info(binding);
+                if ((new_size_bytes & (USER_PAGE_SIZE - 1U)) != 0ULL
+                    && new_rounded >= USER_PAGE_SIZE) {
+                    (void)sys_vmo_invalidate(
+                        binding->vmo_control, new_rounded - USER_PAGE_SIZE,
+                        USER_PAGE_SIZE, 0, binding->object_generation,
+                        PAGER_INVALIDATE_DISCARD_CLEAN);
+                    pager_clear_page_cache_range(
+                        state, binding,
+                        (new_rounded / USER_PAGE_SIZE) - 1U,
+                        new_rounded / USER_PAGE_SIZE);
+                }
+                binding->backing_generation = new_backing_gen;
+            } else if (binding->writable) {
+                binding->retired = 1U;
+            } else {
+                pager_teardown_binding(state, slot);
+            }
+            idx = next_idx;
+            continue;
+        }
+        if ((new_size_bytes & (USER_PAGE_SIZE - 1U)) != 0ULL
+            && new_rounded >= USER_PAGE_SIZE) {
+            (void)sys_vmo_invalidate(
+                binding->vmo_control, new_rounded - USER_PAGE_SIZE,
+                USER_PAGE_SIZE, 0, binding->object_generation,
+                PAGER_INVALIDATE_DISCARD_CLEAN);
+            pager_clear_page_cache_range(
+                state, binding,
+                (new_rounded / USER_PAGE_SIZE) - 1U,
+                new_rounded / USER_PAGE_SIZE);
+        }
+        binding->backing_generation = new_backing_gen;
+        idx = next_idx;
+    }
+}
+
 void fsd_pager_invalidate_range(FsdState* state, uint32_t ino,
                                 uint64_t offset, uint64_t length,
                                 uint64_t new_size_bytes,
@@ -343,13 +465,25 @@ void fsd_pager_invalidate_range(FsdState* state, uint32_t ino,
             idx = next_idx;
             continue;
         }
-        if (binding->pager == state->exec_pager) {
-            // exec_pager faults issue VM_OBJECT_RPC_PREFILL unlocked for pages
-            // beyond the fault page; always close vmo_control & detach binding
-            // so concurrent WRITE_AT cannot race with stale prefill injection.
-            pager_teardown_binding(state, slot);
+        if (binding->executable) {
+            // Executable bindings issue unlocked VM_OBJECT_RPC_PREFILL; retire
+            // on file writes so future opens get a clean VMO without tearing
+            // down existing mapped code pages mid-fault.
+            binding->retired = 1U;
             idx = next_idx;
             continue;
+        }
+        if (binding->vmo_control != 0 && new_rounded > binding->size_bytes) {
+            NevaStatus rrc = (NevaStatus)(int64_t)sys_rpc(
+                binding->vmo_control, VM_OBJECT_RPC_RESIZE, new_rounded, 0);
+            if (rrc == NEVA_STATUS_OK) {
+                binding->size_bytes = new_rounded;
+                pager_refresh_binding_info(binding);
+            } else {
+                binding->retired = 1U;
+                idx = next_idx;
+                continue;
+            }
         }
         if (length == 0U && binding->size_bytes == new_rounded) {
             binding->backing_generation = new_backing_gen;
@@ -366,33 +500,27 @@ void fsd_pager_invalidate_range(FsdState* state, uint32_t ino,
                 binding->vmo_control, pg_start, inv_len, 0,
                 binding->object_generation, PAGER_INVALIDATE_DISCARD_CLEAN);
             if (inv_rc == NEVA_STATUS_OK) {
-                if (state->page_cache_count > 0U && binding->cached_pages > 0U) {
-                    uint32_t limit = page_cache_limit(state);
-                    uint64_t p_first = pg_start / USER_PAGE_SIZE;
-                    uint64_t p_last = inv_end / USER_PAGE_SIZE;
-                    for (uint32_t c = 0U; c < limit; c++) {
-                        FsdPageCacheEntry* ce = &state->page_cache[c];
-                        if (ce->valid && ce->vmo_object_id == binding->object_id
-                            && ce->page_index >= p_first
-                            && ce->page_index < p_last) {
-                            *ce = (FsdPageCacheEntry){ 0 };
-                            if (state->page_cache_count > 0U) {
-                                state->page_cache_count--;
-                            }
-                            if (binding->cached_pages > 0U) {
-                                binding->cached_pages--;
-                            }
-                        }
-                    }
-                }
+                pager_clear_page_cache_range(
+                    state, binding,
+                    pg_start / USER_PAGE_SIZE, inv_end / USER_PAGE_SIZE);
+                binding->backing_generation = new_backing_gen;
+                idx = next_idx;
+                continue;
+            }
+            if (binding->writable) {
+                // Keep live writable shared VMO intact (for example when a
+                // page is actively dirty); update generation so coherency
+                // stays attached to the same VMO.
                 binding->backing_generation = new_backing_gen;
                 idx = next_idx;
                 continue;
             }
         }
-        // Size changed or range had actively mapped (BUSY) pages: tear down the
-        // VMO binding so future opens cannot reuse stale pages.
-        pager_teardown_binding(state, slot);
+        if (binding->writable) {
+            binding->retired = 1U;
+        } else {
+            pager_teardown_binding(state, slot);
+        }
         idx = next_idx;
     }
 }
@@ -460,6 +588,8 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
                                        uint32_t inode_generation,
                                        uint64_t backing_generation,
                                        uint64_t size_bytes,
+                                       int writable,
+                                       int executable,
                                        FsdPagerBinding** binding_out) {
     if (!binding_out || *binding_out) return NEVA_STATUS_INVALID_ARGUMENT;
     pager_hash_init(state);
@@ -487,6 +617,9 @@ static NevaStatus pager_binding_record(FsdState* state, uint32_t vmo,
         .free_next = -1,
         .lru_prev = -1,
         .lru_next = -1,
+        .writable = writable ? 1U : 0U,
+        .executable = executable ? 1U : 0U,
+        .retired = 0U,
     };
     state->pager_control_count++;
     pager_hash_insert(state, slot_index);
@@ -629,16 +762,19 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
     uint64_t stable_file_id = 0;
     uint32_t pager_flags = NEVA_PAGER_FLAG_READ | NEVA_PAGER_FLAG_EXECUTE;
     int is_exec = 0;
+    int can_write = 0;
+    int vmo_writable = 0;
     if (state->nevfs_native) {
-        if (fsd_nevfs_decode_id(call->object_id, FSD_NEVFS_PAGER_TAG,
-                                &node, &inode_gen) < 0) {
+        uint64_t pager_caps = 0ULL;
+        if (fsd_nevfs_decode_id_caps(call->object_id, FSD_NEVFS_PAGER_TAG,
+                                     &node, &inode_gen, &pager_caps) < 0) {
             fsd_unlock(state);
             return NEVA_STATUS_STALE;
         }
         NevfsInode inode;
         int vrc = nevfs_validate_inode(&state->nevfs, node, inode_gen,
                                        NEVFS_KIND_FILE, &inode);
-        if (vrc != NEVFS_OK) {
+        if (vrc != NEVFS_OK || (inode.mode & NEVFS_S_IFMT) != NEVFS_S_IFREG) {
             fsd_unlock(state);
             return NEVA_STATUS_STALE;
         }
@@ -646,9 +782,17 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         backing_generation = ((uint64_t)inode.generation << 32) | inode.change_gen;
         stable_file_id = fsd_nevfs_object_id(
             FSD_NEVFS_FILE_TAG, node, inode.generation);
-        is_exec = (inode.mode & 0111U) != 0 ? 1 : 0;
+        can_write = (pager_caps & FSD_DIR_CAP_WRITE) != 0 ? 1 : 0;
+        int file_is_exec = (inode.mode & 0111U) != 0 ? 1 : 0;
+        // Obey kernel W^X on pager VMOs: non-executable files share one
+        // READ|WRITE VMO across RO and RW handles (attenuated by
+        // HANDLE_RIGHT_WRITE on handle dup), while executable files use an
+        // RX VMO for RO/exec opens and a separate RW VMO when opened writable.
+        is_exec = (file_is_exec && !can_write) ? 1 : 0;
+        vmo_writable = (!file_is_exec || can_write) ? 1 : 0;
         pager_flags = NEVA_PAGER_FLAG_READ
-            | (is_exec ? NEVA_PAGER_FLAG_EXECUTE : 0);
+            | (can_write ? NEVA_PAGER_FLAG_WRITE_SHARED : 0U)
+            | (is_exec ? NEVA_PAGER_FLAG_EXECUTE : 0U);
     } else {
         if (call->object_id < state->provider_id + FSD_PAGER_OBJECT_OFFSET
             || call->object_id
@@ -671,6 +815,8 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         stable_file_id = state->provider_id + FSD_FILE_OBJECT_OFFSET + node;
         is_exec = fsd_node_is_executable(state, node);
         if (node == FSD_OVERLAY_NODE) {
+            can_write = 1;
+            vmo_writable = 1;
             pager_flags = NEVA_PAGER_FLAG_READ | NEVA_PAGER_FLAG_WRITE_SHARED;
         }
     }
@@ -700,11 +846,13 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         }
         NevaPagerStatsV1 stats = { 0 };
         NevaPagerInfoV1 pager_info = { 0 };
+        uint32_t query_pager = (state->nevfs_native && state->exec_pager != 0)
+            ? state->exec_pager : state->pager;
         NevaStatus status = (NevaStatus)(int64_t)sys_rpc(
-            state->pager, PAGER_RPC_QUERY_STATS,
+            query_pager, PAGER_RPC_QUERY_STATS,
             (uint64_t)(uintptr_t)&stats, sizeof(stats));
         NevaStatus info_status = (NevaStatus)(int64_t)sys_rpc(
-            state->pager, PAGER_RPC_QUERY,
+            query_pager, PAGER_RPC_QUERY,
             (uint64_t)(uintptr_t)&pager_info, sizeof(pager_info));
         if (status != NEVA_STATUS_OK
             || info_status != NEVA_STATUS_OK
@@ -745,11 +893,12 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         uint64_t rounded_size = (byte_size + USER_PAGE_SIZE - 1U)
             & ~(uint64_t)(USER_PAGE_SIZE - 1U);
         FsdPagerBinding* reusable = pager_binding_find_reusable(
-            state, node, backing_generation, rounded_size);
+            state, node, backing_generation, rounded_size,
+            vmo_writable, is_exec);
         if (reusable) {
             uint32_t duplicate = sys_handle_dup(
                 reusable->vmo_control,
-                pager_vmo_rights(state, node, is_exec));
+                pager_vmo_rights(state, node, is_exec, can_write));
             fsd_unlock(state);
             if (!duplicate) return NEVA_STATUS_NO_MEMORY;
             *reply_handle = duplicate;
@@ -763,8 +912,7 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
                 | (is_exec ? VM_OBJECT_FLAG_EXECUTABLE : 0),
             .max_prot = VM_PROT_READ
                 | (is_exec ? VM_PROT_EXEC
-                    : (!state->nevfs_native && node == FSD_OVERLAY_NODE
-                        ? VM_PROT_WRITE : 0)),
+                    : (vmo_writable ? VM_PROT_WRITE : 0)),
             .stable_filesystem_id = state->volume_id,
             .stable_object_id = stable_file_id,
             .object_generation = backing_generation,
@@ -795,14 +943,14 @@ NevaStatus fsd_serve_pager(FsdState* state, uint32_t port,
         FsdPagerBinding* binding = NULL;
         NevaStatus binding_status = pager_binding_record(
             state, (uint32_t)created, pager, node, inode_gen, backing_generation,
-            rounded_size, &binding);
+            rounded_size, vmo_writable, is_exec, &binding);
         if (binding_status != NEVA_STATUS_OK) {
             (void)sys_handle_close((uint32_t)created);
             fsd_unlock(state);
             return binding_status;
         }
         uint32_t duplicate = sys_handle_dup(
-            (uint32_t)created, pager_vmo_rights(state, node, is_exec));
+            (uint32_t)created, pager_vmo_rights(state, node, is_exec, can_write));
         if (!duplicate) {
             uint32_t b_idx = (uint32_t)(binding - state->pager_bindings);
             if (state->pager_control_count > 0U) state->pager_control_count--;
@@ -860,6 +1008,29 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
         pager_lru_touch(state, (uint32_t)(binding - state->pager_bindings));
 
         if (fault->request == PAGER_REQUEST_DIRTY) {
+            if (state->nevfs_native) {
+                if (!binding->writable
+                    || fault->access != PAGER_ACCESS_WRITE
+                    || fault->frame_handle != 0
+                    || call->handle != NEVA_INVALID_HANDLE
+                    || fault->page_index > UINT64_MAX / USER_PAGE_SIZE
+                    || fault->page_index * USER_PAGE_SIZE >= binding->size_bytes) {
+                    fsd_unlock(state);
+                    return NEVA_STATUS_BAD_STATE;
+                }
+                if (fault->object_generation > binding->object_generation) {
+                    binding->object_generation = fault->object_generation;
+                }
+                NevfsInode finode;
+                if (nevfs_validate_inode(&state->nevfs, binding->node,
+                                         binding->inode_generation,
+                                         NEVFS_KIND_FILE, &finode) != NEVFS_OK) {
+                    fsd_unlock(state);
+                    return NEVA_STATUS_STALE;
+                }
+                fsd_unlock(state);
+                return NEVA_STATUS_OK;
+            }
             if (fault->access != PAGER_ACCESS_WRITE
                 || fault->object_generation != binding->object_generation
                 || fault->frame_handle != 0
@@ -883,6 +1054,84 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
             fsd_unlock(state);
             neva_println("DIRTY_NOTIFY: generation-qualified PASS");
             return NEVA_STATUS_OK;
+        }
+
+        if (state->nevfs_native) {
+            NevaFrameGrantInfoV1 grant = { 0 };
+            if (!binding->writable
+                || fault->access != PAGER_ACCESS_WRITE
+                || call->handle == NEVA_INVALID_HANDLE
+                || fault->frame_handle != call->handle
+                || fault->page_index > UINT64_MAX / USER_PAGE_SIZE
+                || (NevaStatus)(int64_t)sys_rpc(
+                       call->handle, FRAME_GRANT_RPC_QUERY,
+                       (uint64_t)(uintptr_t)&grant, sizeof(grant))
+                       != NEVA_STATUS_OK
+                || grant.magic != NEVA_FRAME_GRANT_MAGIC
+                || grant.flags != FRAME_GRANT_FLAG_READ_ONLY
+                || grant.fault_cookie != fault->fault_cookie
+                || grant.object_id != fault->object_id
+                || grant.page_index != fault->page_index) {
+                fsd_unlock(state);
+                if (call->handle) (void)sys_handle_close(call->handle);
+                return NEVA_STATUS_BAD_STATE;
+            }
+            if (fault->object_generation > binding->object_generation) {
+                binding->object_generation = fault->object_generation;
+            }
+            int64_t mapping = (int64_t)sys_rpc(
+                call->handle, FRAME_GRANT_RPC_MAP, 0, 0);
+            NevaStatus durable = NEVA_STATUS_IO;
+            if (mapping >= (int64_t)USER_MMAP_BASE
+                && mapping < (int64_t)USER_MMAP_TOP) {
+                NevfsInode finode;
+                if (nevfs_validate_inode(&state->nevfs, binding->node,
+                                         binding->inode_generation,
+                                         NEVFS_KIND_FILE, &finode) == NEVFS_OK) {
+                    uint64_t file_offset = fault->page_index * USER_PAGE_SIZE;
+                    if (file_offset >= finode.size) {
+                        durable = NEVA_STATUS_OK;
+                    } else {
+                        uint64_t valid_bytes = finode.size - file_offset;
+                        if (valid_bytes > USER_PAGE_SIZE) {
+                            valid_bytes = USER_PAGE_SIZE;
+                        }
+                        uint32_t new_cgen = finode.change_gen;
+                        int wrc = nevfs_write_at(
+                            &state->nevfs, binding->node,
+                            binding->inode_generation, 0U, file_offset,
+                            (const uint8_t*)(uintptr_t)mapping,
+                            (uint32_t)valid_bytes, &new_cgen);
+                        if (wrc == NEVFS_OK) {
+                            binding->backing_generation =
+                                ((uint64_t)finode.generation << 32) | new_cgen;
+                            for (int16_t si = state->pager_node_hash[
+                                     pager_node_bucket(binding->node)];
+                                 si >= 0;
+                                 si = state->pager_bindings[si].next_node_slot) {
+                                FsdPagerBinding* sib = &state->pager_bindings[si];
+                                if (sib != binding && sib->node == binding->node
+                                    && sib->executable) {
+                                    sib->retired = 1U;
+                                }
+                            }
+                            state->wb_passthrough = 1U;
+                            int frc = nevfs_flush_pending(&state->nevfs, 1);
+                            state->wb_passthrough = 0U;
+                            if (frc == NEVFS_OK) {
+                                durable = NEVA_STATUS_OK;
+                            }
+                        }
+                    }
+                }
+                (void)sys_rpc(call->handle, FRAME_GRANT_RPC_UNMAP, 0, 0);
+            }
+            NevaStatus status = sys_pager_mark_clean(
+                binding->pager, fault->object_id, fault->page_index,
+                fault->fault_cookie, grant.frame_id, durable);
+            (void)sys_handle_close(call->handle);
+            fsd_unlock(state);
+            return status == NEVA_STATUS_OK ? durable : status;
         }
 
         NevaFrameGrantInfoV1 grant = { 0 };
@@ -1037,10 +1286,12 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
     FsdPagerBinding* binding = pager_binding_find(state, fault->object_id);
     if (!binding
         || fault->object_generation < binding->object_generation
-        || (!state->nevfs_native && binding->node == FSD_OVERLAY_NODE
-            && fault->access == PAGER_ACCESS_EXECUTE)
-        || ((state->nevfs_native || fsd_node_is_executable(state, binding->node))
-            && fault->access == PAGER_ACCESS_WRITE)) {
+        || (fault->access == PAGER_ACCESS_EXECUTE
+            && (state->nevfs_native ? !binding->executable
+                : binding->node == FSD_OVERLAY_NODE))
+        || (fault->access == PAGER_ACCESS_WRITE
+            && (state->nevfs_native ? !binding->writable
+                : fsd_node_is_executable(state, binding->node)))) {
         prep_err = NEVA_STATUS_INVALID_ARGUMENT;
     } else {
         uint32_t slot = (uint32_t)(binding - state->pager_bindings);
@@ -1106,7 +1357,8 @@ NevaStatus fsd_serve_page_fault(FsdState* state,
                 binding->last_fault_page = fault->page_index;
                 binding->has_faulted = 1U;
 
-                if (pager_h == state->exec_pager && vmo_ctrl != 0
+                if (pager_h == state->exec_pager && !binding->writable
+                    && vmo_ctrl != 0
                     && file_offset + USER_PAGE_SIZE < file_size) {
                     uint32_t prefill_pages = (binding->fault_seq_count >= 1U)
                         ? FSD_PAGER_PREFILL_PAGES

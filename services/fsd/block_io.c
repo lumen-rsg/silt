@@ -304,6 +304,6 @@ int fsd_open_block_queue(FsdState* state) {
         if (qdata >= min_bytes) effective_bytes = (uint32_t)qdata;
     }
     state->data_bytes = effective_bytes;
-    fsd_nevfs_cache_reset();
+    fsd_nevfs_cache_on_reconnect(state);
     return 0;
 }

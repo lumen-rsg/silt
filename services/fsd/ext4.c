@@ -482,6 +482,7 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
                         if (ext4_read_inode(state, e_ino, cinode) == 0) {
                             uint16_t fmt = fsd_read_le16(cinode) & 0xF000U;
                             uint8_t is_dir = (fmt == 0x4000U) ? 1U : 0U;
+                            uint8_t is_lnk = (fmt == 0xA000U) ? 1U : 0U;
                             NevaDirectoryEntryV1* entry =
                                 &((NevaDirectoryEntryV1*)output)[count++];
                             *entry = (NevaDirectoryEntryV1){
@@ -490,7 +491,8 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
                                     e_ino),
                                 .object_generation = 1,
                                 .kind = is_dir ? NEVA_FS_KIND_DIRECTORY
-                                               : NEVA_FS_KIND_FILE,
+                                    : is_lnk ? NEVA_FS_KIND_SYMLINK
+                                             : NEVA_FS_KIND_FILE,
                                 .name_length = nlen,
                                 .name_offset = request->data_offset + name_cursor,
                                 .rights = is_dir
@@ -519,8 +521,13 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
         || call->method == DIRECTORY_RPC_REMOVE
         || call->method == DIRECTORY_RPC_RENAME
         || call->method == DIRECTORY_RPC_LINK
-        || call->method == DIRECTORY_RPC_SET_METADATA) {
+        || call->method == DIRECTORY_RPC_SET_METADATA
+        || call->method == DIRECTORY_RPC_SYMLINK) {
         return NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (call->method == DIRECTORY_RPC_SYNC) {
+        return call->payload_length == 0
+            ? NEVA_STATUS_OK : NEVA_STATUS_INVALID_ARGUMENT;
     }
     if (call->method != DIRECTORY_RPC_LOOKUP) return NEVA_STATUS_NOT_SUPPORTED;
     if (call->payload_length < sizeof(NevaFsResolveV1)) {
@@ -551,7 +558,7 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
         uint8_t cur_inode[512];
         memcpy(cur_inode, dir_inode, sizeof(cur_inode));
         while (cursor < request->path_length) {
-            if (comp_seen >= 16U) return NEVA_STATUS_INVALID_ARGUMENT;
+            if (comp_seen >= 32U) return NEVA_STATUS_INVALID_ARGUMENT;
             uint16_t start = cursor;
             while (cursor < request->path_length && path[cursor] != '/') cursor++;
             uint16_t clen = cursor - start;
@@ -580,7 +587,12 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
             }
             comp_seen++;
             if (!is_final) {
-                if ((fsd_read_le16(child_inode) & 0xF000U) != 0x4000U) {
+                uint16_t cfmt = fsd_read_le16(child_inode) & 0xF000U;
+                if (cfmt == 0xA000U) {
+                    request->reserved0 = FSD_BATCH_HIT_SYMLINK;
+                    return NEVA_STATUS_NOT_FOUND;
+                }
+                if (cfmt != 0x4000U) {
                     request->reserved0 = 0U;
                     return NEVA_STATUS_NOT_FOUND;
                 }
@@ -609,18 +621,40 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
     uint16_t raw_mode = fsd_read_le16(child_inode);
     uint16_t fmt = raw_mode & 0xF000U;
     uint8_t is_dir = (fmt == 0x4000U) ? 1U : 0U;
-    if (fmt != 0x4000U && fmt != 0x8000U) {
+    uint8_t is_lnk = (fmt == 0xA000U) ? 1U : 0U;
+    if (fmt != 0x4000U && fmt != 0x8000U && fmt != 0xA000U) {
         request->reserved0 = 0U;
         return NEVA_STATUS_NOT_FOUND;
     }
-    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0 && !is_dir) {
+    int follow_lnk = is_lnk
+        && (request->resolve_flags & NEVA_RESOLVE_FLAG_NOFOLLOW) == 0;
+    if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0
+        && !is_dir && !(follow_lnk && call->caller_euid == 0U)) {
         request->reserved0 = 0U;
         return NEVA_STATUS_NOT_FOUND;
     }
     uint32_t req_rights = request->requested_rights & ~HANDLE_RIGHT_MOUNT_ADMIN;
-    uint32_t methods = is_dir
-        ? fsd_directory_method_mask(state, req_rights)
-        : fsd_file_method_mask(state, 1U, req_rights);
+    uint32_t methods = 0U;
+    if (is_dir) {
+        methods = fsd_directory_method_mask(state, req_rights);
+    } else if (is_lnk) {
+        if (follow_lnk && call->caller_euid == 0U) {
+            methods = (1U << (REMOTE_FILE_RPC_QUERY - 1U))
+                | (1U << (REMOTE_FILE_RPC_READLINK - 1U));
+        } else {
+            if ((req_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+                methods |= (1U << (REMOTE_FILE_RPC_QUERY - 1U))
+                    | (1U << (REMOTE_FILE_RPC_READLINK - 1U))
+                    | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+            }
+            if ((req_rights & HANDLE_RIGHT_READ_DATA) != 0) {
+                methods |= (1U << (REMOTE_FILE_RPC_READLINK - 1U))
+                    | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+            }
+        }
+    } else {
+        methods = fsd_file_method_mask(state, 1U, req_rights);
+    }
     if (!methods) return NEVA_STATUS_ACCESS_DENIED;
     *reply_handle = fsd_mint_object(
         port,
@@ -631,7 +665,8 @@ NevaStatus fsd_ext4_serve_directory(FsdState* state, uint32_t port,
     if (!*reply_handle) return NEVA_STATUS_NO_MEMORY;
     fsd_resolve_write_meta(
         request,
-        is_dir ? NEVA_FS_KIND_DIRECTORY : NEVA_FS_KIND_FILE,
+        is_dir ? NEVA_FS_KIND_DIRECTORY
+            : is_lnk ? NEVA_FS_KIND_SYMLINK : NEVA_FS_KIND_FILE,
         raw_mode & 0777U,
         fsd_read_le16(child_inode + 2U),
         fsd_read_le16(child_inode + 24U),
@@ -698,18 +733,43 @@ static int ext4_read_file_bytes(FsdState* state, const uint8_t inode[512],
     return 0;
 }
 
-NevaStatus fsd_ext4_serve_file(FsdState* state,
-                               const NevaServiceInvocation* call) {
+int64_t fsd_ext4_serve_file(FsdState* state,
+                            const NevaServiceInvocation* call) {
     uint32_t ino = 0;
     if (ext4_decode_id(state, call->object_id, FSD_EXT4_FILE_TAG, &ino) < 0) {
         return NEVA_STATUS_STALE;
     }
     uint8_t inode[512];
-    if (ext4_read_inode(state, ino, inode) < 0
-        || (fsd_read_le16(inode) & 0xF000U) != 0x8000U) {
+    if (ext4_read_inode(state, ino, inode) < 0) {
         return NEVA_STATUS_STALE;
     }
+    uint16_t raw_mode = fsd_read_le16(inode);
+    uint16_t fmt = raw_mode & 0xF000U;
+    if (fmt != 0x8000U && fmt != 0xA000U) {
+        return NEVA_STATUS_STALE;
+    }
+    int is_lnk = (fmt == 0xA000U);
     uint64_t byte_size = ext4_inode_size_bytes(inode);
+    if (call->method == REMOTE_FILE_RPC_READLINK) {
+        if (!is_lnk) return NEVA_STATUS_INVALID_ARGUMENT;
+        uint32_t copy_len = byte_size < (uint64_t)call->payload_length
+            ? (uint32_t)byte_size : call->payload_length;
+        if (copy_len > 0U && call->arg0 == 0ULL) {
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (copy_len > 0U) {
+            uint32_t i_blocks_lo = fsd_read_le32(inode + 28U);
+            uint8_t* dst = (uint8_t*)(uintptr_t)call->arg0;
+            if (i_blocks_lo == 0U && byte_size <= 60ULL) {
+                memcpy(dst, inode + 40U, copy_len);
+            } else {
+                if (ext4_read_file_bytes(state, inode, 0ULL, dst, copy_len) < 0) {
+                    return NEVA_STATUS_IO;
+                }
+            }
+        }
+        return (int64_t)copy_len;
+    }
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         NevaRemoteFileInfoV1* info = (NevaRemoteFileInfoV1*)(uintptr_t)call->arg0;
@@ -723,10 +783,11 @@ NevaStatus fsd_ext4_serve_file(FsdState* state,
             .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ,
             .byte_size = byte_size,
             .change_generation = 1,
-            .mode = fsd_read_le16(inode) & 0777U,
+            .mode = fmt | (raw_mode & 0777U),
             .uid = fsd_read_le16(inode + 2U),
             .gid = fsd_read_le16(inode + 24U),
             .link_count = fsd_read_le16(inode + 26U),
+            .flags = is_lnk ? NEVA_FILE_FLAG_SYMLINK : 0U,
             .mtime_sec = fsd_read_le32(inode + 16U),
         };
         return NEVA_STATUS_OK;
@@ -743,6 +804,7 @@ NevaStatus fsd_ext4_serve_file(FsdState* state,
         || call->payload_length < sizeof(NevaFileIoV1)) {
         return NEVA_STATUS_NOT_SUPPORTED;
     }
+    if (is_lnk) return NEVA_STATUS_INVALID_ARGUMENT;
     NevaFileIoV1* io = (NevaFileIoV1*)(uintptr_t)call->arg0;
     if (io->magic != NEVA_FILE_IO_MAGIC
         || io->version != NEVA_FILESYSTEM_ABI_VERSION

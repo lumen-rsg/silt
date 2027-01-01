@@ -214,6 +214,12 @@ int nevfs_dir_create_owned(NevfsFs* fs, uint32_t parent_ino,
                            uint16_t name_len, uint16_t kind, uint32_t mode,
                            uint16_t uid, uint16_t gid,
                            uint32_t* new_ino_out, NevfsInode* new_inode_out);
+int nevfs_dir_symlink_owned(NevfsFs* fs, uint32_t parent_ino,
+                            uint32_t expected_parent_gen, const uint8_t* name,
+                            uint16_t name_len, const uint8_t* target,
+                            uint16_t target_len, uint32_t mode,
+                            uint16_t uid, uint16_t gid,
+                            uint32_t* new_ino_out, NevfsInode* new_inode_out);
 int nevfs_dir_remove(NevfsFs* fs, uint32_t parent_ino,
                      uint32_t expected_parent_gen, const uint8_t* name,
                      uint16_t name_len, uint16_t expected_kind,

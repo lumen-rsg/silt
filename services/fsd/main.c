@@ -72,7 +72,7 @@ static void fsd_serve_loop(FsdState* state, uint32_t port, uint32_t binding,
             continue;
         }
         uint32_t reply_handle = 0;
-        NevaStatus status;
+        int64_t status;
         if (call.interface_id == NEVA_MOUNT_PROVIDER_INTERFACE_ID) {
             status = fsd_serve_mount(state, port, &call, &reply_handle);
         } else if (call.interface_id == NEVA_DIRECTORY_INTERFACE_ID) {

@@ -505,8 +505,13 @@ NevaStatus fsd_fat32_serve_directory(FsdState* state, uint32_t port,
         || call->method == DIRECTORY_RPC_REMOVE
         || call->method == DIRECTORY_RPC_RENAME
         || call->method == DIRECTORY_RPC_LINK
-        || call->method == DIRECTORY_RPC_SET_METADATA) {
+        || call->method == DIRECTORY_RPC_SET_METADATA
+        || call->method == DIRECTORY_RPC_SYMLINK) {
         return NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (call->method == DIRECTORY_RPC_SYNC) {
+        return call->payload_length == 0
+            ? NEVA_STATUS_OK : NEVA_STATUS_INVALID_ARGUMENT;
     }
     if (call->method != DIRECTORY_RPC_LOOKUP) return NEVA_STATUS_NOT_SUPPORTED;
     if (call->payload_length < sizeof(NevaFsResolveV1)) {
@@ -532,7 +537,7 @@ NevaStatus fsd_fat32_serve_directory(FsdState* state, uint32_t port,
         uint32_t cur_cluster = dir->start_cluster;
         uint32_t comp_seen = 0;
         while (cursor < request->path_length) {
-            if (comp_seen >= 16U) return NEVA_STATUS_INVALID_ARGUMENT;
+            if (comp_seen >= 32U) return NEVA_STATUS_INVALID_ARGUMENT;
             uint16_t start = cursor;
             while (cursor < request->path_length && path[cursor] != '/') cursor++;
             uint16_t clen = cursor - start;
@@ -719,13 +724,16 @@ static int fat32_read_file_bytes(FsdState* state, FsdFat32Node* node,
     return 0;
 }
 
-NevaStatus fsd_fat32_serve_file(FsdState* state,
-                                const NevaServiceInvocation* call) {
+int64_t fsd_fat32_serve_file(FsdState* state,
+                             const NevaServiceInvocation* call) {
     uint32_t slot = 0;
     if (fat32_decode_slot(state, call->object_id, FSD_FAT32_FILE_TAG, &slot) < 0) {
         return NEVA_STATUS_STALE;
     }
     FsdFat32Node* node = &state->fat32.nodes[slot];
+    if (call->method == REMOTE_FILE_RPC_READLINK) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         NevaRemoteFileInfoV1* info = (NevaRemoteFileInfoV1*)(uintptr_t)call->arg0;
@@ -739,7 +747,7 @@ NevaStatus fsd_fat32_serve_file(FsdState* state,
             .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ,
             .byte_size = node->size,
             .change_generation = 1,
-            .mode = 0444,
+            .mode = NEVFS_S_IFREG | 0444U,
         };
         return NEVA_STATUS_OK;
     }

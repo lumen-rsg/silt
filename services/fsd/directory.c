@@ -115,6 +115,38 @@ static int fsd_check_inode_dac(uint16_t euid, uint16_t egid,
                                inode->mode, need, is_dir);
 }
 
+static int valid_symlink_mutation(const NevaServiceInvocation* call,
+                                  NevaFsMutationV1** request,
+                                  uint8_t** name, uint8_t** target,
+                                  uint16_t* target_len_out) {
+    if (call->payload_length < sizeof(NevaFsMutationV1)) return 0;
+    *request = (NevaFsMutationV1*)(uintptr_t)call->arg0;
+    uint64_t target_off = (*request)->reserved[0];
+    uint64_t target_len = (*request)->reserved[1];
+    if ((*request)->magic != NEVA_MUTATION_MAGIC
+        || (*request)->version != NEVA_FILESYSTEM_ABI_VERSION
+        || (*request)->size != sizeof(**request)
+        || (*request)->kind != NEVA_FS_KIND_SYMLINK
+        || (*request)->name_offset != sizeof(**request)
+        || (*request)->name_length == 0
+        || (*request)->name_length > NEVA_FS_COMPONENT_MAX
+        || target_len == 0ULL
+        || target_len > NEVA_FS_PATH_MAX
+        || target_len > NEVFS_BLOCK_SIZE
+        || target_off != sizeof(**request) + (uint64_t)(*request)->name_length
+        || (uint64_t)call->payload_length != target_off + target_len) {
+        return 0;
+    }
+    *name = (uint8_t*)(*request) + (*request)->name_offset;
+    *target = (uint8_t*)(*request) + (size_t)target_off;
+    if (!fsd_valid_component_name(*name, (*request)->name_length)) return 0;
+    for (uint16_t i = 0U; i < (uint16_t)target_len; i++) {
+        if ((*target)[i] == 0U) return 0;
+    }
+    *target_len_out = (uint16_t)target_len;
+    return 1;
+}
+
 static int valid_mutation(const NevaServiceInvocation* call,
                           NevaFsMutationV1** request, uint8_t** name) {
     if (call->payload_length < sizeof(NevaFsMutationV1)) return 0;
@@ -511,17 +543,24 @@ typedef struct {
 static int nevfs_remove_defer_cb(void* ctx_ptr, uint32_t ino, uint32_t gen) {
     NevfsRemoveDeferCtx* ctx = (NevfsRemoveDeferCtx*)ctx_ptr;
     if (ctx->state->orphan_count >= FSD_ORPHAN_MAX) return 0;
-    uint64_t f_oid = fsd_nevfs_object_id(FSD_NEVFS_FILE_TAG, ino, gen);
-    int64_t f_refs = (int64_t)sys_rpc(
-        ctx->port, SERVICE_PORT_RPC_COUNT_REMOTE,
-        f_oid, NEVA_OBJECT_TYPE_REMOTE_FILE);
-    if (f_refs > 0) return 1;
-    if (fsd_pager_bloom_test(ctx->state, ino)) {
-        uint64_t p_oid = fsd_nevfs_object_id(FSD_NEVFS_PAGER_TAG, ino, gen);
-        int64_t p_refs = (int64_t)sys_rpc(
+    static const uint64_t cap_variants[2] = { 0ULL, FSD_DIR_CAP_WRITE };
+    for (uint32_t i = 0U; i < 2U; i++) {
+        uint64_t f_oid = fsd_nevfs_object_id_caps(
+            FSD_NEVFS_FILE_TAG, ino, gen, cap_variants[i]);
+        int64_t f_refs = (int64_t)sys_rpc(
             ctx->port, SERVICE_PORT_RPC_COUNT_REMOTE,
-            p_oid, NEVA_OBJECT_TYPE_PAGER_FILE);
-        if (p_refs > 0) return 1;
+            f_oid, NEVA_OBJECT_TYPE_REMOTE_FILE);
+        if (f_refs > 0) return 1;
+    }
+    if (fsd_pager_bloom_test(ctx->state, ino)) {
+        for (uint32_t i = 0U; i < 2U; i++) {
+            uint64_t p_oid = fsd_nevfs_object_id_caps(
+                FSD_NEVFS_PAGER_TAG, ino, gen, cap_variants[i]);
+            int64_t p_refs = (int64_t)sys_rpc(
+                ctx->port, SERVICE_PORT_RPC_COUNT_REMOTE,
+                p_oid, NEVA_OBJECT_TYPE_PAGER_FILE);
+            if (p_refs > 0) return 1;
+        }
     }
     return 0;
 }
@@ -894,6 +933,86 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
         fsd_unlock(state);
         return fsd_nevfs_status(rc);
     }
+    if (call->method == DIRECTORY_RPC_SYMLINK) {
+        if ((dir_caps & (FSD_DIR_CAP_WRITE | FSD_DIR_CAP_ADMIN)) == 0) {
+            fsd_unlock(state);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        if (!fsd_posix_access_ok(call->caller_euid, call->caller_egid,
+                                 dir_inode.uid, dir_inode.gid,
+                                 dir_inode.mode, 3U, 1)) {
+            fsd_unlock(state);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        NevaFsMutationV1* request = NULL;
+        uint8_t* name = NULL;
+        uint8_t* target = NULL;
+        uint16_t target_len = 0U;
+        if (!valid_symlink_mutation(call, &request, &name, &target, &target_len)) {
+            fsd_unlock(state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (request->expected_directory_generation != 0
+            && request->expected_directory_generation != dir_inode.change_gen) {
+            fsd_unlock(state);
+            return NEVA_STATUS_STALE;
+        }
+        uint32_t allowed = fsd_dir_allowed_rights(dir_caps & ~FSD_DIR_CAP_ADMIN);
+        if ((request->requested_rights & ~allowed) != 0) {
+            fsd_unlock(state);
+            return NEVA_STATUS_ACCESS_DENIED;
+        }
+        uint16_t owner_uid = call->caller_euid;
+        uint16_t owner_gid = call->caller_egid;
+        if ((request->flags & NEVA_MUTATION_FLAG_SET_OWNER) != 0) {
+            if (call->caller_euid != 0U
+                && (request->owner_uid != call->caller_euid
+                    || request->owner_gid != call->caller_egid)) {
+                fsd_unlock(state);
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
+            owner_uid = request->owner_uid;
+            owner_gid = request->owner_gid;
+        }
+        fsd_reap_orphans(state, port, 0);
+        uint32_t sym_mode = request->mode ? (request->mode & 0777U) : 0777U;
+        uint32_t new_ino = 0U;
+        NevfsInode new_inode;
+        int rc = nevfs_dir_symlink_owned(
+            &state->nevfs, dir_ino, dir_gen, name, request->name_length,
+            target, target_len, sym_mode, owner_uid, owner_gid,
+            &new_ino, &new_inode);
+        if (rc == NEVFS_ERR_NOSPC && state->orphan_count > 0U) {
+            fsd_reap_orphans(state, port, 1);
+            rc = nevfs_dir_symlink_owned(
+                &state->nevfs, dir_ino, dir_gen, name, request->name_length,
+                target, target_len, sym_mode, owner_uid, owner_gid,
+                &new_ino, &new_inode);
+        }
+        if (rc != NEVFS_OK) {
+            fsd_unlock(state);
+            return fsd_nevfs_status(rc);
+        }
+        fsd_epoch_bump_ns(state);
+        if (request->requested_rights != 0U) {
+            *reply_handle = fsd_mint_nevfs_inode_caps(
+                state, port, new_ino, &new_inode,
+                request->requested_rights, 0ULL);
+            fsd_unlock(state);
+            return *reply_handle ? NEVA_STATUS_OK : NEVA_STATUS_NO_MEMORY;
+        }
+        fsd_unlock(state);
+        return NEVA_STATUS_OK;
+    }
+    if (call->method == DIRECTORY_RPC_SYNC) {
+        if (call->payload_length != 0) {
+            fsd_unlock(state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        fsd_reap_orphans(state, port, 1);
+        fsd_unlock(state);
+        return fsd_nevfs_status(fsd_nevfs_sync_unlocked(state));
+    }
     if (call->method != DIRECTORY_RPC_LOOKUP) {
         fsd_unlock(state);
         return NEVA_STATUS_NOT_SUPPORTED;
@@ -943,7 +1062,7 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
         uint32_t child_ino = 0;
         NevfsInode child_inode;
         while (cursor < request->path_length) {
-            if (comp_seen >= 16U) {
+            if (comp_seen >= 32U) {
                 fsd_unlock(state);
                 return NEVA_STATUS_INVALID_ARGUMENT;
             }
@@ -978,7 +1097,15 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
             }
             comp_seen++;
             if (!is_final) {
-                if ((child_inode.mode & NEVFS_S_IFMT) != NEVFS_S_IFDIR) {
+                uint16_t cfmt = child_inode.mode & NEVFS_S_IFMT;
+                if (cfmt == NEVFS_S_IFLNK) {
+                    // Signal vfsd to fall back to component-by-component walk
+                    // so symlink expansion runs without negative caching.
+                    request->reserved0 = FSD_BATCH_HIT_SYMLINK;
+                    fsd_unlock(state);
+                    return NEVA_STATUS_NOT_FOUND;
+                }
+                if (cfmt != NEVFS_S_IFDIR) {
                     request->reserved0 = 0U;
                     fsd_unlock(state);
                     return NEVA_STATUS_NOT_FOUND;
@@ -992,30 +1119,42 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
             return NEVA_STATUS_INVALID_ARGUMENT;
         }
         int child_is_dir = (child_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFDIR;
+        int child_is_lnk = (child_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK;
+        int follow_lnk = child_is_lnk
+            && (request->resolve_flags & NEVA_RESOLVE_FLAG_NOFOLLOW) == 0;
         if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0
-            && !child_is_dir) {
+            && !child_is_dir && !follow_lnk) {
             request->reserved0 = 0U;
             fsd_unlock(state);
             return NEVA_STATUS_NOT_FOUND;
         }
-        if (!fsd_check_inode_dac(eff_euid, eff_egid, &child_inode, client_rights)) {
-            fsd_unlock(state);
-            return NEVA_STATUS_ACCESS_DENIED;
-        }
-        if (!child_is_dir
-            && fsd_nevfs_file_method_mask(&child_inode, client_rights) == 0) {
-            fsd_unlock(state);
-            return NEVA_STATUS_ACCESS_DENIED;
-        }
-        if (child_is_dir
-            && fsd_directory_method_mask(state, client_rights) == 0) {
-            fsd_unlock(state);
-            return NEVA_STATUS_ACCESS_DENIED;
-        }
+        uint32_t mint_rights = client_rights;
         uint64_t child_caps = fsd_dir_caps_from_rights(client_rights)
             & dir_caps & ~FSD_DIR_CAP_ADMIN;
+        if (follow_lnk) {
+            // Returning a symlink handle to vfsd so it can READLINK and
+            // re-resolve the target with full DAC/rights enforcement.
+            mint_rights = HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA;
+            child_caps = 0ULL;
+        } else {
+            if (!fsd_check_inode_dac(eff_euid, eff_egid, &child_inode,
+                                     client_rights)) {
+                fsd_unlock(state);
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
+            if (!child_is_dir
+                && fsd_nevfs_file_method_mask(&child_inode, client_rights) == 0) {
+                fsd_unlock(state);
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
+            if (child_is_dir
+                && fsd_directory_method_mask(state, client_rights) == 0) {
+                fsd_unlock(state);
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
+        }
         *reply_handle = fsd_mint_nevfs_inode_caps(
-            state, port, child_ino, &child_inode, client_rights, child_caps);
+            state, port, child_ino, &child_inode, mint_rights, child_caps);
         if (!*reply_handle) {
             fsd_unlock(state);
             return NEVA_STATUS_NO_MEMORY;
@@ -1051,26 +1190,41 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
         return fsd_nevfs_status(rc);
     }
     int child_is_dir = (child_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFDIR;
+    int child_is_lnk = (child_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK;
+    int follow_lnk = child_is_lnk
+        && (request->resolve_flags & NEVA_RESOLVE_FLAG_NOFOLLOW) == 0;
     if ((request->resolve_flags & NEVA_RESOLVE_FLAG_DIRECTORY) != 0
-        && !child_is_dir) {
+        && !child_is_dir && !(follow_lnk && admin_root)) {
         request->reserved0 = 0U;
         fsd_unlock(state);
         return NEVA_STATUS_NOT_FOUND;
     }
     int internal_walk = (dir_caps & FSD_DIR_CAP_ADMIN) != 0
         && (request->requested_rights & HANDLE_RIGHT_MOUNT_ADMIN) != 0;
+    uint32_t mint_rights = request->requested_rights;
+    uint64_t child_caps = fsd_dir_caps_from_rights(request->requested_rights)
+        & dir_caps;
     if (internal_walk) {
-        if (!child_is_dir) {
-            request->reserved0 = 0U;
-            fsd_unlock(state);
-            return NEVA_STATUS_NOT_FOUND;
+        if (child_is_lnk) {
+            mint_rights = HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA;
+            child_caps = 0ULL;
+        } else {
+            if (!child_is_dir) {
+                request->reserved0 = 0U;
+                fsd_unlock(state);
+                return NEVA_STATUS_NOT_FOUND;
+            }
+            if (delegated && !fsd_posix_access_ok(eff_euid, eff_egid,
+                                                  child_inode.uid,
+                                                  child_inode.gid,
+                                                  child_inode.mode, 1U, 1)) {
+                fsd_unlock(state);
+                return NEVA_STATUS_ACCESS_DENIED;
+            }
         }
-        if (delegated && !fsd_posix_access_ok(eff_euid, eff_egid,
-                                              child_inode.uid, child_inode.gid,
-                                              child_inode.mode, 1U, 1)) {
-            fsd_unlock(state);
-            return NEVA_STATUS_ACCESS_DENIED;
-        }
+    } else if (follow_lnk && admin_root) {
+        mint_rights = HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA;
+        child_caps = 0ULL;
     } else {
         if (!fsd_check_inode_dac(eff_euid, eff_egid, &child_inode,
                                  request->requested_rights)) {
@@ -1079,20 +1233,17 @@ static NevaStatus nevfs_serve_directory(FsdState* state, uint32_t port,
         }
     }
     if (!child_is_dir
-        && fsd_nevfs_file_method_mask(&child_inode, request->requested_rights) == 0) {
+        && fsd_nevfs_file_method_mask(&child_inode, mint_rights) == 0) {
         fsd_unlock(state);
         return NEVA_STATUS_ACCESS_DENIED;
     }
     if (child_is_dir
-        && fsd_directory_method_mask(state, request->requested_rights) == 0) {
+        && fsd_directory_method_mask(state, mint_rights) == 0) {
         fsd_unlock(state);
         return NEVA_STATUS_ACCESS_DENIED;
     }
-    uint64_t child_caps = fsd_dir_caps_from_rights(request->requested_rights)
-        & dir_caps;
     *reply_handle = fsd_mint_nevfs_inode_caps(
-        state, port, child_ino, &child_inode,
-        request->requested_rights, child_caps);
+        state, port, child_ino, &child_inode, mint_rights, child_caps);
     if (!*reply_handle) {
         fsd_unlock(state);
         return NEVA_STATUS_NO_MEMORY;
@@ -1182,6 +1333,15 @@ NevaStatus fsd_serve_directory(FsdState* state, uint32_t port,
         return state->kind == FSD_NEVFS
             ? mutate_rename_link(state, port, (uint32_t)parent, call)
             : NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (call->method == DIRECTORY_RPC_SYMLINK) {
+        return state->kind == FSD_NEVFS
+            ? NEVA_STATUS_NOT_SUPPORTED : NEVA_STATUS_ACCESS_DENIED;
+    }
+    if (call->method == DIRECTORY_RPC_SYNC) {
+        if (call->payload_length != 0) return NEVA_STATUS_INVALID_ARGUMENT;
+        return state->kind == FSD_NEVFS && fsd_journal_flush(state) < 0
+            ? NEVA_STATUS_IO : NEVA_STATUS_OK;
     }
     if (call->method != DIRECTORY_RPC_LOOKUP) {
         return NEVA_STATUS_NOT_SUPPORTED;

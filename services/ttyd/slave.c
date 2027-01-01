@@ -11,7 +11,7 @@ static NevaStatus background_access(const NevaServiceInvocation* call, int foreg
     if (foreground) return NEVA_STATUS_OK;
     if (!call->handle) return NEVA_STATUS_ACCESS_DENIED;
     NevaStatus status = (NevaStatus)(int64_t)sys_rpc(call->handle,
-        PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED, call->caller_pid, (uint64_t)sig);
+        PROCESS_GROUP_RPC_SIGNAL_IF_MEMBER_UNMASKED, ttyd_caller_tgid(call), (uint64_t)sig);
     // Suppression must not stop peers or leave a pending signal in the caller.
     if (status == NEVA_STATUS_WOULD_BLOCK) {
         return sig == SIGTTIN ? NEVA_STATUS_ACCESS_DENIED : NEVA_STATUS_OK;
@@ -29,7 +29,7 @@ static int caller_outside_controlling_session(const TtyState* tty,
     return (NevaStatus)(int64_t)sys_rpc(call->handle, PROCESS_GROUP_RPC_QUERY,
                (uintptr_t)&group, sizeof(group)) == NEVA_STATUS_OK
         && (NevaStatus)(int64_t)sys_rpc(call->handle, PROCESS_GROUP_RPC_CONTAINS_PROCESS,
-               call->caller_pid, group.generation) == NEVA_STATUS_OK
+               ttyd_caller_tgid(call), group.generation) == NEVA_STATUS_OK
         && group.session_id != tty->session_id;
 }
 
@@ -39,7 +39,7 @@ static int slave_is_foreground(const TtyState* tty,
     // caller's controlling terminal. On UART, deny cross-session bypass to
     // prevent keystroke sniffing across sessions (SC-SEC-09).
     return !tty->foreground_group
-        || foreground_contains(tty, call->caller_pid)
+        || foreground_contains(tty, ttyd_caller_tgid(call))
         || (!tty->uart && caller_outside_controlling_session(tty, call));
 }
 
@@ -254,6 +254,25 @@ void ttyd_serve_slave(const NevaServiceInvocation* call) {
     } else if (call->method == PTY_SLAVE_RPC_GET_WINDOW) {
         uint64_t packed = ((uint64_t)tty->rows << 32) | tty->columns;
         (void)sys_service_reply(g_binding, call->invocation, packed, 0);
+    } else if (call->method == PTY_SLAVE_RPC_SET_WINDOW) {
+        uint32_t rows = (uint32_t)(call->arg0 >> 32);
+        uint32_t columns = (uint32_t)call->arg0;
+        NevaStatus status = tty->hung_up ? NEVA_STATUS_PEER_CLOSED
+            : (call->payload_length != 0 || call->arg1 != 0
+               || rows == 0 || columns == 0
+               || rows > UINT16_MAX || columns > UINT16_MAX)
+                ? NEVA_STATUS_INVALID_ARGUMENT : NEVA_STATUS_OK;
+        if (status == NEVA_STATUS_OK) {
+            int changed = (tty->rows != rows || tty->columns != columns);
+            tty->rows = rows;
+            tty->columns = columns;
+            if (changed) {
+                ttyd_signal_foreground(tty, SIGWINCH);
+            }
+            tty_state_changed(tty);
+        }
+        (void)sys_service_reply(g_binding, call->invocation,
+                                (uint64_t)(int64_t)status, 0);
     } else if (call->method == PTY_SLAVE_RPC_SET_FOREGROUND_CLIENT) {
         NevaProcessGroupInfoV1 own, target;
         const NevaTtyForegroundClientV1* request = (const void*)(uintptr_t)USER_IPCBUF_BASE;

@@ -140,15 +140,15 @@ void main(void) {
             continue;
         }
         uint32_t reply_handle = 0;
-        NevaStatus status = call.interface_id == NEVA_NAMESPACE_INTERFACE_ID
-            ? vfsd_serve_namespace(&call, &reply_handle)
+        int64_t status = call.interface_id == NEVA_NAMESPACE_INTERFACE_ID
+            ? (int64_t)vfsd_serve_namespace(&call, &reply_handle)
             : call.interface_id == NEVA_DIRECTORY_INTERFACE_ID
-                ? vfsd_serve_private_tmp_directory(&call, &reply_handle)
+                ? (int64_t)vfsd_serve_private_tmp_directory(&call, &reply_handle)
                 : call.interface_id == NEVA_FILE_INTERFACE_ID
                     ? (vfsd_private_tmp_file_slot(call.object_id, NULL, NULL) >= 0
                            ? vfsd_serve_private_tmp_file(&call)
                            : vfsd_serve_synthetic_file(&call))
-                    : NEVA_STATUS_BAD_HANDLE;
+                    : (int64_t)NEVA_STATUS_BAD_HANDLE;
         (void)sys_service_reply(binding, call.invocation,
                                 (uint64_t)(int64_t)status, reply_handle);
         // Successful reply transfer already consumed this token; closing the

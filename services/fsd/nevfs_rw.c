@@ -525,6 +525,12 @@ static int commit_raw_blocks(NevfsFs* fs, const uint32_t* blocks,
     if (fs->failed) return NEVFS_ERR_IO;
     if (count == 0U) return NEVFS_OK;
 
+    // A journaled commit MUST preserve strict ordering barriers between data,
+    // journal payload, journal header, home blocks, and clearing journal_start
+    // so a crash or shutdown can never observe a wiped journal with torn home
+    // blocks.
+    int barrier = sync_barriers || (fs->journal_enabled != 0U);
+
     if (fs->io.flush_dirty) {
         if (fs->io.flush_dirty(fs->io.ctx) != 0) {
             fs->failed = 1U;
@@ -532,7 +538,7 @@ static int commit_raw_blocks(NevfsFs* fs, const uint32_t* blocks,
         }
     }
     if (data_dirty) {
-        if (sync_barriers && fs->io.flush(fs->io.ctx) != 0) {
+        if (barrier && fs->io.flush(fs->io.ctx) != 0) {
             fs->failed = 1U;
             return NEVFS_ERR_IO;
         }
@@ -559,7 +565,7 @@ static int commit_raw_blocks(NevfsFs* fs, const uint32_t* blocks,
             return NEVFS_ERR_IO;
         }
         payload_crc = ~payload_crc;
-        if (sync_barriers && fs->io.flush(fs->io.ctx) != 0) {
+        if (barrier && fs->io.flush(fs->io.ctx) != 0) {
             fs->failed = 1U;
             return NEVFS_ERR_IO;
         }
@@ -578,7 +584,7 @@ static int commit_raw_blocks(NevfsFs* fs, const uint32_t* blocks,
         put_le32(fs->jhdr_buf + 16, hcrc);
 
         if (fs->io.write_block(fs->io.ctx, fs->journal_start, fs->jhdr_buf) != 0
-            || (sync_barriers && fs->io.flush(fs->io.ctx) != 0)) {
+            || (barrier && fs->io.flush(fs->io.ctx) != 0)) {
             fs->failed = 1U;
             return NEVFS_ERR_IO;
         }
@@ -642,23 +648,27 @@ static int commit_raw_blocks(NevfsFs* fs, const uint32_t* blocks,
         }
     }
 
-    if (sync_barriers) {
+    if (barrier) {
         if (fs->io.flush(fs->io.ctx) != 0) {
             fs->failed = 1U;
             return NEVFS_ERR_IO;
         }
-        __atomic_store_n(&fs->unflushed_tx, 0U, __ATOMIC_RELEASE);
-    } else {
-        uint32_t prev = __atomic_load_n(&fs->unflushed_tx, __ATOMIC_RELAXED);
-        __atomic_store_n(&fs->unflushed_tx, prev + 1U, __ATOMIC_RELEASE);
     }
 
     if (fs->journal_enabled) {
         memset(fs->jhdr_buf, 0, NEVFS_BLOCK_SIZE);
-        if (fs->io.write_block(fs->io.ctx, fs->journal_start, fs->jhdr_buf) != 0) {
+        if (fs->io.write_block(fs->io.ctx, fs->journal_start, fs->jhdr_buf) != 0
+            || (sync_barriers && fs->io.flush(fs->io.ctx) != 0)) {
             fs->failed = 1U;
             return NEVFS_ERR_IO;
         }
+    }
+
+    if (sync_barriers) {
+        __atomic_store_n(&fs->unflushed_tx, 0U, __ATOMIC_RELEASE);
+    } else {
+        uint32_t prev = __atomic_load_n(&fs->unflushed_tx, __ATOMIC_RELAXED);
+        __atomic_store_n(&fs->unflushed_tx, prev + 1U, __ATOMIC_RELEASE);
     }
     return NEVFS_OK;
 }
@@ -689,9 +699,7 @@ int nevfs_flush_pending(NevfsFs* fs, int sync_disk) {
             return NEVFS_ERR_IO;
         }
     }
-    if (sync_disk
-        && (fs->flushed_seq < fs->dirty_write_seq
-            || __atomic_load_n(&fs->unflushed_tx, __ATOMIC_RELAXED) > 0U)) {
+    if (sync_disk) {
         if (fs->io.flush(fs->io.ctx) != 0) {
             fs->failed = 1U;
             return NEVFS_ERR_IO;
@@ -2521,6 +2529,119 @@ int nevfs_dir_create(NevfsFs* fs, uint32_t parent_ino,
     return nevfs_dir_create_owned(
         fs, parent_ino, expected_parent_gen, name, name_len, kind, mode,
         0U, 0U, new_ino_out, new_inode_out);
+}
+
+int nevfs_dir_symlink_owned(NevfsFs* fs, uint32_t parent_ino,
+                            uint32_t expected_parent_gen, const uint8_t* name,
+                            uint16_t name_len, const uint8_t* target,
+                            uint16_t target_len, uint32_t mode,
+                            uint16_t uid, uint16_t gid,
+                            uint32_t* new_ino_out, NevfsInode* new_inode_out) {
+    if (!fs || !fs->mounted || fs->failed) return NEVFS_ERR_IO;
+    if (!valid_name(name, name_len) || !target || target_len == 0U
+        || target_len > NEVFS_BLOCK_SIZE || (mode & ~0777U) != 0U) {
+        return NEVFS_ERR_INVAL;
+    }
+    for (uint16_t i = 0U; i < target_len; i++) {
+        if (target[i] == 0U) return NEVFS_ERR_INVAL;
+    }
+
+    NevfsInode parent;
+    int rc = nevfs_validate_inode(fs, parent_ino, expected_parent_gen,
+                                  NEVFS_KIND_DIRECTORY, &parent);
+    if (rc != NEVFS_OK) return rc;
+
+    uint32_t cached_ino = 0U;
+    if (dcache_lookup(fs, parent_ino, parent.generation,
+                      name, name_len, &cached_ino)
+        && cached_ino != 0U) {
+        return NEVFS_ERR_EXIST;
+    }
+
+    NevfsDirHole hole;
+    uint16_t needed = dir_rec_len((uint8_t)name_len);
+    rc = dir_scan_for_create(fs, &parent, name, name_len, needed, &hole);
+    if (rc != NEVFS_OK) return rc;
+
+    tx_begin(fs);
+    uint32_t prefer_group = (parent_ino - 1U) / NEVFS_INODES_PER_GROUP;
+    uint32_t new_ino = 0U;
+    rc = tx_alloc_inode(fs, prefer_group, &new_ino);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+
+    NevfsInode prev_on_disk;
+    rc = nevfs_read_inode(fs, new_ino, &prev_on_disk);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    uint32_t next_gen = prev_on_disk.generation + 1U;
+    if (next_gen == 0U) next_gen = 1U;
+
+    uint32_t sym_blk = 0U;
+    rc = tx_alloc_block(fs, (new_ino - 1U) / NEVFS_INODES_PER_GROUP, &sym_blk);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    uint8_t* blk = tx_edit_zero(fs, sym_blk, &rc);
+    if (!blk) {
+        tx_abort(fs);
+        return rc;
+    }
+    memcpy(blk, target, target_len);
+
+    uint64_t now = nevfs_now_sec(fs);
+    NevfsInode child;
+    memset(&child, 0, sizeof(child));
+    child.mode = (uint16_t)(NEVFS_S_IFLNK | (mode & 0777U));
+    child.uid = uid;
+    child.gid = gid;
+    child.size = target_len;
+    child.atime = now;
+    child.mtime = now;
+    child.ctime = now;
+    child.links_count = 1U;
+    child.blocks = NEVFS_SECTORS_PER_BLOCK;
+    child.block[0] = sym_blk;
+    child.generation = next_gen;
+    child.change_gen = 1U;
+
+    rc = tx_write_inode(fs, new_ino, &child);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    rc = tx_dir_insert_hole(fs, parent_ino, &parent, &hole, new_ino,
+                            name, name_len, 7U);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+    if (now != 0ULL) {
+        parent.mtime = now;
+        parent.ctime = now;
+    }
+    parent.change_gen++;
+    if (parent.change_gen == 0U) parent.change_gen = 1U;
+    rc = tx_write_inode(fs, parent_ino, &parent);
+    if (rc != NEVFS_OK) {
+        tx_abort(fs);
+        return rc;
+    }
+
+    rc = tx_commit(fs);
+    if (rc != NEVFS_OK) return rc;
+
+    icache_put(fs, parent_ino, &parent);
+    icache_put(fs, new_ino, &child);
+    dcache_put(fs, parent_ino, parent.generation, name, name_len, new_ino);
+    if (new_ino_out) *new_ino_out = new_ino;
+    if (new_inode_out) *new_inode_out = child;
+    return NEVFS_OK;
 }
 
 static int tx_destroy_inode(NevfsFs* fs, uint32_t ino, NevfsInode* inode) {

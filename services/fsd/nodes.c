@@ -139,8 +139,9 @@ NevaStatus fsd_serve_mount(FsdState* state, uint32_t port,
             }
         } else {
             methods = state->kind == FSD_NEVFS
-                ? fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_LINK)
-                : fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE);
+                ? fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_SYNC)
+                : (fsd_method_mask(DIRECTORY_RPC_QUERY, DIRECTORY_RPC_ENUMERATE)
+                   | (1U << (DIRECTORY_RPC_SYNC - 1U)));
             if (state->nevfs_native) {
                 mint_id = fsd_nevfs_dir_object_id(
                     NEVFS_ROOT_INO, root_gen,
@@ -229,11 +230,14 @@ uint32_t fsd_file_method_mask(const FsdState* state, uint32_t node,
                               uint32_t requested_rights) {
     uint32_t methods = 0;
     if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
-        methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
+        methods |= (1U << (REMOTE_FILE_RPC_QUERY - 1U))
+            | (1U << (REMOTE_FILE_RPC_READLINK - 1U));
     }
     if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
         methods |= (1U << (REMOTE_FILE_RPC_READ_AT - 1U))
-            | (1U << (FSD_FILE_RPC_LOCK - 1U));
+            | (1U << (REMOTE_FILE_RPC_SYNC - 1U))
+            | (1U << (FSD_FILE_RPC_LOCK - 1U))
+            | (1U << (REMOTE_FILE_RPC_READLINK - 1U));
     }
     if (state->kind == FSD_NEVFS && (node == FSD_OVERLAY_NODE || node >= FSD_TREE_NODE_BASE)
         && (requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
@@ -273,7 +277,8 @@ uint32_t fsd_directory_method_mask(const FsdState* state,
     }
     if (state->kind == FSD_NEVFS
         && (requested_rights & HANDLE_RIGHT_CREATE) != 0) {
-        methods |= 1U << (DIRECTORY_RPC_CREATE - 1U);
+        methods |= (1U << (DIRECTORY_RPC_CREATE - 1U))
+            | (1U << (DIRECTORY_RPC_SYMLINK - 1U));
     }
     if (state->kind == FSD_NEVFS
         && (requested_rights & HANDLE_RIGHT_REMOVE) != 0) {
@@ -287,6 +292,9 @@ uint32_t fsd_directory_method_mask(const FsdState* state,
     if (state->kind == FSD_NEVFS
         && (requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
         methods |= 1U << (DIRECTORY_RPC_SET_METADATA - 1U);
+    }
+    if (methods != 0U) {
+        methods |= 1U << (DIRECTORY_RPC_SYNC - 1U);
     }
     return methods;
 }
@@ -370,12 +378,30 @@ uint32_t fsd_dir_allowed_rights(uint64_t dir_caps) {
 uint32_t fsd_nevfs_file_method_mask(const NevfsInode* inode,
                                     uint32_t requested_rights) {
     uint32_t methods = 0;
+    if ((inode->mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK) {
+        if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
+            methods |= (1U << (REMOTE_FILE_RPC_QUERY - 1U))
+                | (1U << (REMOTE_FILE_RPC_READLINK - 1U))
+                | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+        }
+        if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
+            methods |= (1U << (REMOTE_FILE_RPC_READLINK - 1U))
+                | (1U << (REMOTE_FILE_RPC_SYNC - 1U));
+        }
+        if ((requested_rights & HANDLE_RIGHT_METADATA_WRITE) != 0) {
+            methods |= 1U << (REMOTE_FILE_RPC_SET_METADATA - 1U);
+        }
+        return methods;
+    }
     if ((requested_rights & HANDLE_RIGHT_METADATA_READ) != 0) {
-        methods |= 1U << (REMOTE_FILE_RPC_QUERY - 1U);
+        methods |= (1U << (REMOTE_FILE_RPC_QUERY - 1U))
+            | (1U << (REMOTE_FILE_RPC_READLINK - 1U));
     }
     if ((requested_rights & HANDLE_RIGHT_READ_DATA) != 0) {
         methods |= (1U << (REMOTE_FILE_RPC_READ_AT - 1U))
-            | (1U << (FSD_FILE_RPC_LOCK - 1U));
+            | (1U << (REMOTE_FILE_RPC_SYNC - 1U))
+            | (1U << (FSD_FILE_RPC_LOCK - 1U))
+            | (1U << (REMOTE_FILE_RPC_READLINK - 1U));
     }
     if ((requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0) {
         methods |= (1U << (REMOTE_FILE_RPC_WRITE_AT - 1U))
@@ -408,9 +434,14 @@ uint32_t fsd_mint_nevfs_inode_caps(FsdState* state, uint32_t port, uint32_t ino,
     }
     uint32_t methods = fsd_nevfs_file_method_mask(inode, requested_rights);
     if (!methods) return 0;
+    int is_symlink = (inode->mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK;
+    uint64_t file_caps = (!is_symlink
+                          && (requested_rights & HANDLE_RIGHT_WRITE_DATA) != 0)
+        ? FSD_DIR_CAP_WRITE : 0ULL;
     return fsd_mint_object(
         port, NEVA_OBJECT_TYPE_REMOTE_FILE, NEVA_FILE_INTERFACE_ID,
-        fsd_nevfs_object_id(FSD_NEVFS_FILE_TAG, ino, inode->generation),
+        fsd_nevfs_object_id_caps(FSD_NEVFS_FILE_TAG, ino, inode->generation,
+                                 file_caps),
         methods);
 }
 
@@ -424,17 +455,24 @@ uint32_t fsd_mint_nevfs_inode(FsdState* state, uint32_t port, uint32_t ino,
 
 static int orphan_is_unreferenced(const FsdState* state, uint32_t port,
                                   FsdOrphan o) {
-    uint64_t file_oid = fsd_nevfs_object_id(FSD_NEVFS_FILE_TAG, o.ino, o.gen);
-    int64_t file_refs = (int64_t)sys_rpc(
-        port, SERVICE_PORT_RPC_COUNT_REMOTE,
-        file_oid, NEVA_OBJECT_TYPE_REMOTE_FILE);
-    if (file_refs != 0) return 0;
-    if (fsd_pager_bloom_test(state, o.ino)) {
-        uint64_t pager_oid = fsd_nevfs_object_id(FSD_NEVFS_PAGER_TAG, o.ino, o.gen);
-        int64_t pager_refs = (int64_t)sys_rpc(
+    static const uint64_t cap_variants[2] = { 0ULL, FSD_DIR_CAP_WRITE };
+    for (uint32_t i = 0U; i < 2U; i++) {
+        uint64_t file_oid = fsd_nevfs_object_id_caps(
+            FSD_NEVFS_FILE_TAG, o.ino, o.gen, cap_variants[i]);
+        int64_t file_refs = (int64_t)sys_rpc(
             port, SERVICE_PORT_RPC_COUNT_REMOTE,
-            pager_oid, NEVA_OBJECT_TYPE_PAGER_FILE);
-        if (pager_refs != 0) return 0;
+            file_oid, NEVA_OBJECT_TYPE_REMOTE_FILE);
+        if (file_refs != 0) return 0;
+    }
+    if (fsd_pager_bloom_test(state, o.ino)) {
+        for (uint32_t i = 0U; i < 2U; i++) {
+            uint64_t pager_oid = fsd_nevfs_object_id_caps(
+                FSD_NEVFS_PAGER_TAG, o.ino, o.gen, cap_variants[i]);
+            int64_t pager_refs = (int64_t)sys_rpc(
+                port, SERVICE_PORT_RPC_COUNT_REMOTE,
+                pager_oid, NEVA_OBJECT_TYPE_PAGER_FILE);
+            if (pager_refs != 0) return 0;
+        }
     }
     return 1;
 }

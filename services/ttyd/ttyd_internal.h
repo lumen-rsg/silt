@@ -96,6 +96,11 @@ extern uint64_t g_next_terminal_seq;
 extern uint64_t g_uart_epoch;
 extern uint32_t g_startup_generation;
 
+static inline uint32_t ttyd_caller_tgid(const NevaServiceInvocation* call) {
+    return (call && call->caller_tgid != 0U)
+        ? call->caller_tgid : (call ? call->caller_pid : 0U);
+}
+
 static inline uint64_t ttyd_make_terminal_id(uint32_t slot, uint64_t seq) {
     return (((uint64_t)(g_startup_generation & 0xFFFFFFU)) << 40)
         | (((seq & 0xFFFFFFULL) ? (seq & 0xFFFFFFULL) : 1ULL) << 16)

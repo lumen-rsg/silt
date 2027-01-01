@@ -9,7 +9,7 @@
 #define INITD_CONTROL_READY 1U
 #define VFSD_NAMESPACE_ID 1ULL
 #define VFSD_MOUNT_MAX 5U
-#define VFSD_COMPONENT_MAX 16U
+#define VFSD_COMPONENT_MAX 32U
 #define VFSD_SYNTH_DEV_NULL 0xD001ULL
 #define VFSD_SYNTH_PROC_SELF 0xE001ULL
 #define VFSD_SYNTH_PROC_STATM 0xE002ULL
@@ -17,9 +17,11 @@
 #define VFSD_TMP_DIRECTORY_BASE 0x100001000ULL
 #define VFSD_TMP_FILE_BASE 0x100001100ULL
 #define VFSD_TMP_FILE_TAG 0x2000000000000000ULL
+#define VFSD_TMP_DIR_TAG 0x3000000000000000ULL
 #define VFSD_TMP_FILE_TAG_MASK 0xF000000000000000ULL
 #define VFSD_DELEGATED_CRED_MAGIC 0x56435244ULL
 #define VFSD_BATCH_LOOKUP_MAGIC 0x56424C4BULL
+#define VFSD_BATCH_HIT_SYMLINK 2U
 #define VFSD_LOOKUP_META_MAGIC 0x4D44U
 #define VFSD_EPOCH_SHM_REQ_MAGIC 0x56455043ULL
 #define VFSD_EPOCH_PAGE_MAGIC 0x31504546U
@@ -27,7 +29,7 @@
 #define VFSD_FILE_IO_FLAG_INLINE (1U << 0)
 #define VFSD_FILE_IO_INLINE_MAX \
     (NEVA_SERVICE_PAYLOAD_MAX - (uint32_t)sizeof(NevaFileIoV1))
-#define VFSD_FILE_RPC_LOCK 9U
+#define VFSD_FILE_RPC_LOCK REMOTE_FILE_RPC_LOCK
 #define VFSD_FILE_LOCK_MAGIC 0x314B4C46U
 #define VFSD_FILE_LOCK_SHARED 1U
 #define VFSD_FILE_LOCK_EXCLUSIVE 2U
@@ -35,9 +37,9 @@
 #define VFSD_FILE_LOCK_GETLK 4U
 #define VFSD_FILE_LOCK_FLAG_NONBLOCK (1U << 0)
 
-#define VFSD_TMP_SLOTS 64U
+#define VFSD_TMP_SLOTS 256U
 #define VFSD_TMP_PAGE_SIZE 4096U
-#define VFSD_TMP_FILE_MAX_PAGES 128U
+#define VFSD_TMP_FILE_MAX_PAGES 1024U
 #define VFSD_TMP_DATA_MAX (VFSD_TMP_FILE_MAX_PAGES * VFSD_TMP_PAGE_SIZE)
 #define VFSD_TMP_IO_MAX 65536U
 
@@ -115,6 +117,13 @@ typedef struct {
 } VfsComponent;
 
 typedef struct {
+    uint8_t hit;
+    uint32_t comp_index;
+    uint16_t target_len;
+    char target[NEVA_FS_PATH_MAX];
+} VfsSymlinkHit;
+
+typedef struct {
     uint32_t rights;
     uint16_t mount_count;
     uint16_t grant_count;
@@ -130,6 +139,11 @@ extern InitManifest g_manifest;
 
 uint64_t vfsd_now_sec(void);
 uint64_t vfsd_uptime_ms(void);
+
+static inline uint32_t vfsd_caller_tgid(const NevaServiceInvocation* call) {
+    return (call && call->caller_tgid != 0U) ? call->caller_tgid
+                                             : (call ? call->caller_pid : 0U);
+}
 
 static inline int unit_namespace_id(uint64_t object_id) {
     return object_id > NEVA_NAMESPACE_UNIT_VIEW_BASE
@@ -256,18 +270,27 @@ NevaStatus vfsd_serve_namespace(const NevaServiceInvocation* call,
 // private_tmp.c
 uint64_t vfsd_private_tmp_file_object_id(uint16_t unit, uint32_t slot,
                                          uint32_t generation);
+uint64_t vfsd_private_tmp_dir_object_id(uint16_t unit, uint32_t slot,
+                                        uint32_t generation);
 int vfsd_private_tmp_file_slot(uint64_t object_id, int* slot_out,
                                uint32_t* gen_out);
+int vfsd_private_tmp_dir_slot(uint64_t object_id, int* slot_out,
+                              uint32_t* gen_out);
 uint32_t vfsd_private_tmp_dir_methods(uint32_t rights);
 uint32_t vfsd_private_tmp_file_methods(uint32_t rights);
+uint32_t vfsd_private_tmp_file_methods_ex(uint8_t kind, uint32_t rights);
 NevaStatus vfsd_private_tmp_resolve_file(uint16_t unit,
                                          const uint8_t* name,
                                          uint16_t name_length,
                                          uint32_t requested_rights,
                                          uint32_t* reply_handle);
+NevaStatus vfsd_private_tmp_resolve_path(
+    uint16_t unit, const VfsComponent* components,
+    uint32_t first, uint32_t count, uint32_t requested_rights,
+    uint32_t resolve_flags, uint32_t* reply_handle, VfsSymlinkHit* sym_out);
 NevaStatus vfsd_serve_private_tmp_directory(const NevaServiceInvocation* call,
                                             uint32_t* reply_handle);
-NevaStatus vfsd_serve_private_tmp_file(const NevaServiceInvocation* call);
+int64_t vfsd_serve_private_tmp_file(const NevaServiceInvocation* call);
 
 // synthetic.c
-NevaStatus vfsd_serve_synthetic_file(const NevaServiceInvocation* call);
+int64_t vfsd_serve_synthetic_file(const NevaServiceInvocation* call);

@@ -10,6 +10,10 @@ typedef struct {
     uint32_t total_blocks;
     int io_step;
     int fail_at;
+    int flush_count;
+    int jhdr_clears_without_flush;
+    int writes_since_flush;
+    uint32_t track_journal_start;
 } MemDisk;
 
 static void put16(uint8_t* p, uint16_t v) {
@@ -35,17 +39,33 @@ static int mem_write(void* ctx, uint32_t block, const uint8_t in[NEVFS_BLOCK_SIZ
     MemDisk* d = ctx;
     assert(block < d->total_blocks);
     if (d->fail_at > 0 && ++d->io_step == d->fail_at) return -1;
+    if (d->track_journal_start != 0U && block == d->track_journal_start) {
+        int all_zero = 1;
+        for (uint32_t i = 0U; i < NEVFS_BLOCK_SIZE; i++) {
+            if (in[i] != 0U) {
+                all_zero = 0;
+                break;
+            }
+        }
+        if (all_zero && d->writes_since_flush > 0) {
+            d->jhdr_clears_without_flush++;
+        }
+    }
     memcpy(d->disk + (size_t)block * NEVFS_BLOCK_SIZE, in, NEVFS_BLOCK_SIZE);
+    d->writes_since_flush++;
     return 0;
 }
 
 static int mem_flush(void* ctx) {
     MemDisk* d = ctx;
     if (d->fail_at > 0 && ++d->io_step == d->fail_at) return -1;
+    d->flush_count++;
+    d->writes_since_flush = 0;
     return 0;
 }
 
 static void format_nevfs(MemDisk* d, uint32_t size_mib, uint32_t journal_blocks) {
+    memset(d, 0, sizeof(*d));
     d->total_blocks = (size_mib * 1024U * 1024U) / NEVFS_BLOCK_SIZE;
     d->disk = calloc(d->total_blocks, NEVFS_BLOCK_SIZE);
     assert(d->disk != NULL);
@@ -550,6 +570,7 @@ static int mem_write_batch(void* ctx, const NevfsBlockWriteRun* runs,
         if (d->fail_at > 0 && ++d->io_step == d->fail_at) return -1;
         memcpy(d->disk + (size_t)runs[r].start_block * NEVFS_BLOCK_SIZE,
                runs[r].data, (size_t)runs[r].count * NEVFS_BLOCK_SIZE);
+        d->writes_since_flush++;
     }
     return 0;
 }
@@ -667,6 +688,43 @@ static void test_perf_extensions(void) {
                                &oino, &ogen, &freed) == NEVFS_OK);
     assert(seen_cb != 0 && oino == f_ino && freed == 0U);
     assert(nevfs_reap_orphan(fs, oino, ogen) == NEVFS_OK);
+
+    // 4. Atomic symlink creation + journal barrier ordering under deferred_flush
+    md.track_journal_start = fs->journal_start;
+    md.jhdr_clears_without_flush = 0;
+    md.flush_count = 0;
+    md.writes_since_flush = 0;
+    fs->deferred_flush = 1U;
+    uint32_t sym_ino = 0;
+    NevfsInode sym_inode;
+    const char* sym_target = "/system/bin/sh";
+    assert(nevfs_dir_symlink_owned(fs, NEVFS_ROOT_INO, 0,
+                                   (const uint8_t*)"sh_link", 7,
+                                   (const uint8_t*)sym_target,
+                                   (uint16_t)strlen(sym_target), 0777,
+                                   1000, 1000, &sym_ino, &sym_inode) == NEVFS_OK);
+    assert((sym_inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK);
+    assert(sym_inode.size == strlen(sym_target));
+    assert(sym_inode.uid == 1000U && sym_inode.gid == 1000U);
+    assert(nevfs_flush_pending(fs, 0) == NEVFS_OK);
+    assert(md.jhdr_clears_without_flush == 0);
+    assert(md.flush_count >= 3);
+    assert(nevfs_sync(fs) == NEVFS_OK);
+    assert(md.writes_since_flush == 0);
+
+    // Remount and verify symlink target persisted cleanly
+    assert(nevfs_mount(fs, io, (uint64_t)md.total_blocks * NEVFS_SECTORS_PER_BLOCK) == NEVFS_OK);
+    uint32_t sym_found = 0;
+    NevfsInode sym_loaded;
+    assert(nevfs_dir_lookup(fs, NEVFS_ROOT_INO, 0, (const uint8_t*)"sh_link", 7,
+                            &sym_found, &sym_loaded) == NEVFS_OK);
+    assert(sym_found == sym_ino);
+    assert((sym_loaded.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK);
+    assert(sym_loaded.size == strlen(sym_target));
+    uint8_t sym_buf[32] = { 0 };
+    assert(nevfs_read_at(fs, sym_ino, sym_loaded.generation, 0,
+                         sym_buf, sym_loaded.size) == NEVFS_OK);
+    assert(memcmp(sym_buf, sym_target, strlen(sym_target)) == 0);
 
     free(fs);
     free(md.disk);

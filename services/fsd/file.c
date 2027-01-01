@@ -106,6 +106,7 @@ static NevaStatus fsd_handle_file_lock(FsdState* state, uint32_t ino,
         || (req->flags & ~FSD_FILE_LOCK_FLAG_NONBLOCK) != 0) {
         return NEVA_STATUS_INVALID_ARGUMENT;
     }
+    uint32_t owner_tgid = fsd_caller_tgid(call);
     uint64_t start = req->start;
     uint64_t end = (req->length == 0 || req->length > UINT64_MAX - start)
         ? UINT64_MAX : (start + req->length);
@@ -114,7 +115,7 @@ static NevaStatus fsd_handle_file_lock(FsdState* state, uint32_t ino,
         for (uint32_t i = 0; i < FSD_FILE_LOCK_MAX; i++) {
             FsdFileLockEntry* l = &state->file_locks[i];
             if (!l->active || l->ino != ino || l->gen != gen
-                || l->owner_pid != call->caller_pid) continue;
+                || l->owner_pid != owner_tgid) continue;
             if (l->end <= start || l->start >= end) continue;
             if (start <= l->start && end >= l->end) {
                 l->active = 0;
@@ -156,7 +157,7 @@ retry_lock:
         for (uint32_t i = 0; i < FSD_FILE_LOCK_MAX; i++) {
             FsdFileLockEntry* l = &state->file_locks[i];
             if (!l->active || l->ino != ino || l->gen != gen
-                || l->owner_pid == call->caller_pid) continue;
+                || l->owner_pid == owner_tgid) continue;
             if (l->end <= start || l->start >= end) continue;
             if (want_excl || l->kind == FSD_FILE_LOCK_EXCLUSIVE) {
                 uint32_t holder = l->owner_pid;
@@ -197,7 +198,7 @@ retry_lock:
     for (uint32_t i = 0; i < FSD_FILE_LOCK_MAX; i++) {
         FsdFileLockEntry* l = &state->file_locks[i];
         if (l->active && l->ino == ino && l->gen == gen
-            && l->owner_pid == call->caller_pid
+            && l->owner_pid == owner_tgid
             && l->start == start && l->end == end) {
             l->kind = (uint8_t)req->op;
             return NEVA_STATUS_OK;
@@ -224,7 +225,7 @@ retry_lock:
         .kind = (uint8_t)req->op,
         .ino = ino,
         .gen = gen,
-        .owner_pid = call->caller_pid,
+        .owner_pid = owner_tgid,
         .start = start,
         .end = end,
     };
@@ -340,12 +341,13 @@ static NevaStatus tree_file(FsdState* state, uint32_t node, const NevaServiceInv
     return NEVA_STATUS_OK;
 }
 
-static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
-                                   const NevaServiceInvocation* call,
-                                   uint32_t* reply_handle) {
+static int64_t nevfs_serve_file(FsdState* state, uint32_t port,
+                                const NevaServiceInvocation* call,
+                                uint32_t* reply_handle) {
     uint32_t ino = 0, gen = 0;
-    if (fsd_nevfs_decode_id(call->object_id, FSD_NEVFS_FILE_TAG,
-                            &ino, &gen) < 0) {
+    uint64_t file_caps = 0ULL;
+    if (fsd_nevfs_decode_id_caps(call->object_id, FSD_NEVFS_FILE_TAG,
+                                 &ino, &gen, &file_caps) < 0) {
         return NEVA_STATUS_STALE;
     }
 
@@ -390,6 +392,10 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
             if (vrc != NEVFS_OK) {
                 fsd_unlock(state);
                 return fsd_nevfs_status(vrc);
+            }
+            if ((inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK) {
+                fsd_unlock(state);
+                return NEVA_STATUS_INVALID_ARGUMENT;
             }
             uint64_t limit = write ? NEVFS_MAX_FILE_SIZE : inode.size;
             if (io->offset > limit || io->data_length > limit - io->offset) {
@@ -445,6 +451,8 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         NevaStatus status = NEVA_STATUS_OK;
         if (vrc != NEVFS_OK) {
             status = fsd_nevfs_status(vrc);
+        } else if ((inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK) {
+            status = NEVA_STATUS_INVALID_ARGUMENT;
         } else {
             uint64_t limit = write ? NEVFS_MAX_FILE_SIZE : inode.size;
             if (io->offset > limit || io->data_length > limit - io->offset) {
@@ -490,6 +498,30 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         fsd_unlock(state);
         return fsd_nevfs_status(vrc);
     }
+    int is_symlink = (inode.mode & NEVFS_S_IFMT) == NEVFS_S_IFLNK;
+    if (call->method == REMOTE_FILE_RPC_READLINK) {
+        if (!is_symlink) {
+            fsd_unlock(state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        uint32_t copy_len = inode.size < call->payload_length
+            ? inode.size : call->payload_length;
+        if (copy_len > 0U && call->arg0 == 0ULL) {
+            fsd_unlock(state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
+        if (copy_len > 0U) {
+            int rc = nevfs_read_at_inode(&state->nevfs, &inode, 0ULL,
+                                         (uint8_t*)(uintptr_t)call->arg0,
+                                         copy_len);
+            if (rc != NEVFS_OK) {
+                fsd_unlock(state);
+                return fsd_nevfs_status(rc);
+            }
+        }
+        fsd_unlock(state);
+        return (int64_t)copy_len;
+    }
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         NevaRemoteFileInfoV1* info = (NevaRemoteFileInfoV1*)(uintptr_t)call->arg0;
@@ -498,17 +530,21 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
             .version = NEVA_FILESYSTEM_ABI_VERSION,
             .size = sizeof(*info),
             .volume_id = state->volume_id,
-            .object_id = call->object_id,
+            .object_id = fsd_nevfs_object_id(
+                FSD_NEVFS_FILE_TAG, ino, inode.generation),
             .object_generation = inode.generation,
-            .rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ
-                | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_METADATA_WRITE
-                | ((inode.mode & 0111U) != 0 ? HANDLE_RIGHT_EXECUTE_MAP : 0),
+            .rights = is_symlink
+                ? (HANDLE_RIGHT_METADATA_READ | HANDLE_RIGHT_READ_DATA)
+                : (HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_METADATA_READ
+                   | HANDLE_RIGHT_WRITE_DATA | HANDLE_RIGHT_METADATA_WRITE
+                   | ((inode.mode & 0111U) != 0 ? HANDLE_RIGHT_EXECUTE_MAP : 0)),
             .byte_size = inode.size,
             .change_generation = inode.change_gen,
-            .mode = inode.mode & 0777U,
+            .mode = inode.mode,
             .uid = inode.uid,
             .gid = inode.gid,
             .link_count = inode.links_count,
+            .flags = is_symlink ? NEVA_FILE_FLAG_SYMLINK : 0U,
             .mtime_sec = (uint32_t)inode.mtime,
         };
         fsd_unlock(state);
@@ -516,9 +552,14 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
     }
     if (call->method == REMOTE_FILE_RPC_OPEN_PAGER
         && call->payload_length == 0) {
+        if (is_symlink) {
+            fsd_unlock(state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
         *reply_handle = fsd_mint_object(
             port, NEVA_OBJECT_TYPE_PAGER_FILE, NEVA_PAGER_FILE_INTERFACE_ID,
-            fsd_nevfs_object_id(FSD_NEVFS_PAGER_TAG, ino, inode.generation),
+            fsd_nevfs_object_id_caps(FSD_NEVFS_PAGER_TAG, ino, inode.generation,
+                                     file_caps & FSD_DIR_CAP_WRITE),
             fsd_method_mask(PAGER_FILE_RPC_QUERY,
                             PAGER_FILE_RPC_CREATE_VM_OBJECT)
                 | (1U << (PAGER_FILE_RPC_QUERY_CACHE - 1U)));
@@ -528,6 +569,10 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
     }
     if (call->method == REMOTE_FILE_RPC_RESIZE
         && call->payload_length == sizeof(NevaFileResizeV1)) {
+        if (is_symlink) {
+            fsd_unlock(state);
+            return NEVA_STATUS_INVALID_ARGUMENT;
+        }
         const NevaFileResizeV1* resize =
             (const NevaFileResizeV1*)(uintptr_t)call->arg0;
         if (resize->magic != NEVA_FILE_RESIZE_MAGIC
@@ -540,7 +585,17 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
         int rc = nevfs_resize(&state->nevfs, ino, gen,
                               (uint32_t)resize->expected_change_generation,
                               resize->byte_size);
-        if (rc == NEVFS_OK) fsd_pager_invalidate_inode(state, ino);
+        if (rc == NEVFS_OK) {
+            NevfsInode updated;
+            if (nevfs_validate_inode(&state->nevfs, ino, gen,
+                                     NEVFS_KIND_FILE, &updated) == NEVFS_OK) {
+                fsd_pager_resize_inode(
+                    state, ino, updated.size,
+                    ((uint64_t)updated.generation << 32) | updated.change_gen);
+            } else {
+                fsd_pager_invalidate_inode(state, ino);
+            }
+        }
         fsd_unlock(state);
         return fsd_nevfs_status(rc);
     }
@@ -568,9 +623,9 @@ static NevaStatus nevfs_serve_file(FsdState* state, uint32_t port,
     return NEVA_STATUS_NOT_SUPPORTED;
 }
 
-NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
-                          const NevaServiceInvocation* call,
-                          uint32_t* reply_handle) {
+int64_t fsd_serve_file(FsdState* state, uint32_t port,
+                       const NevaServiceInvocation* call,
+                       uint32_t* reply_handle) {
     if (state->nevfs_native) {
         return nevfs_serve_file(state, port, call, reply_handle);
     }
@@ -585,6 +640,9 @@ NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
     uint32_t node = (uint32_t)node_index;
     uint64_t byte_size = node == FSD_OVERLAY_NODE
         ? state->overlay.data_length : state->nodes[node].size;
+    if (call->method == REMOTE_FILE_RPC_READLINK) {
+        return NEVA_STATUS_INVALID_ARGUMENT;
+    }
     if (call->method == REMOTE_FILE_RPC_QUERY
         && call->payload_length == sizeof(NevaRemoteFileInfoV1)) {
         NevaRemoteFileInfoV1* info =
@@ -606,7 +664,7 @@ NevaStatus fsd_serve_file(FsdState* state, uint32_t port,
             .change_generation = node == FSD_OVERLAY_NODE
                 ? state->overlay.generation : node >= FSD_TREE_NODE_BASE
                     ? state->tree.current.generation : state->nodes[node].generation,
-            .mode = state->nodes[node].mode,
+            .mode = NEVFS_S_IFREG | (state->nodes[node].mode & 0777U),
         };
         return NEVA_STATUS_OK;
     }
