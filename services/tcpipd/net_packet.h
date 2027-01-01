@@ -52,6 +52,26 @@ int net_ipv6_is_multicast(const uint8_t addr[16]);
 int net_ipv6_is_link_local(const uint8_t addr[16]);
 int net_ipv6_is_v4mapped(const uint8_t addr[16], uint32_t* ipv4_out);
 void net_ipv6_from_v4mapped(uint32_t ipv4, uint8_t out[16]);
+#define NET_TCP_SACK_MAX_BLOCKS 4U
+
+typedef struct {
+    uint32_t left;
+    uint32_t right;
+} NetTcpSackBlock;
+
+typedef struct {
+    uint8_t         has_mss;
+    uint16_t        mss;
+    uint8_t         has_wscale;
+    uint8_t         wscale;
+    uint8_t         sack_permitted;
+    uint8_t         sack_count;
+    NetTcpSackBlock sack_blocks[NET_TCP_SACK_MAX_BLOCKS];
+} NetTcpOptions;
+
+// Parse bounded TCP options (MSS, WScale, SACK-Permitted, RFC 2018 SACK blocks).
+void net_tcp_parse_options(const void* opts, size_t opts_len, NetTcpOptions* out);
+
 int net_ndp_find_lladdr_option(const void* opts, size_t opts_len,
                                uint8_t opt_type, uint8_t mac_out[6]);
 int net_ndp_parse_ra_prefix(const void* opts, size_t opts_len,

@@ -518,6 +518,30 @@ void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp,
     return result;
 }
 
+void* ldso_tls_peek_addr_locked(LdsoState* state, uintptr_t tp,
+                                const LdsoObject* obj) {
+    if (!state || !obj || !obj->used || !obj->has_tls || obj->tls_modid == 0U
+        || !state->tls_tp) {
+        return NULL;
+    }
+    if (!tp) tp = state->tls_tp;
+    if (!obj->tls_is_dynamic && !obj->tls_no_static_offset) {
+        return (void*)(tp + obj->tls_offset);
+    }
+    if (!state->tls_dtvs) return NULL;
+    uint64_t modid = obj->tls_modid;
+    for (size_t i = 0; i < state->tls_dtv_count; i++) {
+        if (state->tls_dtvs[i].tp != tp) continue;
+        const LdsoFastDtv* fast = state->tls_dtvs[i].fast;
+        if (fast && (size_t)modid < fast->cap
+            && fast->entries[modid].generation == obj->tls_generation) {
+            return fast->entries[modid].ptr;
+        }
+        break;
+    }
+    return NULL;
+}
+
 void ldso_tls_destroy_thread(LdsoState* state, uintptr_t tp) {
     if (!state || !tp) return;
     ldso_lock_acquire(&state->lock);

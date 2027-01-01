@@ -8,7 +8,7 @@ typedef struct {
 static Port22Grant g_port22_grant;
 
 static int port22_has_listener(void) {
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_active_sock_mask[word];
         while (bits) {
             int bit = __builtin_ctzll(bits);
@@ -126,9 +126,9 @@ static int socket_authorize(Socket* s, uint32_t caller_tid) {
 }
 
 static Socket* socket_resolve(uint64_t raw_id, uint32_t caller_tid) {
-    if (raw_id > 0x7FFFU) return NULL;
-    int idx = (int)(raw_id & 0x7FU);
-    uint8_t gen = (uint8_t)((raw_id >> 7) & 0xFFU);
+    if (raw_id > 0xFFFFU) return NULL;
+    int idx = (int)(raw_id & SOCKET_ID_IDX_MASK);
+    uint8_t gen = (uint8_t)((raw_id >> SOCKET_ID_IDX_BITS) & SOCKET_ID_GEN_MASK);
     if (idx < 0 || idx >= MAX_SOCKETS || gen == 0) return NULL;
     Socket* s = &g_sockets[idx];
     if (!s->active || s->generation != gen) return NULL;
@@ -137,7 +137,7 @@ static Socket* socket_resolve(uint64_t raw_id, uint32_t caller_tid) {
 }
 
 static int socket_alloc(void) {
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t free_bits = ~g_active_sock_mask[word];
         if (free_bits != 0ULL) {
             return (word << 6) + __builtin_ctzll(free_bits);
@@ -259,7 +259,8 @@ void tcpip_handle_request(IpcMessage* msg) {
         uint32_t uid = UINT32_MAX;
         caller_identity(msg->from_pid, &tgid, &uid);
 
-        uint8_t next_gen = g_slot_gen[idx] == 255U ? 1U : (uint8_t)(g_slot_gen[idx] + 1U);
+        uint8_t next_gen = g_slot_gen[idx] >= SOCKET_ID_GEN_MAX
+            ? 1U : (uint8_t)(g_slot_gen[idx] + 1U);
         g_slot_gen[idx] = next_gen;
 
         Socket* s = &g_sockets[idx];
@@ -312,7 +313,7 @@ void tcpip_handle_request(IpcMessage* msg) {
 
         // Consistent SO_REUSEADDR conflict enforcement (SN-NET-01), including
         // dual-stack AF_INET6 sockets listening on the same port.
-        for (int word = 0; word < 2; word++) {
+        for (int word = 0; word < SOCK_MASK_WORDS; word++) {
             uint64_t bits = g_active_sock_mask[word];
             while (bits) {
                 int bit = __builtin_ctzll(bits);
@@ -829,6 +830,9 @@ void tcpip_handle_request(IpcMessage* msg) {
         }
         uint64_t val = ((uint64_t)(uint32_t)s->last_error << 32)
                      | (uint32_t)s->tcp_state;
+        if ((msg->arg1 & TCPIP_GETSTATE_FLAG_CLEAR_ERROR) != 0ULL) {
+            s->last_error = 0;
+        }
         sys_ipc_reply(val, 0);
         break;
     }
@@ -956,7 +960,8 @@ void tcpip_handle_request(IpcMessage* msg) {
         uint32_t uid = UINT32_MAX;
         caller_identity(msg->from_pid, &tgid, &uid);
 
-        uint8_t next_gen = g_slot_gen[idx] == 255U ? 1U : (uint8_t)(g_slot_gen[idx] + 1U);
+        uint8_t next_gen = g_slot_gen[idx] >= SOCKET_ID_GEN_MAX
+            ? 1U : (uint8_t)(g_slot_gen[idx] + 1U);
         g_slot_gen[idx] = next_gen;
 
         Socket* s = &g_sockets[idx];
@@ -1019,7 +1024,7 @@ void tcpip_handle_request(IpcMessage* msg) {
         if (port == 0) port = tcpip_alloc_ephemeral_port();
 
         int idx = tcpip_socket_index(s);
-        for (int word = 0; word < 2; word++) {
+        for (int word = 0; word < SOCK_MASK_WORDS; word++) {
             uint64_t bits = g_active_sock_mask[word];
             while (bits) {
                 int bit = __builtin_ctzll(bits);
@@ -1378,6 +1383,12 @@ void tcpip_handle_request(IpcMessage* msg) {
                 return;
             }
             sys_ipc_reply((uint64_t)s->v6only, 0);
+        } else if (opt == TCPIP_OPT_ERROR) {
+            // Atomically read & clear pending socket error (POSIX getsockopt(SO_ERROR)).
+            int32_t err = s->last_error;
+            s->last_error = 0;
+            uint64_t mag = (err < 0) ? (uint64_t)(-(int64_t)err) : 0ULL;
+            sys_ipc_reply(mag, 0);
         } else {
             sys_ipc_reply((uint64_t)(int64_t)NEVA_STATUS_NOT_SUPPORTED, 0);
         }

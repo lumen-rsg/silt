@@ -170,7 +170,8 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
             }
             typedef uintptr_t (*IfuncResolver)(uint64_t hwcap);
             IfuncResolver fn = (IfuncResolver)resolver_addr;
-            write_u64(target_addr, (uint64_t)fn(0ULL));
+            uint64_t hwcap = state ? state->aux_hwcap : 0ULL;
+            write_u64(target_addr, (uint64_t)fn(hwcap));
             if (size_bytes - off < ent_size) break;
             off += ent_size;
             continue;
@@ -237,8 +238,9 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
 
 #ifndef LDSO_HOST_TEST
         if (!obj->is_ldso && sym_idx != 0U && sym_addr != 0U
+            && r->r_addend == 0
             && (type == R_AARCH64_JUMP_SLOT || type == R_AARCH64_GLOB_DAT
-                || (type == R_AARCH64_ABS64 && r->r_addend == 0))) {
+                || type == R_AARCH64_ABS64)) {
             if (ld_strcmp(sym_name, "__cxa_atexit") == 0 && def_obj != obj) {
                 if (!state->real_cxa_atexit) {
                     state->real_cxa_atexit = (uintptr_t)sym_addr;
@@ -258,11 +260,9 @@ static int apply_rela_table(LdsoState* state, LdsoObject* obj,
 
         switch (type) {
             case R_AARCH64_ABS64:
-                write_u64(target_addr, sym_addr + (uint64_t)r->r_addend);
-                break;
             case R_AARCH64_GLOB_DAT:
             case R_AARCH64_JUMP_SLOT:
-                write_u64(target_addr, sym_addr);
+                write_u64(target_addr, sym_addr + (uint64_t)r->r_addend);
                 break;
             case R_AARCH64_COPY:
                 if (sym_addr != 0 && ref_sym->st_size > 0) {

@@ -233,6 +233,46 @@ int main(void) {
     failures += expect(!net_ipv6_is_loopback(zero16),
                        "IPv6 non-loopback falsely accepted");
 
+    // 6. TCP options parser including RFC 2018 SACK block parsing (kind 5).
+    const uint8_t tcp_opts_valid[] = {
+        2, 4, 0x05, 0xB4,                               // MSS = 1460
+        1, 3, 3, 7,                                     // NOP + WScale = 7
+        1, 1, 4, 2,                                     // NOP + NOP + SACK-Permitted
+        1, 1, 5, 18,                                    // NOP + NOP + SACK (2 blocks)
+        0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x15, 0xB4, // [0x1000, 0x15B4)
+        0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x2B, 0x68, // [0x2000, 0x2B68)
+    };
+    NetTcpOptions topts;
+    net_tcp_parse_options(tcp_opts_valid, sizeof(tcp_opts_valid), &topts);
+    failures += expect(topts.has_mss && topts.mss == 1460U
+                       && topts.has_wscale && topts.wscale == 7U
+                       && topts.sack_permitted == 1U
+                       && topts.sack_count == 2U
+                       && topts.sack_blocks[0].left == 0x1000U
+                       && topts.sack_blocks[0].right == 0x15B4U
+                       && topts.sack_blocks[1].left == 0x2000U
+                       && topts.sack_blocks[1].right == 0x2B68U,
+                       "valid TCP MSS/WScale/SACK options parsing failed");
+
+    // Malformed SACK options (bad length, truncated, inverted range) must fail safely.
+    const uint8_t tcp_opts_bad_len[] = { 5, 6, 0, 0, 0, 1 };
+    net_tcp_parse_options(tcp_opts_bad_len, sizeof(tcp_opts_bad_len), &topts);
+    failures += expect(topts.sack_count == 0U,
+                       "malformed SACK length should produce 0 blocks");
+
+    const uint8_t tcp_opts_inverted[] = {
+        5, 10,
+        0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, // left > right
+    };
+    net_tcp_parse_options(tcp_opts_inverted, sizeof(tcp_opts_inverted), &topts);
+    failures += expect(topts.sack_count == 0U,
+                       "inverted SACK block should be ignored");
+
+    const uint8_t tcp_opts_trunc[] = { 5, 18, 0, 0, 0, 1, 0, 0, 0, 2 };
+    net_tcp_parse_options(tcp_opts_trunc, sizeof(tcp_opts_trunc), &topts);
+    failures += expect(topts.sack_count == 0U,
+                       "truncated SACK option should be ignored");
+
     if (failures != 0) return 1;
     puts("test_net_packet: PASS");
     return 0;

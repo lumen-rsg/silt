@@ -41,10 +41,11 @@ void ldso_init_stack_guard(uintptr_t ldso_base, uintptr_t exec_info_addr) {
     __atomic_store_n(&__stack_chk_guard, guard, __ATOMIC_RELEASE);
 }
 
-static void extract_ld_library_path(const SiltExecInfoV3* info, int secure,
-                                    char* out, size_t cap) {
+static void extract_env_value(const SiltExecInfoV3* info, const char* prefix,
+                              size_t prefix_len, char* out, size_t cap) {
+    if (!out || cap == 0U) return;
     out[0] = '\0';
-    if (!info || secure) return;
+    if (!info || !prefix || prefix_len == 0U) return;
     uint16_t count = info->environment_count;
     if (count > SILT_EXEC_ENVIRONMENT_MAX) count = SILT_EXEC_ENVIRONMENT_MAX;
     for (uint16_t i = 0; i < count; i++) {
@@ -54,11 +55,53 @@ static void extract_ld_library_path(const SiltExecInfoV3* info, int secure,
             continue;
         }
         const char* entry = info->strings + s->offset;
-        if (s->length > 16U && ld_strncmp(entry, "LD_LIBRARY_PATH=", 16U) == 0) {
-            ld_strlcpy(out, entry + 16U, cap);
+        if (s->length > prefix_len && ld_strncmp(entry, prefix, prefix_len) == 0) {
+            ld_strlcpy(out, entry + prefix_len, cap);
             return;
         }
     }
+}
+
+static void extract_working_dir(const SiltExecInfoV3* info, char* out,
+                                size_t cap) {
+    if (!out || cap == 0U) return;
+    out[0] = '\0';
+    if (!info) return;
+    const SiltExecStringV2* wd = &info->working_directory;
+    if (wd->length == 0U || (size_t)wd->offset >= info->string_bytes
+        || (size_t)wd->length >= (size_t)info->string_bytes - (size_t)wd->offset) {
+        return;
+    }
+    ld_strlcpy(out, info->strings + wd->offset, cap);
+}
+
+static int vfs_path_exists_cb(const char* path, void* ctx) {
+    return ldso_path_exists((LdsoState*)ctx, path);
+}
+
+static void ldso_fill_aux_random(LdsoState* state, uintptr_t ldso_base) {
+    if (!state) return;
+    NevaStartupHandleV1 sys_rec;
+    if (neva_startup_find("system", &sys_rec) == NEVA_STATUS_OK) {
+        int64_t filled = (int64_t)sys_rpc(
+            sys_rec.handle, SYSTEM_RPC_ENTROPY,
+            (uint64_t)(uintptr_t)state->aux_random_bytes,
+            (uint64_t)sizeof(state->aux_random_bytes));
+        if (filled == (int64_t)sizeof(state->aux_random_bytes)) {
+            state->aux_random = (uintptr_t)state->aux_random_bytes;
+            return;
+        }
+    }
+    uint64_t seed = (uint64_t)__stack_chk_guard ^ (uint64_t)ldso_base
+        ^ ((uint64_t)sys_getpid() * 0x9E3779B97F4A7C15ULL);
+    for (size_t i = 0; i < 2U; i++) {
+        seed += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = (seed ^ (seed >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        ld_memcpy(state->aux_random_bytes + i * 8U, &z, 8U);
+    }
+    state->aux_random = (uintptr_t)state->aux_random_bytes;
 }
 
 static const SiltExecInfoV3* scrub_secure_exec_info(const SiltExecInfoV3* info,
@@ -189,7 +232,11 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     // SR-SEC-08: Detect elevated/secure execution from real vs effective IDs
     // (and any exec handoff secure flag) before inspecting environment paths,
     // and scrub LD_* variables from the handoff passed to the executable.
-    if (neva_getuid() != neva_geteuid() || neva_getgid() != neva_getegid()) {
+    uintptr_t uid = (uintptr_t)neva_getuid();
+    uintptr_t euid = (uintptr_t)neva_geteuid();
+    uintptr_t gid = (uintptr_t)neva_getgid();
+    uintptr_t egid = (uintptr_t)neva_getegid();
+    if (uid != euid || gid != egid) {
         g_ldso.secure = 1;
     }
 #ifdef SILT_EXEC_DYN_FLAG_SECURE
@@ -198,13 +245,27 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     }
 #endif
     info = scrub_secure_exec_info(info, g_ldso.secure, exec_info_slot);
-    extract_ld_library_path(
-        info, g_ldso.secure,
-        g_ldso.ld_library_path, sizeof(g_ldso.ld_library_path));
+    if (!g_ldso.secure) {
+        extract_env_value(info, "LD_LIBRARY_PATH=", 16U,
+                          g_ldso.ld_library_path, sizeof(g_ldso.ld_library_path));
+        extract_env_value(info, "LD_PRELOAD=", 11U,
+                          g_ldso.ld_preload, sizeof(g_ldso.ld_preload));
+    }
 
+    char path_env[LDSO_ENV_MAX];
+    char cwd[LDSO_PATH_MAX];
+    extract_env_value(info, "PATH=", 5U, path_env, sizeof(path_env));
+    extract_working_dir(info, cwd, sizeof(cwd));
+
+    const char* raw_argv0 = (argc > 0 && argv && argv[0]) ? argv[0] : "";
+    char resolved_main_path[LDSO_PATH_MAX];
     const char* main_path = "<main>";
-    if (argc > 0 && argv && argv[0] && argv[0][0] == '/') {
-        main_path = argv[0];
+    if (raw_argv0[0] != '\0'
+        && ldso_resolve_exec_path(raw_argv0, cwd, path_env, g_ldso.secure,
+                                  vfs_path_exists_cb, &g_ldso,
+                                  resolved_main_path,
+                                  sizeof(resolved_main_path)) == 0) {
+        main_path = resolved_main_path;
     }
 
     // Slot 0: main executable (always first in global symbol lookup order).
@@ -249,10 +310,27 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
     }
     self->relro_protected = 1;
 
+    // Load LD_PRELOAD libraries into global scope BEFORE main's DT_NEEDED
+    // dependencies so interposition works (strictly skipped when secure != 0).
+    size_t preloaded_slots[LDSO_MAX_OBJECTS];
+    size_t preloaded_count = 0U;
+    if (!g_ldso.secure && g_ldso.ld_preload[0] != '\0') {
+        (void)ldso_load_preloads(&g_ldso, g_ldso.ld_preload,
+                                 preloaded_slots, LDSO_MAX_OBJECTS,
+                                 &preloaded_count);
+    }
+
     // Load all DT_NEEDED dependencies of main executable in BFS order.
     for (size_t i = 0; i < g_ldso.objects[0].needed_count; i++) {
         if (ldso_load_library(&g_ldso, g_ldso.objects[0].needed[i],
                               &g_ldso.objects[0], 1, NULL) < 0) {
+            ld_die(g_ldso.console, g_ldso.dlerror_buf);
+        }
+    }
+    // Expand transitive DT_NEEDED dependencies of preloaded objects after all
+    // preload roots are already placed at the front of the global search scope.
+    for (size_t i = 0; i < preloaded_count; i++) {
+        if (ldso_load_object_deps(&g_ldso, preloaded_slots[i], 1) < 0) {
             ld_die(g_ldso.console, g_ldso.dlerror_buf);
         }
     }
@@ -263,6 +341,11 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
         }
     }
 
+    ldso_fill_aux_random(&g_ldso, ldso_base);
+    g_ldso.aux_hwcap = ldso_compute_hwcap();
+    ldso_populate_auxv(&g_ldso, uid, euid, gid, egid,
+                       main_path[0] == '/' ? main_path : raw_argv0);
+
     if (ldso_tls_init(&g_ldso) < 0) {
         ld_die(g_ldso.console, "failed to initialize TLS");
     }
@@ -271,6 +354,7 @@ LdsoStartTarget _dl_start_main(int argc, char** argv, uintptr_t exec_info_addr,
         ld_die(g_ldso.console, g_ldso.dlerror_buf);
     }
 
+    ldso_sync_link_maps(&g_ldso);
     ldso_register_dlfcn_state(&g_ldso);
     if (!ldso_find_loaded(&g_ldso, "libmusl_silt.so.1")) {
         ldso_run_init_arrays(&g_ldso, 0);

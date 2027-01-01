@@ -3,6 +3,9 @@
 #include "filesystem_service.h"
 #include "libneva.h"
 
+// Kernel atomic replacement flag (ports/neva_abi.h: VM_MAP_FIXED = 1U << 6).
+#define LDSO_VM_MAP_FIXED (1U << 6)
+
 static uintptr_t page_down(uintptr_t v) {
     return v & ~(uintptr_t)(LDSO_PAGE_SIZE - 1U);
 }
@@ -47,6 +50,35 @@ static NevaServiceResult ldso_service_call(
     return sys_service_call(
         remote, method, arg0, arg1, transfer_handle,
         payload_length, deadline);
+}
+
+int ldso_path_exists(LdsoState* state, const char* path) {
+    if (!state || !state->fs_root || !path || !path[0]) return 0;
+    size_t length = ld_strlen(path);
+    if (length == 0U || length > NEVA_FS_PATH_MAX) return 0;
+    uint8_t payload[sizeof(NevaFsResolveV1) + NEVA_FS_PATH_MAX];
+    ld_memset(payload, 0, sizeof(NevaFsResolveV1));
+    NevaFsResolveV1* req = (NevaFsResolveV1*)payload;
+    *req = (NevaFsResolveV1){
+        .magic = NEVA_RESOLVE_MAGIC,
+        .version = NEVA_FILESYSTEM_ABI_VERSION,
+        .size = sizeof(*req),
+        .path_offset = sizeof(*req),
+        .path_length = (uint16_t)length,
+        .resolve_flags = 0,
+        .requested_rights = HANDLE_RIGHT_READ_DATA | HANDLE_RIGHT_EXECUTE_MAP
+            | HANDLE_RIGHT_METADATA_READ,
+        .expected_namespace_generation = 1,
+    };
+    ld_memcpy(payload + sizeof(*req), path, length);
+
+    NevaServiceResult file = ldso_service_call(
+        state->fs_root, NAMESPACE_RPC_RESOLVE,
+        (uint64_t)(uintptr_t)payload, 0, 0,
+        sizeof(*req) + (uint32_t)length, NEVA_DEADLINE_INFINITE);
+    if (file.status != NEVA_STATUS_OK || !file.handle) return 0;
+    (void)sys_handle_close(file.handle);
+    return 1;
 }
 
 int ldso_open_vmo(LdsoState* state, const char* path, uint32_t* vmo_out) {
@@ -138,6 +170,8 @@ static int validate_and_span(const LdsoElf64Ehdr* hdr,
                              uintptr_t* max_va_out) {
     uintptr_t min_va = UINTPTR_MAX;
     uintptr_t max_va = 0;
+    uintptr_t load_starts[64];
+    uintptr_t load_ends[64];
     int load_count = 0;
     int entry_in_exec = 0;
     int need_entry_exec = is_main || (hdr->e_entry != 0U);
@@ -163,6 +197,16 @@ static int validate_and_span(const LdsoElf64Ehdr* hdr,
         uintptr_t p_start = (uintptr_t)page_down_u64(ph->p_vaddr);
         uintptr_t p_end = (uintptr_t)p_end_u64;
         if (p_end <= p_start) return -1;
+
+        // Reject overlapping PT_LOAD page ranges before atomic VM_MAP_FIXED.
+        for (int k = 0; k < load_count; k++) {
+            if (p_start < load_ends[k] && p_end > load_starts[k]) {
+                return -1;
+            }
+        }
+        if (load_count >= 64) return -1;
+        load_starts[load_count] = p_start;
+        load_ends[load_count] = p_end;
 
         if (need_entry_exec && (ph->p_flags & PF_X) != 0
             && hdr->e_entry >= ph->p_vaddr && hdr->e_entry < va_end) {
@@ -206,14 +250,48 @@ static int copy_segment_data(uint32_t vmo, uintptr_t dst_vaddr,
 
 static int64_t reserve_anon_window(size_t span) {
     if (span == 0U) return NEVA_STATUS_INVALID_ARGUMENT;
-    int64_t anon = sys_mmap_raw(
+    // Keep the PROT_NONE reservation live across all PT_LOAD mappings and
+    // atomically overwrite each segment with VM_MAP_FIXED to eliminate the
+    // multithreaded dlopen() VA race.
+    return sys_mmap_raw(
         NULL, span, VM_PROT_NONE,
         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_DONTFORK,
         NEVA_INVALID_HANDLE, 0);
-    if (anon >= (int64_t)USER_MMAP_BASE) {
-        (void)sys_munmap((void*)(uintptr_t)anon, span);
+}
+
+static void release_window_gaps(uintptr_t map_base, uintptr_t map_end,
+                                const LdsoObject* obj) {
+    if (!obj || map_end <= map_base || obj->segment_count == 0U) return;
+    uintptr_t starts[LDSO_MAX_SEGMENTS];
+    uintptr_t ends[LDSO_MAX_SEGMENTS];
+    size_t n = obj->segment_count < LDSO_MAX_SEGMENTS
+        ? obj->segment_count : LDSO_MAX_SEGMENTS;
+    for (size_t i = 0; i < n; i++) {
+        starts[i] = obj->segments[i].start;
+        ends[i] = obj->segments[i].start + obj->segments[i].len;
     }
-    return anon;
+    for (size_t i = 1; i < n; i++) {
+        uintptr_t ks = starts[i];
+        uintptr_t ke = ends[i];
+        size_t j = i;
+        while (j > 0 && starts[j - 1U] > ks) {
+            starts[j] = starts[j - 1U];
+            ends[j] = ends[j - 1U];
+            j--;
+        }
+        starts[j] = ks;
+        ends[j] = ke;
+    }
+    uintptr_t cursor = map_base;
+    for (size_t i = 0; i < n; i++) {
+        if (starts[i] > cursor) {
+            (void)sys_munmap((void*)cursor, starts[i] - cursor);
+        }
+        if (ends[i] > cursor) cursor = ends[i];
+    }
+    if (map_end > cursor) {
+        (void)sys_munmap((void*)cursor, map_end - cursor);
+    }
 }
 
 static int seg_page_bounds(uintptr_t load_bias, const LdsoElf64Phdr* ph,
@@ -299,6 +377,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
     uintptr_t map_base = (uintptr_t)window;
     uintptr_t map_end = 0;
     if (map_base < min_va || __builtin_add_overflow(map_base, span, &map_end)) {
+        (void)sys_munmap((void*)map_base, span);
         return -1;
     }
     uintptr_t load_bias = map_base - min_va;
@@ -308,7 +387,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
     if (hdr.e_entry != 0U) {
         if (__builtin_add_overflow(load_bias, (uintptr_t)hdr.e_entry,
                                    &out->entry)) {
-            return -1;
+            goto fail;
         }
     } else {
         out->entry = 0;
@@ -332,7 +411,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                 int64_t mapped = sys_mmap_raw(
                     (void*)seg_page_start, seg_page_len,
                     VM_PROT_READ | VM_PROT_WRITE,
-                    VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | VM_MAP_FIXED_NOREPLACE
+                    VM_MAP_PRIVATE | VM_MAP_ANONYMOUS | LDSO_VM_MAP_FIXED
                         | VM_MAP_INHERIT,
                     NEVA_INVALID_HANDLE, 0);
                 if (mapped != (int64_t)seg_page_start) goto fail;
@@ -366,7 +445,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                     int64_t mapped = sys_mmap_raw(
                         (void*)seg_page_start, file_map_len,
                         VM_PROT_READ | VM_PROT_WRITE,
-                        VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                        VM_MAP_PRIVATE | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                         vmo, file_page_off);
                     if (mapped == (int64_t)seg_page_start) {
                         out->segments[out->segment_count++] = (LdsoSegment){
@@ -392,7 +471,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                                 (void*)file_page_end, bss_len,
                                 VM_PROT_READ | VM_PROT_WRITE,
                                 VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
-                                    | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                                    | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                                 NEVA_INVALID_HANDLE, 0);
                             if (bss_map != (int64_t)file_page_end) goto fail;
                             out->segments[out->segment_count++] = (LdsoSegment){
@@ -412,7 +491,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                         (void*)seg_page_start, seg_page_len,
                         VM_PROT_READ | VM_PROT_WRITE,
                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
-                            | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                            | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                         NEVA_INVALID_HANDLE, 0);
                     if (mapped != (int64_t)seg_page_start) goto fail;
                     out->segments[out->segment_count++] = (LdsoSegment){
@@ -480,7 +559,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                 }
                 int64_t mapped = sys_mmap_raw(
                     (void*)seg_page_start, seg_page_len, prot,
-                    VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                    VM_MAP_PRIVATE | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                     vmo, file_page_off);
                 if (mapped != (int64_t)seg_page_start) goto fail;
                 out->segments[out->segment_count++] = (LdsoSegment){
@@ -498,7 +577,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                     int64_t mapped = sys_mmap_raw(
                         (void*)seg_page_start, seg_page_len, prot,
                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
-                            | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                            | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                         NEVA_INVALID_HANDLE, 0);
                     if (mapped != (int64_t)seg_page_start) goto fail;
                     out->segments[out->segment_count++] = (LdsoSegment){
@@ -522,7 +601,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                     }
                     int64_t mapped = sys_mmap_raw(
                         (void*)seg_page_start, file_len, prot,
-                        VM_MAP_PRIVATE | VM_MAP_FIXED_NOREPLACE
+                        VM_MAP_PRIVATE | LDSO_VM_MAP_FIXED
                             | VM_MAP_INHERIT,
                         vmo, file_page_off);
                     if (mapped != (int64_t)seg_page_start) goto fail;
@@ -537,7 +616,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                         int64_t zmap = sys_mmap_raw(
                             (void*)file_end_addr, zero_len, prot,
                             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
-                                | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                                | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                             NEVA_INVALID_HANDLE, 0);
                         if (zmap != (int64_t)file_end_addr) goto fail;
                         out->segments[out->segment_count++] = (LdsoSegment){
@@ -551,7 +630,7 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                         (void*)seg_page_start, seg_page_len,
                         VM_PROT_READ | VM_PROT_WRITE,
                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS
-                            | VM_MAP_FIXED_NOREPLACE | VM_MAP_INHERIT,
+                            | LDSO_VM_MAP_FIXED | VM_MAP_INHERIT,
                         NEVA_INVALID_HANDLE, 0);
                     if (mapped != (int64_t)seg_page_start) goto fail;
                     out->segments[out->segment_count++] = (LdsoSegment){
@@ -584,10 +663,16 @@ int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
     ld_strlcpy(out->soname, ld_basename(out->path), sizeof(out->soname));
     out->has_soname = 0;
     if (ldso_parse_phdrs(out, load_bias, phdrs, hdr.e_phnum) < 0) goto fail;
+    release_window_gaps(map_base, map_end, out);
     out->used = 1;
     return 0;
 
 fail:
-    ldso_unmap_object(out);
+    if (out->map_base && out->map_end > out->map_base) {
+        (void)sys_munmap((void*)out->map_base, out->map_end - out->map_base);
+    }
+    out->segment_count = 0;
+    out->map_base = 0;
+    out->map_end = 0;
     return -1;
 }

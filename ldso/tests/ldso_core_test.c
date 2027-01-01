@@ -1582,6 +1582,460 @@ static int test_dynamic_tlsdesc_atexit_and_security(void) {
     return 0;
 }
 
+static int mock_preload_record(LdsoState* state, const char* name, void* ctx) {
+    (void)state;
+    char (*out)[LDSO_PATH_MAX] = (char (*)[LDSO_PATH_MAX])ctx;
+    size_t idx = 0;
+    while (idx < 8U && out[idx][0] != '\0') idx++;
+    if (idx >= 8U) return -1;
+    ld_strlcpy(out[idx], name, LDSO_PATH_MAX);
+    return 0;
+}
+
+static uint64_t g_ifunc_seen_hwcap = 0ULL;
+
+static uintptr_t mock_ifunc_hwcap_resolver(uint64_t hwcap) {
+    g_ifunc_seen_hwcap = hwcap;
+    return 0xAABBCCDD00000000ULL | (hwcap & 0xFFFFFFFFULL);
+}
+
+static int mock_path_exists(const char* path, void* ctx) {
+    const char* const* allowed = (const char* const*)ctx;
+    for (size_t i = 0; allowed && allowed[i]; i++) {
+        if (strcmp(path, allowed[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int test_ld_preload_weak_rtld_next_and_glob_dat(void) {
+    // 1. LD_PRELOAD parser: space/tab/colon separation + secure-mode skip.
+    LdsoState state;
+    memset(&state, 0, sizeof(state));
+    char captured[8][LDSO_PATH_MAX];
+    memset(captured, 0, sizeof(captured));
+    int n = ldso_foreach_preload_entry(
+        &state, " :/lib/liba.so::/usr/lib/libb.so \t libshim.so : ",
+        mock_preload_record, captured);
+    if (n != 3 || strcmp(captured[0], "/lib/liba.so") != 0
+        || strcmp(captured[1], "/usr/lib/libb.so") != 0
+        || strcmp(captured[2], "libshim.so") != 0) {
+        return fail("LD_PRELOAD space/colon parsing mismatch");
+    }
+    memset(captured, 0, sizeof(captured));
+    state.secure = 1;
+    n = ldso_foreach_preload_entry(&state, "/lib/evil.so:libx.so",
+                                   mock_preload_record, captured);
+    if (n != 0 || captured[0][0] != '\0') {
+        return fail("LD_PRELOAD must be skipped when state->secure != 0");
+    }
+    state.secure = 0;
+
+    // 2. Interposition (preload slot 1 before DT_NEEDED slot 2) + STB_WEAK vs
+    //    STB_GLOBAL precedence across global scope, RTLD_NEXT, and handle BFS.
+    // strtab: 1="malloc", 8="hook", 13="only_weak", 23="both_strong", 35="local_fn"
+    static const char strtab[] =
+        "\0malloc\0hook\0only_weak\0both_strong\0local_fn";
+    static const LdsoElf64Sym syms_main[] = {
+        { 0 },
+        { .st_name = 8,  .st_info = (STB_WEAK << 4),   .st_shndx = 1, .st_value = 0x100 },
+        { .st_name = 13, .st_info = (STB_WEAK << 4),   .st_shndx = 1, .st_value = 0x200 },
+        { .st_name = 23, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x300 },
+    };
+    static const uint32_t sysv_main[2 + 1 + 4] = { 1, 4, 1, 0, 2, 3, 0 };
+
+    static const LdsoElf64Sym syms_preload[] = {
+        { 0 },
+        { .st_name = 1,  .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x110 },
+        { .st_name = 13, .st_info = (STB_WEAK << 4),   .st_shndx = 1, .st_value = 0x210 },
+    };
+    static const uint32_t sysv_preload[2 + 1 + 3] = { 1, 3, 1, 0, 2, 0 };
+
+    static const LdsoElf64Sym syms_libc[] = {
+        { 0 },
+        { .st_name = 1,  .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x120 },
+        { .st_name = 8,  .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x220 },
+        { .st_name = 23, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x320 },
+    };
+    static const uint32_t sysv_libc[2 + 1 + 4] = { 1, 4, 1, 0, 2, 3, 0 };
+
+    static const LdsoElf64Sym syms_plugin[] = {
+        { 0 },
+        { .st_name = 8,  .st_info = (STB_WEAK << 4),   .st_shndx = 1, .st_value = 0x130 },
+        { .st_name = 35, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x230 },
+    };
+    static const uint32_t sysv_plugin[2 + 1 + 3] = { 1, 3, 1, 0, 2, 0 };
+
+    static const LdsoElf64Sym syms_local_dep[] = {
+        { 0 },
+        { .st_name = 8,  .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x140 },
+        { .st_name = 35, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x240 },
+    };
+    static const uint32_t sysv_local_dep[2 + 1 + 3] = { 1, 3, 1, 0, 2, 0 };
+
+    static uint8_t code_main[64];
+    static uint8_t code_preload[64];
+    static uint8_t code_libc[64];
+    static uint8_t code_plugin[64];
+    static uint8_t code_local_dep[64];
+
+    memset(&state, 0, sizeof(state));
+    state.object_count = 5;
+
+    LdsoObject* obj_main = &state.objects[0];
+    obj_main->used = 1;
+    obj_main->is_main = 1;
+    obj_main->global = 1;
+    obj_main->load_bias = 0x10000ULL;
+    obj_main->strtab = strtab;
+    obj_main->strsz = sizeof(strtab);
+    obj_main->symtab = syms_main;
+    obj_main->sym_count = 4;
+    obj_main->sysv_hash = sysv_main;
+    add_seg(obj_main, code_main, sizeof(code_main), LDSO_SEG_PROT_R | LDSO_SEG_PROT_X);
+
+    LdsoObject* obj_preload = &state.objects[1];
+    obj_preload->used = 1;
+    obj_preload->global = 1;
+    obj_preload->load_bias = 0x20000ULL;
+    obj_preload->strtab = strtab;
+    obj_preload->strsz = sizeof(strtab);
+    obj_preload->symtab = syms_preload;
+    obj_preload->sym_count = 3;
+    obj_preload->sysv_hash = sysv_preload;
+    add_seg(obj_preload, code_preload, sizeof(code_preload), LDSO_SEG_PROT_R | LDSO_SEG_PROT_X);
+
+    LdsoObject* obj_libc = &state.objects[2];
+    obj_libc->used = 1;
+    obj_libc->global = 1;
+    obj_libc->load_bias = 0x30000ULL;
+    obj_libc->strtab = strtab;
+    obj_libc->strsz = sizeof(strtab);
+    obj_libc->symtab = syms_libc;
+    obj_libc->sym_count = 4;
+    obj_libc->sysv_hash = sysv_libc;
+    add_seg(obj_libc, code_libc, sizeof(code_libc), LDSO_SEG_PROT_R | LDSO_SEG_PROT_X);
+
+    LdsoObject* obj_plugin = &state.objects[3];
+    obj_plugin->used = 1;
+    obj_plugin->global = 0; // RTLD_LOCAL
+    obj_plugin->load_bias = 0x40000ULL;
+    obj_plugin->strtab = strtab;
+    obj_plugin->strsz = sizeof(strtab);
+    obj_plugin->symtab = syms_plugin;
+    obj_plugin->sym_count = 3;
+    obj_plugin->sysv_hash = sysv_plugin;
+    obj_plugin->dep_indices[0] = 4;
+    obj_plugin->dep_count = 1;
+    add_seg(obj_plugin, code_plugin, sizeof(code_plugin), LDSO_SEG_PROT_R | LDSO_SEG_PROT_X);
+
+    LdsoObject* obj_local_dep = &state.objects[4];
+    obj_local_dep->used = 1;
+    obj_local_dep->global = 0; // RTLD_LOCAL dependency of obj_plugin
+    obj_local_dep->load_bias = 0x50000ULL;
+    obj_local_dep->strtab = strtab;
+    obj_local_dep->strsz = sizeof(strtab);
+    obj_local_dep->symtab = syms_local_dep;
+    obj_local_dep->sym_count = 3;
+    obj_local_dep->sysv_hash = sysv_local_dep;
+    add_seg(obj_local_dep, code_local_dep, sizeof(code_local_dep), LDSO_SEG_PROT_R | LDSO_SEG_PROT_X);
+
+    uint64_t addr = 0;
+    // LD_PRELOAD interposes libc's malloc.
+    if (ldso_resolve_symbol(&state, obj_main, "malloc", 0, &addr, NULL, NULL) != 0
+        || addr != 0x20110ULL) {
+        return fail("LD_PRELOAD global interposition failed");
+    }
+    // RTLD_NEXT from preload reaches underlying libc malloc.
+    void* next_malloc = ldso_dlsym_state(
+        &state, RTLD_NEXT, "malloc", NULL, (uintptr_t)&code_preload[8]);
+    if ((uintptr_t)next_malloc != 0x30120ULL) {
+        return fail("RTLD_NEXT from LD_PRELOAD failed to reach libc");
+    }
+    // STB_GLOBAL in later object overrides STB_WEAK in earlier object.
+    if (ldso_resolve_symbol(&state, obj_main, "hook", 0, &addr, NULL, NULL) != 0
+        || addr != 0x30220ULL) {
+        return fail("STB_GLOBAL must override earlier STB_WEAK");
+    }
+    // When only STB_WEAK symbols exist, first match wins.
+    if (ldso_resolve_symbol(&state, obj_main, "only_weak", 0, &addr, NULL, NULL) != 0
+        || addr != 0x10200ULL) {
+        return fail("first STB_WEAK should win when no STB_GLOBAL exists");
+    }
+    // When multiple STB_GLOBAL symbols exist, first strong wins.
+    if (ldso_resolve_symbol(&state, obj_main, "both_strong", 0, &addr, NULL, NULL) != 0
+        || addr != 0x10300ULL) {
+        return fail("first STB_GLOBAL should win");
+    }
+    // Handle BFS dlsym(plugin, "hook"): dep's STB_GLOBAL must override plugin's STB_WEAK.
+    void* h_hook = ldso_dlsym_state(&state, obj_plugin, "hook", NULL, 0);
+    if ((uintptr_t)h_hook != 0x50140ULL) {
+        return fail("handle dlsym must prefer dep STB_GLOBAL over root STB_WEAK");
+    }
+    // RTLD_NEXT from RTLD_LOCAL plugin must see its RTLD_LOCAL dependency.
+    void* next_local = ldso_dlsym_state(
+        &state, RTLD_NEXT, "local_fn", NULL, (uintptr_t)&code_plugin[8]);
+    if ((uintptr_t)next_local != 0x50240ULL) {
+        return fail("RTLD_NEXT from RTLD_LOCAL plugin missed local dependency");
+    }
+
+    // 3. R_AARCH64_GLOB_DAT and R_AARCH64_JUMP_SLOT addend (S + A) + IFUNC hwcap.
+    static const char r_strtab[] = "\0ext_fn";
+    static const LdsoElf64Sym r_syms[] = {
+        { 0 },
+        { .st_name = 1, .st_info = (STB_GLOBAL << 4), .st_shndx = SHN_UNDEF },
+    };
+    uint64_t slots[4] = { 0, 0, 0, 0 };
+    LdsoElf64Rela relas[3] = {
+        { .r_offset = (uint64_t)(uintptr_t)&slots[0],
+          .r_info = ((uint64_t)1U << 32) | R_AARCH64_GLOB_DAT,
+          .r_addend = 0x28 },
+        { .r_offset = (uint64_t)(uintptr_t)&slots[1],
+          .r_info = ((uint64_t)1U << 32) | R_AARCH64_GLOB_DAT,
+          .r_addend = -0x10 },
+        { .r_offset = (uint64_t)(uintptr_t)&slots[3],
+          .r_info = R_AARCH64_IRELATIVE,
+          .r_addend = (int64_t)(uintptr_t)mock_ifunc_hwcap_resolver },
+    };
+    LdsoElf64Rela jmp[1] = {
+        { .r_offset = (uint64_t)(uintptr_t)&slots[2],
+          .r_info = ((uint64_t)1U << 32) | R_AARCH64_JUMP_SLOT,
+          .r_addend = 0x18 },
+    };
+    LdsoState rstate;
+    memset(&rstate, 0, sizeof(rstate));
+    rstate.aux_hwcap = LDSO_HWCAP_FP | LDSO_HWCAP_ASIMD | LDSO_HWCAP_CRC32;
+    LdsoObject* robj = &rstate.objects[0];
+    robj->used = 1;
+    robj->strtab = r_strtab;
+    robj->strsz = sizeof(r_strtab);
+    robj->symtab = r_syms;
+    robj->sym_count = 2;
+    robj->rela = relas;
+    robj->relasz = sizeof(relas);
+    robj->relaent = sizeof(LdsoElf64Rela);
+    robj->jmprel = jmp;
+    robj->pltrelsz = sizeof(jmp);
+    add_seg(robj, slots, sizeof(slots), LDSO_SEG_PROT_R | LDSO_SEG_PROT_W);
+    add_seg(robj, (const void*)(uintptr_t)mock_ifunc_hwcap_resolver, 64U,
+            LDSO_SEG_PROT_R | LDSO_SEG_PROT_X);
+    g_ifunc_seen_hwcap = 0ULL;
+    if (ldso_relocate_object(&rstate, robj, mock_resolve) < 0) {
+        return fail("GLOB_DAT/JUMP_SLOT +A relocation failed");
+    }
+    if (slots[0] != 0x44556677ULL + 0x28ULL
+        || slots[1] != 0x44556677ULL - 0x10ULL
+        || slots[2] != 0x44556677ULL + 0x18ULL
+        || g_ifunc_seen_hwcap != rstate.aux_hwcap
+        || slots[3] != (0xAABBCCDD00000000ULL | rstate.aux_hwcap)) {
+        return fail("GLOB_DAT/JUMP_SLOT addend or IFUNC hwcap mismatch");
+    }
+    return 0;
+}
+
+static int test_origin_auxv_dlinfo_and_dlvsym(void) {
+    // 1. $ORIGIN resolution when argv[0] lacks '/' (PATH lookup + relative cwd).
+    static const char* const fake_fs[] = {
+        "/usr/local/bin/mytool",
+        "/usr/bin/sectool",
+        NULL,
+    };
+    char resolved[LDSO_PATH_MAX];
+    char expanded[LDSO_PATH_MAX];
+    if (ldso_resolve_exec_path("mytool", "/home/user",
+                               "/opt/none:/usr/local/bin:/bin", 0,
+                               mock_path_exists, (void*)fake_fs,
+                               resolved, sizeof(resolved)) != 0
+        || strcmp(resolved, "/usr/local/bin/mytool") != 0) {
+        return fail("PATH resolution for bare argv[0] failed");
+    }
+    const char* rp = "$ORIGIN/../lib";
+    if (ldso_expand_rpath_entry(rp, strlen(rp), resolved, 0,
+                                expanded, sizeof(expanded)) != 0
+        || strcmp(expanded, "/usr/local/bin/../lib") != 0) {
+        return fail("$ORIGIN expansion from PATH-resolved executable failed");
+    }
+    if (ldso_resolve_exec_path("./sub/app", "/opt/pkg", NULL, 0,
+                               NULL, NULL, resolved, sizeof(resolved)) != 0
+        || strcmp(resolved, "/opt/pkg/sub/app") != 0) {
+        return fail("relative argv[0] cwd join failed");
+    }
+    // Secure mode ignores relative PATH entries but still resolves absolute PATH.
+    if (ldso_resolve_exec_path("sectool", "/tmp", ".:rel/bin:/usr/bin", 1,
+                               mock_path_exists, (void*)fake_fs,
+                               resolved, sizeof(resolved)) != 0
+        || strcmp(resolved, "/usr/bin/sectool") != 0) {
+        return fail("secure-mode PATH resolution failed");
+    }
+
+    // 2. Populate auxv (AT_PHDR, AT_PHENT, AT_PHNUM, AT_BASE, AT_ENTRY,
+    //    AT_HWCAP, AT_EXECFN, AT_RANDOM) and verify every tag.
+    static LdsoElf64Phdr fake_phdrs[2];
+    static const char v_strtab[] = "\0foo\0VERS_1.0\0VERS_2.0";
+    static const LdsoElf64Sym v_syms[] = {
+        { 0 },
+        { .st_name = 1, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x100 },
+        { .st_name = 1, .st_info = (STB_GLOBAL << 4), .st_shndx = 1, .st_value = 0x200 },
+    };
+    static const uint16_t v_versym[] = {
+        0,
+        (uint16_t)(2U | VER_NDX_HIDDEN),
+        3U,
+    };
+    typedef struct {
+        LdsoElf64Verdef vd;
+        LdsoElf64Verdaux vda;
+    } VDefPair;
+    VDefPair vdefs[2];
+    memset(vdefs, 0, sizeof(vdefs));
+    vdefs[0].vd = (LdsoElf64Verdef){
+        .vd_version = VER_DEF_CURRENT, .vd_ndx = 2, .vd_cnt = 1,
+        .vd_hash = ldso_sysv_hash("VERS_1.0"),
+        .vd_aux = (uint32_t)sizeof(LdsoElf64Verdef),
+        .vd_next = (uint32_t)sizeof(VDefPair),
+    };
+    vdefs[0].vda = (LdsoElf64Verdaux){ .vda_name = 5, .vda_next = 0 };
+    vdefs[1].vd = (LdsoElf64Verdef){
+        .vd_version = VER_DEF_CURRENT, .vd_ndx = 3, .vd_cnt = 1,
+        .vd_hash = ldso_sysv_hash("VERS_2.0"),
+        .vd_aux = (uint32_t)sizeof(LdsoElf64Verdef),
+        .vd_next = 0,
+    };
+    vdefs[1].vda = (LdsoElf64Verdaux){ .vda_name = 14, .vda_next = 0 };
+    uint32_t v_sysv[2 + 1 + 3] = { 1, 3, 1, 0, 2, 0 };
+    static const LdsoElf64Dyn fake_dyn[1] = { { .d_tag = DT_NULL } };
+    static const uint8_t tls_img[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    LdsoState state;
+    memset(&state, 0, sizeof(state));
+    state.object_count = 3;
+
+    LdsoObject* main_obj = &state.objects[0];
+    main_obj->used = 1;
+    main_obj->is_main = 1;
+    main_obj->global = 1;
+    main_obj->load_bias = 0x100000ULL;
+    main_obj->entry = 0x101234ULL;
+    main_obj->phdr = fake_phdrs;
+    main_obj->phnum = 2;
+    main_obj->dyn = fake_dyn;
+    ld_strlcpy(main_obj->path, "/usr/local/bin/mytool", sizeof(main_obj->path));
+
+    LdsoObject* ldso_obj = &state.objects[1];
+    ldso_obj->used = 1;
+    ldso_obj->is_ldso = 1;
+    ldso_obj->global = 1;
+    ldso_obj->load_bias = 0x200000ULL;
+    ld_strlcpy(ldso_obj->path, "/lib/ld-silt.so.1", sizeof(ldso_obj->path));
+
+    LdsoObject* ver_obj = &state.objects[2];
+    ver_obj->used = 1;
+    ver_obj->global = 1;
+    ver_obj->load_bias = 0x50000ULL;
+    ver_obj->dyn = fake_dyn;
+    ver_obj->strtab = v_strtab;
+    ver_obj->strsz = sizeof(v_strtab);
+    ver_obj->symtab = v_syms;
+    ver_obj->sym_count = 3;
+    ver_obj->sysv_hash = v_sysv;
+    ver_obj->versym = v_versym;
+    ver_obj->verdef = &vdefs[0].vd;
+    ver_obj->verdef_num = 2;
+    ver_obj->has_tls = 1;
+    ver_obj->tls_init_image = (uintptr_t)tls_img;
+    ver_obj->tls_filesz = sizeof(tls_img);
+    ver_obj->tls_memsz = 32;
+    ver_obj->tls_align = 16;
+    ld_strlcpy(ver_obj->path, "/usr/lib/libver.so.1", sizeof(ver_obj->path));
+
+    if (ldso_tls_init(&state) < 0) return fail("dlinfo tls_init");
+    ldso_populate_auxv(&state, 1000, 1000, 100, 100, "mytool");
+
+    int saw_phdr = 0, saw_phent = 0, saw_phnum = 0, saw_entry = 0;
+    int saw_base = 0, saw_hwcap = 0, saw_execfn = 0;
+    for (size_t i = 0; state.auxv[i * 2U] != AT_NULL; i++) {
+        uintptr_t tag = state.auxv[i * 2U];
+        uintptr_t val = state.auxv[i * 2U + 1U];
+        if (tag == AT_PHDR && val == (uintptr_t)fake_phdrs) saw_phdr = 1;
+        if (tag == AT_PHENT && val == sizeof(LdsoElf64Phdr)) saw_phent = 1;
+        if (tag == AT_PHNUM && val == 2U) saw_phnum = 1;
+        if (tag == AT_ENTRY && val == 0x101234ULL) saw_entry = 1;
+        if (tag == AT_BASE && val == 0x200000ULL) saw_base = 1;
+        if (tag == AT_HWCAP && (val & (LDSO_HWCAP_FP | LDSO_HWCAP_ASIMD))
+                                == (LDSO_HWCAP_FP | LDSO_HWCAP_ASIMD)) {
+            saw_hwcap = 1;
+        }
+        if (tag == AT_EXECFN
+            && strcmp((const char*)val, "/usr/local/bin/mytool") == 0) {
+            saw_execfn = 1;
+        }
+    }
+    if (!saw_phdr || !saw_phent || !saw_phnum || !saw_entry
+        || !saw_base || !saw_hwcap || !saw_execfn) {
+        ldso_tls_destroy_all(&state);
+        return fail("auxv missing AT_PHDR/AT_PHENT/AT_PHNUM/AT_ENTRY/AT_BASE/AT_HWCAP/AT_EXECFN");
+    }
+
+    // 3. dlinfo(): RTLD_DI_LINKMAP, RTLD_DI_ORIGIN, RTLD_DI_LMID,
+    //    RTLD_DI_TLS_MODID, RTLD_DI_TLS_DATA, and invalid-request rejection.
+    LdsoLinkMap* lm = NULL;
+    if (ldso_dlinfo_state(&state, ver_obj, RTLD_DI_LINKMAP, &lm) != 0
+        || !lm || lm->l_addr != 0x50000ULL
+        || strcmp(lm->l_name, "/usr/lib/libver.so.1") != 0
+        || lm->l_ld != fake_dyn || !lm->l_prev
+        || lm->l_prev->l_addr != 0x200000ULL
+        || !lm->l_prev->l_prev
+        || strcmp(lm->l_prev->l_prev->l_name, "") != 0) {
+        ldso_tls_destroy_all(&state);
+        return fail("dlinfo RTLD_DI_LINKMAP mismatch");
+    }
+    char origin_buf[LDSO_PATH_MAX];
+    if (ldso_dlinfo_state(&state, ver_obj, RTLD_DI_ORIGIN, origin_buf) != 0
+        || strcmp(origin_buf, "/usr/lib") != 0) {
+        ldso_tls_destroy_all(&state);
+        return fail("dlinfo RTLD_DI_ORIGIN mismatch");
+    }
+    long lmid = -1L;
+    if (ldso_dlinfo_state(&state, ver_obj, RTLD_DI_LMID, &lmid) != 0 || lmid != 0L) {
+        ldso_tls_destroy_all(&state);
+        return fail("dlinfo RTLD_DI_LMID mismatch");
+    }
+    size_t modid = 0;
+    void* tls_data = NULL;
+    if (ldso_dlinfo_state(&state, ver_obj, RTLD_DI_TLS_MODID, &modid) != 0
+        || modid != (size_t)ver_obj->tls_modid
+        || ldso_dlinfo_state(&state, ver_obj, RTLD_DI_TLS_DATA, &tls_data) != 0
+        || tls_data != (void*)(state.tls_tp + ver_obj->tls_offset)) {
+        ldso_tls_destroy_all(&state);
+        return fail("dlinfo RTLD_DI_TLS_MODID/TLS_DATA mismatch");
+    }
+    if (ldso_dlinfo_state(&state, NULL, RTLD_DI_LINKMAP, &lm) == 0
+        || ldso_dlinfo_state(&state, ver_obj, 999, &lm) == 0) {
+        ldso_tls_destroy_all(&state);
+        return fail("dlinfo should reject NULL handle and unknown request");
+    }
+
+    // 4. dlvsym(): explicit hidden legacy version, default version, missing
+    //    version, stack-allocated version string (ASan check).
+    char stack_ver1[16];
+    char stack_ver2[16];
+    strcpy(stack_ver1, "VERS_1.0");
+    strcpy(stack_ver2, "VERS_2.0");
+    void* v1 = ldso_dlsym_state(&state, RTLD_DEFAULT, "foo", stack_ver1, 0);
+    void* v2 = ldso_dlsym_state(&state, RTLD_DEFAULT, "foo", stack_ver2, 0);
+    void* vdef = ldso_dlsym_state(&state, ver_obj, "foo", NULL, 0);
+    void* vh1 = ldso_dlsym_state(&state, ver_obj, "foo", stack_ver1, 0);
+    void* vbad = ldso_dlsym_state(&state, RTLD_DEFAULT, "foo", "VERS_9.9", 0);
+    if ((uintptr_t)v1 != 0x50100ULL || (uintptr_t)v2 != 0x50200ULL
+        || (uintptr_t)vdef != 0x50200ULL || (uintptr_t)vh1 != 0x50100ULL
+        || vbad != NULL) {
+        ldso_tls_destroy_all(&state);
+        return fail("dlvsym versioned lookup mismatch");
+    }
+
+    ldso_tls_destroy_all(&state);
+    return 0;
+}
+
 int main(void) {
     if (test_hashes_and_lookup() != 0) return 1;
     if (test_relocations_and_dynamic() != 0) return 1;
@@ -1592,6 +2046,8 @@ int main(void) {
     if (test_dynamic_tls_dtv() != 0) return 1;
     if (test_dlclose_deps_and_cleanup() != 0) return 1;
     if (test_dynamic_tlsdesc_atexit_and_security() != 0) return 1;
+    if (test_ld_preload_weak_rtld_next_and_glob_dat() != 0) return 1;
+    if (test_origin_auxv_dlinfo_and_dlvsym() != 0) return 1;
     puts("ldso_core_test: PASS");
     return 0;
 }

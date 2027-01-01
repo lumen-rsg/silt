@@ -9,6 +9,8 @@
 #define LDSO_MAX_SEGMENTS 16U
 #define LDSO_NAME_MAX 256U
 #define LDSO_PATH_MAX 256U
+#define LDSO_ENV_MAX 1024U
+#define LDSO_AUXV_MAX_PAIRS 20U
 #define LDSO_SYM_CACHE_SETS 2048U
 #define LDSO_SYM_CACHE_WAYS 2U
 #define LDSO_DLERROR_SLOTS 32U
@@ -85,6 +87,28 @@
 #ifndef RTLD_NODELETE
 #define RTLD_NODELETE 0x1000
 #endif
+#ifndef RTLD_DEFAULT
+#define RTLD_DEFAULT ((void*)0)
+#endif
+#ifndef RTLD_NEXT
+#define RTLD_NEXT ((void*)-1)
+#endif
+
+#ifndef RTLD_DI_LMID
+#define RTLD_DI_LMID 1
+#endif
+#ifndef RTLD_DI_LINKMAP
+#define RTLD_DI_LINKMAP 2
+#endif
+#ifndef RTLD_DI_ORIGIN
+#define RTLD_DI_ORIGIN 6
+#endif
+#ifndef RTLD_DI_TLS_MODID
+#define RTLD_DI_TLS_MODID 9
+#endif
+#ifndef RTLD_DI_TLS_DATA
+#define RTLD_DI_TLS_DATA 10
+#endif
 
 #define VER_NDX_LOCAL 0U
 #define VER_NDX_GLOBAL 1U
@@ -98,6 +122,27 @@
 #ifndef AT_NULL
 #define AT_NULL 0U
 #endif
+#ifndef AT_PHDR
+#define AT_PHDR 3U
+#endif
+#ifndef AT_PHENT
+#define AT_PHENT 4U
+#endif
+#ifndef AT_PHNUM
+#define AT_PHNUM 5U
+#endif
+#ifndef AT_PAGESZ
+#define AT_PAGESZ 6U
+#endif
+#ifndef AT_BASE
+#define AT_BASE 7U
+#endif
+#ifndef AT_FLAGS
+#define AT_FLAGS 8U
+#endif
+#ifndef AT_ENTRY
+#define AT_ENTRY 9U
+#endif
 #ifndef AT_UID
 #define AT_UID 11U
 #endif
@@ -110,12 +155,28 @@
 #ifndef AT_EGID
 #define AT_EGID 14U
 #endif
+#ifndef AT_HWCAP
+#define AT_HWCAP 16U
+#endif
 #ifndef AT_SECURE
 #define AT_SECURE 23U
 #endif
 #ifndef AT_RANDOM
 #define AT_RANDOM 25U
 #endif
+#ifndef AT_EXECFN
+#define AT_EXECFN 31U
+#endif
+
+#define LDSO_HWCAP_FP      (1ULL << 0)
+#define LDSO_HWCAP_ASIMD   (1ULL << 1)
+#define LDSO_HWCAP_AES     (1ULL << 3)
+#define LDSO_HWCAP_PMULL   (1ULL << 4)
+#define LDSO_HWCAP_SHA1    (1ULL << 5)
+#define LDSO_HWCAP_SHA2    (1ULL << 6)
+#define LDSO_HWCAP_CRC32   (1ULL << 7)
+#define LDSO_HWCAP_ATOMICS (1ULL << 8)
+#define LDSO_HWCAP_ASIMDDP (1ULL << 20)
 
 #define STB_LOCAL 0U
 #define STB_GLOBAL 1U
@@ -305,6 +366,18 @@ typedef struct {
     char buf[LDSO_DLERROR_BUF_SIZE];
 } LdsoThreadError;
 
+// ABI-compatible with musl/glibc struct link_map (<link.h>).
+typedef struct LdsoLinkMap {
+    uintptr_t l_addr;
+    char* l_name;
+    const LdsoElf64Dyn* l_ld;
+    struct LdsoLinkMap* l_next;
+    struct LdsoLinkMap* l_prev;
+} LdsoLinkMap;
+
+_Static_assert(sizeof(LdsoLinkMap) == 5U * sizeof(uintptr_t),
+               "LdsoLinkMap must match ABI struct link_map");
+
 typedef struct {
     int used;
     int is_main;
@@ -370,6 +443,7 @@ typedef struct {
     size_t tls_offset;
     LdsoTlsDescChunk* tlsdesc_chunks;
     uint64_t obj_gen;
+    LdsoLinkMap link_map;
 } LdsoObject;
 
 typedef struct {
@@ -390,7 +464,12 @@ typedef struct {
     uint32_t console;
     int secure;
     uintptr_t aux_random;
-    char ld_library_path[LDSO_PATH_MAX];
+    uint64_t aux_hwcap;
+    uint8_t aux_random_bytes[16];
+    char execfn[LDSO_PATH_MAX];
+    uintptr_t auxv[LDSO_AUXV_MAX_PAIRS * 2U];
+    char ld_library_path[LDSO_ENV_MAX];
+    char ld_preload[LDSO_ENV_MAX];
     char dlerror_buf[LDSO_DLERROR_BUF_SIZE];
     int dlerror_pending;
     LdsoLock lock;
@@ -448,6 +527,13 @@ int ldso_canonicalize_path(const char* path, char* out, size_t cap);
 int ldso_obj_range_valid(const LdsoObject* obj, uintptr_t addr, size_t len,
                          uint32_t req_prot);
 void ldso_parse_auxv(LdsoState* state, const uintptr_t* auxv);
+uint64_t ldso_compute_hwcap(void);
+void ldso_populate_auxv(LdsoState* state, uintptr_t uid, uintptr_t euid,
+                        uintptr_t gid, uintptr_t egid, const char* execfn);
+int ldso_resolve_exec_path(const char* argv0, const char* cwd,
+                           const char* path_env, int secure,
+                           int (*path_exists)(const char*, void*),
+                           void* ctx, char* out, size_t cap);
 int ldso_is_secure_scrubbed_env(const char* entry, size_t len);
 int ldso_expand_rpath_entry(const char* entry, size_t entry_len,
                             const char* origin_path, int secure,
@@ -493,6 +579,7 @@ LDSO_NO_STACK_PROTECTOR void ldso_self_relocate(uintptr_t base,
 int ldso_relocate_object(LdsoState* state, LdsoObject* obj,
                          LdsoResolveFn resolve);
 
+int ldso_path_exists(LdsoState* state, const char* path);
 int ldso_open_vmo(LdsoState* state, const char* path, uint32_t* vmo_out);
 int ldso_map_vmo(LdsoState* state, uint32_t vmo, const char* path,
                  int is_main, LdsoObject* out);
@@ -510,6 +597,12 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
                                   uint64_t* addr_out,
                                   const LdsoElf64Sym** sym_out,
                                   const LdsoObject** def_obj_out);
+typedef int (*LdsoPreloadLoaderFn)(LdsoState* state, const char* name, void* ctx);
+int ldso_foreach_preload_entry(LdsoState* state, const char* preload_list,
+                               LdsoPreloadLoaderFn loader, void* ctx);
+int ldso_load_preloads(LdsoState* state, const char* preload_list,
+                       size_t* slots_out, size_t max_slots, size_t* count_out);
+int ldso_load_object_deps(LdsoState* state, size_t root_slot, int global);
 int ldso_load_library(LdsoState* state, const char* name,
                       const LdsoObject* requester, int global,
                       LdsoObject** out);
@@ -523,6 +616,8 @@ LdsoTlsDescArg* ldso_tls_alloc_desc(LdsoObject* obj, uint64_t modid,
                                     size_t offset);
 void ldso_tls_free_object_descs(LdsoObject* obj);
 void* ldso_tls_get_addr_for_tp(LdsoState* state, uintptr_t tp, const size_t* v);
+void* ldso_tls_peek_addr_locked(LdsoState* state, uintptr_t tp,
+                                const LdsoObject* obj);
 void ldso_tls_destroy_thread(LdsoState* state, uintptr_t tp);
 void ldso_tls_destroy_all(LdsoState* state);
 void ldso_arch_set_tp(uintptr_t tp);
@@ -532,6 +627,10 @@ void __ldso_tlsdesc_dynamic(void);
 
 void ldso_run_init_arrays(LdsoState* state, size_t first_index);
 void ldso_run_fini_array(LdsoObject* obj);
+void ldso_sync_link_maps(LdsoState* state);
+void* ldso_dlsym_state(LdsoState* state, void* handle, const char* symbol,
+                       const char* version, uintptr_t caller_pc);
+int ldso_dlinfo_state(LdsoState* state, void* handle, int request, void* info);
 int ldso_dlclose_state(LdsoState* state, void* handle);
 void ldso_register_dlfcn_state(LdsoState* state);
 LdsoState* ldso_get_dlfcn_state(void);

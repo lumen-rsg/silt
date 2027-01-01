@@ -306,6 +306,50 @@ void net_ipv6_from_v4mapped(uint32_t ipv4, uint8_t out[16]) {
     out[15] = (uint8_t)(ipv4 & 0xFFU);
 }
 
+void net_tcp_parse_options(const void* opts, size_t opts_len, NetTcpOptions* out) {
+    if (!out) return;
+    *out = (NetTcpOptions){0};
+    if (!opts || opts_len == 0U) return;
+    const uint8_t* opt = (const uint8_t*)opts;
+    size_t pos = 0U;
+    while (pos < opts_len) {
+        uint8_t kind = opt[pos];
+        if (kind == 0U) break; // EOL
+        if (kind == 1U) {      // NOP
+            pos++;
+            continue;
+        }
+        if (pos + 1U >= opts_len) break;
+        uint8_t olen = opt[pos + 1U];
+        if (olen < 2U || (size_t)olen > opts_len - pos) break;
+        if (kind == 2U && olen == 4U) {
+            out->has_mss = 1U;
+            out->mss = read_be16(opt + pos + 2U);
+        } else if (kind == 3U && olen == 3U) {
+            out->has_wscale = 1U;
+            out->wscale = opt[pos + 2U] > 14U ? 14U : opt[pos + 2U];
+        } else if (kind == 4U && olen == 2U) {
+            out->sack_permitted = 1U;
+        } else if (kind == 5U && olen >= 10U && ((olen - 2U) % 8U) == 0U) {
+            // RFC 2018 SACK blocks: 8 bytes per [left_edge, right_edge) pair.
+            uint32_t nblocks = (uint32_t)(olen - 2U) / 8U;
+            for (uint32_t b = 0U;
+                 b < nblocks && out->sack_count < NET_TCP_SACK_MAX_BLOCKS;
+                 b++) {
+                size_t boff = pos + 2U + (size_t)b * 8U;
+                uint32_t left = read_be32(opt + boff);
+                uint32_t right = read_be32(opt + boff + 4U);
+                if ((int32_t)(right - left) > 0) {
+                    out->sack_blocks[out->sack_count].left = left;
+                    out->sack_blocks[out->sack_count].right = right;
+                    out->sack_count++;
+                }
+            }
+        }
+        pos += olen;
+    }
+}
+
 int net_ndp_find_lladdr_option(const void* opts, size_t opts_len,
                                uint8_t opt_type, uint8_t mac_out[6]) {
     if (!opts || !mac_out) return -1;

@@ -59,9 +59,9 @@ uint16_t g_ip_id = 1;
 uint64_t g_net_secret[2];
 uint64_t g_now_ms = 0;
 
-uint64_t g_active_sock_mask[2];
-uint64_t g_ack_pending_mask[2];
-uint64_t g_tx_stalled_mask[2];
+uint64_t g_active_sock_mask[SOCK_MASK_WORDS];
+uint64_t g_ack_pending_mask[SOCK_MASK_WORDS];
+uint64_t g_tx_stalled_mask[SOCK_MASK_WORDS];
 
 static uint32_t g_endpoint;
 static int      g_activation_ready;
@@ -194,9 +194,7 @@ static void update_next_timer_deadline(void) {
     }
     if (g_net_ready && g_dhcp_state != DHCP_STATE_INIT) {
         if (g_dhcp_state == DHCP_STATE_SELECTING || g_dhcp_state == DHCP_STATE_REQUESTING) {
-            if (g_dhcp_retries < DHCP_MAX_RETRIES) {
-                consider_deadline(&earliest, g_dhcp_retry_time);
-            }
+            consider_deadline(&earliest, g_dhcp_retry_time);
         } else if (g_dhcp_state == DHCP_STATE_BOUND) {
             consider_deadline(&earliest, g_dhcp_t1_time);
         } else if (g_dhcp_state == DHCP_STATE_RENEWING) {
@@ -207,7 +205,7 @@ static void update_next_timer_deadline(void) {
             consider_deadline(&earliest, g_dhcp_expire_time);
         }
     }
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_active_sock_mask[word];
         while (bits) {
             int bit = __builtin_ctzll(bits);
@@ -220,13 +218,16 @@ static void update_next_timer_deadline(void) {
             if (s->linger_deadline > 0) {
                 consider_deadline(&earliest, s->linger_deadline);
             }
+            if (s->persist_active && s->persist_time > 0) {
+                consider_deadline(&earliest, s->persist_time);
+            }
             if (s->tcp_state == TCP_SYN_SENT) {
                 consider_deadline(&earliest, s->retransmit_time);
             } else if (s->tcp_state == TCP_SYN_RECEIVED) {
                 consider_deadline(&earliest, s->retransmit_time);
                 consider_deadline(&earliest, s->syn_rcvd_deadline);
             } else if (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT) {
-                if (s->send_buf_len > 0) {
+                if (!s->persist_active && s->send_buf_len > 0) {
                     consider_deadline(&earliest, s->retransmit_time);
                 }
             } else if (s->tcp_state == TCP_TIME_WAIT
@@ -234,7 +235,9 @@ static void update_next_timer_deadline(void) {
                        || s->tcp_state == TCP_FIN_WAIT_2
                        || s->tcp_state == TCP_CLOSING
                        || s->tcp_state == TCP_LAST_ACK) {
-                consider_deadline(&earliest, s->retransmit_time);
+                if (!s->persist_active) {
+                    consider_deadline(&earliest, s->retransmit_time);
+                }
             }
         }
     }
@@ -331,7 +334,7 @@ static void process_timers(void) {
     tcpip_ndp_timer_tick(now);
     tcpip_tcp_flush_acks(now, 0);
 
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_active_sock_mask[word];
         while (bits) {
             int bit = __builtin_ctzll(bits);
@@ -394,6 +397,36 @@ static void process_timers(void) {
                 continue;
             }
 
+            // Dedicated RFC 9293 zero-window persist timer: probes with capped
+            // exponential backoff (500ms..60s) without consuming RTO retries
+            // or collapsing congestion state.
+            if (s->persist_active
+                && (s->tcp_state == TCP_ESTABLISHED
+                    || s->tcp_state == TCP_CLOSE_WAIT
+                    || s->tcp_state == TCP_FIN_WAIT_1
+                    || s->tcp_state == TCP_CLOSING
+                    || s->tcp_state == TCP_LAST_ACK)
+                && s->send_buf_len > 0) {
+                if (s->snd_wnd > 0) {
+                    s->persist_active = 0;
+                    s->persist_probe_sent = 0;
+                    s->persist_time = 0;
+                    s->persist_backoff_ms = 0;
+                    s->persist_probes = 0;
+                    tcpip_tcp_transmit(s);
+                } else if (s->persist_time > 0 && now >= s->persist_time) {
+                    tcpip_tcp_send_zwp(s);
+                    s->persist_probes++;
+                    uint32_t next_bo = s->persist_backoff_ms
+                        ? (s->persist_backoff_ms * 2U) : TCP_PERSIST_INIT_MS;
+                    if (next_bo < TCP_PERSIST_INIT_MS) next_bo = TCP_PERSIST_INIT_MS;
+                    if (next_bo > TCP_PERSIST_MAX_MS) next_bo = TCP_PERSIST_MAX_MS;
+                    s->persist_backoff_ms = next_bo;
+                    s->persist_time = now + next_bo;
+                }
+                continue;
+            }
+
             if ((s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT)
                 && s->send_buf_len > 0 && s->retransmit_time > 0
                 && now >= s->retransmit_time) {
@@ -410,6 +443,8 @@ static void process_timers(void) {
                     s->bytes_acked = 0;
                     s->dup_ack_count = 0;
                     s->rtt_measuring = 0;
+                    // RFC 6675 §5.1: Clear SACK scoreboard on RTO (peer may renege).
+                    tcpip_tcp_sack_clear(s);
                     tcpip_tcp_retransmit_una(s);
                     s->retransmit_count++;
                     uint32_t next_rto = s->rto_ms ? (s->rto_ms * 2U) : (TCP_RTO_INIT_MS * 2U);
@@ -446,11 +481,13 @@ static void process_timers(void) {
                 continue;
             }
 
-            // Retain RTO retransmission in FIN_WAIT_1 / LAST_ACK even when refcount == 0
-            // (bounded by linger_deadline checked above, PERF-TCPIP-14).
-            if ((s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_LAST_ACK)
+            // Retain RTO retransmission in FIN_WAIT_1 / CLOSING / LAST_ACK even
+            // when refcount == 0 (bounded by linger_deadline checked above).
+            if ((s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_CLOSING
+                 || s->tcp_state == TCP_LAST_ACK)
                 && s->retransmit_time > 0 && now >= s->retransmit_time) {
                 if (s->retransmit_count < TCP_MAX_RETRIES) {
+                    tcpip_tcp_sack_clear(s);
                     tcpip_tcp_retransmit_una(s);
                     s->retransmit_count++;
                     uint32_t next_rto = s->rto_ms ? (s->rto_ms * 2U) : (TCP_RTO_INIT_MS * 2U);
@@ -629,13 +666,13 @@ void main(void) {
             if (now >= g_prev_timer_ms
                 || (now >= g_last_timer_run_ms && (now - g_last_timer_run_ms) >= 10U)) {
                 process_timers();
-            } else if ((g_ack_pending_mask[0] | g_ack_pending_mask[1]) != 0ULL) {
+            } else if (tcpip_mask_any(g_ack_pending_mask)) {
                 tcpip_tcp_flush_acks(now, 0);
             }
 
             // Coalesce TX kick once per turn, then resume any backpressured sockets (SILT-H28/C15).
             (void)tcpip_net_flush_tx();
-            if ((g_tx_stalled_mask[0] | g_tx_stalled_mask[1]) != 0ULL) {
+            if (tcpip_mask_any(g_tx_stalled_mask)) {
                 if (tcpip_tcp_resume_stalled()) {
                     busy = 1;
                     (void)tcpip_net_flush_tx();

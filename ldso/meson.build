@@ -15,9 +15,10 @@ ldso_c_args = silt_arm64_cpu_args + [
   '-std=c2x',
   '-ffile-prefix-map=' + source_root + '=.',
   '-fdebug-prefix-map=' + source_root + '=.',
+  '-D_GNU_SOURCE',
   '-I' + meson.current_source_dir(),
-  '-I' + source_root / 'include/posix',
-  '-I' + source_root / 'libc',
+  '-I' + source_root / 'include/silt',
+  '-idirafter', source_root / 'vendor/musl-1.2.5/include',
   '-I' + neva_source_root / 'apps',
   '-I' + neva_source_root / 'ports',
 ]

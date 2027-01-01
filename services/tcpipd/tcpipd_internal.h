@@ -46,6 +46,9 @@
 #define TCPIP_GETOPT       35
 
 #define TCPIP_OPT_IPV6_V6ONLY 3U
+#define TCPIP_OPT_ERROR       4U
+
+#define TCPIP_GETSTATE_FLAG_CLEAR_ERROR (1U << 0)
 
 typedef struct {
     uint8_t  addr[16];
@@ -98,11 +101,17 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define TCP_CLOSE_WAIT   TCPIP_TCP_CLOSE_WAIT
 #define TCP_LAST_ACK     TCPIP_TCP_LAST_ACK
 
-#define MAX_SOCKETS            128
+#define MAX_SOCKETS            512
+#define SOCK_MASK_WORDS        ((MAX_SOCKETS + 63) / 64)
+#define SOCKET_ID_IDX_BITS     9U
+#define SOCKET_ID_IDX_MASK     ((1U << SOCKET_ID_IDX_BITS) - 1U)
+#define SOCKET_ID_GEN_BITS     7U
+#define SOCKET_ID_GEN_MASK     ((1U << SOCKET_ID_GEN_BITS) - 1U)
+#define SOCKET_ID_GEN_MAX      SOCKET_ID_GEN_MASK
 #define SOCK_BUF_CAP           65536U
 #define SOCK_BUF_MASK          (SOCK_BUF_CAP - 1U)
 #define SOCKET_MAX_OWNERS      8
-#define TCP_HASH_BUCKETS       64U
+#define TCP_HASH_BUCKETS       256U
 #define MAX_UDP_PACKETS        128
 #define MAX_UDP_PER_SOCKET     16
 #define UDP_PAYLOAD_MAX        1500U
@@ -110,6 +119,7 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define MAX_TCP_OOO_SEGS       64
 #define MAX_TCP_OOO_PER_SOCKET 24
 #define TCP_OOO_DATA_MAX       1460U
+#define TCP_SCOREBOARD_MAX     8U
 #define ARP_CACHE_SIZE         32
 #define ARP_CACHE_TTL_MS       120000U
 #define ARP_PENDING_PKTS       4
@@ -126,6 +136,8 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define TCP_RTO_INIT_MS        500U
 #define TCP_RTO_MIN_MS         200U
 #define TCP_RTO_MAX_MS         30000U
+#define TCP_PERSIST_INIT_MS    500U
+#define TCP_PERSIST_MAX_MS     60000U
 #define TCP_RETRANSMIT_MS      TCP_RTO_INIT_MS
 #define TCP_SYN_RCVD_TIMEOUT_MS 20000U
 #define TCP_MAX_RETRIES        6
@@ -133,10 +145,17 @@ _Static_assert(sizeof(TcpipAddr6InfoV1) == 36, "TcpipAddr6InfoV1 layout changed"
 #define UDP_MAX_IPV4_PAYLOAD   (FRAME_BUF_SIZE - 14U - 20U - 8U)
 #define UDP_MAX_IPV6_PAYLOAD   (FRAME_BUF_SIZE - 14U - 40U - 8U)
 #define DHCP_RETRY_MS          500U
+#define DHCP_RETRY_MAX_MS      60000U
+#define DHCP_REQUEST_MAX_RETRIES 4
 #define DHCP_MAX_RETRIES       6
 #define TCPIP_IPC_MAX_BUF      4088U
 #define TCPIP_IPC_CLIENT_CHUNK 4000U
 #define TCPIP_PROC_CACHE_TTL_MS 50U
+
+_Static_assert((MAX_SOCKETS % 64) == 0
+               && MAX_SOCKETS <= (int)(SOCKET_ID_IDX_MASK + 1U)
+               && (SOCKET_ID_IDX_BITS + SOCKET_ID_GEN_BITS) <= 16U,
+               "MAX_SOCKETS and socket ID encoding mismatch");
 
 typedef struct {
     uint8_t  dst[ETH_ADDR_LEN];
@@ -262,6 +281,9 @@ typedef struct {
     uint8_t  in_recovery;
     uint8_t  has_small_in_flight;
     uint8_t  last_ipc_full_chunk;
+    uint8_t  persist_active;
+    uint8_t  persist_probe_sent;
+    uint8_t  sack_scoreboard_count;
     uint16_t peer_mss;
 
     uint32_t last_auth_tid;
@@ -309,10 +331,16 @@ typedef struct {
 
     int      ooo_head;
     uint64_t retransmit_time;
+    uint64_t persist_time;
+    uint32_t persist_backoff_ms;
+    uint32_t persist_probes;
     uint64_t syn_rcvd_deadline;
     uint64_t ack_deadline;
     uint64_t linger_deadline;
     int      retransmit_count;
+
+    uint32_t        sack_rexmit_seq;
+    NetTcpSackBlock sack_scoreboard[TCP_SCOREBOARD_MAX];
 
     int      pending[MAX_PENDING_CONNS];
     int      pending_count;
@@ -419,9 +447,9 @@ extern uint16_t g_ip_id;
 extern uint64_t g_net_secret[2];
 extern uint64_t g_now_ms;
 
-extern uint64_t g_active_sock_mask[2];
-extern uint64_t g_ack_pending_mask[2];
-extern uint64_t g_tx_stalled_mask[2];
+extern uint64_t g_active_sock_mask[SOCK_MASK_WORDS];
+extern uint64_t g_ack_pending_mask[SOCK_MASK_WORDS];
+extern uint64_t g_tx_stalled_mask[SOCK_MASK_WORDS];
 
 static inline uint16_t htons(uint16_t v) {
     return (uint16_t)(((v & 0xFFU) << 8) | ((v >> 8) & 0xFFU));
@@ -452,7 +480,8 @@ static inline int is_valid_unicast_ip(uint32_t ip) {
 }
 
 static inline int socket_encode_id(int idx, uint8_t gen) {
-    return (((int)gen) << 7) | (idx & 0x7F);
+    return (((int)(gen & SOCKET_ID_GEN_MASK)) << SOCKET_ID_IDX_BITS)
+         | (idx & (int)SOCKET_ID_IDX_MASK);
 }
 
 // Circular buffer helpers (SOCK_BUF_CAP is a power of two).
@@ -481,16 +510,26 @@ static inline void tcpip_ring_read_at(const uint8_t* buf, uint32_t head,
     }
 }
 
-static inline void tcpip_mask_set(uint64_t mask[2], int idx) {
+static inline void tcpip_mask_set(uint64_t mask[SOCK_MASK_WORDS], int idx) {
     if (idx >= 0 && idx < MAX_SOCKETS) {
         mask[(uint32_t)idx >> 6] |= 1ULL << ((uint32_t)idx & 63U);
     }
 }
 
-static inline void tcpip_mask_clear(uint64_t mask[2], int idx) {
+static inline void tcpip_mask_clear(uint64_t mask[SOCK_MASK_WORDS], int idx) {
     if (idx >= 0 && idx < MAX_SOCKETS) {
         mask[(uint32_t)idx >> 6] &= ~(1ULL << ((uint32_t)idx & 63U));
     }
+}
+
+static inline int tcpip_mask_any(const uint64_t mask[SOCK_MASK_WORDS]) {
+    uint64_t acc = 0ULL;
+    for (int i = 0; i < SOCK_MASK_WORDS; i++) acc |= mask[i];
+    return acc != 0ULL;
+}
+
+static inline void tcpip_mask_clear_all(uint64_t mask[SOCK_MASK_WORDS]) {
+    for (int i = 0; i < SOCK_MASK_WORDS; i++) mask[i] = 0ULL;
 }
 
 // net_ring.c
@@ -640,6 +679,8 @@ void tcpip_tcp_transmit_ex(Socket* s, int allow_tail_flush);
 void tcpip_tcp_transmit(Socket* s);
 int tcpip_tcp_resume_stalled(void);
 void tcpip_tcp_retransmit_una(Socket* s);
+void tcpip_tcp_send_zwp(Socket* s);
+void tcpip_tcp_sack_clear(Socket* s);
 uint32_t tcpip_socket_ready_mask(const Socket* s);
 void tcpip_tcp_process_ex(uint32_t src_ip, uint32_t dst_ip,
                           const uint8_t* data, uint32_t len,

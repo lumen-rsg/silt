@@ -200,10 +200,10 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
                 *addr_out = addr;
                 if (sym_out) *sym_out = sym;
                 if (def_obj_out) *def_obj_out = obj;
-                if (use_global_cache && obj->global && obj->strtab
+                if (use_global_cache && !ver_name && obj->global && obj->strtab
                     && sym->st_name < obj->strsz) {
                     sym_cache_store(state, gnu_hash, obj->strtab + sym->st_name,
-                                    ver_hash, ver_name, addr, sym, obj);
+                                    ver_hash, NULL, addr, sym, obj);
                 }
                 return 0;
             }
@@ -213,11 +213,11 @@ int ldso_resolve_symbol_versioned(LdsoState* state, const LdsoObject* requester,
         *addr_out = weak_addr;
         if (sym_out) *sym_out = weak_sym;
         if (def_obj_out) *def_obj_out = weak_obj;
-        if (use_global_cache && weak_obj && weak_obj->global
+        if (use_global_cache && !ver_name && weak_obj && weak_obj->global
             && weak_obj->strtab && weak_sym
             && weak_sym->st_name < weak_obj->strsz) {
             sym_cache_store(state, gnu_hash, weak_obj->strtab + weak_sym->st_name,
-                            ver_hash, ver_name, weak_addr, weak_sym, weak_obj);
+                            ver_hash, NULL, weak_addr, weak_sym, weak_obj);
         }
         return 0;
     }
@@ -275,6 +275,30 @@ void ldso_promote_global(LdsoState* state, LdsoObject* root) {
         }
     }
     if (changed) ldso_invalidate_resolve_cache(state);
+}
+
+int ldso_foreach_preload_entry(LdsoState* state, const char* preload_list,
+                               LdsoPreloadLoaderFn loader, void* ctx) {
+    if (!state || state->secure || !preload_list || !*preload_list || !loader) {
+        return 0;
+    }
+    const char* p = preload_list;
+    int loaded = 0;
+    while (*p) {
+        while (*p == ':' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ':' && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0U || len >= LDSO_PATH_MAX) continue;
+        char entry[LDSO_PATH_MAX];
+        ld_memcpy(entry, start, len);
+        entry[len] = '\0';
+        if (loader(state, entry, ctx) == 0) {
+            loaded++;
+        }
+    }
+    return loaded;
 }
 
 #ifndef LDSO_HOST_TEST
@@ -381,59 +405,12 @@ static int alloc_object_slot(LdsoState* state, size_t* index_out) {
     return 0;
 }
 
-int ldso_load_library(LdsoState* state, const char* name,
-                      const LdsoObject* requester, int global,
-                      LdsoObject** out) {
-    if (!state || !name || !*name) return -1;
-    LdsoObject* existing = ldso_find_loaded(state, name);
-    if (existing) {
-        existing->ref_count++;
-        if (global) ldso_promote_global(state, existing);
-        if (out) *out = existing;
-        return 0;
-    }
-
-    char resolved_path[LDSO_PATH_MAX];
-    uint32_t vmo = NEVA_INVALID_HANDLE;
-    if (open_library_vmo(state, name, requester, resolved_path,
-                         sizeof(resolved_path), &vmo) < 0) {
-        ld_set_error(state, "cannot open shared object: ", name);
+int ldso_load_object_deps(LdsoState* state, size_t root_slot, int global) {
+    if (!state || root_slot >= state->object_count
+        || !state->objects[root_slot].used) {
         return -1;
     }
-
-    // Re-check by canonicalized path after resolution so the same file is not
-    // mapped twice under different lookup names.
-    existing = ldso_find_loaded(state, resolved_path);
-    if (existing) {
-        (void)sys_handle_close(vmo);
-        existing->ref_count++;
-        if (global) ldso_promote_global(state, existing);
-        if (out) *out = existing;
-        return 0;
-    }
-
-    size_t root_slot = 0;
-    if (alloc_object_slot(state, &root_slot) < 0) {
-        (void)sys_handle_close(vmo);
-        ld_set_error(state, "object table full", "");
-        return -1;
-    }
-    if (ldso_map_vmo(state, vmo, resolved_path, 0,
-                     &state->objects[root_slot]) < 0) {
-        (void)sys_handle_close(vmo);
-        ld_memset(&state->objects[root_slot], 0, sizeof(LdsoObject));
-        ld_set_error(state, "invalid shared object: ", resolved_path);
-        return -1;
-    }
-    (void)sys_handle_close(vmo);
-    state->objects[root_slot].ref_count = 1;
-    state->objects[root_slot].global = global ? 1 : 0;
-    state->objects[root_slot].dep_count = 0;
-    state->objects[root_slot].obj_gen = ++state->obj_gen_seq;
-    state->dlpi_adds++;
-    ldso_invalidate_resolve_cache(state);
-
-    // BFS over newly queued objects so DT_NEEDED dependencies are loaded in
+    // BFS over queued objects so DT_NEEDED dependencies are loaded in
     // breadth-first symbol resolution order without recursion.
     size_t bfs_queue[LDSO_MAX_OBJECTS];
     size_t q_head = 0;
@@ -498,6 +475,140 @@ int ldso_load_library(LdsoState* state, const char* name,
             ldso_invalidate_resolve_cache(state);
             bfs_queue[q_tail++] = dep_slot;
         }
+    }
+    return 0;
+}
+
+typedef struct {
+    size_t* slots;
+    size_t max_slots;
+    size_t count;
+} LdsoPreloadCtx;
+
+static int map_one_preload(LdsoState* state, const char* name, void* raw_ctx) {
+    LdsoPreloadCtx* ctx = (LdsoPreloadCtx*)raw_ctx;
+    LdsoObject* existing = ldso_find_loaded(state, name);
+    if (existing) {
+        existing->ref_count++;
+        existing->nodelete = 1;
+        ldso_promote_global(state, existing);
+        return 0;
+    }
+
+    char resolved_path[LDSO_PATH_MAX];
+    uint32_t vmo = NEVA_INVALID_HANDLE;
+    if (open_library_vmo(state, name, &state->objects[0], resolved_path,
+                         sizeof(resolved_path), &vmo) < 0) {
+        ld_console_write(state->console, "ld-silt.so.1: LD_PRELOAD ignored: ");
+        ld_console_write(state->console, name);
+        ld_console_write(state->console, "\n");
+        return -1;
+    }
+
+    existing = ldso_find_loaded(state, resolved_path);
+    if (existing) {
+        (void)sys_handle_close(vmo);
+        existing->ref_count++;
+        existing->nodelete = 1;
+        ldso_promote_global(state, existing);
+        return 0;
+    }
+
+    size_t slot = 0;
+    if (alloc_object_slot(state, &slot) < 0) {
+        (void)sys_handle_close(vmo);
+        return -1;
+    }
+    if (ldso_map_vmo(state, vmo, resolved_path, 0, &state->objects[slot]) < 0) {
+        (void)sys_handle_close(vmo);
+        ld_memset(&state->objects[slot], 0, sizeof(LdsoObject));
+        ld_console_write(state->console, "ld-silt.so.1: invalid LD_PRELOAD: ");
+        ld_console_write(state->console, resolved_path);
+        ld_console_write(state->console, "\n");
+        return -1;
+    }
+    (void)sys_handle_close(vmo);
+    state->objects[slot].ref_count = 1;
+    state->objects[slot].global = 1;
+    state->objects[slot].nodelete = 1;
+    state->objects[slot].dep_count = 0;
+    state->objects[slot].obj_gen = ++state->obj_gen_seq;
+    state->dlpi_adds++;
+    ldso_invalidate_resolve_cache(state);
+    if (ctx && ctx->slots && ctx->count < ctx->max_slots) {
+        ctx->slots[ctx->count++] = slot;
+    }
+    return 0;
+}
+
+int ldso_load_preloads(LdsoState* state, const char* preload_list,
+                       size_t* slots_out, size_t max_slots, size_t* count_out) {
+    if (count_out) *count_out = 0U;
+    if (!state || state->secure || !preload_list || !*preload_list) return 0;
+    LdsoPreloadCtx ctx = {
+        .slots = slots_out,
+        .max_slots = max_slots,
+        .count = 0U,
+    };
+    (void)ldso_foreach_preload_entry(state, preload_list, map_one_preload, &ctx);
+    if (count_out) *count_out = ctx.count;
+    return 0;
+}
+
+int ldso_load_library(LdsoState* state, const char* name,
+                      const LdsoObject* requester, int global,
+                      LdsoObject** out) {
+    if (!state || !name || !*name) return -1;
+    LdsoObject* existing = ldso_find_loaded(state, name);
+    if (existing) {
+        existing->ref_count++;
+        if (global) ldso_promote_global(state, existing);
+        if (out) *out = existing;
+        return 0;
+    }
+
+    char resolved_path[LDSO_PATH_MAX];
+    uint32_t vmo = NEVA_INVALID_HANDLE;
+    if (open_library_vmo(state, name, requester, resolved_path,
+                         sizeof(resolved_path), &vmo) < 0) {
+        ld_set_error(state, "cannot open shared object: ", name);
+        return -1;
+    }
+
+    // Re-check by canonicalized path after resolution so the same file is not
+    // mapped twice under different lookup names.
+    existing = ldso_find_loaded(state, resolved_path);
+    if (existing) {
+        (void)sys_handle_close(vmo);
+        existing->ref_count++;
+        if (global) ldso_promote_global(state, existing);
+        if (out) *out = existing;
+        return 0;
+    }
+
+    size_t root_slot = 0;
+    if (alloc_object_slot(state, &root_slot) < 0) {
+        (void)sys_handle_close(vmo);
+        ld_set_error(state, "object table full", "");
+        return -1;
+    }
+    if (ldso_map_vmo(state, vmo, resolved_path, 0,
+                     &state->objects[root_slot]) < 0) {
+        (void)sys_handle_close(vmo);
+        ld_memset(&state->objects[root_slot], 0, sizeof(LdsoObject));
+        ld_set_error(state, "invalid shared object: ", resolved_path);
+        return -1;
+    }
+    (void)sys_handle_close(vmo);
+    state->objects[root_slot].ref_count = 1;
+    state->objects[root_slot].global = global ? 1 : 0;
+    state->objects[root_slot].dep_count = 0;
+    state->objects[root_slot].obj_gen = ++state->obj_gen_seq;
+    state->dlpi_adds++;
+    ldso_invalidate_resolve_cache(state);
+
+    if (ldso_load_object_deps(state, root_slot, global) < 0) {
+        return -1;
     }
 
     if (out) *out = &state->objects[root_slot];

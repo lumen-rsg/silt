@@ -109,7 +109,7 @@ int tcpip_udp6_send_packet(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
 
 static Socket* udp_find_socket(uint32_t dst_ip, uint16_t dst_port) {
     Socket* fallback = NULL;
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_active_sock_mask[word];
         while (bits) {
             int bit = __builtin_ctzll(bits);
@@ -135,7 +135,7 @@ static Socket* udp_find_socket(uint32_t dst_ip, uint16_t dst_port) {
 
 static Socket* udp_find_socket6(const uint8_t dst_ip6[16], uint16_t dst_port) {
     Socket* fallback = NULL;
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_active_sock_mask[word];
         while (bits) {
             int bit = __builtin_ctzll(bits);
@@ -501,18 +501,39 @@ void tcpip_dhcp_process(const uint8_t* data, uint32_t len) {
     }
 }
 
+static uint64_t dhcp_retry_delay_ms(int retries) {
+    // RFC 2131 exponential backoff starting at 500 ms and capping at 60 s so
+    // late link-up / delayed DHCP servers still acquire a lease indefinitely.
+    uint32_t shift = retries > 7 ? 7U : (retries > 0 ? (uint32_t)retries : 0U);
+    uint64_t delay = (uint64_t)DHCP_RETRY_MS << shift;
+    if (delay > DHCP_RETRY_MAX_MS) delay = DHCP_RETRY_MAX_MS;
+    return delay;
+}
+
 void tcpip_dhcp_timer_tick(uint64_t now) {
     if (!g_net_ready || g_dhcp_state == DHCP_STATE_INIT) return;
 
     if (g_dhcp_state == DHCP_STATE_SELECTING || g_dhcp_state == DHCP_STATE_REQUESTING) {
-        if (g_dhcp_retry_time > 0 && now >= g_dhcp_retry_time
-            && g_dhcp_retries < DHCP_MAX_RETRIES) {
-            g_dhcp_retries++;
-            g_dhcp_retry_time = now + DHCP_RETRY_MS;
-            if (g_dhcp_state == DHCP_STATE_REQUESTING && g_dhcp_offered_ip != 0) {
+        if (g_dhcp_retry_time > 0 && now >= g_dhcp_retry_time) {
+            if (g_dhcp_state == DHCP_STATE_REQUESTING && g_dhcp_offered_ip != 0
+                && g_dhcp_retries < DHCP_REQUEST_MAX_RETRIES) {
+                g_dhcp_retries++;
+                g_dhcp_retry_time = now + dhcp_retry_delay_ms(g_dhcp_retries);
                 tcpip_dhcp_build_packet(DHCPREQUEST, g_dhcp_offered_ip);
-            } else {
+            } else if (g_dhcp_state == DHCP_STATE_REQUESTING) {
+                // Server did not ACK our offer request: restart discover with fresh XID.
+                g_dhcp_xid = tcpip_random_u32();
+                if (g_dhcp_xid == 0) g_dhcp_xid = 0x53494C54U;
+                g_dhcp_server_ip = 0;
+                g_dhcp_offered_ip = 0;
                 g_dhcp_state = DHCP_STATE_SELECTING;
+                g_dhcp_retries = 0;
+                g_dhcp_retry_time = now + DHCP_RETRY_MS;
+                tcpip_dhcp_build_packet(DHCPDISCOVER, 0);
+            } else {
+                // Continue periodic DHCPDISCOVER retries indefinitely with capped backoff.
+                if (g_dhcp_retries < 16) g_dhcp_retries++;
+                g_dhcp_retry_time = now + dhcp_retry_delay_ms(g_dhcp_retries);
                 tcpip_dhcp_build_packet(DHCPDISCOVER, 0);
             }
         }

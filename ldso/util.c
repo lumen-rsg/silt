@@ -268,6 +268,9 @@ void ldso_parse_auxv(LdsoState* state, const uintptr_t* auxv) {
             case AT_RANDOM:
                 if (val != 0U) state->aux_random = val;
                 break;
+            case AT_HWCAP:
+                state->aux_hwcap = (uint64_t)val;
+                break;
             default:
                 break;
         }
@@ -276,6 +279,184 @@ void ldso_parse_auxv(LdsoState* state, const uintptr_t* auxv) {
         || (has_gid && has_egid && gid != egid)) {
         state->secure = 1;
     }
+}
+
+uint64_t ldso_compute_hwcap(void) {
+    uint64_t hwcap = 0ULL;
+#if defined(__aarch64__) || defined(LDSO_HOST_TEST)
+    // ARMv8-A mandates FP and ASIMD (NEON). Advertise optional features only
+    // when guaranteed by the target profile, avoiding unemulated EL1 MRS traps.
+    hwcap |= LDSO_HWCAP_FP | LDSO_HWCAP_ASIMD;
+#if defined(__ARM_FEATURE_AES)
+    hwcap |= LDSO_HWCAP_AES | LDSO_HWCAP_PMULL;
+#endif
+#if defined(__ARM_FEATURE_SHA2)
+    hwcap |= LDSO_HWCAP_SHA1 | LDSO_HWCAP_SHA2;
+#endif
+#if defined(__ARM_FEATURE_CRC32)
+    hwcap |= LDSO_HWCAP_CRC32;
+#endif
+#if defined(__ARM_FEATURE_ATOMICS)
+    hwcap |= LDSO_HWCAP_ATOMICS;
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+    hwcap |= LDSO_HWCAP_ASIMDDP;
+#endif
+#endif
+    return hwcap;
+}
+
+void ldso_populate_auxv(LdsoState* state, uintptr_t uid, uintptr_t euid,
+                        uintptr_t gid, uintptr_t egid, const char* execfn) {
+    if (!state) return;
+    if (state->aux_hwcap == 0ULL) {
+        state->aux_hwcap = ldso_compute_hwcap();
+    }
+    const LdsoObject* main_obj = &state->objects[0];
+    const LdsoObject* ldso_obj = &state->objects[1];
+
+    const char* resolved_fn = "";
+    if (main_obj->used && main_obj->path[0] == '/') {
+        resolved_fn = main_obj->path;
+    } else if (execfn && execfn[0] != '\0') {
+        resolved_fn = execfn;
+    } else if (main_obj->used && main_obj->path[0] != '\0') {
+        resolved_fn = main_obj->path;
+    }
+    ld_strlcpy(state->execfn, resolved_fn, sizeof(state->execfn));
+
+    uintptr_t rand_ptr = state->aux_random
+        ? state->aux_random : (uintptr_t)state->aux_random_bytes;
+    size_t idx = 0U;
+    if (main_obj->used && main_obj->phdr && main_obj->phnum > 0U) {
+        state->auxv[idx++] = AT_PHDR;
+        state->auxv[idx++] = (uintptr_t)main_obj->phdr;
+        state->auxv[idx++] = AT_PHENT;
+        state->auxv[idx++] = sizeof(LdsoElf64Phdr);
+        state->auxv[idx++] = AT_PHNUM;
+        state->auxv[idx++] = (uintptr_t)main_obj->phnum;
+    }
+    state->auxv[idx++] = AT_PAGESZ;
+    state->auxv[idx++] = LDSO_PAGE_SIZE;
+    if (ldso_obj->used && ldso_obj->load_bias != 0U) {
+        state->auxv[idx++] = AT_BASE;
+        state->auxv[idx++] = ldso_obj->load_bias;
+    }
+    state->auxv[idx++] = AT_FLAGS;
+    state->auxv[idx++] = 0U;
+    if (main_obj->used && main_obj->entry != 0U) {
+        state->auxv[idx++] = AT_ENTRY;
+        state->auxv[idx++] = main_obj->entry;
+    }
+    state->auxv[idx++] = AT_UID;
+    state->auxv[idx++] = uid;
+    state->auxv[idx++] = AT_EUID;
+    state->auxv[idx++] = euid;
+    state->auxv[idx++] = AT_GID;
+    state->auxv[idx++] = gid;
+    state->auxv[idx++] = AT_EGID;
+    state->auxv[idx++] = egid;
+    state->auxv[idx++] = AT_HWCAP;
+    state->auxv[idx++] = (uintptr_t)state->aux_hwcap;
+    state->auxv[idx++] = AT_SECURE;
+    state->auxv[idx++] = (uintptr_t)(state->secure ? 1U : 0U);
+    state->auxv[idx++] = AT_RANDOM;
+    state->auxv[idx++] = rand_ptr;
+    state->auxv[idx++] = AT_EXECFN;
+    state->auxv[idx++] = (uintptr_t)state->execfn;
+    state->auxv[idx++] = AT_NULL;
+    state->auxv[idx++] = 0U;
+}
+
+static int join_and_canonicalize(const char* dir, size_t dir_len,
+                                 const char* rel, size_t rel_len,
+                                 char* out, size_t cap) {
+    char combined[LDSO_PATH_MAX];
+    if (dir_len == 0U || rel_len == 0U) return -1;
+    if (dir_len + 1U + rel_len >= sizeof(combined)) return -1;
+    ld_memcpy(combined, dir, dir_len);
+    size_t pos = dir_len;
+    if (combined[pos - 1U] != '/') combined[pos++] = '/';
+    ld_memcpy(combined + pos, rel, rel_len);
+    combined[pos + rel_len] = '\0';
+    return ldso_canonicalize_path(combined, out, cap);
+}
+
+int ldso_resolve_exec_path(const char* argv0, const char* cwd,
+                           const char* path_env, int secure,
+                           int (*path_exists)(const char*, void*),
+                           void* ctx, char* out, size_t cap) {
+    if (!argv0 || !argv0[0] || !out || cap < 2U) return -1;
+    size_t alen = ld_strlen(argv0);
+
+    if (argv0[0] == '/') {
+        return ldso_canonicalize_path(argv0, out, cap);
+    }
+
+    if (ld_strchr(argv0, '/') != NULL) {
+        if (cwd && cwd[0] == '/') {
+            return join_and_canonicalize(cwd, ld_strlen(cwd), argv0, alen,
+                                         out, cap);
+        }
+        if (secure) return -1;
+        return ldso_canonicalize_path(argv0, out, cap);
+    }
+
+    if (!path_exists) return -1;
+    const char* search = (path_env && path_env[0]) ? path_env : "/bin:/usr/bin";
+    const char* cur = search;
+    for (;;) {
+        const char* colon = ld_strchr(cur, ':');
+        size_t dlen = colon ? (size_t)(colon - cur) : ld_strlen(cur);
+        char cand[LDSO_PATH_MAX];
+        int cand_ok = 0;
+
+        if (dlen == 0U) {
+            if (!secure && cwd && cwd[0] == '/') {
+                cand_ok = (join_and_canonicalize(cwd, ld_strlen(cwd),
+                                                 argv0, alen,
+                                                 cand, sizeof(cand)) == 0);
+            }
+        } else if (cur[0] == '/') {
+            cand_ok = (join_and_canonicalize(cur, dlen, argv0, alen,
+                                             cand, sizeof(cand)) == 0);
+        } else if (!secure && cwd && cwd[0] == '/') {
+            char abs_dir[LDSO_PATH_MAX];
+            if (dlen < sizeof(abs_dir)) {
+                char dir_tmp[LDSO_PATH_MAX];
+                ld_memcpy(dir_tmp, cur, dlen);
+                dir_tmp[dlen] = '\0';
+                if (join_and_canonicalize(cwd, ld_strlen(cwd), dir_tmp, dlen,
+                                          abs_dir, sizeof(abs_dir)) == 0) {
+                    cand_ok = (join_and_canonicalize(abs_dir, ld_strlen(abs_dir),
+                                                     argv0, alen,
+                                                     cand, sizeof(cand)) == 0);
+                }
+            }
+        }
+
+        if (cand_ok && cand[0] == '/' && path_exists(cand, ctx)) {
+            if (ld_strlen(cand) >= cap) return -1;
+            ld_strlcpy(out, cand, cap);
+            return 0;
+        }
+        if (!colon) break;
+        cur = colon + 1;
+    }
+
+    // Fallback to standard system binary directories if PATH omitted them.
+    static const char* const fallback_dirs[] = { "/bin", "/usr/bin" };
+    for (size_t i = 0; i < 2U; i++) {
+        char cand[LDSO_PATH_MAX];
+        if (join_and_canonicalize(fallback_dirs[i], ld_strlen(fallback_dirs[i]),
+                                  argv0, alen, cand, sizeof(cand)) == 0
+            && path_exists(cand, ctx)) {
+            if (ld_strlen(cand) >= cap) return -1;
+            ld_strlcpy(out, cand, cap);
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int ldso_is_secure_scrubbed_env(const char* entry, size_t len) {

@@ -1,6 +1,6 @@
 #include "tcpipd_internal.h"
 
-#define TCPIP_PID_EVENTS_MAX  64U
+#define TCPIP_PID_EVENTS_MAX  128U
 #define TCPIP_PROC_CACHE_SETS 32U
 #define TCPIP_PROC_CACHE_MASK (TCPIP_PROC_CACHE_SETS - 1U)
 
@@ -30,7 +30,7 @@ static int      g_tx_pending = 0;
 static uint32_t g_tx_producer = 0;
 static uint32_t g_rx_consumer = 0;
 
-static uint64_t g_notify_mask[2];
+static uint64_t g_notify_mask[SOCK_MASK_WORDS];
 static int      g_notify_batch_depth = 0;
 
 // ============================================================================
@@ -347,7 +347,7 @@ int tcpip_is_descendant_of_owners(uint32_t caller_tid,
 
 static int tgid_has_active_sockets(uint32_t tgid) {
     if (tgid == 0) return 0;
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_active_sock_mask[word];
         while (bits) {
             int bit = __builtin_ctzll(bits);
@@ -416,13 +416,13 @@ void tcpip_notify_begin_batch(void) {
 void tcpip_notify_flush_batch(void) {
     if (g_notify_batch_depth > 0) g_notify_batch_depth--;
     if (g_notify_batch_depth > 0) return;
-    if ((g_notify_mask[0] | g_notify_mask[1]) == 0ULL) return;
+    if (!tcpip_mask_any(g_notify_mask)) return;
 
     uint32_t seen_tgids[32];
     uint32_t seen_count = 0;
     int any_notified = 0;
 
-    for (int word = 0; word < 2; word++) {
+    for (int word = 0; word < SOCK_MASK_WORDS; word++) {
         uint64_t bits = g_notify_mask[word];
         g_notify_mask[word] = 0;
         while (bits) {
